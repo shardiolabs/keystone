@@ -762,3 +762,41 @@ fn engine_reload_retains_boot_evidence_and_exposes_explicit_pin_changes() {
         &running, &reloaded
     ));
 }
+
+// T26: in a container allocated one card from a multi-GPU host, the collector
+// reports only that card (carrying its host device minor, e.g. 7) while
+// `nvidia-smi` numbers it index 0; corroboration keys `gpu0` by `nvidia-smi`'s
+// index and publishes its physical UUID alongside the digest.
+#[test]
+fn container_subset_with_nonzero_device_minor_corroborates_gpu0_uuid() {
+    let container_inventory = || {
+        Ok(inventory_json(serde_json::json!([
+            {"physical_gpu_uuid": UUID, "pci_address": "0000:d2:00.0",
+             "device_minor": 7, "vendor_id": "0x10de", "device_id": "0x2230"}
+        ])))
+    };
+    let observed = sample(vec![smi(0, UUID, 0xd2)]);
+    let published = collect_with(Path::new("/any"), Some(&observed), &|_root| {
+        container_inventory()
+    })
+    .expect("container-scoped inventory corroborates against nvidia-smi");
+    assert_eq!(published.digest, DIGEST);
+    assert_eq!(
+        published.physical_gpu_uuids,
+        BTreeMap::from([(0, UUID.to_owned())])
+    );
+
+    let host = standalone_config::host_policy(
+        &named(&installation()),
+        "env-1",
+        1 << 40,
+        Some(&published),
+        &HostShape::Discrete(observed.devices.clone()),
+        keystone_config::engine_settings::DEFAULT_ENGINE_PORTS,
+    );
+    assert_eq!(host["device_inventory_digest"], DIGEST);
+    assert_eq!(
+        host["resource_policy"]["devices"]["gpu0"]["physical_gpu_uuid"],
+        UUID
+    );
+}

@@ -345,3 +345,157 @@ class DeviceTests(LaunchFixture, unittest.TestCase):
             self.assertEqual(caught.exception.code, 1)
             self.assertEqual(stdout.getvalue(), "")
             self.assertEqual(stderr.getvalue(), reason + "\n")
+
+    def _add_gpu(self, bdf, uuid, minor, *, excluded="No", add_sysfs=True):
+        info = self.proc / "driver/nvidia/gpus" / bdf / "information"
+        info.parent.mkdir(parents=True, exist_ok=True)
+        info.write_text(
+            f"Model: Unknown\nGPU UUID: {uuid}\nBus Location: {bdf}\n"
+            f"Device Minor: {minor}\nGPU Excluded: {excluded}\n"
+        )
+        if add_sysfs:
+            pci = self.sys / "bus/pci/devices" / bdf
+            pci.mkdir(parents=True, exist_ok=True)
+            (pci / "vendor").write_text("0x10de\n")
+            (pci / "device").write_text("0x2230\n")
+
+    @staticmethod
+    def _fake_dev_entries(specs):
+        import stat as stat_mod
+
+        class _Entry:
+            def __init__(self, name, mode, major, minor):
+                self.name = name
+                self._st = os.stat_result(
+                    (mode, 0, 0, 1, 0, 0, 0, 0, 0, 0)
+                )
+                self._rdev = os.makedev(major, minor)
+
+            def stat(self, *, follow_symlinks=True):
+                assert follow_symlinks is False
+                st = mock.Mock(st_mode=self._st.st_mode, st_rdev=self._rdev)
+                return st
+
+        class _Scan:
+            def __init__(self, items):
+                self._items = items
+
+            def __enter__(self):
+                return iter(self._items)
+
+            def __exit__(self, *_exc):
+                return False
+
+        return _Scan([_Entry(*spec) for spec in specs])
+
+    def test_dev_filter_scopes_inventory_to_container_exposed_gpu_minors(self):
+        import stat as stat_mod
+
+        allocated_uuid = "GPU-2c8361bb-d25d-e8c9-a03d-362168f0373b"
+        other_uuid = "GPU-1b784243-573a-7c5a-a424-377e72ad0def"
+        # Replace single fixture card with a 3-GPU host where only minor 7 is
+        # mapped into the container. Unallocated cards may be excluded or lack
+        # sysfs entries without breaking observation of the allocated card.
+        self.info.unlink()
+        self.info.parent.rmdir()
+        self._add_gpu("0000:4f:00.0", UUID, 0, excluded="Yes", add_sysfs=False)
+        self._add_gpu("0000:d2:00.0", allocated_uuid, 7)
+        self._add_gpu("0000:d6:00.0", other_uuid, 9)
+
+        dev_root = Path(self.temp.name) / "dev"
+        dev_root.mkdir()
+        real_scandir = os.scandir
+
+        def fake_scandir(path):
+            if Path(path) == dev_root:
+                return self._fake_dev_entries([
+                    ("nvidiactl", stat_mod.S_IFCHR | 0o666, 195, 255),
+                    ("nvidia-modeset", stat_mod.S_IFCHR | 0o666, 195, 254),
+                    ("nvidia-uvm", stat_mod.S_IFCHR | 0o666, 505, 0),
+                    ("nvidia7", stat_mod.S_IFCHR | 0o666, 195, 7),
+                ])
+            return real_scandir(path)
+
+        with mock.patch("os.scandir", side_effect=fake_scandir):
+            inventory = device._collect_inventory(
+                self.proc, self.sys, "host-a", "x86_64", dev=dev_root
+            )
+        self.assertEqual(len(inventory.devices), 1)
+        self.assertEqual(inventory.devices[0].physical_gpu_uuid, allocated_uuid)
+        self.assertEqual(inventory.devices[0].pci_address, "0000:d2:00.0")
+        self.assertEqual(inventory.devices[0].device_minor, 7)
+
+    def test_dev_filter_empty_or_unmatched_reports_no_devices(self):
+        import stat as stat_mod
+
+        dev_root = Path(self.temp.name) / "dev"
+        dev_root.mkdir()
+        # Empty /dev (CPU-only container on a GPU host): no devices.
+        with self.assertRaises(device.DeviceObservationError) as caught:
+            device._collect_inventory(self.proc, self.sys, "host-a", "x86_64", dev=dev_root)
+        self.assertEqual(
+            device._publication_failure_reason(caught.exception),
+            "device_inventory_no_devices",
+        )
+        # Only an unrelated minor exists in /dev: still no devices.
+        real_scandir = os.scandir
+
+        def fake_scandir(path):
+            if Path(path) == dev_root:
+                return self._fake_dev_entries([
+                    ("nvidia3", stat_mod.S_IFCHR | 0o666, 195, 3),
+                ])
+            return real_scandir(path)
+
+        with mock.patch("os.scandir", side_effect=fake_scandir):
+            with self.assertRaises(device.DeviceObservationError) as caught:
+                device._collect_inventory(self.proc, self.sys, "host-a", "x86_64", dev=dev_root)
+        self.assertEqual(
+            device._publication_failure_reason(caught.exception),
+            "device_inventory_no_devices",
+        )
+
+    def test_dev_filter_rejects_non_char_symlink_wrong_major_or_wrong_minor(self):
+        import stat as stat_mod
+
+        dev_root = Path(self.temp.name) / "dev"
+        dev_root.mkdir()
+        # Regular file, symlink, and directory named nvidia0 all fail closed.
+        regular = dev_root / "nvidia0"
+        regular.write_text("not a char device")
+        with self.assertRaises(device.DeviceObservationError) as caught:
+            device._collect_inventory(self.proc, self.sys, "host-a", "x86_64", dev=dev_root)
+        self.assertEqual(
+            device._publication_failure_reason(caught.exception),
+            "device_inventory_error",
+        )
+        regular.unlink()
+        target = Path(self.temp.name) / "target"
+        target.write_text("target")
+        (dev_root / "nvidia0").symlink_to(target)
+        with self.assertRaises(device.DeviceObservationError):
+            device._collect_inventory(self.proc, self.sys, "host-a", "x86_64", dev=dev_root)
+        (dev_root / "nvidia0").unlink()
+        (dev_root / "nvidia0").mkdir()
+        with self.assertRaises(device.DeviceObservationError):
+            device._collect_inventory(self.proc, self.sys, "host-a", "x86_64", dev=dev_root)
+        (dev_root / "nvidia0").rmdir()
+
+        # Char device with wrong major or mismatched minor fails closed.
+        real_scandir = os.scandir
+        for bad_entry in (
+            ("nvidia0", stat_mod.S_IFCHR | 0o666, 194, 0),
+            ("nvidia0", stat_mod.S_IFCHR | 0o666, 195, 7),
+        ):
+            def fake_scandir(path, entry=bad_entry):
+                if Path(path) == dev_root:
+                    return self._fake_dev_entries([entry])
+                return real_scandir(path)
+
+            with self.subTest(bad_entry=bad_entry), mock.patch("os.scandir", side_effect=fake_scandir):
+                with self.assertRaises(device.DeviceObservationError) as caught:
+                    device._collect_inventory(self.proc, self.sys, "host-a", "x86_64", dev=dev_root)
+                self.assertEqual(
+                    device._publication_failure_reason(caught.exception),
+                    "device_inventory_error",
+                )
