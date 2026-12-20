@@ -293,6 +293,51 @@ fn llamacpp_pins_cuda_devices_for_gpu_and_none_for_cpu_only() {
         recheck_rendered(&cpu_with_cuda, DeploymentApi::Chat),
         Err(LlamacppArgsError::RenderedReserved("--device".into()))
     );
+
+    // Non-canonical `--gpu-layers`, duplicate/non-contiguous CUDA ordinals,
+    // mismatched split cardinality, and non-zero `--main-gpu` are refused.
+    for bad_layers in ["00", "auto", "01", "bogus"] {
+        let mut argv = gpu.argv.clone();
+        let idx = at(&argv, "--gpu-layers") + 1;
+        argv[idx] = bad_layers.into();
+        assert_eq!(
+            recheck_rendered(&argv, DeploymentApi::Chat),
+            Err(LlamacppArgsError::RenderedReserved("--gpu-layers".into())),
+            "{bad_layers}"
+        );
+    }
+    for bad_device in ["CUDA1", "CUDA0,CUDA0", "CUDA0,CUDA2", "CUDA0,CUDA1"] {
+        let mut argv = gpu.argv.clone();
+        let idx = at(&argv, "--device") + 1;
+        argv[idx] = bad_device.into();
+        assert_eq!(
+            recheck_rendered(&argv, DeploymentApi::Chat),
+            Err(LlamacppArgsError::RenderedReserved("--device".into())),
+            "{bad_device}"
+        );
+    }
+    let mut split_plan = plan();
+    split_plan.cuda_namespaces = vec![
+        keystone_config::effective::CudaNamespace::PciIndex(0),
+        keystone_config::effective::CudaNamespace::PciIndex(1),
+    ];
+    split_plan.tensor_split = vec![1, 1];
+    let split_argv = render_command(&split_plan).unwrap().argv;
+    recheck_rendered(&split_argv, DeploymentApi::Chat).unwrap();
+    let mut wrong_split_len = split_argv.clone();
+    let idx = at(&wrong_split_len, "--tensor-split") + 1;
+    wrong_split_len[idx] = "1,1,1".into();
+    assert_eq!(
+        recheck_rendered(&wrong_split_len, DeploymentApi::Chat),
+        Err(LlamacppArgsError::RenderedReserved("--tensor-split".into()))
+    );
+    let mut wrong_main_gpu = split_argv.clone();
+    let idx = at(&wrong_main_gpu, "--main-gpu") + 1;
+    wrong_main_gpu[idx] = "1".into();
+    assert_eq!(
+        recheck_rendered(&wrong_main_gpu, DeploymentApi::Chat),
+        Err(LlamacppArgsError::RenderedReserved("--main-gpu".into()))
+    );
 }
 
 fn embeddings_plan() -> PlanInputLlamacpp {

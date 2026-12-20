@@ -21,14 +21,28 @@ const SGLANG_IMPORT_FAILED: &str = "sglang_startup_failed: engine_import_failed"
 /// `/dev/nvidia-uvm` I/O error -> `cuInit` 999) before device selection.
 const LLAMACPP_CUDA_INIT_FAILED: &str = "ggml_cuda_init: failed to initialize CUDA";
 
-/// Whether `engine_output` records a llama.cpp CUDA initialization failure.
+/// llama-server's parser error when a pinned CUDA device (`--device CUDA0`, ...)
+/// is absent (broken driver, CPU-only build, missing backend lib, or dropped GPU).
+const LLAMACPP_INVALID_CUDA_DEVICE: &str = "invalid device: CUDA";
+
+/// The fixed text our own `summary` / `log_summary` emits for `cuda_init_failed`,
+/// matched again so agent-side re-summarization is idempotent even when the raw
+/// ggml line fell outside the 20-line tail.
+const CUDA_INIT_SUMMARY_TEXT: &str =
+    "cuda_init_failed: CUDA failed to initialize on the selected GPU";
+
+/// Whether `engine_output` records a llama.cpp CUDA initialization or device failure,
+/// or our own already-classified `cuda_init_failed` summary line.
 pub(crate) fn llamacpp_cuda_init_failed(engine_output: &str) -> bool {
-    engine_output
-        .lines()
-        .any(|line| line.contains(LLAMACPP_CUDA_INIT_FAILED))
+    engine_output.lines().any(|line| {
+        line.contains(LLAMACPP_CUDA_INIT_FAILED)
+            || line.contains(LLAMACPP_INVALID_CUDA_DEVICE)
+            || line.contains(CUDA_INIT_SUMMARY_TEXT)
+    })
 }
 
-/// Whether `path`'s bounded log tail records a llama.cpp CUDA initialization failure.
+/// Whether `path`'s bounded log tail (last 64 KiB) records a llama.cpp CUDA
+/// initialization failure.
 pub(crate) fn log_has_llamacpp_cuda_init_failure(path: Option<&str>) -> bool {
     let Some(path) = path else {
         return false;
@@ -190,6 +204,17 @@ fn exited(exit: Option<EngineExit>) -> String {
 /// tracebacks or argument parser errors can push the root-cause line out of the
 /// 20-line tail.
 pub fn log_summary(path: Option<&str>, tail: &str, exit: Option<EngineExit>) -> String {
+    log_summary_with_cuda(path, tail, exit, true)
+}
+
+/// [`log_summary`] with CUDA init failure matching scoped to GPU-offloaded launches
+/// so an incidental driver warning never masks a CPU-only launch's real error.
+pub(crate) fn log_summary_with_cuda(
+    path: Option<&str>,
+    tail: &str,
+    exit: Option<EngineExit>,
+    check_cuda: bool,
+) -> String {
     let wider_text = || -> Option<String> {
         let (bytes, _) =
             crate::engine_log::tail_bytes(std::path::Path::new(path?), LOG_TAIL_BYTES).ok()?;
@@ -201,20 +226,24 @@ pub fn log_summary(path: Option<&str>, tail: &str, exit: Option<EngineExit>) -> 
             return format!("{}{kv}", exited(exit));
         }
     }
-    if llamacpp_cuda_init_failed(tail) || wider.as_deref().is_some_and(llamacpp_cuda_init_failed) {
-        let detail = format!(
-            "; {}: CUDA failed to initialize on the selected GPU",
-            keystone_domain::diagnostics::CUDA_INIT_FAILED
-        );
+    if check_cuda
+        && (llamacpp_cuda_init_failed(tail)
+            || wider.as_deref().is_some_and(llamacpp_cuda_init_failed))
+    {
+        let detail = format!("; {CUDA_INIT_SUMMARY_TEXT}");
         if exited(exit).len() + detail.len() <= MAX_SUMMARY_BYTES {
             return format!("{}{detail}", exited(exit));
         }
     }
-    summary(tail, exit)
+    summary_with_cuda(tail, exit, check_cuda)
 }
 
 /// The bounded summary of a launch whose engine exited before readiness.
 pub fn summary(engine_output: &str, exit: Option<EngineExit>) -> String {
+    summary_with_cuda(engine_output, exit, true)
+}
+
+fn summary_with_cuda(engine_output: &str, exit: Option<EngineExit>, check_cuda: bool) -> String {
     let mut text = exited(exit);
     if let Some(kv) = kv_shortfall(engine_output) {
         if text.len() + kv.len() <= MAX_SUMMARY_BYTES {
@@ -293,11 +322,8 @@ pub fn summary(engine_output: &str, exit: Option<EngineExit>) -> String {
             return text;
         }
     }
-    if llamacpp_cuda_init_failed(engine_output) {
-        let detail = format!(
-            "; {}: CUDA failed to initialize on the selected GPU",
-            keystone_domain::diagnostics::CUDA_INIT_FAILED
-        );
+    if check_cuda && llamacpp_cuda_init_failed(engine_output) {
+        let detail = format!("; {CUDA_INIT_SUMMARY_TEXT}");
         if text.len() + detail.len() <= MAX_SUMMARY_BYTES {
             text.push_str(&detail);
             return text;
@@ -623,17 +649,25 @@ mod tests {
     #[test]
     fn a_llamacpp_cuda_init_failure_names_cuda_init_failed() {
         let output = "ggml_cuda_init: failed to initialize CUDA: unknown error\n\
-                      error: invalid argument: --device\n";
-        let text = summary(output, Some(EngineExit::Code(1)));
-        assert_eq!(
-            text,
+                      error while handling argument \"--device\": invalid device: CUDA0\n";
+        let expected_with_code =
             "the engine exited before readiness with exit code 1; cuda_init_failed: CUDA failed \
-             to initialize on the selected GPU"
-        );
+             to initialize on the selected GPU";
+        let text = summary(output, Some(EngineExit::Code(1)));
+        assert_eq!(text, expected_with_code);
         assert!(text.len() <= MAX_SUMMARY_BYTES);
         assert_eq!(
             keystone_domain::diagnostics::classify(Some("launch_failed"), &text),
             Some("cuda_init_failed")
+        );
+
+        // Missing CUDA device without the ggml_cuda_init line (CPU-only build,
+        // missing CUDA backend library, or dropped GPU rank) still classifies as
+        // cuda_init_failed rather than rejected argument --device.
+        let missing_dev = "error while handling argument \"--device\": invalid device: CUDA1\n";
+        assert_eq!(
+            summary(missing_dev, Some(EngineExit::Code(1))),
+            expected_with_code
         );
 
         let dir = tempfile::tempdir().unwrap();
@@ -642,15 +676,30 @@ mod tests {
         for n in 0..30 {
             body.push_str(&format!("info line {n}\n"));
         }
-        body.push_str("error: invalid argument: --device\n");
+        body.push_str("error: failed to load model\n");
         std::fs::write(&log, body).unwrap();
         let path = log.to_str();
         let tail = log_tail(path);
         assert!(!tail.contains("ggml_cuda_init"));
+        let first = log_summary(path, &tail, None);
         assert_eq!(
-            log_summary(path, &tail, None),
+            first,
             "the engine exited before readiness; cuda_init_failed: CUDA failed to initialize on \
              the selected GPU"
+        );
+        // Agent-side re-summarization over "{first}; log tail:\n{tail}" with the
+        // reaped exit code must preserve cuda_init_failed rather than dropping it.
+        let agent_input = format!("{first}; log tail:\n{tail}");
+        assert_eq!(
+            summary(&agent_input, Some(EngineExit::Code(1))),
+            expected_with_code
+        );
+
+        // Explicit CPU-only launches do not let an incidental CUDA warning mask
+        // their real failure.
+        assert_eq!(
+            log_summary_with_cuda(path, &tail, Some(EngineExit::Code(1)), false),
+            "the engine exited before readiness with exit code 1"
         );
     }
 }
