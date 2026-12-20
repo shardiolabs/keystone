@@ -40,8 +40,13 @@ pub(super) enum NativeReadiness {
     /// `model_ids` (a key-configured engine's bare `{"status": "ok"}`
     /// included), or `/v1/models` does not list the served name.
     Unlisted,
-    /// Ready, with the stream count `/health` reported.
-    Ready { max_batch_size: Option<u64> },
+    /// Ready, with the stream count `/health` reported and whether `/v1/models`
+    /// advertised `capabilities.cache_salt: true` for every entry matching the
+    /// served model.
+    Ready {
+        max_batch_size: Option<u64>,
+        cache_salt_supported: bool,
+    },
 }
 
 impl TensorfoldAdapter {
@@ -53,7 +58,9 @@ impl TensorfoldAdapter {
                 endpoint.clone(),
                 model_id.clone(),
                 None,
-                // SPEC §10: TensorFold ignores `cache_salt`, so it is refused.
+                // SPEC §10: TensorFold defaults to Refused until native
+                // readiness observes `capabilities.cache_salt: true` on
+                // `/v1/models`.
                 crate::forward::CacheSalt::Refused,
             ),
             endpoint,
@@ -94,6 +101,22 @@ impl TensorfoldAdapter {
     /// launch was prepared; decides the startup bound.
     pub fn with_extensions_built(mut self, built: bool) -> Self {
         self.extensions_built = built;
+        self
+    }
+
+    /// SPEC §10: configure `cache_salt` handling on this adapter's forwarder
+    /// (for direct adapter callers and tests; production routing configures
+    /// `CacheSalt` via [`crate::forward::engine_forwarder_on`]). Defaults to
+    /// [`crate::forward::CacheSalt::Refused`] so unverified TensorFold builds
+    /// (0.6, older native releases, and backends without salted prompt caches)
+    /// stay fail-closed.
+    pub fn with_cache_salt(mut self, cache_salt: crate::forward::CacheSalt) -> Self {
+        self.forward = crate::forward::engine_forwarder(
+            self.endpoint.clone(),
+            self.model_id.clone(),
+            None,
+            cache_salt,
+        );
         self
     }
 
@@ -159,11 +182,27 @@ impl TensorfoldAdapter {
             }
             NativeHealth::Answer { .. } => return Ok(NativeReadiness::Unlisted),
         };
-        Ok(match self.http.models().await? {
-            Read::Answer(ids) if ids.contains(&self.model_id) => {
-                NativeReadiness::Ready { max_batch_size }
+        Ok(match self.http.model_entries().await? {
+            Read::Answer(entries) => {
+                let matching: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| entry.id == self.model_id)
+                    .collect();
+                if matching.is_empty() {
+                    NativeReadiness::Unlisted
+                } else {
+                    // SPEC §10: fail closed unless every matching `/v1/models`
+                    // entry for the served model explicitly advertises
+                    // `capabilities.cache_salt: true`.
+                    let cache_salt_supported =
+                        matching.iter().all(|entry| entry.cache_salt == Some(true));
+                    NativeReadiness::Ready {
+                        max_batch_size,
+                        cache_salt_supported,
+                    }
+                }
             }
-            _ => NativeReadiness::Unlisted,
+            Read::NotYet => NativeReadiness::Unlisted,
         })
     }
 }

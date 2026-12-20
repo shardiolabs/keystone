@@ -3190,15 +3190,25 @@ async fn drive(
             })
             .await?;
     }
-    // SPEC §10: record proven launch-time `cache_salt` support before Ready
-    // so the router's lane sees it from the first request.
-    if observation.cache_salt_supported {
+    // SPEC §10: record launch-time `cache_salt` capability before Ready so the
+    // router sees it from the first request. Only families with a launch-time
+    // capability probe (`llamacpp`, and native `tensorfold`) may record `true`;
+    // writing the resolved boolean unconditionally prevents a binding from
+    // retaining a stale `true` row or trusting a remote flag on TensorFold 0.6.
+    let cache_salt_supported = observation.cache_salt_supported
+        && launch_accepts_probed_cache_salt(
+            work.effective().profile.engine,
+            work.effective().profile.line,
+        );
+    {
         let binding = work.binding_id().to_owned();
         shared
             .read(move |owner, _| {
-                owner
-                    .store()
-                    .record_launch_cache_salt(owner.session(), &binding, true)
+                owner.store().record_launch_cache_salt(
+                    owner.session(),
+                    &binding,
+                    cache_salt_supported,
+                )
             })
             .await?;
     }
@@ -5530,6 +5540,17 @@ async fn drive_cleanup(
         .map_err(|_| shared.fail("runtime registry poisoned"))?
         .remove(&work.binding_id);
     Ok(())
+}
+
+/// SPEC §10: only `llamacpp` (`/props`) and native `tensorfold` (`/v1/models`
+/// `capabilities.cache_salt`) use launch-time `cache_salt` capability probing.
+/// Clamping on the frozen profile keeps TensorFold 0.6 and non-probing families
+/// fail-closed even if a remote agent sets `cache_salt_supported`.
+fn launch_accepts_probed_cache_salt(
+    engine: Engine,
+    line: keystone_config::tensorfold_native::TensorfoldLine,
+) -> bool {
+    matches!(engine, Engine::Llamacpp) || (matches!(engine, Engine::Tensorfold) && line.is_native())
 }
 
 /// Found live 2026-09-23 (matrix M33): a wake held for capacity waited out its
