@@ -2560,7 +2560,7 @@ async fn cache_salt_reaches_vllm_and_sglang_as_the_effective_salt() {
                 if (deployment, revision, *salt) == ("dep-1", 3, "tenant-a/\u{fc}/0001") {
                     assert_eq!(
                         expected,
-                        "18d1486516c53f38bd0e5e4b5760aefb4633a2f3b31183ffd69c70457382c645"
+                        "5de09eb01005c51beabac8f21bd90767a03f6ffddddb2871d0b619307574809c"
                     );
                 }
             }
@@ -2703,6 +2703,84 @@ async fn llamacpp_cache_salt_requires_verified_launch_capability() {
         assert_eq!(sent["cache_salt"], expected.as_str());
         assert_ne!(sent["cache_salt"], "tenant-a");
     }
+}
+
+// T41 TF3 (SPEC §10): a `tensorfold` launch refuses `cache_salt`
+// (`cache_salt_unsupported`) until native readiness records
+// `cache_salt_supported` from `/v1/models`. Once recorded, the same router and
+// incarnation rebuilds its cached forwarder and sends the namespaced
+// `effective_cache_salt`, matching vLLM, SGLang and verified llama.cpp
+// launches; flipping the flag back refuses again.
+#[tokio::test]
+async fn tensorfold_cache_salt_requires_verified_launch_capability() {
+    use keystone_adapters::forward::effective_cache_salt;
+
+    // One router and one incarnation throughout, exercising `LiveForwarders`
+    // cache invalidation when `cache_salt_supported` changes.
+    let (endpoint, seen) = recording_engine().await;
+    let (auth, deps) = stub_router_serving(&endpoint, Some("tensorfold"), "dep-10", 6);
+    let router = keystone_router::serve_router(deps);
+
+    // 1. Unverified tensorfold launch: refused (non-stream and stream) before
+    // anything reaches the engine.
+    let body = chat_body(
+        "public-alias",
+        serde_json::json!({"cache_salt": "tenant-a"}),
+    );
+    let (status, answer) = post_raw(&router, body, None).await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(answer["code"], "cache_salt_unsupported");
+    let streamed = chat_body(
+        "public-alias",
+        serde_json::json!({"cache_salt": "tenant-a", "stream": true}),
+    );
+    let stream_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(streamed))
+        .unwrap();
+    let stream_resp = router.clone().oneshot(stream_req).await.unwrap();
+    let stream_bytes = axum::body::to_bytes(stream_resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&stream_bytes).contains("cache_salt_unsupported"),
+        "{}",
+        String::from_utf8_lossy(&stream_bytes)
+    );
+    assert!(seen.lock().unwrap().is_empty());
+
+    // 2. Flip `cache_salt_supported` to true on the same incarnation:
+    // LiveForwarders rebuilds and forwards `effective_cache_salt`.
+    auth.runtime.lock().unwrap().cache_salt_supported = true;
+    for stream in [false, true] {
+        let body = chat_body(
+            "public-alias",
+            serde_json::json!({"cache_salt": "tenant-a", "stream": stream}),
+        );
+        let (status, answer) = post_raw(&router, body, None).await;
+        assert_eq!(status, 200, "stream={stream}: {answer}");
+    }
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    let expected = effective_cache_salt("dep-10", 6, "tenant-a");
+    for sent in &recorded {
+        assert_eq!(sent["cache_salt"], expected.as_str());
+        assert_ne!(sent["cache_salt"], "tenant-a");
+    }
+
+    // 3. Flip `cache_salt_supported` back to false on the same incarnation:
+    // refuses again without reaching the engine.
+    auth.runtime.lock().unwrap().cache_salt_supported = false;
+    let body = chat_body(
+        "public-alias",
+        serde_json::json!({"cache_salt": "tenant-a"}),
+    );
+    let (status, answer) = post_raw(&router, body, None).await;
+    assert_eq!(status, 400, "{answer}");
+    assert_eq!(answer["code"], "cache_salt_unsupported");
+    assert_eq!(seen.lock().unwrap().len(), 2);
 }
 
 // SPEC §10 (`cache_salt`): the value is a non-empty string of at most

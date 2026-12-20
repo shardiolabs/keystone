@@ -4802,3 +4802,68 @@ async fn an_adopted_vllm_launch_uses_only_the_keys_it_launched_with() {
         (Some(hex::encode(inference)), Some(hex::encode(admin))),
     );
 }
+
+// T41 TF3 (SPEC §10): only llama.cpp and native TensorFold launches may record
+// probed `cache_salt` support; TensorFold 0.6 and non-probing families are
+// clamped to `false` by the controller, and `record_launch_cache_salt` updates
+// both `true` and `false` cleanly through `lane_engine`.
+#[tokio::test]
+async fn probed_cache_salt_clamps_to_eligible_engines_and_updates_store_roundtrip() {
+    use keystone_config::engine_policy::Engine;
+    use keystone_config::tensorfold_native::TensorfoldLine;
+
+    assert!(super::launch_accepts_probed_cache_salt(
+        Engine::Llamacpp,
+        TensorfoldLine::Python
+    ));
+    assert!(super::launch_accepts_probed_cache_salt(
+        Engine::Tensorfold,
+        TensorfoldLine::Native
+    ));
+    assert!(!super::launch_accepts_probed_cache_salt(
+        Engine::Tensorfold,
+        TensorfoldLine::Python
+    ));
+    for engine in [Engine::Vllm, Engine::Sglang, Engine::Custom] {
+        assert!(!super::launch_accepts_probed_cache_salt(
+            engine,
+            TensorfoldLine::Native
+        ));
+    }
+
+    let (_dir, owner, fence, _observations) = setup().await;
+    let work = {
+        let o = owner.lock().unwrap();
+        o.store()
+            .accept_start(o.session(), &fence, 1800, 10_000)
+            .unwrap();
+        o.store()
+            .next_initialize(o.session())
+            .unwrap()
+            .expect("an accepted start plans initialize work")
+    };
+    let binding = work.binding_id().to_owned();
+    {
+        let o = owner.lock().unwrap();
+        o.store()
+            .record_launch_cache_salt(o.session(), &binding, true)
+            .unwrap();
+        assert!(
+            o.store()
+                .lane_engine(&binding)
+                .unwrap()
+                .unwrap()
+                .cache_salt_supported
+        );
+        o.store()
+            .record_launch_cache_salt(o.session(), &binding, false)
+            .unwrap();
+        assert!(
+            !o.store()
+                .lane_engine(&binding)
+                .unwrap()
+                .unwrap()
+                .cache_salt_supported
+        );
+    }
+}

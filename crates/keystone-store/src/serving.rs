@@ -80,8 +80,10 @@ pub struct LaneEngine {
     pub remote_host: Option<String>,
     /// ADR 0037 §7: the launch's engine tracing decision was on.
     pub engine_trace: bool,
-    /// SPEC §10: the launch proved `cache_salt` prefix-cache partitioning
-    /// during readiness (e.g. llama-server reporting `"cache_salt": true`).
+    /// SPEC §10: the engine advertised `cache_salt` support during readiness
+    /// (llama-server reporting `"cache_salt": true` in `/props`, or native
+    /// TensorFold reporting `"capabilities": {"cache_salt": true}` in
+    /// `/v1/models`).
     pub cache_salt_supported: bool,
 }
 
@@ -288,8 +290,8 @@ impl crate::Store {
         }))
     }
 
-    /// SPEC §10: record whether retained binding `binding_id` proved
-    /// `cache_salt` prefix-cache partitioning during readiness, before Ready.
+    /// SPEC §10: record whether retained binding `binding_id` advertised
+    /// `cache_salt` support during readiness, before Ready.
     pub fn record_launch_cache_salt(
         &self,
         s: &crate::dispatch::CoordinatorSession,

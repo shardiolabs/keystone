@@ -612,3 +612,63 @@ async fn a_group_member_without_libnccl_is_refused_before_any_effect() {
         assert!(tool.spawned.lock().unwrap().is_empty());
     }
 }
+
+// T41 (SPEC §10): TensorFold 0.6 ignores advertised `capabilities.cache_salt`
+// and always records `cache_salt_supported == false`.
+#[tokio::test]
+async fn python_line_never_marks_cache_salt_supported() {
+    let app = axum::Router::new()
+        .route(
+            "/health",
+            get(|| async { Json(json!({"ok": true, "busy": false, "requests_running": 0})) }),
+        )
+        .route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "object": "list",
+                    "data": [{
+                        "id": "nemotron",
+                        "object": "model",
+                        "capabilities": {"cache_salt": true},
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|| async {
+                let chunk = |delta: Value, finish: Value| {
+                    json!({
+                        "id": "chatcmpl-1",
+                        "object": "chat.completion.chunk",
+                        "created": 1,
+                        "model": "nemotron",
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                    })
+                };
+                let body = format!(
+                    "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    chunk(json!({"role": "assistant"}), Value::Null),
+                    chunk(json!({"content": "Ready."}), Value::Null),
+                    chunk(json!({}), json!("length")),
+                );
+                (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    body,
+                )
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let adapter = TensorfoldAdapter::new(url(port), "0.6.6".into(), "nemotron".into())
+        .with_launch(plan(port, 60_000))
+        .with_tools(Arc::new(ScriptedTool::alive(api_identity(), vec![])));
+    let obs = adapter
+        .execute_persisted(&initialize_command(30_000))
+        .await
+        .unwrap();
+    assert!(!obs.cache_salt_supported);
+}
