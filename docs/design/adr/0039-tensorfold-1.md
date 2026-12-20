@@ -31,6 +31,28 @@ or idle (§11). The [release](https://github.com/ashhart/TensorFold/releases/tag
 and [runtime requirements](https://github.com/ashhart/TensorFold/blob/v1.2.6/RUNTIME.md)
 are installation evidence, not CapyCTL live qualification.
 
+### Amendment A3 (2026-12-19): launch-time `cache_salt` check on the native line
+
+Upstream [TensorFold 1.3.4](https://github.com/ashhart/TensorFold/releases/tag/v1.3.4)
+added per-request `cache_salt` prompt-cache isolation and publishes per-model
+`capabilities.cache_salt` on `GET /v1/models` from the same loaded engine flag
+that governs request admission. This amends §1, §6 (evidence), and row TF3:
+
+- During native readiness, Keystone reads `capabilities.cache_salt` from
+  `GET /v1/models` and records `cache_salt_supported = true` only when every
+  entry matching the served model explicitly reports boolean `true`.
+- When recorded on a native launch, the router forwards the namespaced effective
+  salt (SPEC §10, ADR 0033 §5) instead of refusing `cache_salt`.
+- TensorFold 0.6, native releases before 1.3.4, malformed or conflicting
+  `/v1/models` responses, and native backends reporting `false` remain refused
+  with `400 cache_salt_unsupported` before reaching the engine.
+- The capability is read once at readiness; if a native engine later switches to
+  a backend that does not isolate by salt, only the engine's own HTTP 400 guards
+  the request.
+- CPU and Fake-engine tests are not qualification; TF3's live check must confirm
+  both cache reuse/isolation when `capabilities.cache_salt` is `true` and
+  `400 cache_salt_unsupported` refusal when it is `false`.
+
 ### Amendment A2 (2026-12-01): native 1.3.7 compatibility, not certification
 
 **Accepted:** the owner's 2026-12-01 decision targets the compiled stable
@@ -1107,7 +1129,7 @@ figures.
 |---|---|
 | TF1 | Registration: `engine detect` lists `~/tensorfold-1.0.0/bin/tensorfold-native` at 1.0.0 from `VERSION`; `engine add` checks the version on standard output, every `SHA256SUMS` line and the capabilities document, writes `line: native`, deep park disabled, no toolchain asked; with the 0.6.6 profile already named `tensorfold`, `add` without `--name` refuses and asks for it, and `add --name tensorfold-1.0.0` registers beside the 0.6.6 profile, which stays listed; `engine list` shows the digest, `verified` once the rows pass, and "LMCache off: TensorFold has no LMCache integration". |
 | TF2 | Start and memory: the rendered command is exactly §4's; ready after the connection opens, `/health` `status: ok` with the served name and `max_batch_size` 8; cold and warm start times; the startup line's model bytes, stream count and stream bytes (compared with 0.29 GiB computed here); peak `device_memory_peak_bytes` under 8 concurrent full-context requests, CapyCTL's per-process reading of the engine and the pool's `MemAvailable` drop, which together set the recipe figure and say whether the cap needs the context's difference taken off (§8). |
-| TF3 | Requests: chat streamed and collected, thinking on and off, greedy and sampled (the docs disagree), `reasoning_content`, the `tensorfold` object passed through, `cache_salt` refused, a `--no-drafts` deployment answering the same greedy tokens (`token_sha`) as a drafted one; decode tokens per second at 1 and 8 streams against 0.6.6 on the same requests. |
+| TF3 | Requests: chat streamed and collected, thinking on and off, greedy and sampled (the docs disagree), `reasoning_content`, the `tensorfold` object passed through, `cache_salt` refused on releases without `capabilities.cache_salt: true` (or forwarded as effective salt with verified isolation on 1.3.4+ backends advertising `true`, Amendment A3), a `--no-drafts` deployment answering the same greedy tokens (`token_sha`) as a drafted one; decode tokens per second at 1 and 8 streams against 0.6.6 on the same requests. |
 | TF4 | Refusals and admission: `kv_cache_dtype`, `model.draft`, a one-host `topology` with exactly `multi_gpu_unsupported`, a multi-host topology with exactly `group_shape_unsupported:tensorfold` (owner-decision amendment, 2026-11-12), and a parking residency refused at resolution; a Qwen3-4B BF16 checkpoint runs uncertified with the unlisted-family note, the engine refuses it at start, and the launch failure shows the note and names the 0.6 line; `max_concurrent_requests: 16` at a 262,144-token context under the 32 GiB cap (17.25 GiB of weights and 16 streams of 1.82 GiB) refused by the engine with the fix shown; with another deployment holding memory so that the pool's free memory is between the engine's default reserve and its need, the launch with `TENSORFOLD_MEMORY_RESERVE_GIB=2` (rendered) starts where the default reserve (set by hand in a scratch run) refuses; `--compact-at auto` in `extra_args` starts and compacts nothing by default otherwise, and the same deployment with `retention: zero` is refused `retention_zero:compaction` before any launch. |
 | TF5 | Idle gate and stop: a stop under 8 running streams waits for CapyCTL's drain, reads the two gauges at 0, signals, and the process is gone within the measured time (expected about 2 s); a stop with the engine still busy at the 30 s bound is not signalled and reported uncertain; `capyctl park deployment` refused. |
 | TF6 | Cancelled requests: the "How quickly each engine stops" protocol (four long generations, clients killed once the gauges read four, the gauges read every 100 ms), streamed and not, three repeats each, for the guide's table; a request cut before any output stays `cancelling` until the next verified stop; 32 such requests restart the instance (ADR 0032 item 7), journaled, and the next request is served. |

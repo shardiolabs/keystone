@@ -40,6 +40,7 @@ async fn ready_now(
     member: &MemberRef,
     native: bool,
     reported: &mut Option<u64>,
+    cache_salt_supported: &mut bool,
     unavailable: &mut Option<String>,
 ) -> Result<bool, RuntimeError> {
     let unread = |e: crate::traits::AdapterError| {
@@ -53,8 +54,12 @@ async fn ready_now(
     }
     *unavailable = None;
     Ok(match adapter.native_readiness().await.map_err(unread)? {
-        NativeReadiness::Ready { max_batch_size } => {
+        NativeReadiness::Ready {
+            max_batch_size,
+            cache_salt_supported: supported,
+        } => {
             *reported = max_batch_size;
+            *cache_salt_supported = supported;
             true
         }
         NativeReadiness::Unavailable(body) => {
@@ -199,9 +204,19 @@ pub(super) async fn initialize(
         member_id: context.binding_id.clone(),
     };
     let mut reported = None;
+    let mut cache_salt_supported = false;
     let mut unavailable = None;
     loop {
-        if ready_now(adapter, &member, native, &mut reported, &mut unavailable).await? {
+        if ready_now(
+            adapter,
+            &member,
+            native,
+            &mut reported,
+            &mut cache_salt_supported,
+            &mut unavailable,
+        )
+        .await?
+        {
             break;
         }
         let presence_tools = tools.clone();
@@ -312,6 +327,6 @@ pub(super) async fn initialize(
             .map(crate::kernel_builds::BuildWatch::finish)
             .unwrap_or_default(),
         extraction_probe: None,
-        cache_salt_supported: false,
+        cache_salt_supported,
     })
 }
