@@ -142,6 +142,24 @@ pub enum LlamacppArgsError {
     TensorSplit,
 }
 
+/// Pin `--device` so a GPU launch fails closed when CUDA fails to initialize
+/// instead of silently falling back to CPU, while an explicit `n_gpu_layers: 0`
+/// launch stays CPU-only (`--device none`).
+fn rendered_device(input: &PlanInputLlamacpp) -> String {
+    if matches!(input.n_gpu_layers, LlamacppGpuLayers::Count(0)) {
+        return "none".to_owned();
+    }
+    let gpu_count = input
+        .tensor_split
+        .len()
+        .max(input.cuda_namespaces.len())
+        .max(1);
+    (0..gpu_count)
+        .map(|index| format!("CUDA{index}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// ADR 0029 §4–§6: the options Keystone renders, in this order, before the
 /// host-fixed and the deployment's arguments. `stated` names the options
 /// those arguments set (normalized).
@@ -151,6 +169,7 @@ fn reserved_block(
     window: u32,
     stated: &[String],
 ) -> Vec<String> {
+    let device = rendered_device(input);
     let mut argv: Vec<String> = [
         "--host",
         LOOPBACK,
@@ -168,6 +187,8 @@ fn reserved_block(
         "--no-kv-unified",
         "--gpu-layers",
         &input.n_gpu_layers.argument(),
+        "--device",
+        &device,
         "--cache-type-k",
         &input.cache_type,
         "--cache-type-v",
@@ -373,6 +394,7 @@ const RENDERED_ONCE: &[&str] = &[
     "--parallel",
     "--kv-unified",
     "--gpu-layers",
+    "--device",
     "--cache-type-k",
     "--cache-type-v",
     "--fit",
@@ -391,6 +413,31 @@ const RENDERED_AT_MOST_ONCE: &[&str] = &["--mmproj", "--ple"];
 const RENDERED_SPLIT: &[&str] = &["--split-mode", "--tensor-split", "--main-gpu"];
 /// ADR 0036 §2: the deployment's own option on an embeddings deployment.
 const POOLING: &str = "--pooling";
+
+/// Canonical `--gpu-layers` values Keystone renders: `"all"`, `"0"`, or a
+/// canonical positive decimal integer (no leading zeros).
+fn is_canonical_gpu_layers(value: &str) -> bool {
+    value == "all"
+        || value == "0"
+        || (!value.is_empty()
+            && !value.starts_with('0')
+            && value.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Contiguous CUDA device list `CUDA0`, `CUDA0,CUDA1`, ..., `CUDA{N-1}`, returning `N`.
+fn contiguous_cuda_device_count(value: &str) -> Option<usize> {
+    if value.is_empty() {
+        return None;
+    }
+    let mut count = 0usize;
+    for (expected, token) in value.split(',').enumerate() {
+        if token != format!("CUDA{expected}") {
+            return None;
+        }
+        count += 1;
+    }
+    (count > 0).then_some(count)
+}
 
 /// ADR 0029 §6, SPEC §8.2: the rendered-argument recheck. There is no
 /// in-process parser to ask, so the final vector (`argv[0]` the binary) is
@@ -418,6 +465,10 @@ pub fn recheck_rendered(argv: &[String], api: DeploymentApi) -> Result<(), Llama
     let options =
         parse_options(args).map_err(|error| LlamacppArgsError::Malformed(error.to_string()))?;
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut gpu_layers_value: Option<&str> = None;
+    let mut device_value: Option<&str> = None;
+    let mut tensor_split_value: Option<&str> = None;
+    let mut main_gpu_value: Option<&str> = None;
     for option in &options {
         if !is_reserved(&option.name) {
             continue;
@@ -448,11 +499,69 @@ pub fn recheck_rendered(argv: &[String], api: DeploymentApi) -> Result<(), Llama
         if head == "--split-mode" && option.value.as_deref() != Some(SPLIT_MODE_LAYER) {
             return Err(LlamacppArgsError::RenderedReserved(option.name.clone()));
         }
+        if head == "--gpu-layers" {
+            gpu_layers_value = option.value.as_deref();
+        }
+        if head == "--device" {
+            device_value = option.value.as_deref();
+        }
+        if head == "--tensor-split" {
+            tensor_split_value = option.value.as_deref();
+        }
+        if head == "--main-gpu" {
+            main_gpu_value = option.value.as_deref();
+        }
         *counts.entry(head).or_default() += 1;
     }
     let count = |head: &str| counts.get(head).copied().unwrap_or(0);
     if let Some(head) = RENDERED_ONCE.iter().find(|head| count(head) != 1) {
         return Err(LlamacppArgsError::RenderedReserved((*head).to_owned()));
+    }
+    let split = count(RENDERED_SPLIT[0]);
+    if let Some(head) = RENDERED_SPLIT
+        .iter()
+        .find(|head| count(head) > 1 || count(head) != split)
+    {
+        return Err(LlamacppArgsError::RenderedReserved((*head).to_owned()));
+    }
+    let Some(layers) = gpu_layers_value.filter(|v| is_canonical_gpu_layers(v)) else {
+        return Err(LlamacppArgsError::RenderedReserved(
+            "--gpu-layers".to_owned(),
+        ));
+    };
+    if layers == "0" {
+        if device_value != Some("none") {
+            return Err(LlamacppArgsError::RenderedReserved("--device".to_owned()));
+        }
+        if split != 0 {
+            return Err(LlamacppArgsError::RenderedReserved(
+                "--split-mode".to_owned(),
+            ));
+        }
+    } else {
+        let Some(device_count) = device_value.and_then(contiguous_cuda_device_count) else {
+            return Err(LlamacppArgsError::RenderedReserved("--device".to_owned()));
+        };
+        if split == 1 {
+            if main_gpu_value != Some("0") {
+                return Err(LlamacppArgsError::RenderedReserved("--main-gpu".to_owned()));
+            }
+            let shares: Vec<&str> = tensor_split_value
+                .map(|v| v.split(',').collect())
+                .unwrap_or_default();
+            let valid_split = shares.len() >= 2
+                && shares.len() == device_count
+                && shares.iter().all(|s| {
+                    !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+                });
+            if !valid_split {
+                return Err(LlamacppArgsError::RenderedReserved(
+                    "--tensor-split".to_owned(),
+                ));
+            }
+        } else if device_count != 1 {
+            return Err(LlamacppArgsError::RenderedReserved("--device".to_owned()));
+        }
     }
     if embeddings && count(EMBEDDINGS_OPTION) != 1 {
         return Err(LlamacppArgsError::RenderedReserved(
@@ -463,13 +572,6 @@ pub fn recheck_rendered(argv: &[String], api: DeploymentApi) -> Result<(), Llama
         return Err(LlamacppArgsError::RenderedReserved(POOLING.to_owned()));
     }
     if let Some(head) = RENDERED_AT_MOST_ONCE.iter().find(|head| count(head) > 1) {
-        return Err(LlamacppArgsError::RenderedReserved((*head).to_owned()));
-    }
-    let split = count(RENDERED_SPLIT[0]);
-    if let Some(head) = RENDERED_SPLIT
-        .iter()
-        .find(|head| count(head) > 1 || count(head) != split)
-    {
         return Err(LlamacppArgsError::RenderedReserved((*head).to_owned()));
     }
     Ok(())

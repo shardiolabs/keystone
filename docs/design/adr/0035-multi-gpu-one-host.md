@@ -95,8 +95,9 @@ every interface).
   (`crates/capyctl-adapters/src/vllm/frozen.rs:178-182`), SGLang's server args pin
   `tp_size`, `dp_size` and `pp_size` to 1 (`runtime/sglang_server_args.py:82-88`), and
   every alias of them is reserved (`crates/capyctl-config/src/engine_policy.rs:150-223`).
-  llama.cpp's `--device`, `--split-mode`, `--tensor-split` and `--main-gpu` are reserved and
-  never rendered (ADR 0029 §6).
+  llama.cpp's `--device`, `--split-mode`, `--tensor-split` and `--main-gpu` are reserved;
+  see ADR 0029 §6 and Amendment A3 (`--device` is rendered `CUDA0..CUDA{N-1}` for GPU launches
+  and `none` for `n_gpu_layers: 0`).
 
 ### Hardware we have
 

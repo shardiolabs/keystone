@@ -337,7 +337,7 @@ option, and `--name=value` is refused because llama-server takes only
 | Context length | `--ctx-size` | typed | `engine_config.context_length`, each request's window. Keystone renders the window times the slots. |
 | Max running requests | `--parallel` | typed | `engine_config.max_concurrent_requests`, 4 when not set. It sizes the KV cache, so it has one source. |
 | KV cache dtype | `--cache-type-k`, `--cache-type-v` | typed | `engine_config.kv_cache_dtype`, both caches. |
-| Layers on the GPU | `--gpu-layers`, `--n-gpu-layers` | typed | `engine_config.llamacpp.n_gpu_layers`, `all` when not set. Any numeric count requires a declared budget; zero is CPU-only and still claims a device. |
+| Layers on the GPU | `--gpu-layers`, `--n-gpu-layers` | typed | `engine_config.llamacpp.n_gpu_layers`, `all` when not set. Any numeric count requires a declared budget; zero renders `--device none` (CPU-only) and still requires a declared budget. |
 | The model file | `--model` | typed | `engine_config.llamacpp.gguf_file`, a GGUF file inside the model directory. |
 | Vision projector | `--mmproj` | typed | `engine_config.llamacpp.mmproj_file`. |
 | External PLE / Engram shard | `--ple`, `--shard` | typed | `engine_config.llamacpp.ple_file`, a `.gguf` or `.gguf_file` inside the checkpoint. |
@@ -370,7 +370,7 @@ option, and `--name=value` is refused because llama-server takes only
 | Downloads | `--offline`, `--hf-repo`, `--hf-file`, `--model-url` | reserved | Keystone fetches models. |
 | Saved slots, RPC | `--slot-save-path`, `--rpc` | reserved | They write files or open connections. |
 | Logs | `--log-file`, `--verbose`, `--log-verbosity` | reserved | Keystone owns the engine log. |
-| Devices | `--device`, `--split-mode`, `--tensor-split`, `--main-gpu` | reserved | `devices` and `topology`. On several GPUs Keystone renders `--split-mode layer`, `--tensor-split` and `--main-gpu 0`; `row` and `tensor` are not supported. |
+| Devices | `--device`, `--split-mode`, `--tensor-split`, `--main-gpu` | reserved | `devices` and `topology`. Keystone renders `--device CUDA0` (or `CUDA0,CUDA1,…` across several GPUs) for GPU launches so CUDA init failures fail closed rather than falling back to CPU, and `--device none` when `n_gpu_layers: 0`. On several GPUs Keystone also renders `--split-mode layer`, `--tensor-split` and `--main-gpu 0`; `row` and `tensor` are not supported. |
 | Built-in tools and agent | `--tools`, `--agent`, `--allow-unauthenticated-tools`, `--ui-agent`, `--ui-mcp-proxy`, `--ui-mcp-proxy-allow-private-urls` | reserved | No server tools, browser agent or proxy and no authentication/private-network bypass. |
 | Embeddings and reranking | `--embedding`, `--embeddings`, `--rerank` | reserved | `api: embeddings`: Keystone renders `--embeddings` for an embedding deployment ([Embedding models](engines.md#embedding-models)). Reranking is not supported. |
 | Pooling | `--pooling` | reserved | Reserved on chat and decision deployments. An embedding deployment may pass one `--pooling <type>` in its extra arguments; `none` is refused, since llama.cpp serves no embeddings without pooling. |

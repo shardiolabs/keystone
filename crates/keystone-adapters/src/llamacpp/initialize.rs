@@ -99,9 +99,18 @@ pub(super) async fn initialize(
             Presence::Alive => {}
             Presence::Gone => {
                 let tail = crate::launch_failure::log_tail(plan.engine_log.as_deref());
+                let gpu_launch = !matches!(
+                    plan.n_gpu_layers,
+                    keystone_domain::launch::LlamacppGpuLayers::Count(0)
+                );
                 return Err(RuntimeError::LaunchFailed(format!(
                     "{}; log tail:\n{tail}",
-                    crate::launch_failure::summary(&tail, None)
+                    crate::launch_failure::log_summary_with_cuda(
+                        plan.engine_log.as_deref(),
+                        &tail,
+                        None,
+                        gpu_launch
+                    )
                 )));
             }
             Presence::Unknown => {
@@ -233,6 +242,20 @@ async fn verify_rendered(
     };
     let unread =
         |e: crate::traits::AdapterError| RuntimeError::Uncertain(redact_text(&format!("{e}")));
+    // Best-effort defense-in-depth behind `--device CUDA0`: reads the last
+    // 64 KiB of the engine log at readiness, so even if a llama-server build
+    // booted after failing to initialize CUDA, a GPU-offloaded launch never
+    // silently marks itself ready on CPU.
+    if !matches!(
+        plan.n_gpu_layers,
+        keystone_domain::launch::LlamacppGpuLayers::Count(0)
+    ) && crate::launch_failure::log_has_llamacpp_cuda_init_failure(plan.engine_log.as_deref())
+    {
+        return Err(RuntimeError::LaunchFailed(format!(
+            "{}: CUDA failed to initialize on the selected GPU; refusing CPU fallback on a GPU deployment",
+            keystone_domain::diagnostics::CUDA_INIT_FAILED
+        )));
+    }
     let Read::Answer(props) = adapter.http().props().await.map_err(unread)? else {
         return Err(mismatch("no /props".into()));
     };
