@@ -1114,7 +1114,12 @@ Ordinary new controls include `--log-json`, connection limits,
 Keystone waits through refused connections, then needs `/health` to answer
 `status: ok` with the served name and `max_batch_size` equal to the
 rendered `--parallel` (`effective_args_mismatch` otherwise), the name in
-`/v1/models` and an answer to the chat probe. It is idle when `/metrics`
+`/v1/models` and an answer to the chat probe. During readiness Keystone also
+checks `capabilities.cache_salt` on every `/v1/models` entry matching the
+served model; salted chat requests are forwarded only when every matching
+entry explicitly reports `true` (TensorFold 1.3.4 and later with prompt
+caching enabled) and are refused `400 cache_salt_unsupported` otherwise
+([Keep tenants' prompt caches apart](requests.md#keep-tenants-prompt-caches-apart)). It is idle when `/metrics`
 reads `tensorfold:requests_running` and `tensorfold:requests_waiting` both 0;
 a stop waits for that, as on 0.6. After the probe, and whenever Keystone
 checks the engine again, any listener of the engine's process off
@@ -1304,8 +1309,9 @@ Refused for llama.cpp, with the reason:
   with `model.draft` (optionally naming `engine_config.llamacpp.draft_gguf_file`
   for multi-file repositories; Keystone renders `--model-draft`), or pass raw
   `--model-draft` in `extra_args` with approval below — not both.
-- A request with `cache_salt` (`cache_salt_unsupported`): llama.cpp's prompt
-  cache cannot be split by it.
+- A request with `cache_salt` (`cache_salt_unsupported`) unless `/props`
+  reported `"cache_salt": true` at launch
+  ([Keep tenants' prompt caches apart](requests.md#keep-tenants-prompt-caches-apart)).
 - Options Keystone renders or keeps off, in any spelling ([Engine
   options](engine-flags.md#llamacpp-v060)), and `--name=value`: llama-server
   takes `--name value` only.

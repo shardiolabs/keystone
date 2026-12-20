@@ -65,16 +65,16 @@ Verification (CPU and Fake-engine tests only; not live qualification):
   failed on pre-existing rename drift from PR #486 (left untouched to keep this
   change scoped).
 
-Live check still needed:
-- On a native TensorFold backend advertising support, verify that repeating a
-  prompt with the same salt reuses cached prefix state and changing the salt
-  prevents that reuse. On a backend advertising `false`, verify that Keystone
-  rejects a salted chat request with `400 cache_salt_unsupported` before
-  forwarding it.
+Live qualification (2026-12-20, RTX 4090 Laptop GPU CUDA `sm_89`, standalone Keystone `0c82a531`, native TensorFold `1.4.7`, `mlx-community/Qwen3.5-0.8B-4bit` at `da28692b5f13`):
+- With prompt cache enabled (`--prompt-cache-gib=4`), native TensorFold advertised `capabilities.cache_salt: true` on `GET /v1/models` and Keystone recorded `launch_cache_salt.supported = 1`. Through Keystone's router (`/v1/chat/completions`, `prompt_tokens = 6680/6710`), repeating a multi-turn prompt with the same `cache_salt` (`tenant-alpha`) reused cached prefix state (`cached_tokens = 4096`), switching to another salt (`tenant-beta`) or omitting `cache_salt` prevented reuse (`cached_tokens = 0`), and returning to `tenant-alpha` hit again (`cached_tokens = 4096`).
+- With prompt cache disabled (`--prompt-cache-gib=0`), native TensorFold advertised `capabilities.cache_salt: false` and Keystone recorded `launch_cache_salt.supported = 0`. Keystone rejected a salted chat request with HTTP `400 cache_salt_unsupported` before forwarding it, while serving an unsalted request (`HTTP 200`).
+
+First shipped in patch release `0.5.2` (see [0.5.2 release notes](../operations/release-notes-0.5.2.md)).
 
 # Release note: Requests
 
-- **Native TensorFold can now isolate prompt caches by `cache_salt`.** Keystone
-  accepts salted chat requests when the served model advertises support at
-  launch. TensorFold 0.6 and native launches without verified support still
-  reject these requests with `400 cache_salt_unsupported`.
+- **Native TensorFold can now isolate prompt caches by `cache_salt` (first
+  shipped in `0.5.2`).** Keystone accepts salted chat requests when the served
+  model advertises support at launch. TensorFold 0.6 and native launches
+  without verified support still reject these requests with
+  `400 cache_salt_unsupported`.
