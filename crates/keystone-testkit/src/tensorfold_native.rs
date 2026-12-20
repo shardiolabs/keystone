@@ -511,8 +511,10 @@ struct Shared {
     running: AtomicU64,
     waiting: AtomicU64,
     metrics_held: AtomicBool,
+    cache_salt: Mutex<Option<bool>>,
     health_reads: AtomicUsize,
     chats: AtomicUsize,
+    chat_bodies: Mutex<Vec<Value>>,
 }
 
 /// A native TensorFold server on a loopback port that opens only once it is
@@ -574,8 +576,10 @@ impl FakeTensorfoldNative {
                 running: AtomicU64::new(0),
                 waiting: AtomicU64::new(0),
                 metrics_held: AtomicBool::new(false),
+                cache_salt: Mutex::new(None),
                 health_reads: AtomicUsize::new(0),
                 chats: AtomicUsize::new(0),
+                chat_bodies: Mutex::new(Vec::new()),
             }),
             server: Arc::default(),
         }
@@ -660,9 +664,20 @@ impl FakeTensorfoldNative {
         self.shared.health_reads.load(Ordering::SeqCst)
     }
 
+    /// Whether `/v1/models` advertises `capabilities.cache_salt` for each
+    /// served model (`None` omits the field, as in releases before 1.3.4).
+    pub fn set_cache_salt(&self, supported: Option<bool>) {
+        *self.shared.cache_salt.lock().unwrap() = supported;
+    }
+
     /// Chat completions answered so far.
     pub fn chats(&self) -> usize {
         self.shared.chats.load(Ordering::SeqCst)
+    }
+
+    /// Request bodies received on `POST /v1/chat/completions`, in arrival order.
+    pub fn chat_bodies(&self) -> Vec<Value> {
+        self.shared.chat_bodies.lock().unwrap().clone()
     }
 }
 
@@ -736,6 +751,12 @@ async fn models(State(shared): State<Arc<Shared>>) -> Json<Value> {
                 model["input_types"] = json!(["text"]);
                 model["capabilities"]["reasoning_optional"] = json!(false);
             }
+            if let Some(cache_salt) = *shared.cache_salt.lock().unwrap() {
+                if !model["capabilities"].is_object() {
+                    model["capabilities"] = json!({});
+                }
+                model["capabilities"]["cache_salt"] = json!(cache_salt);
+            }
             model
         })
         .collect();
@@ -801,6 +822,23 @@ fn tensorfold_object() -> Value {
 
 async fn chat(State(shared): State<Arc<Shared>>, Json(body): Json<Value>) -> Response {
     shared.chats.fetch_add(1, Ordering::SeqCst);
+    shared.chat_bodies.lock().unwrap().push(body.clone());
+    // Upstream TensorFold >= 1.3.4 refuses salted requests with HTTP 400 when
+    // the loaded backend's `capabilities.cache_salt` is `false`.
+    if body.get("cache_salt").is_some_and(|v| !v.is_null())
+        && *shared.cache_salt.lock().unwrap() == Some(false)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": {
+                    "message": "cache_salt is not supported by backend 'fake': its prompt cache does not key requests by salt",
+                    "type": "invalid_request_error",
+                }
+            })),
+        )
+            .into_response();
+    }
     let model = body["model"].clone();
     if body["stream"] != true {
         return Json(json!({

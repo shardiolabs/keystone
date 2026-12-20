@@ -394,9 +394,9 @@ curl -s http://127.0.0.1:8443/v1/chat/completions \
 
 The salt must be a non-empty string of at most 1024 bytes; anything else is
 refused with `400 invalid_request`. Keystone does not pass it on unchanged: it
-sends vLLM and SGLang the effective salt, a 64-character SHA-256 digest of
-the deployment, the revision serving the request and your salt, and the engine
-passes the same value to LMCache. So:
+sends the engine the effective salt, a 64-character SHA-256 digest of the
+deployment, the revision serving the request and your salt, and vLLM and SGLang
+pass the same value to LMCache. So:
 
 - the same salt shares a cache only within one deployment and revision; a
   new revision, or another deployment, starts apart;
@@ -408,12 +408,14 @@ passes the same value to LMCache. So:
 
 Keystone never logs or stores the effective salt.
 
-TensorFold (0.6 and the native line) and llama.cpp do not partition their
-prefix cache by the field, so a request with a `cache_salt` for a model that
-runs on any of them is refused rather than served without the isolation it
-asks for. The answer is `400` with code `cache_salt_unsupported` (on a
-stream, an error event with that code), and nothing reaches the engine. The
-same request without `cache_salt` is served.
+Keystone accepts `cache_salt` on vLLM and SGLang. For llama.cpp, `/props` must
+report `"cache_salt": true`. For native TensorFold, every `/v1/models` entry
+matching the served model must report `"capabilities": {"cache_salt": true}`.
+Keystone checks these capabilities at launch.
+
+TensorFold 0.6, custom engines and launches that fail these checks reject
+salted requests with `400 cache_salt_unsupported` (an error event on a stream).
+The request never reaches the engine. Unsalted requests are unaffected.
 
 ```text
 {"code":"cache_salt_unsupported","message":"this deployment's engine does not partition its prefix cache by cache_salt"}

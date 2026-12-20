@@ -381,3 +381,258 @@ async fn release_137_parked_work_is_unknown_and_cancel_ack_is_not_settlement() {
         );
     }
 }
+
+#[derive(Default)]
+struct Collect {
+    chunks: Vec<String>,
+}
+
+#[async_trait::async_trait]
+impl keystone_adapters::traits::ChatSink for Collect {
+    async fn send(
+        &mut self,
+        chunk: String,
+    ) -> Result<(), keystone_adapters::traits::DeliveryFailed> {
+        self.chunks.push(chunk);
+        Ok(())
+    }
+}
+
+// T41 TF3 (SPEC §10, ADR 0039): native TensorFold `cache_salt` isolation is
+// checked at launch from `/v1/models` `capabilities.cache_salt`. Launches that
+// omit the field or report `false` stay fail-closed (`cache_salt_supported ==
+// false`); launches that report `true` record `cache_salt_supported == true`
+// and forward the namespaced `effective_cache_salt` on both collected and
+// streamed requests.
+#[tokio::test]
+async fn cache_salt_capability_from_models_controls_isolation() {
+    use keystone_adapters::forward::{effective_cache_salt, CacheSalt};
+    use keystone_adapters::traits::{AdapterError, ChatForward};
+    use serde_json::json;
+
+    let salted = json!({
+        "model": "public",
+        "messages": [{"role": "user", "content": "hi"}],
+        "cache_salt": "tenant-a",
+    });
+
+    // 1. Omitted `capabilities.cache_salt`: stays fail-closed.
+    let fake_omitted = FakeTensorfoldNative::new(NativeRelease::V1_3_7, SERVED, 8);
+    fake_omitted.load().await;
+    let (adapter_omitted, _) = launching(
+        native_plan(fake_omitted.port(), 10_000),
+        fake_omitted.port(),
+    );
+    let obs_omitted = adapter_omitted
+        .execute_persisted(&initialize_command(20_000))
+        .await
+        .unwrap();
+    assert!(!obs_omitted.cache_salt_supported);
+    let forwarder_omitted =
+        reader(&fake_omitted, SERVED).with_cache_salt(CacheSalt::for_verified_launch(
+            Some("tensorfold"),
+            obs_omitted.cache_salt_supported,
+            "dep-11",
+            5,
+        ));
+    assert!(matches!(
+        forwarder_omitted.forward_chat(&salted.clone().into()).await,
+        Err(AdapterError::CacheSaltUnsupported)
+    ));
+    assert_eq!(fake_omitted.chats(), 1, "refused before sending");
+
+    // 2. Explicit `capabilities.cache_salt: false`: stays fail-closed, and the
+    // fake itself refuses a salted request with HTTP 400 matching upstream.
+    let fake_false = FakeTensorfoldNative::new(NativeRelease::V1_3_7, SERVED, 8);
+    fake_false.set_cache_salt(Some(false));
+    fake_false.load().await;
+    let (adapter_false, _) = launching(native_plan(fake_false.port(), 10_000), fake_false.port());
+    let obs_false = adapter_false
+        .execute_persisted(&initialize_command(20_000))
+        .await
+        .unwrap();
+    assert!(!obs_false.cache_salt_supported);
+    let forwarder_false =
+        reader(&fake_false, SERVED).with_cache_salt(CacheSalt::for_verified_launch(
+            Some("tensorfold"),
+            obs_false.cache_salt_supported,
+            "dep-11",
+            5,
+        ));
+    assert!(matches!(
+        forwarder_false.forward_chat(&salted.clone().into()).await,
+        Err(AdapterError::CacheSaltUnsupported)
+    ));
+    assert_eq!(fake_false.chats(), 1, "refused before sending");
+    let forced_false = reader(&fake_false, SERVED).with_cache_salt(CacheSalt::Namespaced {
+        deployment_id: "dep-11".into(),
+        revision: 5,
+    });
+    assert!(matches!(
+        forced_false.forward_chat(&salted.clone().into()).await,
+        Err(AdapterError::Rejected { status: 400, .. })
+    ));
+
+    // 3. Explicit `capabilities.cache_salt: true`: advertised and forwards effective salt.
+    let fake_true = FakeTensorfoldNative::new(NativeRelease::V1_3_7, SERVED, 8);
+    fake_true.set_cache_salt(Some(true));
+    fake_true.load().await;
+    let (adapter_true, _) = launching(native_plan(fake_true.port(), 10_000), fake_true.port());
+    let obs_true = adapter_true
+        .execute_persisted(&initialize_command(20_000))
+        .await
+        .unwrap();
+    assert!(obs_true.cache_salt_supported);
+
+    let verified = reader(&fake_true, SERVED).with_cache_salt(CacheSalt::for_verified_launch(
+        Some("tensorfold"),
+        obs_true.cache_salt_supported,
+        "dep-11",
+        5,
+    ));
+    verified.forward_chat(&salted.clone().into()).await.unwrap();
+    let mut sink = Collect::default();
+    verified
+        .forward_chat_stream_async(&salted.into(), &mut sink)
+        .await
+        .unwrap();
+    let bodies = fake_true.chat_bodies();
+    // Skip the startup probe (first request); last two are our salted calls.
+    assert_eq!(bodies.len(), 3);
+    let expected = effective_cache_salt("dep-11", 5, "tenant-a");
+    for body in &bodies[1..] {
+        assert_eq!(body["cache_salt"], expected.as_str());
+        assert_ne!(body["cache_salt"], "tenant-a");
+    }
+}
+
+// T41 TF3 (SPEC §10, ADR 0039): malformed or ambiguous `/v1/models`
+// `capabilities.cache_salt` responses stay fail-closed
+// (`cache_salt_supported == false`), while unanimous duplicate entries remain
+// accepted.
+#[tokio::test]
+async fn malformed_or_ambiguous_cache_salt_capabilities_stay_fail_closed() {
+    use axum::routing::{get, post};
+    use axum::Json;
+    use serde_json::{json, Value};
+
+    async fn serve_models(models_body: Value) -> u16 {
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                get(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "model": SERVED,
+                        "model_ids": [SERVED],
+                        "max_batch_size": 8,
+                    }))
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(move || {
+                    let body = models_body.clone();
+                    async move { Json(body) }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    let chunk = |delta: Value, finish: Value| {
+                        json!({
+                            "id": "chatcmpl-1",
+                            "object": "chat.completion.chunk",
+                            "created": 1,
+                            "model": SERVED,
+                            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                        })
+                    };
+                    let body = format!(
+                        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                        chunk(json!({"role": "assistant"}), Value::Null),
+                        chunk(json!({"content": "Ready."}), Value::Null),
+                        chunk(json!({}), json!("length")),
+                    );
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        body,
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        port
+    }
+
+    let fail_closed_cases = [
+        (
+            "non-boolean string",
+            json!({"object": "list", "data": [{"id": SERVED, "capabilities": {"cache_salt": "true"}}]}),
+        ),
+        (
+            "non-boolean integer",
+            json!({"object": "list", "data": [{"id": SERVED, "capabilities": {"cache_salt": 1}}]}),
+        ),
+        (
+            "capabilities is boolean true",
+            json!({"object": "list", "data": [{"id": SERVED, "capabilities": true}]}),
+        ),
+        (
+            "capabilities is null",
+            json!({"object": "list", "data": [{"id": SERVED, "capabilities": null}]}),
+        ),
+        (
+            "capabilities is array",
+            json!({"object": "list", "data": [{"id": SERVED, "capabilities": []}]}),
+        ),
+        (
+            "other model true while served false",
+            json!({"object": "list", "data": [
+                {"id": "other-model", "capabilities": {"cache_salt": true}},
+                {"id": SERVED, "capabilities": {"cache_salt": false}},
+            ]}),
+        ),
+        (
+            "other model true while served omits capabilities",
+            json!({"object": "list", "data": [
+                {"id": "other-model", "capabilities": {"cache_salt": true}},
+                {"id": SERVED},
+            ]}),
+        ),
+        (
+            "conflicting duplicate served entries",
+            json!({"object": "list", "data": [
+                {"id": SERVED, "capabilities": {"cache_salt": true}},
+                {"id": SERVED, "capabilities": {"cache_salt": false}},
+            ]}),
+        ),
+    ];
+
+    for (label, body) in fail_closed_cases {
+        let port = serve_models(body).await;
+        let (adapter, _) = launching(native_plan(port, 10_000), port);
+        let obs = adapter
+            .execute_persisted(&initialize_command(20_000))
+            .await
+            .unwrap();
+        assert!(!obs.cache_salt_supported, "{label}");
+    }
+
+    // Unanimous duplicate entries matching the served model are accepted.
+    let port = serve_models(json!({
+        "object": "list",
+        "data": [
+            {"id": SERVED, "capabilities": {"cache_salt": true}},
+            {"id": SERVED, "capabilities": {"cache_salt": true}},
+        ]
+    }))
+    .await;
+    let (adapter, _) = launching(native_plan(port, 10_000), port);
+    let obs = adapter
+        .execute_persisted(&initialize_command(20_000))
+        .await
+        .unwrap();
+    assert!(obs.cache_salt_supported, "unanimous duplicate entries");
+}

@@ -104,11 +104,13 @@ pub struct LiveForwarders {
     /// (ADR 0013 §5) has one live incarnation per generation. The legacy
     /// whole-deployment read has no generation (`None`). ADR 0032: and by how
     /// the lane carries Keystone's request ID, which a host session can change
-    /// for the same launch.
+    /// for the same launch. SPEC §10: and by whether the launch advertised
+    /// `cache_salt` support, so a forwarder cached before that record commits
+    /// is never reused with stale refusal policy.
     cache: Mutex<HashMap<CacheKey, Arc<dyn ChatForward>>>,
 }
 
-type CacheKey = (String, Option<i64>, String, RequestIdLane);
+type CacheKey = (String, Option<i64>, String, RequestIdLane, bool);
 
 /// SPEC §17: the cache is bounded. Past this many entries it is emptied, which
 /// only costs rebuilding a forwarder; every entry is re-validated per request.
@@ -150,6 +152,7 @@ impl LiveForwarders {
             generation,
             runtime.incarnation.clone(),
             request_ids,
+            runtime.cache_salt_supported,
         );
         let mut cache = self.cache();
         if let Some(existing) = cache.get(&key) {
@@ -175,7 +178,7 @@ impl LiveForwarders {
             ),
             request_ids,
         );
-        cache.retain(|(cached, cached_generation, _, _), _| {
+        cache.retain(|(cached, cached_generation, _, _, _), _| {
             cached != deployment || *cached_generation != generation
         });
         if cache.len() >= MAX_CACHED_FORWARDERS {

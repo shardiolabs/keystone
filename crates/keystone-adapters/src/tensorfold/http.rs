@@ -68,6 +68,15 @@ pub struct HealthReport {
     pub requests_running: u64,
 }
 
+/// One entry in TensorFold's `GET /v1/models` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelEntry {
+    pub id: String,
+    /// SPEC §10: `Some(true)` when the native server's loaded engine publishes
+    /// `capabilities.cache_salt: true` for this served model.
+    pub cache_salt: Option<bool>,
+}
+
 impl HealthReport {
     /// `Some(true)` idle, `Some(false)` busy, `None` when the two counters
     /// disagree (spec §5: that is not idle either).
@@ -147,6 +156,24 @@ impl Http {
                     AdapterError::Uncertain("health has no requests_running".into())
                 })?,
             }),
+        })
+    }
+
+    pub(crate) async fn model_entries(&self) -> Result<Read<Vec<ModelEntry>>, AdapterError> {
+        Ok(match self.json("/v1/models").await? {
+            Read::NotYet => Read::NotYet,
+            Read::Answer(body) => Read::Answer(
+                body["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| {
+                        let id = m["id"].as_str()?.to_owned();
+                        let cache_salt = m["capabilities"]["cache_salt"].as_bool();
+                        Some(ModelEntry { id, cache_salt })
+                    })
+                    .collect(),
+            ),
         })
     }
 
