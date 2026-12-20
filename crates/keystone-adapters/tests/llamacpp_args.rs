@@ -54,6 +54,8 @@ const BLOCK: &[&str] = &[
     "--no-kv-unified",
     "--gpu-layers",
     "all",
+    "--device",
+    "CUDA0",
     "--cache-type-k",
     "f16",
     "--cache-type-v",
@@ -252,6 +254,92 @@ fn the_recheck_refuses_a_reserved_option_in_the_final_vector() {
     );
 }
 
+#[test]
+fn llamacpp_pins_cuda_devices_for_gpu_and_none_for_cpu_only() {
+    let gpu = render_command(&plan()).unwrap();
+    let at = |argv: &[String], option: &str| argv.iter().position(|t| t == option).unwrap();
+    assert_eq!(gpu.argv[at(&gpu.argv, "--device") + 1], "CUDA0");
+
+    let mut cpu = plan();
+    cpu.n_gpu_layers = LlamacppGpuLayers::Count(0);
+    let rendered_cpu = render_command(&cpu).unwrap();
+    assert_eq!(
+        rendered_cpu.argv[at(&rendered_cpu.argv, "--gpu-layers") + 1],
+        "0"
+    );
+    assert_eq!(
+        rendered_cpu.argv[at(&rendered_cpu.argv, "--device") + 1],
+        "none"
+    );
+    recheck_rendered(&rendered_cpu.argv, DeploymentApi::Chat).unwrap();
+
+    // Mismatched `--gpu-layers` / `--device` or non-CUDA device names are refused.
+    let mut mismatched = gpu.argv.clone();
+    let idx = at(&mismatched, "--device") + 1;
+    mismatched[idx] = "none".into();
+    assert_eq!(
+        recheck_rendered(&mismatched, DeploymentApi::Chat),
+        Err(LlamacppArgsError::RenderedReserved("--device".into()))
+    );
+    mismatched[idx] = "CPU".into();
+    assert_eq!(
+        recheck_rendered(&mismatched, DeploymentApi::Chat),
+        Err(LlamacppArgsError::RenderedReserved("--device".into()))
+    );
+    let mut cpu_with_cuda = rendered_cpu.argv.clone();
+    let idx = at(&cpu_with_cuda, "--device") + 1;
+    cpu_with_cuda[idx] = "CUDA0".into();
+    assert_eq!(
+        recheck_rendered(&cpu_with_cuda, DeploymentApi::Chat),
+        Err(LlamacppArgsError::RenderedReserved("--device".into()))
+    );
+
+    // Non-canonical `--gpu-layers`, duplicate/non-contiguous CUDA ordinals,
+    // mismatched split cardinality, and non-zero `--main-gpu` are refused.
+    for bad_layers in ["00", "auto", "01", "bogus"] {
+        let mut argv = gpu.argv.clone();
+        let idx = at(&argv, "--gpu-layers") + 1;
+        argv[idx] = bad_layers.into();
+        assert_eq!(
+            recheck_rendered(&argv, DeploymentApi::Chat),
+            Err(LlamacppArgsError::RenderedReserved("--gpu-layers".into())),
+            "{bad_layers}"
+        );
+    }
+    for bad_device in ["CUDA1", "CUDA0,CUDA0", "CUDA0,CUDA2", "CUDA0,CUDA1"] {
+        let mut argv = gpu.argv.clone();
+        let idx = at(&argv, "--device") + 1;
+        argv[idx] = bad_device.into();
+        assert_eq!(
+            recheck_rendered(&argv, DeploymentApi::Chat),
+            Err(LlamacppArgsError::RenderedReserved("--device".into())),
+            "{bad_device}"
+        );
+    }
+    let mut split_plan = plan();
+    split_plan.cuda_namespaces = vec![
+        keystone_config::effective::CudaNamespace::PciIndex(0),
+        keystone_config::effective::CudaNamespace::PciIndex(1),
+    ];
+    split_plan.tensor_split = vec![1, 1];
+    let split_argv = render_command(&split_plan).unwrap().argv;
+    recheck_rendered(&split_argv, DeploymentApi::Chat).unwrap();
+    let mut wrong_split_len = split_argv.clone();
+    let idx = at(&wrong_split_len, "--tensor-split") + 1;
+    wrong_split_len[idx] = "1,1,1".into();
+    assert_eq!(
+        recheck_rendered(&wrong_split_len, DeploymentApi::Chat),
+        Err(LlamacppArgsError::RenderedReserved("--tensor-split".into()))
+    );
+    let mut wrong_main_gpu = split_argv.clone();
+    let idx = at(&wrong_main_gpu, "--main-gpu") + 1;
+    wrong_main_gpu[idx] = "1".into();
+    assert_eq!(
+        recheck_rendered(&wrong_main_gpu, DeploymentApi::Chat),
+        Err(LlamacppArgsError::RenderedReserved("--main-gpu".into()))
+    );
+}
+
 fn embeddings_plan() -> PlanInputLlamacpp {
     PlanInputLlamacpp {
         api: DeploymentApi::Embeddings,
@@ -442,10 +530,10 @@ fn the_environment_is_closed() {
     assert_eq!(
         env.keys().map(String::as_str).collect::<Vec<_>>(),
         [
-            "KEYSTONE_ENGINE_LOG",
             "CUDA_VISIBLE_DEVICES",
             "DO_NOT_TRACK",
             "GGML_CUDA_NO_PINNED",
+            "KEYSTONE_ENGINE_LOG",
             "LLAMA_CACHE",
             "PATH",
             "RUST_LOG",

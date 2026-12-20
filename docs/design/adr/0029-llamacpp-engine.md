@@ -209,9 +209,10 @@ spelling, which llama.cpp itself rejects.
   `--mmproj-url`, `--spec-draft-hf` and the `--*-default` presets (CapyCTL
   materializes checkpoints, ADR 0008), the built-in agent surface `--tools`,
   `--tools-runtime`, `--agent`, `--mcp-servers-config`, `--mcp-servers-json`,
-  `--ui-mcp-proxy`, the device choice `--device`, `--split-mode`, `--tensor-split`,
-  `--main-gpu`, `--spec-draft-device`, `--mmproj-device` (one GPU per model, chosen
-  by CapyCTL, ADR 0019), `--embedding`, `--rerank` and `--pooling` (v1 serves chat),
+  `--ui-mcp-proxy`, the device choice `--split-mode`, `--tensor-split`,
+  `--main-gpu`, `--spec-draft-device`, `--mmproj-device` (`--device` moved to
+  reserved-rendered in Amendment A3; one GPU per model, chosen by Keystone,
+  ADR 0019), `--embedding`, `--rerank` and `--pooling` (v1 serves chat),
   and the options that print and exit (`--help`, `--version`, `--list-devices`,
   `--cache-list`, `--completion-bash`).
 - **Sensitive, host approval by name (ADR 0014 §8):** paths `--model-draft` (also
@@ -438,8 +439,9 @@ deep-park ADR only once such an API exists in a release.
 - A machine-wide `/etc/llama.cpp/config.ini` blocks llama.cpp on that machine until
   removed.
 - Out of scope: deep and host-backed residency, router mode, multi-rank and `--rpc`,
-  embeddings and reranking deployments, and backends other than CUDA (Vulkan, Metal,
-  ROCm and the rest run unqualified if they register).
+  embeddings and reranking deployments, and GPU backends other than CUDA (amended in
+  Amendment A3: built-in `llamacpp` pins `--device CUDA0..CUDA{N-1}` for GPU launches;
+  non-CUDA GPU backends go through a custom engine).
 
 ## Verification
 
@@ -457,9 +459,9 @@ Owner decision 5 of 2026-10-25 ([ADR 0035](0035-multi-gpu-one-host.md) §4).
 `--tensor-split` with one proportion per chosen GPU from the per-GPU grants (equal, since the
 GPUs are identical) and `--main-gpu 0`, the device list in `CUDA_VISIBLE_DEVICES`, and
 `NCCL_SOCKET_IFNAME=lo` in the launch environment, so a build that links NCCL stays on
-loopback. `--split-mode row` and `tensor`, and `--device`, stay reserved and are never
-rendered. A single-GPU launch renders none of them, as before. llama.cpp stays
-`restart_only`.
+loopback. `--split-mode row` and `tensor` stay reserved and are never
+rendered (`--device` is rendered per Amendment A3). A single-GPU launch renders no
+split options, as before. llama.cpp stays `restart_only`.
 
 ## Amendment A2 of 2026-12-01: v1.0.0 and v1.1.0 source audit
 
@@ -791,3 +793,26 @@ reproducible. CapyCTL disables the UI at runtime, fingerprints the built
 artifact, and requires the actual asset/build inputs and artifact digests
 in live evidence. The helper does not install or qualify a toolkit, CUDA
 kernel, model, driver or UI asset merely by recognizing its CMake flags.
+
+## Amendment A3 of 2026-12-20: fail-closed CUDA device pinning (`--device`)
+
+Found live on a Runpod RTX 5090 host where `/dev/nvidia-uvm` returned `EIO` (`cuInit(0) = 999`):
+`llama-server` invoked with `--gpu-layers all` and no `--device` logged
+`ggml_cuda_init: failed to initialize CUDA: unknown error`, found zero CUDA devices, and
+silently loaded the model onto CPU while passing HTTP readiness.
+
+- **§6.** `--device` moves from reserved-never-rendered to reserved-rendered (still refused
+  in host-fixed and deployment pass-through arguments in every spelling, including `-dev`).
+  - When `n_gpu_layers` is `all` or a positive count, Keystone renders `--device CUDA0`
+    (single GPU) or `--device CUDA0,CUDA1,…,CUDA{N-1}` (multi-GPU split matching the
+    `--tensor-split` cardinality), so missing or failed CUDA exits immediately instead of
+    silently falling back to CPU.
+  - When `n_gpu_layers` is `0`, Keystone renders `--device none` (explicit CPU-only execution,
+    no split options).
+  - Built-in `llamacpp` GPU offload is CUDA-only; non-CUDA GPU backends (Vulkan, Metal, ROCm)
+    must use a custom engine profile rather than unqualified built-in `llamacpp`.
+- **§10.** `launch_failure` classifies both `ggml_cuda_init: failed to initialize CUDA` and
+  `invalid device: CUDA` under the closed diagnostic `cuda_init_failed` (ahead of
+  `rejected_options`), and `llamacpp::initialize` stops any still-live GPU-offloaded launch
+  whose bounded log records `ggml_cuda_init: failed to initialize CUDA` with gone evidence
+  before reporting `cuda_init_failed`.
