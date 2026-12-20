@@ -19,6 +19,10 @@ pub const KERNEL_BUILD_TIMEOUT: &str = "kernel_build_timeout";
 /// #458: the explicit KV cache grant cannot hold one full-length context.
 pub const KV_CACHE_BELOW_ONE_CONTEXT: &str = "kv_cache_below_one_context";
 
+/// CUDA failed to initialize on a GPU-offloaded launch (e.g. `/dev/nvidia-uvm`
+/// I/O error or wedged driver); never silently fall back to CPU.
+pub const CUDA_INIT_FAILED: &str = "cuda_init_failed";
+
 /// Recognize the adapter's diagnostic, optionally inside the controller's
 /// start or wake wrappers. Engine output or rejected argument names are not
 /// diagnostic evidence.
@@ -109,6 +113,10 @@ const HINTS: &[(&str, &str)] = &[
     (
         KV_CACHE_BELOW_ONE_CONTEXT,
         "the KV cache grant cannot hold one request of the deployment's full context; raise engine_config.memory.kv_cache to at least the size the message names, or lower engine_config.context_length, then apply the deployment again and start it",
+    ),
+    (
+        CUDA_INIT_FAILED,
+        "CUDA failed to initialize on the selected GPU (for example, /dev/nvidia-uvm returned an I/O error or the driver is wedged); verify the NVIDIA driver and /dev/nvidia-uvm on this host, or replace the host, then start again",
     ),
     (
         "placement_inventory_changed",

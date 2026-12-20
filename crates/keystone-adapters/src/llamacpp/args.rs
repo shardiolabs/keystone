@@ -142,6 +142,24 @@ pub enum LlamacppArgsError {
     TensorSplit,
 }
 
+/// Pin `--device` so a GPU launch fails closed when CUDA fails to initialize
+/// instead of silently falling back to CPU, while an explicit `n_gpu_layers: 0`
+/// launch stays CPU-only (`--device none`).
+fn rendered_device(input: &PlanInputLlamacpp) -> String {
+    if matches!(input.n_gpu_layers, LlamacppGpuLayers::Count(0)) {
+        return "none".to_owned();
+    }
+    let gpu_count = input
+        .tensor_split
+        .len()
+        .max(input.cuda_namespaces.len())
+        .max(1);
+    (0..gpu_count)
+        .map(|index| format!("CUDA{index}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 /// ADR 0029 §4–§6: the options Keystone renders, in this order, before the
 /// host-fixed and the deployment's arguments. `stated` names the options
 /// those arguments set (normalized).
@@ -151,6 +169,7 @@ fn reserved_block(
     window: u32,
     stated: &[String],
 ) -> Vec<String> {
+    let device = rendered_device(input);
     let mut argv: Vec<String> = [
         "--host",
         LOOPBACK,
@@ -168,6 +187,8 @@ fn reserved_block(
         "--no-kv-unified",
         "--gpu-layers",
         &input.n_gpu_layers.argument(),
+        "--device",
+        &device,
         "--cache-type-k",
         &input.cache_type,
         "--cache-type-v",
@@ -373,6 +394,7 @@ const RENDERED_ONCE: &[&str] = &[
     "--parallel",
     "--kv-unified",
     "--gpu-layers",
+    "--device",
     "--cache-type-k",
     "--cache-type-v",
     "--fit",
@@ -401,6 +423,15 @@ const POOLING: &str = "--pooling";
 /// `embeddings`, `--embeddings` appears exactly once (in either spelling)
 /// and `--pooling` at most once, never `none`; for any other API neither
 /// appears.
+fn is_cuda_device_list(value: &str) -> bool {
+    !value.is_empty()
+        && value.split(',').all(|token| {
+            token.strip_prefix("CUDA").is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            })
+        })
+}
+
 pub fn recheck_rendered(argv: &[String], api: DeploymentApi) -> Result<(), LlamacppArgsError> {
     let embeddings = api == DeploymentApi::Embeddings;
     let embedding_row = RESERVED_NEVER_RENDERED
@@ -418,6 +449,8 @@ pub fn recheck_rendered(argv: &[String], api: DeploymentApi) -> Result<(), Llama
     let options =
         parse_options(args).map_err(|error| LlamacppArgsError::Malformed(error.to_string()))?;
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut gpu_layers_value: Option<&str> = None;
+    let mut device_value: Option<&str> = None;
     for option in &options {
         if !is_reserved(&option.name) {
             continue;
@@ -448,11 +481,22 @@ pub fn recheck_rendered(argv: &[String], api: DeploymentApi) -> Result<(), Llama
         if head == "--split-mode" && option.value.as_deref() != Some(SPLIT_MODE_LAYER) {
             return Err(LlamacppArgsError::RenderedReserved(option.name.clone()));
         }
+        if head == "--gpu-layers" {
+            gpu_layers_value = option.value.as_deref();
+        }
+        if head == "--device" {
+            device_value = option.value.as_deref();
+        }
         *counts.entry(head).or_default() += 1;
     }
     let count = |head: &str| counts.get(head).copied().unwrap_or(0);
     if let Some(head) = RENDERED_ONCE.iter().find(|head| count(head) != 1) {
         return Err(LlamacppArgsError::RenderedReserved((*head).to_owned()));
+    }
+    match (gpu_layers_value, device_value) {
+        (Some("0"), Some("none")) => {}
+        (Some(layers), Some(devices)) if layers != "0" && is_cuda_device_list(devices) => {}
+        _ => return Err(LlamacppArgsError::RenderedReserved("--device".to_owned())),
     }
     if embeddings && count(EMBEDDINGS_OPTION) != 1 {
         return Err(LlamacppArgsError::RenderedReserved(

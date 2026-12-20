@@ -17,6 +17,29 @@ const MAX_OPTIONS: usize = 4;
 /// itself failed to import.
 const SGLANG_IMPORT_FAILED: &str = "sglang_startup_failed: engine_import_failed";
 
+/// llama.cpp's ggml-cuda backend message when CUDA driver init fails (e.g.
+/// `/dev/nvidia-uvm` I/O error -> `cuInit` 999) before device selection.
+const LLAMACPP_CUDA_INIT_FAILED: &str = "ggml_cuda_init: failed to initialize CUDA";
+
+/// Whether `engine_output` records a llama.cpp CUDA initialization failure.
+pub(crate) fn llamacpp_cuda_init_failed(engine_output: &str) -> bool {
+    engine_output
+        .lines()
+        .any(|line| line.contains(LLAMACPP_CUDA_INIT_FAILED))
+}
+
+/// Whether `path`'s bounded log tail records a llama.cpp CUDA initialization failure.
+pub(crate) fn log_has_llamacpp_cuda_init_failure(path: Option<&str>) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    let Ok((bytes, _)) = crate::engine_log::tail_bytes(std::path::Path::new(path), LOG_TAIL_BYTES)
+    else {
+        return false;
+    };
+    llamacpp_cuda_init_failed(&String::from_utf8_lossy(&bytes))
+}
+
 /// How the engine process ended, when the host that reaped it knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineExit {
@@ -162,20 +185,32 @@ fn exited(exit: Option<EngineExit>) -> String {
     text
 }
 
-/// [`summary`] of `tail`, except that vLLM's KV shortfall is also looked for
-/// in the bounded end of the log: its traceback can push the line out of the tail.
+/// [`summary`] of `tail`, except that vLLM's KV shortfall and llama.cpp's CUDA
+/// init failure are also looked for in the bounded end of the log: later
+/// tracebacks or argument parser errors can push the root-cause line out of the
+/// 20-line tail.
 pub fn log_summary(path: Option<&str>, tail: &str, exit: Option<EngineExit>) -> String {
-    let wider = || {
+    let wider_text = || -> Option<String> {
         let (bytes, _) =
             crate::engine_log::tail_bytes(std::path::Path::new(path?), LOG_TAIL_BYTES).ok()?;
-        kv_shortfall(&String::from_utf8_lossy(&bytes))
+        Some(String::from_utf8_lossy(&bytes).into_owned())
     };
-    match kv_shortfall(tail).or_else(wider) {
-        Some(kv) if exited(exit).len() + kv.len() <= MAX_SUMMARY_BYTES => {
-            format!("{}{kv}", exited(exit))
+    let wider = wider_text();
+    if let Some(kv) = kv_shortfall(tail).or_else(|| wider.as_deref().and_then(kv_shortfall)) {
+        if exited(exit).len() + kv.len() <= MAX_SUMMARY_BYTES {
+            return format!("{}{kv}", exited(exit));
         }
-        _ => summary(tail, exit),
     }
+    if llamacpp_cuda_init_failed(tail) || wider.as_deref().is_some_and(llamacpp_cuda_init_failed) {
+        let detail = format!(
+            "; {}: CUDA failed to initialize on the selected GPU",
+            keystone_domain::diagnostics::CUDA_INIT_FAILED
+        );
+        if exited(exit).len() + detail.len() <= MAX_SUMMARY_BYTES {
+            return format!("{}{detail}", exited(exit));
+        }
+    }
+    summary(tail, exit)
 }
 
 /// The bounded summary of a launch whose engine exited before readiness.
@@ -255,6 +290,16 @@ pub fn summary(engine_output: &str, exit: Option<EngineExit>) -> String {
         }) {
             text.push_str("; ");
             text.push_str(code);
+            return text;
+        }
+    }
+    if llamacpp_cuda_init_failed(engine_output) {
+        let detail = format!(
+            "; {}: CUDA failed to initialize on the selected GPU",
+            keystone_domain::diagnostics::CUDA_INIT_FAILED
+        );
+        if text.len() + detail.len() <= MAX_SUMMARY_BYTES {
+            text.push_str(&detail);
             return text;
         }
     }
@@ -572,6 +617,40 @@ mod tests {
         assert_eq!(
             summary("x GiB KV cache is needed, which is larger than the available KV cache memory (secret GiB)", None),
             "the engine exited before readiness"
+        );
+    }
+
+    #[test]
+    fn a_llamacpp_cuda_init_failure_names_cuda_init_failed() {
+        let output = "ggml_cuda_init: failed to initialize CUDA: unknown error\n\
+                      error: invalid argument: --device\n";
+        let text = summary(output, Some(EngineExit::Code(1)));
+        assert_eq!(
+            text,
+            "the engine exited before readiness with exit code 1; cuda_init_failed: CUDA failed \
+             to initialize on the selected GPU"
+        );
+        assert!(text.len() <= MAX_SUMMARY_BYTES);
+        assert_eq!(
+            keystone_domain::diagnostics::classify(Some("launch_failed"), &text),
+            Some("cuda_init_failed")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("llama.log");
+        let mut body = String::from("ggml_cuda_init: failed to initialize CUDA: unknown error\n");
+        for n in 0..30 {
+            body.push_str(&format!("info line {n}\n"));
+        }
+        body.push_str("error: invalid argument: --device\n");
+        std::fs::write(&log, body).unwrap();
+        let path = log.to_str();
+        let tail = log_tail(path);
+        assert!(!tail.contains("ggml_cuda_init"));
+        assert_eq!(
+            log_summary(path, &tail, None),
+            "the engine exited before readiness; cuda_init_failed: CUDA failed to initialize on \
+             the selected GPU"
         );
     }
 }

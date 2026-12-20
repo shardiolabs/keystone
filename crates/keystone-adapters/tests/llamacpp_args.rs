@@ -54,6 +54,8 @@ const BLOCK: &[&str] = &[
     "--no-kv-unified",
     "--gpu-layers",
     "all",
+    "--device",
+    "CUDA0",
     "--cache-type-k",
     "f16",
     "--cache-type-v",
@@ -252,6 +254,47 @@ fn the_recheck_refuses_a_reserved_option_in_the_final_vector() {
     );
 }
 
+#[test]
+fn llamacpp_pins_cuda_devices_for_gpu_and_none_for_cpu_only() {
+    let gpu = render_command(&plan()).unwrap();
+    let at = |argv: &[String], option: &str| argv.iter().position(|t| t == option).unwrap();
+    assert_eq!(gpu.argv[at(&gpu.argv, "--device") + 1], "CUDA0");
+
+    let mut cpu = plan();
+    cpu.n_gpu_layers = LlamacppGpuLayers::Count(0);
+    let rendered_cpu = render_command(&cpu).unwrap();
+    assert_eq!(
+        rendered_cpu.argv[at(&rendered_cpu.argv, "--gpu-layers") + 1],
+        "0"
+    );
+    assert_eq!(
+        rendered_cpu.argv[at(&rendered_cpu.argv, "--device") + 1],
+        "none"
+    );
+    recheck_rendered(&rendered_cpu.argv, DeploymentApi::Chat).unwrap();
+
+    // Mismatched `--gpu-layers` / `--device` or non-CUDA device names are refused.
+    let mut mismatched = gpu.argv.clone();
+    let idx = at(&mismatched, "--device") + 1;
+    mismatched[idx] = "none".into();
+    assert_eq!(
+        recheck_rendered(&mismatched, DeploymentApi::Chat),
+        Err(LlamacppArgsError::RenderedReserved("--device".into()))
+    );
+    mismatched[idx] = "CPU".into();
+    assert_eq!(
+        recheck_rendered(&mismatched, DeploymentApi::Chat),
+        Err(LlamacppArgsError::RenderedReserved("--device".into()))
+    );
+    let mut cpu_with_cuda = rendered_cpu.argv.clone();
+    let idx = at(&cpu_with_cuda, "--device") + 1;
+    cpu_with_cuda[idx] = "CUDA0".into();
+    assert_eq!(
+        recheck_rendered(&cpu_with_cuda, DeploymentApi::Chat),
+        Err(LlamacppArgsError::RenderedReserved("--device".into()))
+    );
+}
+
 fn embeddings_plan() -> PlanInputLlamacpp {
     PlanInputLlamacpp {
         api: DeploymentApi::Embeddings,
@@ -442,10 +485,10 @@ fn the_environment_is_closed() {
     assert_eq!(
         env.keys().map(String::as_str).collect::<Vec<_>>(),
         [
-            "KEYSTONE_ENGINE_LOG",
             "CUDA_VISIBLE_DEVICES",
             "DO_NOT_TRACK",
             "GGML_CUDA_NO_PINNED",
+            "KEYSTONE_ENGINE_LOG",
             "LLAMA_CACHE",
             "PATH",
             "RUST_LOG",

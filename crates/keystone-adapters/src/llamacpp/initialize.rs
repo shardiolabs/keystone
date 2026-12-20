@@ -101,7 +101,7 @@ pub(super) async fn initialize(
                 let tail = crate::launch_failure::log_tail(plan.engine_log.as_deref());
                 return Err(RuntimeError::LaunchFailed(format!(
                     "{}; log tail:\n{tail}",
-                    crate::launch_failure::summary(&tail, None)
+                    crate::launch_failure::log_summary(plan.engine_log.as_deref(), &tail, None)
                 )));
             }
             Presence::Unknown => {
@@ -233,6 +233,18 @@ async fn verify_rendered(
     };
     let unread =
         |e: crate::traits::AdapterError| RuntimeError::Uncertain(redact_text(&format!("{e}")));
+    // Defense-in-depth: even if a llama-server build booted after failing to
+    // initialize CUDA, never mark a GPU-offloaded deployment ready on CPU.
+    if !matches!(
+        plan.n_gpu_layers,
+        keystone_domain::launch::LlamacppGpuLayers::Count(0)
+    ) && crate::launch_failure::log_has_llamacpp_cuda_init_failure(plan.engine_log.as_deref())
+    {
+        return Err(RuntimeError::LaunchFailed(format!(
+            "{}: CUDA failed to initialize on the selected GPU; refusing CPU fallback on a GPU deployment",
+            keystone_domain::diagnostics::CUDA_INIT_FAILED
+        )));
+    }
     let Read::Answer(props) = adapter.http().props().await.map_err(unread)? else {
         return Err(mismatch("no /props".into()));
     };

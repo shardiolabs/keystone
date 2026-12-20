@@ -1074,3 +1074,45 @@ async fn a_hang_up_is_quiescent_once_the_gauges_read_zero() {
     }
     assert_eq!(processing.load(SeqCst), 0);
 }
+
+#[tokio::test]
+async fn initialize_refuses_gpu_launch_when_log_records_cuda_init_failure() {
+    let (stub, port) = stub_engine(|_| {}).await;
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("llama.log");
+    std::fs::write(
+        &log,
+        "ggml_cuda_init: failed to initialize CUDA: unknown error\nmain: server is listening\n",
+    )
+    .unwrap();
+    let mut gpu_plan = plan(port);
+    gpu_plan.engine_log = Some(log.to_string_lossy().into_owned());
+    let gpu_engine = adapter(port, root.path())
+        .with_launch(gpu_plan)
+        .with_tools(ScriptedTool::new(Presence::Alive));
+    let err = gpu_engine
+        .execute_persisted(&initialize_command(30_000))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RuntimeError::LaunchFailed(ref msg) if msg.contains("cuda_init_failed")),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        stub.chats.load(Ordering::SeqCst),
+        0,
+        "must fail before probe"
+    );
+
+    // An explicit CPU-only launch (`n_gpu_layers: 0`) is unaffected.
+    let mut cpu_plan = plan(port);
+    cpu_plan.n_gpu_layers = keystone_domain::launch::LlamacppGpuLayers::Count(0);
+    cpu_plan.engine_log = Some(log.to_string_lossy().into_owned());
+    let cpu_engine = adapter(port, root.path())
+        .with_launch(cpu_plan)
+        .with_tools(ScriptedTool::new(Presence::Alive));
+    cpu_engine
+        .execute_persisted(&initialize_command(30_000))
+        .await
+        .unwrap();
+}
