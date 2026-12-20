@@ -1,5 +1,13 @@
 # Current implementation and launch status
 
+## Scope NVIDIA device inventory to container-exposed `/dev/nvidia<minor>` nodes — 2026-12-19 (branch `fix/container-gpu-inventory`)
+
+In a container allocated a subset of a multi-GPU host's cards, Linux `/proc/driver/nvidia/gpus` is not mount-namespaced and exposes every physical card on the host, while `nvidia-smi` sees only the cards mapped into the container's `/dev` namespace. Previously `runtime/sglang_device.py` collected every card from `/proc/driver/nvidia/gpus`, causing boot corroboration in `crates/keystone-cli/src/device_inventory.rs` (`corroborated`) to reject the count mismatch and omit `physical_gpu_uuid` while still publishing `device_inventory_digest`. SGLang launches then inherited an ordinal `CUDA_VISIBLE_DEVICES=0` and failed the native placement gate with `placement_observation_failed`.
+
+`runtime/sglang_device.py` now inspects `/dev` via `_visible_device_minors` (accepting only non-symlink character devices matching `nvidia<minor>` with major `195` and matching minor, never opening any device) and restricts collected `/proc/driver/nvidia/gpus` entries to those exposed minors. Bare-metal hosts with all `/dev/nvidia<minor>` nodes present observe the identical inventory and digest; containers allocated a subset observe only their allocated cards, corroborate 1-for-1 with `nvidia-smi`, and bind `physical_gpu_uuid` cleanly.
+
+Tests added in `runtime/tests/test_sglang_device.py` (container subset scoping, unallocated-card exclusion/sysfs isolation, empty/unmatched `/dev` reporting `device_inventory_no_devices`, and fail-closed rejection of non-character files, symlinks, wrong major, and mismatched minor) and `crates/keystone-cli/tests/device_inventory.rs` (non-zero host `device_minor` corroborating `gpu0`). Note: CPU and unit tests are not live qualification; live verification requires starting an SGLang deployment inside a single-GPU container on a multi-GPU host.
+
 ## Rename CapyCTL to Shardio Keystone and retire standalone docs site — 2026-12-17 (branch `feat/keystone-rebrand`)
 
 Per ADR 0054 (`docs/design/adr/0054-rename-keystone.md`), renamed the project

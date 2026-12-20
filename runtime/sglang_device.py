@@ -102,6 +102,36 @@ class TrustedDeviceMapping:
 _UUID = re.compile(r"GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _BDF = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 _BOOT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_MINOR = re.compile(r"0|[1-9][0-9]{0,4}")
+_NVIDIA_DEV = re.compile(r"nvidia(0|[1-9][0-9]{0,4})")
+_NVIDIA_CHAR_MAJOR = 195
+
+
+def _visible_device_minors(dev):
+    """Return the NVIDIA GPU char-device minors mapped into `dev`.
+
+    `/proc/driver/nvidia/gpus` is host-global on Linux, so inside a container
+    allocated a subset of a multi-GPU host's cards it lists every card on the
+    host. Filtering to `/dev/nvidia<minor>` character devices (major 195)
+    scopes the inventory to the GPUs exposed to this mount namespace without
+    opening or initializing any device.
+    """
+    minors = set()
+    with os.scandir(dev) as entries:
+        for entry in entries:
+            match = _NVIDIA_DEV.fullmatch(entry.name)
+            if not match:
+                continue
+            expected = int(match.group(1))
+            st = entry.stat(follow_symlinks=False)
+            if (not stat.S_ISCHR(st.st_mode)
+                    or os.major(st.st_rdev) != _NVIDIA_CHAR_MAJOR
+                    or os.minor(st.st_rdev) != expected):
+                raise ValueError()
+            if len(minors) >= 256:
+                raise ValueError()
+            minors.add(expected)
+    return frozenset(minors)
 
 
 def _read(path):
@@ -119,7 +149,7 @@ def _read(path):
         os.close(fd)
 
 
-def _collect_inventory(proc, sysfs, host, architecture):
+def _collect_inventory(proc, sysfs, host, architecture, dev=None):
     """Private filesystem plumbing; public collector has no path override."""
     try:
         if type(host) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]{1,253}", host):
@@ -142,7 +172,11 @@ def _collect_inventory(proc, sysfs, host, architecture):
                 paths.append(entry.name)
         if not paths:
             raise _NoDevices()
+        visible_minors = _visible_device_minors(dev) if dev is not None else None
+        if visible_minors is not None and not visible_minors:
+            raise _NoDevices()
         devices = []
+        seen_minors = set()
         for bdf in sorted(paths):
             fields = {}
             for line in _read(proc / "driver/nvidia/gpus" / bdf / "information").splitlines():
@@ -150,11 +184,17 @@ def _collect_inventory(proc, sysfs, host, architecture):
                 if not separator or key.strip() in fields:
                     raise ValueError()
                 fields[key.strip()] = value.strip()
-            uuid = fields["GPU UUID"]
             minor = fields["Device Minor"]
-            if (not _UUID.fullmatch(uuid) or fields["Bus Location"] != bdf
-                    or fields["GPU Excluded"] != "No"
-                    or not re.fullmatch(r"0|[1-9][0-9]{0,4}", minor)):
+            if fields["Bus Location"] != bdf or not _MINOR.fullmatch(minor):
+                raise ValueError()
+            minor_int = int(minor)
+            if minor_int in seen_minors:
+                raise ValueError()
+            seen_minors.add(minor_int)
+            if visible_minors is not None and minor_int not in visible_minors:
+                continue
+            uuid = fields["GPU UUID"]
+            if not _UUID.fullmatch(uuid) or fields["GPU Excluded"] != "No":
                 raise ValueError()
             # Linux sysfs PCI entries are kernel-owned directory symlinks; leaf
             # attributes must be regular, non-symlink files under trusted mounts.
@@ -163,9 +203,10 @@ def _collect_inventory(proc, sysfs, host, architecture):
             product = _read(pci / "device")
             if vendor != "0x10de" or not re.fullmatch(r"0x[0-9a-f]{4}", product):
                 raise ValueError()
-            devices.append(PhysicalDevice(uuid, bdf, int(minor), vendor, product))
-        if (len({d.physical_gpu_uuid for d in devices}) != len(devices)
-                or len({d.device_minor for d in devices}) != len(devices)):
+            devices.append(PhysicalDevice(uuid, bdf, minor_int, vendor, product))
+        if not devices:
+            raise _NoDevices()
+        if len({d.physical_gpu_uuid for d in devices}) != len(devices):
             raise ValueError()
         if _read(proc / "sys/kernel/random/boot_id") != boot:
             raise ValueError()
@@ -189,7 +230,7 @@ def collect_inventory():
         if platform.system() != "Linux":
             raise ValueError()
         return _collect_inventory(Path("/proc"), Path("/sys"), socket.gethostname(),
-                                  platform.machine())
+                                  platform.machine(), dev=Path("/dev"))
     except DeviceObservationError:
         raise
     except Exception:
