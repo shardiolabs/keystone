@@ -280,7 +280,7 @@ fn llamacpp_renders_the_layer_split_on_several_gpus_only() {
     assert_eq!(after(&rendered.argv, "--tensor-split"), Some("1,1"));
     assert_eq!(after(&rendered.argv, "--main-gpu"), Some("0"));
     assert_eq!(after(&rendered.argv, "--fit"), Some("off"));
-    assert!(!rendered.argv.iter().any(|t| t == "--device"));
+    assert_eq!(after(&rendered.argv, "--device"), Some("CUDA0,CUDA1"));
     let env = engine_environment(
         &rendered.env,
         &input,
@@ -296,6 +296,7 @@ fn llamacpp_renders_the_layer_split_on_several_gpus_only() {
     let mut one = llamacpp_plan();
     one.cuda_namespaces = vec![CudaNamespace::Uuid(uuid(0))];
     let rendered = render_llamacpp(&one).unwrap();
+    assert_eq!(after(&rendered.argv, "--device"), Some("CUDA0"));
     for flag in ["--split-mode", "--tensor-split", "--main-gpu"] {
         assert!(!rendered.argv.iter().any(|t| t == flag), "{flag}");
     }

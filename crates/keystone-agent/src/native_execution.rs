@@ -2103,13 +2103,16 @@ impl NativeHostExecution {
         let observation = match initialized {
             Ok(observation) => observation,
             Err(keystone_adapters::traits::RuntimeError::LaunchFailed(text)) => {
-                if text.starts_with(keystone_config::custom::LISTENER_EXPOSED) {
-                    // ADR 0031 §7: an engine listening off loopback is
-                    // stopped, with gone evidence, before the failure is
-                    // reported. The launch tools confer no cleanup authority,
-                    // so the host stops exactly the processes its journal
-                    // recorded for this launch; the claim stays until the
-                    // controller's Terminate settles it on that evidence.
+                if text.starts_with(keystone_config::custom::LISTENER_EXPOSED)
+                    || text.starts_with(keystone_domain::diagnostics::CUDA_INIT_FAILED)
+                {
+                    // ADR 0031 §7 / ADR 0029 A3: an engine that failed a post-bind
+                    // safety check while still alive (listening off loopback, or a
+                    // GPU launch whose CUDA initialization failed) is stopped with
+                    // gone evidence before the failure is reported. The launch tools
+                    // confer no cleanup authority, so the host stops exactly the
+                    // processes its journal recorded for this launch; the claim stays
+                    // until the controller's Terminate settles it on that evidence.
                     let journal = self.journal.clone();
                     let owner = command.identity.command_id.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -3178,6 +3181,7 @@ fn launch_failure(result: &pb::MemberExecutionResult, engine: Option<&str>) -> S
                 keystone_config::tensorfold_native::LISTENER_EXPOSED,
                 keystone_domain::local_tp::ENGINE_LISTENER_EXPOSED,
                 keystone_domain::local_tp::TP_RANK_UNOBSERVED,
+                keystone_domain::diagnostics::CUDA_INIT_FAILED,
             ]
             .iter()
             .any(|code| line.starts_with(&format!("{code}:")))
@@ -6668,6 +6672,46 @@ mod tests {
             .receipt
             .ends_with("; every owned listener is on loopback"));
         assert_eq!(presence_of(&api), Presence::Alive);
+    }
+
+    // ADR 0029 Amendment A3: a `cuda_init_failed` launch failure (both direct
+    // defense-in-depth pass-through and agent re-summarization of a wider-log
+    // `log_summary` output) preserves the closed diagnostic code, and stopping a
+    // live recorded process on `cuda_init_failed` confirms `Presence::Gone`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cuda_init_failed_launch_stops_live_process_and_preserves_diagnostic() {
+        let (_root, _ids, _executor, _launch, _effective, api) =
+            owned_listening(true, "127.0.0.1").await;
+        let _kill = KillOnDrop(api.pid);
+        assert_eq!(presence_of(&api), Presence::Alive);
+        assert!(custom::stop_exposed(std::slice::from_ref(&api)));
+        assert_eq!(presence_of(&api), Presence::Gone);
+
+        let direct = format!(
+            "{}: CUDA failed to initialize on the selected GPU; refusing CPU fallback on a GPU deployment",
+            keystone_domain::diagnostics::CUDA_INIT_FAILED
+        );
+        let reported = launch_failure(&pb::MemberExecutionResult::default(), Some(&direct));
+        assert_eq!(reported, direct);
+        assert!(keystone_protocol::execution::is_launch_failure_text(
+            &reported
+        ));
+
+        // Wider-log recovery where the 20-line tail no longer contains ggml_cuda_init:
+        // agent-side re-summarization must retain `cuda_init_failed`.
+        let from_adapter = "the engine exited before readiness; cuda_init_failed: CUDA failed to \
+                            initialize on the selected GPU; log tail:\nerror: failed to load model";
+        let resummarized =
+            launch_failure(&pb::MemberExecutionResult::default(), Some(from_adapter));
+        assert_eq!(
+            resummarized,
+            "the engine exited before readiness; cuda_init_failed: CUDA failed to initialize on \
+             the selected GPU"
+        );
+        assert_eq!(
+            keystone_domain::diagnostics::classify(Some("launch_failed"), &resummarized),
+            Some("cuda_init_failed")
+        );
     }
 
     // T41 T21 (ADR 0039 §14): the Python line is unchanged: no listener
