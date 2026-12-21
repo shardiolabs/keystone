@@ -42,6 +42,7 @@ pub enum NativeRelease {
     V1_1_5,
     V1_2_6,
     V1_3_7,
+    V1_4_7,
 }
 
 impl NativeRelease {
@@ -51,6 +52,7 @@ impl NativeRelease {
             Self::V1_1_5 => "1.1.5",
             Self::V1_2_6 => "1.2.6",
             Self::V1_3_7 => "1.3.7",
+            Self::V1_4_7 => "1.4.7",
         }
     }
 
@@ -59,7 +61,7 @@ impl NativeRelease {
     fn unserved_tail(self) -> &'static str {
         match self {
             Self::V1_0_0 => "serve this command with --engine python",
-            Self::V1_1_5 | Self::V1_2_6 | Self::V1_3_7 => {
+            Self::V1_1_5 | Self::V1_2_6 | Self::V1_3_7 | Self::V1_4_7 => {
                 "the Python engine 0.6.6 serves it: python -m pip install \
                  git+https://github.com/ashhart/TensorFold.git@v0.6.6"
             }
@@ -69,14 +71,19 @@ impl NativeRelease {
     fn flags(self) -> impl Iterator<Item = &'static Flag> {
         let base = match self {
             Self::V1_0_0 => FLAGS_1_0_0,
-            Self::V1_1_5 | Self::V1_2_6 | Self::V1_3_7 => FLAGS_1_1_5,
+            Self::V1_1_5 | Self::V1_2_6 | Self::V1_3_7 | Self::V1_4_7 => FLAGS_1_1_5,
         };
-        let additions = if self == Self::V1_3_7 {
+        let v137 = if matches!(self, Self::V1_3_7 | Self::V1_4_7) {
             FLAGS_1_3_7
         } else {
             &[]
         };
-        additions.iter().chain(base)
+        let v147 = if self == Self::V1_4_7 {
+            FLAGS_1_4_7
+        } else {
+            &[]
+        };
+        v147.iter().chain(v137).chain(base)
     }
 }
 
@@ -355,6 +362,72 @@ const FLAGS_1_3_7: &[Flag] = &[
     served("--decode-share"),
     switch("--loop-guard-stop", true),
     choice("--profile", &["stable"], true),
+];
+
+/// ADR 0039 amendment A4 (2026-12-21): v1.4.7 `server/cli.zig` and sub-tables
+/// (`auto_fit_cli.zig`, `cli_gpu_flags.zig`, `cli_remote.zig`, `glp_startup.zig`,
+/// `hc_cascade_cli.zig`, `speech_cli.zig`, `vision_limits_cli.zig`,
+/// `zonos_steer.zig`) as a Linux CUDA build sees them.
+const FLAGS_1_4_7: &[Flag] = &[
+    append("--allow-switch"),
+    switch("--auto-fit", true),
+    served("--check-request"),
+    switch("--clamp-max-tokens", true),
+    served("--confidential-keep-seconds"),
+    served("--decoders"),
+    choice("--embedding-residency", &["auto", "device", "host"], true),
+    served("--glp"),
+    served("--glp-alpha"),
+    switch("--handover", true),
+    served("--hc-cascade"),
+    choice(
+        "--hc-cascade-mode",
+        &["phase-gated", "uniform", "off"],
+        true,
+    ),
+    served("--laci-heads"),
+    switch("--learn-reclaim-others", true),
+    served("--loop-adapter"),
+    served("--loop-cd-omega"),
+    served("--loop-cd-ref"),
+    served("--loop-passes"),
+    unserved("--mcdma-link"),
+    served("--mcdma-produce"),
+    served("--media-jobs-dir"),
+    switch("--myelin", false),
+    unserved("--myelin-cache-dir"),
+    switch("--myelin-day0", false),
+    switch("--myelin-no-cache", false),
+    switch("--no-pull", true),
+    unserved("--prefill-from"),
+    served("--rank-secret"),
+    served("--record-lens"),
+    switch("--require-api-key", true),
+    switch("--responses-strict", true),
+    served("--short-text"),
+    switch("--slide-forget", true),
+    switch("--speech-speed", true),
+    served("--spill-max-age"),
+    switch("--stall-exit", true),
+    served("--stall-seconds"),
+    served("--steer-bundle"),
+    served("--variant"),
+    served("--video-max-jobs"),
+    served("--video-queue-depth"),
+    served("--video-store-mib"),
+    served("--video-ttl-seconds"),
+    served("--vision-image-cache-mib"),
+    served("--vision-max-image-bytes"),
+    served("--vision-max-pixels"),
+    served("--vision-max-side"),
+    served("--workspace"),
+    served("--workspace-state"),
+    served("--fsr-route-trace"),
+    Flag {
+        choices: &["auto", "mlx", "cuda", "rocm", "vulkan", "cpu"],
+        native_values: Some(BACKEND_VALUES),
+        ..served("--backend")
+    },
 ];
 
 /// What a `serve` command line the fake accepted says.
@@ -741,15 +814,19 @@ async fn models(State(shared): State<Arc<Shared>>) -> Json<Value> {
             // ADR 0039: 1.2.6 discovery extensions preserve model identity.
             if matches!(
                 shared.release,
-                NativeRelease::V1_2_6 | NativeRelease::V1_3_7
+                NativeRelease::V1_2_6 | NativeRelease::V1_3_7 | NativeRelease::V1_4_7
             ) {
                 model["capabilities"] = json!({"reasoning": true, "tools": true});
                 model["context_length"] = json!(32768);
                 model["max_model_len"] = json!(32768);
             }
-            if shared.release == NativeRelease::V1_3_7 {
+            if matches!(
+                shared.release,
+                NativeRelease::V1_3_7 | NativeRelease::V1_4_7
+            ) {
                 model["input_types"] = json!(["text"]);
                 model["capabilities"]["reasoning_optional"] = json!(false);
+                model["capabilities"]["thinking_switch"] = json!(true);
             }
             if let Some(cache_salt) = *shared.cache_salt.lock().unwrap() {
                 if !model["capabilities"].is_object() {
@@ -791,7 +868,10 @@ async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
          # TYPE tensorfold:num_requests_waiting gauge\n\
          tensorfold:num_requests_waiting {waiting}\n"
     );
-    let body = if shared.release == NativeRelease::V1_3_7 {
+    let body = if matches!(
+        shared.release,
+        NativeRelease::V1_3_7 | NativeRelease::V1_4_7
+    ) {
         format!("{body}tensorfold:engine_parked 0\ntensorfold:open_connections 7\n")
     } else {
         body

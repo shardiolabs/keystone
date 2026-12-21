@@ -67,6 +67,7 @@ fn all_releases_accept(argv: &[String]) {
         NativeRelease::V1_1_5,
         NativeRelease::V1_2_6,
         NativeRelease::V1_3_7,
+        NativeRelease::V1_4_7,
     ] {
         parse_serve(release, &argv[2..]).unwrap_or_else(|e| panic!("{release:?}: {e}"));
     }
@@ -383,6 +384,43 @@ fn release_137_ordinary_options_render_and_parse() {
     let command = render_command(&plan).unwrap();
     assert!(command.argv.ends_with(&plan.extra_args));
     let parsed = parse_serve(NativeRelease::V1_3_7, &command.argv[2..]).unwrap();
+    assert_eq!(parsed.name, "nemotron");
+    assert_eq!(parsed.parallel, "8");
+}
+
+// T41 T08: ADR 0039 amendment A4 (2026-12-21). 1.4.7's ordinary switches
+// reach the exact-name parser unchanged.
+#[test]
+fn release_147_ordinary_options_render_and_parse() {
+    let mut plan = native_plan();
+    plan.extra_args = strings(&[
+        "--no-pull",
+        "--clamp-max-tokens",
+        "--responses-strict",
+        "--embedding-residency=device",
+        "--speech-speed",
+        "--variant",
+        "fast",
+        "--vision-image-cache-mib",
+        "256",
+        "--vision-max-image-bytes",
+        "4194304",
+        "--vision-max-pixels",
+        "2000000",
+        "--vision-max-side",
+        "2048",
+        "--video-store-mib",
+        "512",
+        "--video-ttl-seconds",
+        "300",
+        "--video-max-jobs",
+        "4",
+        "--video-queue-depth",
+        "8",
+    ]);
+    let command = render_command(&plan).unwrap();
+    assert!(command.argv.ends_with(&plan.extra_args));
+    let parsed = parse_serve(NativeRelease::V1_4_7, &command.argv[2..]).unwrap();
     assert_eq!(parsed.name, "nemotron");
     assert_eq!(parsed.parallel, "8");
 }

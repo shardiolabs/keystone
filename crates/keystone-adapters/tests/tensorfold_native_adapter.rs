@@ -382,6 +382,33 @@ async fn release_137_parked_work_is_unknown_and_cancel_ack_is_not_settlement() {
     }
 }
 
+// T41 T37: ADR 0039 amendment A4 (2026-12-21). 1.4.7 retains the native
+// readiness, `/v1/models` `cache_salt`, and parked-metrics contract.
+#[tokio::test]
+async fn release_147_readiness_models_and_metrics_follow_native_contract() {
+    use keystone_adapters::traits::WorkObservation;
+
+    let fake = FakeTensorfoldNative::new(NativeRelease::V1_4_7, SERVED, 8);
+    fake.set_cache_salt(Some(true));
+    fake.load().await;
+    let adapter = reader(&fake, SERVED);
+    let member = member();
+
+    assert_eq!(
+        adapter.check_readiness(&member).await.unwrap(),
+        Readiness::Ready
+    );
+    assert_eq!(
+        adapter.observe_work(&member).await.unwrap(),
+        WorkObservation::Idle
+    );
+    fake.set_health(NativeHealthMode::Parked);
+    assert_eq!(
+        adapter.observe_work(&member).await.unwrap(),
+        WorkObservation::Unknown
+    );
+}
+
 #[derive(Default)]
 struct Collect {
     chunks: Vec<String>,

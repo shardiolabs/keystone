@@ -277,25 +277,27 @@ start fails and the launch failure names the flag). These refusals apply to
 every native version, certified or not.
 
 The [1.3.7 audit](../design/adr/0039-tensorfold-1.md#amendment-a2-2026-12-01-native-137-compatibility-not-certification)
-extends these rules without certifying the compiled release. CPU and
+and [1.4.7 audit](../design/adr/0039-tensorfold-1.md#amendment-a4-2026-12-21-native-147-compatibility-audit-not-certification)
+extend these rules without certifying the compiled releases. CPU and
 Fake-engine tests are not qualification.
 
 | Need | Option | Class | Keystone |
 |---|---|---|---|
 | Served name and listener | `--host`, `--port`, `--name`, `--alias`, `--unix-socket`, `--listen-fd` | reserved | Keystone renders the served name and loopback TCP listener; no Unix or inherited listener. |
 | Native config (1.3.7) | `--config` | reserved | A TOML file can redirect models, keys, listeners and persistence outside the frozen plan. |
-| Confidential mode (1.3.7) | `--confidential` | reserved | It refuses the mandatory cap/reserve environment; use Keystone's retention setting. |
+| Confidential mode (1.3.7, 1.4.7) | `--confidential`, `--confidential-keep-seconds` | reserved | It refuses the mandatory cap/reserve environment; use Keystone's retention setting. |
 | Backend | `--backend` | reserved | Keystone renders `cuda`. |
 | Context length | `--context` | reserved | `engine_config.context_length`. Keystone always renders it. |
 | Snapshots | `--snapshot-dir`, `--max-snapshots` | reserved | Keystone renders `--snapshot-dir none`. |
 | Release check | `--no-update-check` | reserved | Keystone always renders it; 1.0 and 1.1.5 have no release check. |
 | GPU | `--device` | reserved | Keystone pins the GPU with `CUDA_VISIBLE_DEVICES`; the engine's ordinal 0 is that GPU. |
-| Authentication | `--api-key`, `--api-key-file`, `--metrics-open` | reserved | Keystone owns authentication. The `TENSORFOLD_API_KEY` variable is refused too. |
+| Authentication | `--api-key`, `--api-key-file`, `--require-api-key`, `--metrics-open` | reserved | Keystone owns authentication. The `TENSORFOLD_API_KEY` variable is refused too. |
 | Two-Mac pairing and the dashboard | `--speed-up`, `--dashboard` | reserved | A topology Keystone does not run, and an extra page on the engine's port. |
 | Idle unloading (1.1.5) | `--idle-unload` | reserved | The idle policy is Keystone's (`ready_idle_timeout`); Keystone renders nothing and the engine's default `0` stays. |
 | Host, origin and route admission | `--allowed-host`, `--allowed-origin`, `--cors-origin`, `--trusted-proxy`, `--allowed-controls` | reserved | Keystone is the engine's only client, at `127.0.0.1`; no proxy or control-policy override. |
 | Web search (1.1.5) | `--cortheon` | reserved | It makes web requests from the engine. `BRAVE_SEARCH_API_KEY` is refused too. |
-| Groups and pipeline parallelism | `--tp`, `--pp`, `--rank`, `--master`, `--master-port` | reserved | Upstream's newer TP/PP shapes do not change Keystone's single-GPU, no-group native policy. |
+| Groups, peer prefill and pipeline parallelism | `--tp`, `--pp`, `--rank`, `--rank-secret`, `--master`, `--master-port`, `--prefill-from`, `--mcdma-link`, `--mcdma-produce` | reserved | Upstream's newer TP/PP and remote-prefill shapes do not change Keystone's single-GPU, no-group native policy. |
+| Model switching, auto-fit, stall exit, check mode and Myelin (1.4.7) | `--allow-switch`, `--auto-fit`, `--stall-exit`, `--stall-seconds`, `--check-request`, `--myelin`, `--myelin-cache-dir`, `--myelin-day0`, `--myelin-no-cache` | reserved | Keystone owns deployment revisions, resource budgets, process supervision, listener binding, and control routes. |
 | Draft model | `--drafter` | reserved | Refused `capability_missing`: the native engine drafts with the checkpoint's own MTP head, and Keystone renders no drafter. |
 | No drafts | `--no-drafts` | extra | |
 | Reasoning | `--thinking`, `--no-thinking` | typed | `engine_config.tensorfold.thinking` |
@@ -306,19 +308,21 @@ Fake-engine tests are not qualification.
 | Loop guard | `--loop-guard` | extra | |
 | Prompt chunks a call | `--segments` | extra | The `TF_CUDA_SEGMENTS` variable is refused; use the option. |
 | Context compaction | `--compact-at`, `--compact-keep`, `--compact-memory` | extra | Refused `retention_zero:compaction` under `retention: zero`. |
-| Recording, learning, recall and disk caches | `--record`, `--learn*`, `--recall*`, `--prompt-cache-disk`, `--spill-gib`, `--slide`, `--slide-graph`, `--fsr-route-trace`, `--manage-voices` | extra | Request-derived state, folded-memory journals, traces or voice catalogs: refused `retention_zero:engine_disk` under zero retention. |
+| Recording, learning, recall and disk caches | `--record`, `--record-lens`, `--learn*`, `--recall*`, `--prompt-cache-disk`, `--spill-gib`, `--spill-max-age`, `--slide`, `--slide-graph`, `--slide-forget`, `--fsr-route-trace`, `--manage-voices`, `--workspace`, `--workspace-state`, `--handover`, `--media-jobs-dir` | extra | Request-derived state, folded-memory journals, traces, workspace/handover directories, durable media jobs, or voice catalogs: refused `retention_zero:engine_disk` under zero retention. |
 | In-memory cache | `--prompt-cache-gib`, `--prompt-cache-over-cap` | extra | Include its allocations in `resources`; newer CUDA families also use the prompt cache. |
 | Keep warm | `--keep-warm` | extra | Backend-dependent. It does not grant Keystone parking support. |
 | KV cache dtype | `--kv-cache` on newer releases | extra | The engine judges support. Typed `engine_config.kv_cache_dtype` remains refused: Keystone has no native mapping. |
 | New ordinary controls (1.3.7) | `--log-json`, `--cache-salt-per-key`, `--tool-think-close`, `--execution-witness`, `--request-voices`, `--vision-image-share`, `--max-connections`, `--max-connections-per-address` | extra | No extra listener or persisted request content. The engine checks values and feature availability. |
+| New ordinary controls (1.4.7) | `--no-pull`, `--clamp-max-tokens`, `--embedding-residency`, `--responses-strict`, `--speech-speed`, `--variant`, `--vision-image-cache-mib`, `--vision-max-image-bytes`, `--vision-max-pixels`, `--vision-max-side`, `--video-store-mib`, `--video-ttl-seconds`, `--video-max-jobs`, `--video-queue-depth`, `--hc-cascade`, `--hc-cascade-mode`, `--loop-adapter`, `--loop-cd-omega`, `--loop-cd-ref`, `--loop-passes`, `--glp`, `--glp-alpha`, `--laci-heads`, `--short-text`, `--steer-bundle`, `--decoders` | extra | Bounded runtime/RAM controls and operator-declared overlay/steering options under `accept_extra_args` (include any extra weights/caches in declared memory). |
 | Memory limit | none | — | Keystone sets `TENSORFOLD_CUDA_MEMORY_LIMIT_GB` to the declared Ready memory and `TENSORFOLD_MEMORY_RESERVE_GIB` to 2. Neither can be changed. |
 
 The native environment refuses request journals and reply logs
 (`TENSORFOLD_REQUEST_JOURNAL`, `TENSORFOLD_REQUEST_LOG_REPLIES`), tool-id
-key-file overrides, content-bearing draft/learning traces, external
-library/capture/model paths, rank aliases and `TF_Q27_IDLE_RELEASE`, even
-with `TF_*` or `TENSORFOLD_*` approval. Non-path tuning remains approvable.
-The complete names and reasons are in
+key-file overrides, content-bearing draft/learning/round traces, external
+library/capture/cache/adapter/model paths, switch-drain, carveout, rank/peer
+aliases, and engine idle overrides (`TF_Q27_IDLE_RELEASE`,
+`TF_METAL_IDLE_RESIDENCY_HOLD`), even with `TF_*` or `TENSORFOLD_*` approval.
+Non-path tuning remains approvable. The complete names and reasons are in
 `crates/keystone-config/src/tensorfold_native.rs`; the native policy is
 separate from the Python-line ownership table.
 
