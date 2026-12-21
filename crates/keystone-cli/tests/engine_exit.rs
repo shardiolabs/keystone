@@ -208,6 +208,11 @@ struct Role {
 
 impl Role {
     fn spawn(mut command: Command, ready: Option<&str>) -> Self {
+        if ready.is_some() {
+            // Inherited stderr may be a terminal; ask for JSON explicitly so
+            // the ready banner is always JSON (ADR 0021).
+            command.arg("--json");
+        }
         let mut child = Guarded::spawn(command.stdout(Stdio::piped()).stderr(Stdio::inherit()));
         let (lines, received) = mpsc::channel();
         let stdout = child.child().stdout.take().unwrap();

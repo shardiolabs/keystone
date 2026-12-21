@@ -196,10 +196,11 @@ fn declared_resources_are_unchanged() {
     assert!(!serde_json::to_string(&member).unwrap().contains("member"));
     // Re-pinned for ADR 0014 amendment A21 (note of 2026-10-15): the fixture
     // parks, so its effective configuration carries the defaulted `eager`
-    // loader, its provenance entry and the eager startup placeholder.
+    // loader, its provenance entry and the eager startup placeholder; and for
+    // ADR 0054 (rename): SettingSource::Default serializes as "keystone default".
     assert_eq!(
         member.recipe_fingerprint,
-        "87b4f2a6be74acb45054478feab6842fc3f8d70fafb30ea61bd95330f046a506"
+        "de61d351af07ea0e19e5a7aae7af75a709c518489c91f765cf51f8a95f454db6"
     );
 }
 
@@ -228,11 +229,12 @@ fn a_single_host_deployment_is_unchanged() {
     // leaves a single host untouched. Re-pinned again for amendment A21
     // (note of 2026-10-15): the fixture parks, so its effective
     // configuration carries the defaulted `eager` loader, its provenance
-    // entry and the eager startup placeholder; and for amendment A22
-    // (2026-10-18): that placeholder is capped and records its cap.
+    // entry and the eager startup placeholder; for amendment A22
+    // (2026-10-18): that placeholder is capped and records its cap; and for
+    // ADR 0054 (rename): SettingSource::Default serializes as "keystone default".
     assert_eq!(
         single.recipe_fingerprint,
-        "012dee58e4e4d3b4eeb0efe5727b455ca4f58734b4a7c83c682f555da7aab357"
+        "93eafffe83e238be0032418864c39bea33407a6ec8e555e98ec484143b0d6b2e"
     );
 }
 

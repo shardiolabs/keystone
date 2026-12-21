@@ -284,9 +284,12 @@ fn without_the_option_the_tables_change_nothing() {
             .unwrap()
             .recipe_fingerprint
     };
+    // Re-pinned for ADR 0054 (rename): SettingSource::Default now serializes
+    // as "keystone default" in SGLang provenance; TensorFold has no default
+    // provenance entry and keeps its fingerprint unchanged below.
     assert_eq!(
         fingerprint(sglang(json!([])), facts),
-        "caf70f56a309d8fe0a8c29711231c9169cd7105e3b3836d0dfcc867e5a9dabbc"
+        "a41c486dd50c4fb5618eee3dc4edc20685e042175b9bb5ff90a537baa1e9f71c"
     );
     assert_eq!(
         fingerprint(tensorfold(json!([])), facts),
@@ -298,7 +301,7 @@ fn without_the_option_the_tables_change_nothing() {
     };
     assert_eq!(
         fingerprint(sglang(json!(["--ple-offload-backend", "file"])), no_tables),
-        "68bbc309c5138b108d50cb7c7e60307d2bc2400fc5600e0e80354b4884aac9fc"
+        "58666933b25b78273d0cdb5a6e889b107c187c9d496ebd346ef518b72a5ad150"
     );
 }
 

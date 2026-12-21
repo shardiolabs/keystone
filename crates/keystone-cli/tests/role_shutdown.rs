@@ -1327,7 +1327,9 @@ async fn t68_roles_open_old_revisions_and_refuse_only_the_removed_engine() {
 
     let mut start = server_command(&state);
     start
-        .args(["start", "server", "--config"])
+        // Inherited stderr may be a terminal; ask for JSON explicitly so the
+        // ready banner is always JSON (ADR 0021).
+        .args(["start", "server", "--json", "--config"])
         .arg(&config)
         .stdout(Stdio::piped());
     let mut server = tokio::process::Command::from(start)

@@ -127,8 +127,8 @@ async fn models(State(w): State<Wire>, headers: HeaderMap) -> (StatusCode, Json<
         assert!(headers.get(header::AUTHORIZATION).is_none());
     }
     if let Some(path) = w.change {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, "concurrent editor").unwrap();
+        create_dir_owned(&w.home, path.parent().unwrap());
+        write_owned(&path, "concurrent editor");
     }
     if let Some(data) = w.discovery.lock().unwrap().as_ref() {
         return (StatusCode::OK, Json(data.clone()));
@@ -143,6 +143,27 @@ async fn models(State(w): State<Wire>, headers: HeaderMap) -> (StatusCode, Json<
     }
     (StatusCode::OK, Json(json!({"data":data})))
 }
+/// Create `dir` and any missing ancestors below `root` without group or other
+/// write bits so tests do not fail under a `0002` umask when `/etc/nsswitch.conf`
+/// leaves private groups undetermined.
+pub(crate) fn create_dir_owned(root: &std::path::Path, dir: &std::path::Path) {
+    let rel = dir.strip_prefix(root).unwrap();
+    let mut cur = root.to_path_buf();
+    for component in rel.components() {
+        cur.push(component);
+        if let Err(error) = fs::create_dir(&cur) {
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
+        }
+        fs::set_permissions(&cur, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Write `path` without group or other write bits under any process umask.
+pub(crate) fn write_owned(path: &std::path::Path, bytes: impl AsRef<[u8]>) {
+    fs::write(path, bytes).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+}
+
 struct Fixture {
     home: tempfile::TempDir,
     wire: Wire,
@@ -150,6 +171,10 @@ struct Fixture {
 impl Fixture {
     async fn new(change: bool, old: bool) -> Self {
         let home = tempfile::tempdir().unwrap();
+        // `tempfile::tempdir()` honors process umask (`0775` under `0002`);
+        // keep the temporary home owner-only on hosts where NSS leaves private
+        // groups undetermined.
+        fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let role = home.path().join("role");
         fs::create_dir_all(role.join("identity")).unwrap();
         fs::write(
@@ -407,9 +432,9 @@ async fn conflicts_force_backups_and_user_edits() {
         ),
     ] {
         let dir = f.home.path().join(format!(".{h}/agent"));
-        fs::create_dir_all(&dir).unwrap();
+        create_dir_owned(f.home.path(), &dir);
         let path = dir.join(file);
-        fs::write(&path, original).unwrap();
+        write_owned(&path, original);
         f.fail(&[h, "--yes", "--json"], 2, "harness_config_conflict");
         assert!(
             fs::read_to_string(&path).unwrap() == original
@@ -609,16 +634,16 @@ async fn no_auth_creates_no_key() {
 async fn opencode_conflicts_jsonc_and_single_file_default_undo() {
     let f = user_fixture!(false, false);
     let dir = f.home.path().join(".config/opencode");
-    fs::create_dir_all(&dir).unwrap();
+    create_dir_owned(f.home.path(), &dir);
     let jsonc = dir.join("opencode.jsonc");
-    fs::write(&jsonc, "// comment\n{}\n").unwrap();
+    write_owned(&jsonc, "// comment\n{}\n");
     f.fail(&["opencode", "--yes", "--json"], 5, "unsupported");
     assert!(f.wire.keys.lock().unwrap().is_empty());
     fs::remove_file(&jsonc).unwrap();
 
     let path = dir.join("opencode.json");
     let original = "{\n  \"theme\": \"dark\",\n  \"model\": \"other/default\",\n  \"provider\": {\n    \"other\": {},\n    \"keystone\": {\"models\": {}}\n  }\n}\n";
-    fs::write(&path, original).unwrap();
+    write_owned(&path, original);
     f.fail(
         &["opencode", "--yes", "--json"],
         2,
@@ -694,7 +719,7 @@ async fn opencode_conflicts_jsonc_and_single_file_default_undo() {
 
     // OPENCODE_CONFIG_DIR with tilde expansion works.
     let custom = f.home.path().join("oc-custom");
-    fs::create_dir(&custom).unwrap();
+    create_dir_owned(f.home.path(), &custom);
     let out = f
         .command(&["opencode", "--yes", "--json"])
         .env("OPENCODE_CONFIG_DIR", "~/oc-custom")
