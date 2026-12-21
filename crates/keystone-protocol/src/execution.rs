@@ -1821,6 +1821,7 @@ pub const POLICY_REFUSALS: &[&str] = &[
     keystone_config::local_source::MISSING_CONFIG,
     keystone_config::local_source::MISSING_TOKENIZER,
     keystone_config::local_source::MISSING_DRAFT_CONFIG,
+    keystone_config::local_source::DRAFT_TOKENIZER_MISMATCH,
     // T68: older hosts can still return the saved-profile refusal.
     keystone_config::registration::RETIRED_ENGINE_CODE,
 ];

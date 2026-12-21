@@ -157,6 +157,10 @@ const HINTS: &[(&str, &str)] = &[
         "the model's directory on the host has no tokenizer file (tokenizer.json, tokenizer.model, tokenizer.model.v3, tekken.json, spiece.model, sentencepiece.bpe.model, vocab.json, vocab.txt, tiktoken.model or qwen.tiktoken; tokenizer_config.json alone does not count), or a vLLM --tokenizer argument names a path on the host that is missing or holds none; vLLM and SGLang start offline, so it cannot be fetched; add the file to the directory, or to model.source.huggingface.files, then deploy the model again so its files are measured again, and start it; if the deployment or its engine profile states --tokenizer with a path, correct that path instead",
     ),
     (
+        "draft_incompatible:tokenizer",
+        "the target model and draft model declare incompatible tokenizer or vocabulary metadata for draft-model speculation (mismatched GGUF tokenizer model, vocab size, BOS/EOS token ids, or mismatched config.json vocab_size); pair a draft checkpoint built for the same tokenizer family and vocabulary, or remove model.draft",
+    ),
+    (
         "checkpoint_unverified",
         "the host could not measure the checkpoint; check that it exists and the host agent can read it",
     ),

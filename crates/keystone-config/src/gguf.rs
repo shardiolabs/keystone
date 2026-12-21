@@ -33,7 +33,15 @@ pub const MAX_ARRAY_ENTRIES: u64 = 1 << 20;
 const MAX_KEPT_ARRAY: u64 = 4096;
 /// The one string value sizing reads.
 pub const ARCHITECTURE_KEY: &str = "general.architecture";
-/// The longest architecture name kept.
+/// GGUF tokenizer family name (`"gpt2"`, `"llama"`, etc.).
+pub const TOKENIZER_MODEL_KEY: &str = "tokenizer.ggml.model";
+/// GGUF tokenizer vocabulary string array (only its length is recorded).
+pub const TOKENIZER_TOKENS_KEY: &str = "tokenizer.ggml.tokens";
+/// GGUF tokenizer BOS token id.
+pub const TOKENIZER_BOS_KEY: &str = "tokenizer.ggml.bos_token_id";
+/// GGUF tokenizer EOS token id.
+pub const TOKENIZER_EOS_KEY: &str = "tokenizer.ggml.eos_token_id";
+/// The longest architecture or tokenizer model name kept.
 const MAX_ARCHITECTURE_BYTES: u64 = 256;
 
 const TYPE_UINT8: u32 = 0;
@@ -80,6 +88,36 @@ pub enum GgufValue {
     Integers(Vec<Option<u64>>),
 }
 
+/// Tokenizer metadata read from a GGUF header without loading vocabulary
+/// strings. Used only as a negative compatibility check for draft-model
+/// speculation: missing fields remain unknown and never cause a refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GgufTokenizerFacts {
+    pub model: Option<String>,
+    pub vocab_size: Option<u64>,
+    pub bos_token_id: Option<u64>,
+    pub eos_token_id: Option<u64>,
+}
+
+impl GgufTokenizerFacts {
+    /// True only when both headers declare the same tokenizer property and
+    /// disagree. Absent fields are unknown, never a mismatch.
+    pub fn mismatches(&self, other: &Self) -> bool {
+        let differs = |a: Option<&str>, b: Option<&str>| match (a, b) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        };
+        let differs_u64 = |a: Option<u64>, b: Option<u64>| match (a, b) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        };
+        differs(self.model.as_deref(), other.model.as_deref())
+            || differs_u64(self.vocab_size, other.vocab_size)
+            || differs_u64(self.bos_token_id, other.bos_token_id)
+            || differs_u64(self.eos_token_id, other.eos_token_id)
+    }
+}
+
 /// What a GGUF header states that sizing reads.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GgufHeader {
@@ -87,6 +125,8 @@ pub struct GgufHeader {
     pub tensor_count: u64,
     /// Every key the header names, kept or not.
     pub keys: BTreeSet<String>,
+    /// Length of `tokenizer.ggml.tokens` when present as a non-empty string array.
+    tokenizer_vocab_size: Option<u64>,
     values: BTreeMap<String, GgufValue>,
 }
 
@@ -100,6 +140,20 @@ impl GgufHeader {
         match self.values.get(ARCHITECTURE_KEY)? {
             GgufValue::String(name) => Some(name),
             _ => None,
+        }
+    }
+
+    /// Bounded tokenizer metadata from this GGUF header (no token strings kept).
+    pub fn tokenizer_facts(&self) -> GgufTokenizerFacts {
+        let model = match self.values.get(TOKENIZER_MODEL_KEY) {
+            Some(GgufValue::String(name)) if !name.is_empty() => Some(name.clone()),
+            _ => None,
+        };
+        GgufTokenizerFacts {
+            model,
+            vocab_size: self.tokenizer_vocab_size.filter(|&count| count > 0),
+            bos_token_id: self.uint(TOKENIZER_BOS_KEY),
+            eos_token_id: self.uint(TOKENIZER_EOS_KEY),
         }
     }
 
@@ -319,9 +373,12 @@ fn read_header_inner<R: Read>(source: R) -> Result<(GgufHeader, Bounded<R>), Ggu
             if count > MAX_ARRAY_ENTRIES {
                 return Err(GgufError::Bound("array length"));
             }
+            if key == TOKENIZER_TOKENS_KEY && element == TYPE_STRING && count > 0 {
+                header.tokenizer_vocab_size = Some(count);
+            }
             reader.array(element, count)?
         } else if kind == TYPE_STRING {
-            let keep = key == ARCHITECTURE_KEY;
+            let keep = key == ARCHITECTURE_KEY || key == TOKENIZER_MODEL_KEY;
             let length = reader.u64()?;
             if length > MAX_STRING_BYTES {
                 return Err(GgufError::Bound("string length"));

@@ -213,6 +213,11 @@ pub const FIXED_SHARE_MEMORY_TOTAL_CHANGED: &str = "fixed_share_memory_total_cha
 /// tokenizer file). An older server ends the session on an unknown refusal
 /// code, so a host sends them only after SessionReady advertises this.
 pub const SOURCE_INCOMPLETE: &str = "source_incomplete";
+/// SPEC §13.3, ADR 0017: the server accepts the `draft_incompatible:*` policy
+/// refusals (a draft-model speculative pair with proven incompatible
+/// tokenizer/vocabulary metadata). Older servers lack this wire code, so a
+/// host sends it only after SessionReady advertises this capability.
+pub const DRAFT_INCOMPATIBLE: &str = "draft_incompatible";
 /// ADR 0040 §10 (amending this table): the host runs host administration
 /// operations: the server's HostAdminRequest and the host's HostAdminReply.
 /// The server sends a HostAdminRequest only to a host that declared it; any
@@ -245,6 +250,7 @@ pub fn server_capabilities() -> Vec<String> {
         INSTALLATION_UNSUPPORTED.to_owned(),
         FIXED_SHARE_MEMORY_TOTAL_CHANGED.to_owned(),
         SOURCE_INCOMPLETE.to_owned(),
+        DRAFT_INCOMPATIBLE.to_owned(),
         STOP_DURING_INITIALIZE.to_owned(),
         INFERENCE_BODY_LIMITS.to_owned(),
     ]
@@ -260,6 +266,9 @@ pub fn server_takes_refusal(server: &[String], reason: &str) -> bool {
     }
     if reason.starts_with("source_incomplete:") {
         return server.iter().any(|name| name == SOURCE_INCOMPLETE);
+    }
+    if reason.starts_with("draft_incompatible:") {
+        return server.iter().any(|name| name == DRAFT_INCOMPATIBLE);
     }
     !reason.starts_with("installation_unsupported:")
         || server.iter().any(|name| name == INSTALLATION_UNSUPPORTED)
@@ -316,6 +325,7 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (INSTALLATION_UNSUPPORTED, Direction::HostToServer),
     (FIXED_SHARE_MEMORY_TOTAL_CHANGED, Direction::HostToServer),
     (SOURCE_INCOMPLETE, Direction::HostToServer),
+    (DRAFT_INCOMPATIBLE, Direction::HostToServer),
     (HOST_ADMIN, Direction::ServerToHost),
     (ENGINE_INSTALL_V1, Direction::ServerToHost),
     (OUTSIDE_GPU_PROCESSES, Direction::HostToServer),
