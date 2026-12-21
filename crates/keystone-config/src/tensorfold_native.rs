@@ -208,7 +208,8 @@ pub const ENGINE_DISK_OPTIONS: &[&str] = &[
     "--fsr-route-trace",
     "--manage-voices",
     // ADR 0039 amendment A4 (2026-12-21): 1.4.7 disk-backed state, handover,
-    // durable media jobs, activation lens traces, spill retention and slide forget.
+    // durable media jobs, `--record` lens selector (requires `--record`), spill
+    // retention and slide forget.
     "--workspace",
     "--workspace-state",
     "--handover",
@@ -350,7 +351,8 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "it persists peer request data outside Keystone",
     ),
     ("TF_Q27_IDLE_RELEASE", "Keystone owns the idle policy"),
-    // ADR 0039 amendment A4 (2026-12-21): source/interface audit through 1.4.7.
+    // ADR 0039 amendment A4 (2026-12-21): source/interface audit through 1.4.7
+    // across `docs/environment-names.md`, `runtime-a.md`, and `runtime-b.md`.
     (
         "TF_BODY_GATE_DUMP",
         "it logs request-derived gate diagnostics",
@@ -364,6 +366,36 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "it logs request-derived round traces",
     ),
     ("TF_DRAFT_DEBUG", "it logs request-derived draft content"),
+    (
+        "TF_INK2_ROUND_TRACE",
+        "it logs request-derived round traces",
+    ),
+    ("TF_Q27_PATH_AUDIT", "it logs request-derived path audits"),
+    ("TF_STAGE_DUMP", "it logs request-derived stage dumps"),
+    ("TF_SURGERY_DUMP", "it logs request-derived surgery dumps"),
+    ("TF_TAP_DEBUG", "it logs request-derived tap diagnostics"),
+    ("TF_WORDS_DUMP", "it logs request-derived token dumps"),
+    ("TF_GLM_PREFILL_TRACE", "it writes prefill traces to disk"),
+    (
+        "TENSORFOLD_LEARN_RECLAIM_OTHERS",
+        "`--learn-reclaim-others` is the ordinary spelling",
+    ),
+    (
+        "TF_X_DRAFT_CACHE",
+        "it reads and writes draft caches outside Keystone",
+    ),
+    (
+        "TF_X_DRAFT_CACHE_DIR",
+        "it reads and writes draft caches outside Keystone",
+    ),
+    (
+        "TF_X_PROBE_CACHE",
+        "it reads and writes probe caches outside Keystone",
+    ),
+    (
+        "TF_X_PROBE_CACHE_DIR",
+        "it reads and writes probe caches outside Keystone",
+    ),
     (
         "TENSORFOLD_GEMMA_CACHE_POOL",
         "it loads a cache pool outside the measured installation",
@@ -401,8 +433,52 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "it loads an external round policy replay file",
     ),
     (
+        "TF_RANK_SECRET_FILE",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_PREFILL_API_KEY_FILE",
+        "the native line serves no remote-prefill peer",
+    ),
+    (
+        "TF_LILICORR_DRAFTER",
+        "it loads an external drafter outside the declared deployment",
+    ),
+    (
+        "TF_LILICORR_FIXTURE",
+        "it loads an external fixture outside the measured installation",
+    ),
+    (
+        "TF_LORA_DIR",
+        "it loads external adapters outside the declared deployment",
+    ),
+    (
+        "TF_HY4_ENGRAM_DIR",
+        "it loads external tables outside the declared deployment",
+    ),
+    (
+        "TF_INK_DF2_VOCAB",
+        "it loads an external drafter vocabulary outside the declared deployment",
+    ),
+    (
+        "TF_INK_DRAFTER",
+        "Keystone renders no external drafter on the native line",
+    ),
+    (
+        "TF_LOOP_ADAPTER",
+        "`--loop-adapter` is the ordinary spelling",
+    ),
+    (
+        "TF_HC_CASCADE_ADAPTER",
+        "`--hc-cascade` is the ordinary spelling",
+    ),
+    (
         "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S",
         "Keystone owns model switching and drain policy",
+    ),
+    (
+        "TF_METAL_IDLE_RESIDENCY_HOLD",
+        "Keystone owns the idle policy",
     ),
     (
         "TF_CUDA_CARVEOUT",
@@ -430,6 +506,34 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
     ),
     (
         "TF_CUDA_PEER_TIMEOUT_MS",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_LISTEN",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_INBOX",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_HOST_SYNC",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_MAILBOX_CE_KB",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_MAILBOX_LL_KB",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_FLASHNEXT_TP_HOST_NAP",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_FLASHNEXT_TP_SHARED_DRAWS",
         "the native line serves one GPU and no peer group",
     ),
 ];

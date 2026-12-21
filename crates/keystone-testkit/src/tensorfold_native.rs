@@ -392,7 +392,7 @@ const FLAGS_1_4_7: &[Flag] = &[
     served("--loop-cd-ref"),
     served("--loop-passes"),
     unserved("--mcdma-link"),
-    unserved("--mcdma-produce"),
+    served("--mcdma-produce"),
     served("--media-jobs-dir"),
     switch("--myelin", false),
     unserved("--myelin-cache-dir"),
@@ -400,7 +400,7 @@ const FLAGS_1_4_7: &[Flag] = &[
     switch("--myelin-no-cache", false),
     switch("--no-pull", true),
     unserved("--prefill-from"),
-    unserved("--rank-secret"),
+    served("--rank-secret"),
     served("--record-lens"),
     switch("--require-api-key", true),
     switch("--responses-strict", true),
@@ -826,8 +826,6 @@ async fn models(State(shared): State<Arc<Shared>>) -> Json<Value> {
             ) {
                 model["input_types"] = json!(["text"]);
                 model["capabilities"]["reasoning_optional"] = json!(false);
-            }
-            if shared.release == NativeRelease::V1_4_7 {
                 model["capabilities"]["thinking_switch"] = json!(true);
             }
             if let Some(cache_salt) = *shared.cache_salt.lock().unwrap() {

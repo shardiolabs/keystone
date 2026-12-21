@@ -52,8 +52,10 @@ twelve imported flag sub-tables (`admission_cli.zig`, `auto_fit_cli.zig`,
 `glp_startup.zig`, `hc_cascade_cli.zig`, `speech_cli.zig`,
 `vision_limits_cli.zig`, `voice_cli.zig`, `zonos_steer.zig`), `main.zig`,
 `serve.zig`, `routes.zig`, `status_routes.zig`, `video_jobs.zig`,
-`docs/environment-names.md`, and `docs/api.md`. These are source/interface
-observations, not observations of the compiled release binaries.
+`docs/environment-names.md`, `docs/environment-names/runtime-a.md`,
+`docs/environment-names/runtime-b.md`, and `docs/api.md`. These are
+source/interface observations, not observations of the compiled release
+binaries.
 
 The 19 December release publishes `tensorfold-1.4.7-linux-aarch64.tar.gz`
 (161,860,724 bytes, SHA-256
@@ -88,12 +90,12 @@ to macOS).
 | `--workspace`, `--workspace-state` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (creates a `0700` disk state directory for source-bound manifests). |
 | `--handover` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (requires disk prompt cache or `--learn-conversations` and exposes `/v1/imprint/handover`). |
 | `--media-jobs-dir` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (persists asynchronous image job outputs to disk). |
-| `--record-lens` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (writes activation/lens traces to disk). |
+| `--record-lens` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (input safetensors selecting `--record` tap layers; requires `--record`). |
 | `--spill-max-age` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (pairs with `--spill-gib` disk spill). |
 | `--slide-forget` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (pairs with `--slide` and exposes `/v1/imprint/forget`). |
 | `--learn-reclaim-others` | Already refused `retention_zero:engine_disk` under zero retention by the `--learn-` family prefix; ordinary under standard retention. |
 | `--no-pull` | Ordinary: prevents hub downloads on 1.4.7 without breaking older 1.0–1.3 binaries that do not serve `--no-pull`. |
-| `--hc-cascade`, `--hc-cascade-mode`, `--loop-adapter`, `--glp`, `--glp-alpha`, `--laci-heads`, `--short-text`, `--steer-bundle`, `--decoders`, `--loop-cd-omega`, `--loop-cd-ref`, `--loop-passes` | Ordinary under `accept_extra_args`, like `--chat-template` and `--voices`: any extra weights or steering overlays must be included in the operator's declared setup and memory budget. |
+| `--hc-cascade`, `--hc-cascade-mode`, `--loop-adapter`, `--glp`, `--glp-alpha`, `--laci-heads`, `--short-text`, `--steer-bundle`, `--decoders`, `--loop-cd-omega`, `--loop-cd-ref`, `--loop-passes` | Ordinary under `accept_extra_args`, matching `--chat-template` and `--voices`: explicit operator-declared overlay/steering paths stay CLI-only (their environment twins `TF_LOOP_ADAPTER` and `TF_HC_CASCADE_ADAPTER` are refused) and any extra weights or memory must be included in the operator's declared setup and budget. |
 | `--clamp-max-tokens`, `--embedding-residency`, `--responses-strict`, `--speech-speed`, `--variant`, `--vision-image-cache-mib`, `--vision-max-image-bytes`, `--vision-max-pixels`, `--vision-max-side`, `--video-store-mib`, `--video-ttl-seconds`, `--video-max-jobs`, `--video-queue-depth` | Ordinary bounded runtime/RAM controls (`video_jobs.zig` keeps async video job state in RAM when `--media-jobs-dir` is unset). |
 
 `--fsr-route-trace` was already listed in `ENGINE_DISK_OPTIONS`, so its
@@ -101,25 +103,48 @@ expansion onto Linux in 1.4.7 remains refused under `retention: zero`.
 
 #### Closed environment updates
 
-`docs/environment-names.md` adds release-scoped variables tagged `logs-content`
-and `loads`, plus switch, carveout, and peer-group settings. Add all 21 to
-`REFUSED_ENV` (never carried, refused in `--approve-env` even under wildcard):
+Across all three upstream `1.4.7` environment inventory files
+(`docs/environment-names.md`, `docs/environment-names/runtime-a.md`, and
+`docs/environment-names/runtime-b.md`), upstream adds 293 release-scoped
+variables against `1.3.7`. Add 51 variables to `REFUSED_ENV` (49 new in 1.4.7
+plus 2 existing from 1.3.7, `TF_CUDA_CARVEOUT` and `TF_CUDA_CARVEOUT_MIB`),
+never carried and refused in `--approve-env` even under wildcard:
 
-- **Content-logging diagnostics (`logs-content`):** `TF_BODY_GATE_DUMP`,
-  `TF_CUDA_ROUND_CONDITIONS`, `TF_CUDA_ROUND_TRACE`, `TF_DRAFT_DEBUG`.
-- **External library, fixture, cache-pool, key-file, and socket loaders (`loads`):**
-  `TENSORFOLD_GEMMA_CACHE_POOL`, `TENSORFOLD_LIBFDKAAC`, `TENSORFOLD_LIBMP3LAME`,
-  `TENSORFOLD_LIBOPUS`, `TENSORFOLD_LIBZYPHRA_TEXTNORM`, `TF_BODY_FIXTURE`,
+- **Content-logging and disk-writing diagnostics (`logs-content`, `writes`, `learns`):**
+  `TF_BODY_GATE_DUMP`, `TF_CUDA_ROUND_CONDITIONS`, `TF_CUDA_ROUND_TRACE`,
+  `TF_DRAFT_DEBUG`, `TF_INK2_ROUND_TRACE`, `TF_Q27_PATH_AUDIT`,
+  `TF_STAGE_DUMP`, `TF_SURGERY_DUMP`, `TF_TAP_DEBUG`, `TF_WORDS_DUMP`,
+  `TF_GLM_PREFILL_TRACE`, and `TENSORFOLD_LEARN_RECLAIM_OTHERS` (refused so the
+  environment variable cannot bypass `--learn-reclaim-others` under
+  `retention: zero`).
+- **Disk draft/probe caches (`writes, loads`):** `TF_X_DRAFT_CACHE`,
+  `TF_X_DRAFT_CACHE_DIR`, `TF_X_PROBE_CACHE`, `TF_X_PROBE_CACHE_DIR`.
+- **External library, fixture, cache-pool, key-file, socket, drafter, adapter, and CLI-twin loaders (`loads`):**
+  `TENSORFOLD_GEMMA_CACHE_POOL`, `TENSORFOLD_LIBFDKAAC`,
+  `TENSORFOLD_LIBMP3LAME`, `TENSORFOLD_LIBOPUS`,
+  `TENSORFOLD_LIBZYPHRA_TEXTNORM`, `TF_BODY_FIXTURE`,
   `TF_CUDA_CARVEOUT_KEY_FILE`, `TF_CUDA_CARVEOUT_SOCKET`,
-  `TF_CUDA_ROUND_POLICY_REPLAY`.
-- **Model-switch, GPU-carveout, and peer-group ownership:**
-  `TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S`, `TF_CUDA_CARVEOUT`,
-  `TF_CUDA_CARVEOUT_KEY`, `TF_CUDA_CARVEOUT_MIB`, `TF_CUDA_CARVEOUT_SOURCE`,
-  `TF_CUDA_PEER_FORCE_HOST`, `TF_CUDA_PEER_RING`, `TF_CUDA_PEER_TIMEOUT_MS`.
+  `TF_CUDA_ROUND_POLICY_REPLAY`, `TF_RANK_SECRET_FILE`,
+  `TF_PREFILL_API_KEY_FILE`, `TF_LILICORR_DRAFTER`, `TF_LILICORR_FIXTURE`,
+  `TF_LORA_DIR`, `TF_HY4_ENGRAM_DIR`, `TF_INK_DF2_VOCAB`, `TF_INK_DRAFTER`,
+  `TF_LOOP_ADAPTER` (`--loop-adapter` is the ordinary spelling), and
+  `TF_HC_CASCADE_ADAPTER` (`--hc-cascade` is the ordinary spelling).
+- **Model-switch, idle, GPU-carveout, and peer/TP-group ownership:**
+  `TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S`, `TF_METAL_IDLE_RESIDENCY_HOLD`,
+  `TF_CUDA_CARVEOUT`, `TF_CUDA_CARVEOUT_KEY`, `TF_CUDA_CARVEOUT_MIB`,
+  `TF_CUDA_CARVEOUT_SOURCE`, `TF_CUDA_PEER_FORCE_HOST`, `TF_CUDA_PEER_RING`,
+  `TF_CUDA_PEER_TIMEOUT_MS`, `TF_TP_LISTEN`, `TF_TP_INBOX`, `TF_TP_HOST_SYNC`,
+  `TF_TP_MAILBOX_CE_KB`, `TF_TP_MAILBOX_LL_KB`, `TF_FLASHNEXT_TP_HOST_NAP`,
+  and `TF_FLASHNEXT_TP_SHARED_DRAWS`.
 
-Note for future work: `1.4.7` also introduces a release-scoped
-`TF_CUDA_VMM_SLEEP_WAKE` switch; native TensorFold remains `restart_only` until
-a separate audit and live park/wake qualification establish safe deep parking.
+Standard OS temporary-directory variables (`TEMP`, `TMP`) appear in upstream's
+table as `writes` and are not listed in `REFUSED_ENV`; Keystone's closed
+environment never inherits arbitrary host environment variables.
+
+Note for future work: `1.4.7` lists a release-scoped `TF_CUDA_VMM_SLEEP_WAKE`
+variable, and upstream `1.4.7` startup currently refuses `TF_CUDA_VMM_SLEEP_WAKE=1`
+by name; native TensorFold remains `restart_only` until a separate audit and
+live park/wake qualification establish safe deep parking.
 
 ### Amendment A3 (2026-12-19): launch-time `cache_salt` check on the native line
 
