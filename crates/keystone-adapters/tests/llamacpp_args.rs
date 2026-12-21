@@ -1064,3 +1064,71 @@ fn ple_file_renders_ple_option_and_allows_replaced_split_shard() {
         ckpt.join("engram-IQ4_NL.gguf").to_string_lossy()
     );
 }
+
+#[test]
+fn cgroup_cpu_threads_limit_renders_bounded_thread_flags_without_overriding_explicit_args() {
+    // None emits no thread flags (bare-metal default).
+    let bare = render_command(&plan()).unwrap().argv;
+    assert!(!bare.iter().any(|a| a == "--threads"));
+    assert!(!bare.iter().any(|a| a == "--threads-batch"));
+    assert!(!bare.iter().any(|a| a == "--threads-http"));
+
+    // A 7-vCPU cgroup quota emits --threads 7 --threads-batch 7 --threads-http 7.
+    let mut bounded = plan();
+    bounded.cpu_threads_limit = Some(7);
+    let argv = render_command(&bounded).unwrap().argv;
+    let value_of = |flag: &str| {
+        let i = argv.iter().position(|t| t == flag).unwrap();
+        argv[i + 1].as_str()
+    };
+    assert_eq!(value_of("--threads"), "7");
+    assert_eq!(value_of("--threads-batch"), "7");
+    assert_eq!(value_of("--threads-http"), "7");
+
+    // Larger container quotas still cap --threads-http at 8.
+    let mut wide = plan();
+    wide.cpu_threads_limit = Some(16);
+    let wide_argv = render_command(&wide).unwrap().argv;
+    let wide_val = |flag: &str| {
+        let i = wide_argv.iter().position(|t| t == flag).unwrap();
+        wide_argv[i + 1].as_str()
+    };
+    assert_eq!(wide_val("--threads"), "16");
+    assert_eq!(wide_val("--threads-batch"), "16");
+    assert_eq!(wide_val("--threads-http"), "8");
+
+    // Explicit --threads in profile args and --threads-batch in deployment extra_args win.
+    let mut explicit = plan();
+    explicit.cpu_threads_limit = Some(7);
+    explicit.engine_args = strings(&["--threads", "4"]);
+    explicit.extra_args = strings(&["--threads-batch", "6"]);
+    let exp_argv = render_command(&explicit).unwrap().argv;
+    assert_eq!(
+        exp_argv
+            .iter()
+            .filter(|t| t.as_str() == "--threads")
+            .count(),
+        1
+    );
+    assert_eq!(
+        exp_argv
+            .iter()
+            .filter(|t| t.as_str() == "--threads-batch")
+            .count(),
+        1
+    );
+    assert_eq!(
+        exp_argv
+            .iter()
+            .filter(|t| t.as_str() == "--threads-http")
+            .count(),
+        1
+    );
+    let exp_val = |flag: &str| {
+        let i = exp_argv.iter().position(|t| t == flag).unwrap();
+        exp_argv[i + 1].as_str()
+    };
+    assert_eq!(exp_val("--threads"), "4");
+    assert_eq!(exp_val("--threads-batch"), "6");
+    assert_eq!(exp_val("--threads-http"), "7");
+}
