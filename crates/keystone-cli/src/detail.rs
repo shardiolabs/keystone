@@ -22,9 +22,10 @@ impl Detail {
 
     /// A row; an empty or `-` value is left out.
     pub fn row(mut self, key: &str, value: impl Into<String>) -> Self {
+        let key = one_line(key);
         let value = one_line(&value.into());
         if !value.is_empty() && value != "-" {
-            self.rows.push((key.to_owned(), value));
+            self.rows.push((key, value));
         }
         self
     }

@@ -25,9 +25,8 @@ pub fn render(command: &Command, value: &Value, context: &Context) -> String {
             Some(view) => table::render(view, value, context.names),
             None => generic(command, value),
         },
-        Command::Doctor { .. } | Command::Start(_) | Command::ConfigShow { .. } => {
-            generic(command, value)
-        }
+        Command::Doctor { .. } => crate::doctor::render(value),
+        Command::Start(_) | Command::ConfigShow { .. } => generic(command, value),
         Command::Deploy { .. } => deploy(value, context),
         Command::Lifecycle { action, deployment } => {
             lifecycle(*action, deployment, None, value, context)

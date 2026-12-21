@@ -1769,6 +1769,7 @@ pub fn supports(command: &Command) -> bool {
                 resource: Resource::Host,
                 ..
             }
+            | Command::Doctor { .. }
     )
 }
 pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, StructuredError> {
@@ -2199,6 +2200,58 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
             )
             .await
         }
+        Command::Doctor { host } => {
+            // SPEC §4.2, §14 / T07: non-destructive host diagnostics composed
+            // from read-only `/hosts` and `/engines` inventory reads.
+            let target = crate::local_role::resolve(root, invocation.config.as_deref())?;
+            let hosts_resp = management_call(
+                &target.endpoint,
+                &target.token,
+                reqwest::Method::GET,
+                "/hosts",
+                None,
+            )
+            .await?;
+            let found = hosts_resp["hosts"]
+                .as_array()
+                .and_then(|hosts| {
+                    hosts
+                        .iter()
+                        .find(|h| h["host_id"] == *host)
+                        .or_else(|| hosts.iter().find(|h| h["name"] == *host))
+                })
+                .cloned()
+                .ok_or_else(|| StructuredError {
+                    code: "not_found",
+                    message: "Host not found".into(),
+                    retry_after_ms: None,
+                })?;
+            let host_id = found["host_id"].as_str().unwrap_or_default();
+            let host_engines = match management_call_optional(
+                &target.endpoint,
+                &target.token,
+                "/engines",
+            )
+            .await?
+            {
+                Some(engines_resp) => {
+                    let filtered: Vec<Value> = engines_resp["engines"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|e| e["host_id"].as_str() == Some(host_id))
+                        .cloned()
+                        .collect();
+                    Some(filtered)
+                }
+                None => None,
+            };
+            Ok(crate::doctor::evaluate(
+                &found,
+                host_engines.as_deref(),
+                hosts_resp["server_version"].as_str(),
+            ))
+        }
         _ => Err(error("Unsupported remote role command")),
     }
 }
@@ -2231,6 +2284,55 @@ pub(crate) fn server_admin_token(identity_dir: &Path) -> Result<String, Structur
     )?)
     .map_err(|_| unavailable())?;
     Ok(c.admin_token)
+}
+
+/// Optional read-only GET for endpoints an older server may not expose:
+/// returns `Ok(None)` only on HTTP 404 or a non-retryable `not_found` /
+/// `unsupported` response; propagates retryable (429/503), auth, and transport
+/// errors.
+async fn management_call_optional(
+    endpoint: &str,
+    token: &str,
+    path: &str,
+) -> Result<Option<Value>, StructuredError> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| unavailable())?;
+    let mut response = client
+        .get(format!("{endpoint}{path}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+        if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
+            return Err(unavailable());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        let err = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) if value["error"]["code"].is_string() => {
+                crate::client::refusal(status, &value)
+            }
+            _ => error("Management command rejected"),
+        };
+        if err.retry_after_ms.is_none() && matches!(err.code, "not_found" | "unsupported") {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| unavailable())
 }
 
 /// One management request to `endpoint` with the admin `token`, whichever

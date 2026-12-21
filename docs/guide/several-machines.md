@@ -199,6 +199,31 @@ HOST      PROFILE   ENGINE   VERSION   CUSTOM   DEEP PARK   STATE    DEPLOYMENTS
 gpu-box   vllm      vllm     0.31.0    no       enabled     online   -
 ```
 
+To run a non-destructive readiness check on one host, run:
+
+```bash
+keystone doctor host gpu-box
+```
+
+```text
+Host doctor gpu-box: ok
+
+  Host ID         host-a
+  Checks          6 pass, 0 warn, 0 fail
+  Online          yes
+  Eligible        yes
+  Version         0.4.0
+  Compatibility   supported
+```
+
+`keystone doctor host <name>` inspects the host's published inventory
+(enrollment, connectivity, version compatibility, development controls, memory
+domains, registered engine fingerprints, group networking, and tracing) without
+starting engines or mutating state. Like `status` and `inspect`, it exits `0`
+when the report succeeds (even when checks report `warn` or `fail`), and
+exits non-zero when the host is not found or the management API cannot be
+reached; pass `--format json` in scripts to check `.status`.
+
 ## 5. Deploy
 
 Use the file from [Deploy a model](deploy.md). Keystone places the model on a
