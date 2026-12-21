@@ -115,8 +115,8 @@ promoted from tool to release scope (`TF_DSV41_LIN2`, `TF_DSV41_LIN2_CLUSTER`,
 `TF_DSV41_LIN2_PF`, `TF_DSV41_LIN2_WK`, and `TF_METAL4`, all tagged `other`).
 
 `REFUSED_ENV` adds 51 variables from the `1.4.7` delta (49 new in 1.4.7 plus
-`TF_CUDA_CARVEOUT` and `TF_CUDA_CARVEOUT_MIB` from `1.3.7`) and 46 more in the
-subsequent `1.3.7`-era and peer-family cleanup (133 entries total), never
+`TF_CUDA_CARVEOUT` and `TF_CUDA_CARVEOUT_MIB` from `1.3.7`) and 47 more in the
+subsequent `1.3.7`-era and peer-family cleanup (134 entries total), never
 carried and refused in `--approve-env` even under wildcard:
 
 - **Content-logging and disk-writing diagnostics (`logs-content`, `writes`, `learns`):**
@@ -125,11 +125,11 @@ carried and refused in `--approve-env` even under wildcard:
   `TF_STAGE_DUMP`, `TF_SURGERY_DUMP`, `TF_TAP_DEBUG`, `TF_WORDS_DUMP`,
   `TF_GLM_PREFILL_TRACE`, `TENSORFOLD_LEARN_RECLAIM_OTHERS` (refused so the
   environment variable cannot bypass `--learn-reclaim-others` under
-  `retention: zero`), `TF_SLIDE_AUTO`, and `TF_SLIDE_AUTO_ALL` (automatic
-  chat-turn learning under `--slide`).
+  `retention: zero`), and `TF_SLIDE_AUTO_ALL` (widens automatic chat-turn
+  learning under `--slide` to every key's turns).
 - **Disk draft/probe caches (`writes, loads`):** `TF_X_DRAFT_CACHE`,
   `TF_X_DRAFT_CACHE_DIR`, `TF_X_PROBE_CACHE`, `TF_X_PROBE_CACHE_DIR`.
-- **External library, fixture, cache-pool, key-file, socket, drafter, adapter, device, thermal, credential, and CLI-twin loaders (`loads`):**
+- **External library, fixture, cache-pool, key-file, socket, drafter, adapter, device, thermal, credential, and CLI-twin loaders (`loads` and credential twins):**
   `TENSORFOLD_GEMMA_CACHE_POOL`, `TENSORFOLD_LIBFDKAAC`,
   `TENSORFOLD_LIBMP3LAME`, `TENSORFOLD_LIBOPUS`,
   `TENSORFOLD_LIBZYPHRA_TEXTNORM`, `TF_BODY_FIXTURE`,
@@ -139,14 +139,15 @@ carried and refused in `--approve-env` even under wildcard:
   `TF_LORA_DIR`, `TF_HY4_ENGRAM_DIR`, `TF_INK_DF2_VOCAB`, `TF_INK_DRAFTER`,
   `TF_LOOP_ADAPTER` (`--loop-adapter` is the ordinary spelling),
   `TF_HC_CASCADE_ADAPTER` (`--hc-cascade` is the ordinary spelling),
-  `TF_DRM_CARD`, `TF_HEAT_ROOT`, `HF_TOKEN_PATH`, `DYLD_LIBRARY_PATH`, and
-  `DYLD_FALLBACK_LIBRARY_PATH`.
+  `TF_DRM_CARD` (opens a DRM card device path for GPU carveout), `TF_HEAT_ROOT`,
+  `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HF_TOKEN_PATH`, `DYLD_LIBRARY_PATH`,
+  and `DYLD_FALLBACK_LIBRARY_PATH`.
 - **Model-switch, idle, GPU-carveout, and peer/stage/TP-group ownership:**
   `TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S`, `TF_METAL_IDLE_RESIDENCY_HOLD`,
   `TF_CUDA_CARVEOUT`, `TF_CUDA_CARVEOUT_KEY`, `TF_CUDA_CARVEOUT_MIB`,
   `TF_CUDA_CARVEOUT_SOURCE`, `TF_CUDA_PEER_FORCE_HOST`, `TF_CUDA_PEER_RING`,
   `TF_CUDA_PEER_TIMEOUT_MS`, `GLM_EP`, the pipeline-stage ring family
-  (`TF_STAGE_LAYOUT`, `TF_STAGE_PEERS`, `TF_STAGE_RANK`,
+  (`TF_STAGE_LAYOUT` new in 1.4.7, `TF_STAGE_PEERS`, `TF_STAGE_RANK`,
   `TF_STAGE_SECRET_FILE`, `TF_STAGE_TIMEOUT_S`, `TF_STAGE_WORLD`), the full
   release-scoped `TF_TP_*` peer fabric (`TF_TP_LISTEN`, `TF_TP_INBOX`,
   `TF_TP_HOST_SYNC`, `TF_TP_MAILBOX_CE_KB`, `TF_TP_MAILBOX_LL_KB`,
@@ -168,9 +169,14 @@ owned and rendered by Keystone; `NCCL_DEBUG_FILE` (1.3.7, `writes`) and
 `NCCL_GRAPH_FILE` (1.4.7, `other`) are already blocked across all engines by
 the global `NCCL_` prefix in `engine_env::OWNED_PREFIXES`; `HF_HOME` and
 `HF_HUB_CACHE` remain explicitly approvable offline local cache directories
-beside Keystone's rendered `HF_HUB_OFFLINE=1`; and standard OS directory
-variables (`TEMP`, `TMP`, `TMPDIR`, `USERPROFILE`) are never inherited by
-Keystone's closed environment.
+beside Keystone's rendered `HF_HUB_OFFLINE=1`; `TF_SLIDE_AUTO` (`learns`,
+default on under `--slide`) stays approvable because `0`/`false` is the only
+off-switch for chat-turn learning while `--slide` itself stays refused under
+`retention: zero`; and standard OS directory variables (`TEMP`, `TMP`,
+`TMPDIR`, `USERPROFILE`) are never inherited by Keystone's closed environment.
+Remaining GLM peer tuning knobs (`GLM_TP`, `GLM_EP_SPLIT`, `GLM_EP_DELAY_US`,
+`GLM_EP_TRACE`, tagged `other`/`logs`) are inert without `GLM_EP` and stay
+approvable.
 
 Note for future work: `1.4.7` lists a release-scoped `TF_CUDA_VMM_SLEEP_WAKE`
 variable, and upstream `1.4.7` startup currently refuses `TF_CUDA_VMM_SLEEP_WAKE=1`

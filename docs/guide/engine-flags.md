@@ -319,15 +319,15 @@ Fake-engine tests are not qualification.
 The native environment refuses request journals and reply logs
 (`TENSORFOLD_REQUEST_JOURNAL`, `TENSORFOLD_REQUEST_LOG_REPLIES`), tool-id
 key-file overrides, content-bearing draft/learning/round traces, automatic
-chat-turn learning switches (`TF_SLIDE_AUTO`, `TF_SLIDE_AUTO_ALL`), external
-library/capture/cache/adapter/device/thermal/credential/model paths
-(`TF_DRM_CARD`, `TF_HEAT_ROOT`, `HF_TOKEN_PATH`, `DYLD_*`), switch-drain,
-carveout, rank/stage/peer aliases (`TF_STAGE_*`, `TF_TP_*`, `GLM_EP`), and
-engine idle overrides (`TF_Q27_IDLE_RELEASE`, `TF_METAL_IDLE_RESIDENCY_HOLD`),
-even with `TF_*` or `TENSORFOLD_*` approval. Non-path tuning remains
-approvable. The complete names and reasons are in
-`crates/keystone-config/src/tensorfold_native.rs`; the native policy is
-separate from the Python-line ownership table.
+chat-turn learning widening (`TF_SLIDE_AUTO_ALL`), external
+library/capture/cache/adapter/device/thermal/credential/model paths and
+Hugging Face token variables (`TF_DRM_CARD`, `TF_HEAT_ROOT`, `HF_TOKEN`,
+`HUGGING_FACE_HUB_TOKEN`, `HF_TOKEN_PATH`, `DYLD_*`), switch-drain, carveout,
+rank/stage/peer aliases (`TF_STAGE_*`, `TF_TP_*`, `GLM_EP`), and engine idle
+overrides (`TF_Q27_IDLE_RELEASE`, `TF_METAL_IDLE_RESIDENCY_HOLD`), even under
+wildcard approval. Non-path tuning remains approvable. The complete names and
+reasons are in `crates/keystone-config/src/tensorfold_native.rs`; the native
+policy is separate from the Python-line ownership table.
 
 ## llama.cpp v0.6.0
 

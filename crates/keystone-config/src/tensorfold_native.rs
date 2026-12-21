@@ -537,25 +537,31 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "the native line serves one GPU and no peer group",
     ),
     // ADR 0039 amendment A4 follow-up (2026-12-21): 1.3.7-era learning,
-    // external-path/loader, and peer-group (TF_STAGE_*, TF_TP_*, GLM_EP)
-    // closure across all six v1.4.7 inventory files.
-    (
-        "TF_SLIDE_AUTO",
-        "it controls automatic learning from chat turns under --slide",
-    ),
+    // external-path/loader, Hugging Face credential, and peer-group (TF_STAGE_*
+    // including 1.4.7's TF_STAGE_LAYOUT, TF_TP_*, GLM_EP) closure across all
+    // six v1.4.7 inventory files. `TF_SLIDE_AUTO` stays approvable because it
+    // defaults on under `--slide` and `0`/`false` is its only off-switch.
     (
         "TF_SLIDE_AUTO_ALL",
         "it widens automatic learning to every key's chat turns under --slide",
     ),
     (
         "TF_DRM_CARD",
-        "Keystone owns GPU device pinning and carveout policy",
+        "it opens a DRM device path for GPU carveout, which Keystone owns",
     ),
     (
         "TF_HEAT_ROOT",
         "it reads thermal files from an operator-supplied filesystem path",
     ),
     ("GLM_EP", "the native line serves one GPU and no peer group"),
+    (
+        "HF_TOKEN",
+        "Keystone runs the engine offline and never forwards Hugging Face credentials",
+    ),
+    (
+        "HUGGING_FACE_HUB_TOKEN",
+        "Keystone runs the engine offline and never forwards Hugging Face credentials",
+    ),
     (
         "HF_TOKEN_PATH",
         "Keystone runs the engine offline and never forwards Hugging Face credentials",

@@ -271,7 +271,9 @@ fn release_137_ordinary_options_resolve_without_certification() {
 }
 
 // T41 T21 T37: no named or wildcard approval can restore these content
-// logs, identity overrides, external code paths or rank aliases.
+// logs, identity overrides, external code/credential paths or peer/rank aliases
+// (1.3.7-era and 1.4.7's `TF_STAGE_LAYOUT`; `refused_native_environment_names`
+// below exercises every entry in `REFUSED_ENV`).
 #[test]
 fn release_137_environment_escapes_are_refused_even_when_approved() {
     for name in [
@@ -290,11 +292,12 @@ fn release_137_environment_escapes_are_refused_even_when_approved() {
         "TF_MINIMAX_RANK",
         "TF_NEMOTRON_WORLD",
         "TF_Q27_IDLE_RELEASE",
-        "TF_SLIDE_AUTO",
         "TF_SLIDE_AUTO_ALL",
         "TF_DRM_CARD",
         "TF_HEAT_ROOT",
         "GLM_EP",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
         "HF_TOKEN_PATH",
         "DYLD_LIBRARY_PATH",
         "DYLD_FALLBACK_LIBRARY_PATH",
@@ -311,8 +314,14 @@ fn release_137_environment_escapes_are_refused_even_when_approved() {
         "TF_TP_ROCE_HCA",
     ] {
         let (mut deployment, mut host) = native();
-        host["runtime_profiles"]["local"]["security"]["approved_env"] =
-            json!(["TF_*", "TENSORFOLD_*", "GLM_*", "HF_*", "DYLD_*"]);
+        host["runtime_profiles"]["local"]["security"]["approved_env"] = json!([
+            "TF_*",
+            "TENSORFOLD_*",
+            "GLM_*",
+            "HF_*",
+            "HUGGING_*",
+            "DYLD_*"
+        ]);
         deployment["engine_config"]["env"] = json!({name: "x"});
         let error = resolve_effective(&deployment, &host).unwrap_err();
         assert!(
@@ -329,11 +338,17 @@ fn release_137_environment_escapes_are_refused_even_when_approved() {
         let error = resolve_effective(&deployment, &host).unwrap_err();
         assert_eq!(error.detail, format!("engine_env_reserved:{nccl}"));
     }
-    // Offline local cache directories stay approvable alongside HF_HUB_OFFLINE=1.
-    for allowed in ["HF_HOME", "HF_HUB_CACHE"] {
+    // Offline local cache directories stay approvable alongside HF_HUB_OFFLINE=1,
+    // and TF_SLIDE_AUTO stays approvable because 0/false is the only off-switch
+    // for chat-turn learning under --slide.
+    for (glob, allowed, value) in [
+        ("HF_*", "HF_HOME", "/srv/hf"),
+        ("HF_*", "HF_HUB_CACHE", "/srv/hf"),
+        ("TF_*", "TF_SLIDE_AUTO", "0"),
+    ] {
         let (mut deployment, mut host) = native();
-        host["runtime_profiles"]["local"]["security"]["approved_env"] = json!(["HF_*"]);
-        deployment["engine_config"]["env"] = json!({allowed: "/srv/hf"});
+        host["runtime_profiles"]["local"]["security"]["approved_env"] = json!([glob]);
+        deployment["engine_config"]["env"] = json!({allowed: value});
         resolve_effective(&deployment, &host)
             .unwrap_or_else(|error| panic!("{allowed} should stay approvable: {error}"));
     }
