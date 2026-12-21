@@ -87,6 +87,11 @@ pub struct PlanInputLlamacpp {
     /// to the slot window unless its arguments state them; its own
     /// `--pooling` (never `none`) is ordinary.
     pub api: DeploymentApi,
+    /// Cgroup v2 CPU thread bound when the host container's CPU quota or cpuset
+    /// is tighter than host-visible cores. Emits `--threads`, `--threads-batch`,
+    /// and `--threads-http` unless the profile or deployment arguments state
+    /// them. `None` on unconstrained bare-metal hosts and non-Linux platforms.
+    pub cpu_threads_limit: Option<u32>,
 }
 
 /// ADR 0028 §2.1: `build_env` values may hold tokens, so Debug prints its names only.
@@ -115,6 +120,7 @@ impl std::fmt::Debug for PlanInputLlamacpp {
             .field("cuda_namespaces", &self.cuda_namespaces)
             .field("tensor_split", &self.tensor_split)
             .field("api", &self.api)
+            .field("cpu_threads_limit", &self.cpu_threads_limit)
             .finish()
     }
 }
@@ -253,6 +259,22 @@ fn reserved_block(
             }
         }
     }
+    // Bound llama-server's CPU worker and HTTP thread pools when a container
+    // cgroup v2 CPU quota or cpuset constrains the host below visible cores,
+    // preventing 100+ thread CFS throttling on CPU-offloaded tensors. Any
+    // thread count explicitly stated in profile or deployment arguments wins.
+    if let Some(limit) = input.cpu_threads_limit.filter(|&n| n > 0) {
+        let http_limit = limit.min(MAX_BOUNDED_HTTP_THREADS);
+        for (option, value) in [
+            (THREADS_OPTION, limit),
+            (THREADS_BATCH_OPTION, limit),
+            (THREADS_HTTP_OPTION, http_limit),
+        ] {
+            if !stated.iter().any(|name| name == option) {
+                argv.extend([option.to_owned(), value.to_string()]);
+            }
+        }
+    }
     argv
 }
 
@@ -263,6 +285,12 @@ const SPLIT_MODE_LAYER: &str = "layer";
 /// arguments state them.
 const UBATCH_SIZE: &str = "--ubatch-size";
 const BATCH_SIZE: &str = "--batch-size";
+
+/// Cgroup-bounded thread flags rendered for llama-server unless stated.
+const THREADS_OPTION: &str = "--threads";
+const THREADS_BATCH_OPTION: &str = "--threads-batch";
+const THREADS_HTTP_OPTION: &str = "--threads-http";
+const MAX_BOUNDED_HTTP_THREADS: u32 = 8;
 
 /// ADR 0036 §2: an embeddings deployment's `--pooling <type>` taken out of
 /// its extra arguments, which are otherwise checked as host-fixed ones are
