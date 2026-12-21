@@ -697,6 +697,60 @@ async fn the_embedded_gate_refuses_an_incomplete_local_source_by_name() {
     }
 }
 
+// T67 T34 (SPEC §13.3): the standalone role's embedded host refuses a
+// `draft_model` vLLM launch whose target and draft checkpoints declare
+// different `vocab_size` values with `draft_incompatible:tokenizer` before the
+// engine is asked anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_embedded_gate_refuses_a_mismatched_draft_model_by_name() {
+    let f = fixture_on(|_, host, models| {
+        std::fs::write(models.join("toy/config.json"), r#"{"vocab_size":151936}"#).unwrap();
+        let drafts = models.join("drafts/small");
+        std::fs::create_dir_all(&drafts).unwrap();
+        std::fs::write(drafts.join("config.json"), r#"{"vocab_size":128256}"#).unwrap();
+        let spec_cfg = json!({
+            "method": "draft_model",
+            "model": drafts,
+            "num_speculative_tokens": 4,
+        })
+        .to_string();
+        host["runtime_profiles"]["local"]["args"] =
+            json!(["--max-model-len", "4096", "--speculative-config", spec_cfg,]);
+        host["runtime_profiles"]["local"]["security"]["approved_paths"] =
+            json!([models.join("drafts")]);
+    });
+    let work = {
+        let o = f.owner.lock().unwrap();
+        o.store()
+            .accept_start(o.session(), &f.fence, 100, 100_100)
+            .unwrap();
+        o.store().next_initialize(o.session()).unwrap().unwrap()
+    };
+    let inner = Arc::new(Counting::default());
+    let gate = CheckpointGate::new(
+        inner.clone(),
+        f.owner.clone(),
+        Arc::new(CheckpointVerifier::in_memory()),
+        &work,
+    );
+    let refused = gate
+        .execute_persisted(&step(&f, RuntimeAction::Initialize))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused,
+        RuntimeError::Refused("draft_incompatible:tokenizer".into())
+    );
+    assert_eq!(inner.0.load(Ordering::SeqCst), 0, "nothing was started");
+    let text = refused.to_string();
+    assert_eq!(
+        keystone_domain::diagnostics::classify(Some("launch_failed"), &text),
+        Some("draft_incompatible:tokenizer"),
+        "{text}"
+    );
+    assert!(!text.contains(f.models.path().to_str().unwrap()), "{text}");
+}
+
 // T34 T22 (ADR 0014 amendment A6, ADR 0029 §8, §9; found by review): a
 // llama.cpp draft model lies outside the checkpoint and its digest, so the
 // embedded gate compares the GGUF facts it measures with those the revision

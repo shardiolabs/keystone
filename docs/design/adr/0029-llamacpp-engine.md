@@ -279,6 +279,14 @@ TensorFold drafter rule, ADR 0023 §5). Its GGUF size, every shard of a split se
 named by its first shard, counts with the checkpoint's weights (ADR 0014 A6),
 whether the host-fixed or the extra arguments name it; a draft that cannot be
 counted (outside the approved paths, a shard missing) is refused, never left out.
+When `--spec-type` enables `draft-simple`, the pre-launch check also reads the
+bounded GGUF metadata headers of the target and draft (still without digesting
+the draft or allocating its vocabulary strings) and refuses with
+`draft_incompatible:tokenizer` (SPEC §13.3, T67) when the headers prove a
+mismatch llama.cpp's `common_speculative_are_compatible` rejects (different
+`llama_vocab_type`, token-count difference over 128, or differing BOS/EOS IDs
+with both `add_bos_token`/`add_eos_token` flags explicitly true). Missing
+metadata and non-`draft-simple` types remain allowed.
 
 *Alternatives:* reserving speculative decoding for v1 (loses llama.cpp's main
 throughput lever on GB10, MTP for Qwen4Exp); a typed field (one more schema block for

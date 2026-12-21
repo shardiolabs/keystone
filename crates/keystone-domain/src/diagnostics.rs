@@ -158,7 +158,7 @@ const HINTS: &[(&str, &str)] = &[
     ),
     (
         "draft_incompatible:tokenizer",
-        "the target model and draft model declare incompatible tokenizer or vocabulary metadata for draft-model speculation (mismatched GGUF tokenizer model, vocab size, BOS/EOS token ids, or mismatched config.json vocab_size); pair a draft checkpoint built for the same tokenizer family and vocabulary, or remove model.draft",
+        "the target and draft models declare incompatible tokenizer or vocabulary-size metadata for draft-model speculation (llama.cpp draft-simple GGUF vocab type, >128 token-count difference, or enabled BOS/EOS id mismatch; or vLLM draft_model config.json vocab_size mismatch); pair a compatible draft checkpoint, or remove the draft configuration (model.draft or engine draft arguments) and deploy again",
     ),
     (
         "checkpoint_unverified",

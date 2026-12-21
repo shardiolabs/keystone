@@ -423,7 +423,7 @@ impl NativeHostExecution {
         }
         let message = if code.starts_with("draft_incompatible:") {
             format!(
-                "{code}: the target and draft models declare incompatible tokenizer or vocabulary metadata for draft-model speculation; pair a draft checkpoint with the same tokenizer and vocabulary or remove model.draft; upgrade the server to report this reason; server_capability_missing:draft_incompatible"
+                "{code}: the target and draft models declare incompatible tokenizer or vocabulary-size metadata for draft-model speculation; pair a compatible draft checkpoint or remove the draft configuration (model.draft or the engine's draft arguments); upgrade the server to report this reason; server_capability_missing:draft_incompatible"
             )
         } else {
             format!(

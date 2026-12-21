@@ -1582,6 +1582,31 @@ cause is a `model.source.huggingface.files` list that leaves the file out.
   server shows `unauthorized`; the host's role log names the missing part. An
   older host does not check, and the engine fails as it starts.
 
+### Draft-model tokenizer and vocabulary check
+
+On the same pre-launch boundary, the host runs an offline negative check for
+`draft-model` speculative pairs and refuses proven mismatches with
+`draft_incompatible:tokenizer` before anything starts:
+
+- **llama.cpp (`--spec-type` enabling `draft-simple`):** reads the bounded
+  GGUF headers of the target and draft checkpoints (without allocating
+  vocabulary strings) and refuses when they map to different
+  `llama_vocab_type` families (`tokenizer.ggml.model`), when their
+  `tokenizer.ggml.tokens` counts differ by more than 128, or when both headers
+  explicitly set `tokenizer.ggml.add_bos_token` or `add_eos_token` to true
+  with differing token IDs.
+- **vLLM (`--speculative-config` with explicit `"method": "draft_model"`):**
+  compares `config.json` `vocab_size` (preferring `text_config.vocab_size` on
+  multimodal targets and honoring a local `--hf-config-path` override) and
+  refuses when both declare unequal values.
+
+Absent or unreadable metadata, omitted method selectors, and specialized
+drafter methods (EAGLE, MTP, DFlash, DSpark, LiLiCorr, n-gram) stay allowed.
+A host connected to an older server without the `draft_incompatible`
+capability still refuses the launch before starting the engine, reports
+`unauthorized` to the server, and records `draft_incompatible:tokenizer` in
+the host's role log.
+
 ## Variables Keystone sets for engines
 
 Keystone starts each engine with a closed environment. `KEYSTONE_ENGINE_LOG`,
