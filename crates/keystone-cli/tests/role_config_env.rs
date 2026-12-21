@@ -82,6 +82,7 @@ fn a_host_without_a_named_document_reads_the_state_engines_file() {
     let root = private_dir();
     let state = root.path().join("state");
     mkdir(&root.path().join("home"));
+    mkdir(&state);
     mkdir(&state.join("config"));
     // The implicit host document, as `init host` writes it.
     std::fs::write(

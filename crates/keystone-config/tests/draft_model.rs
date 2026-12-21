@@ -261,10 +261,11 @@ fn an_absent_drafter_keeps_every_encoding_and_fingerprint() {
     let effective = resolve_effective(&deployment, &host).unwrap();
     // Re-pinned for ADR 0014 amendment A21 (note of 2026-10-15): the fixture
     // parks, so its effective configuration carries the defaulted `eager`
-    // loader, its provenance entry and the eager startup placeholder.
+    // loader, its provenance entry and the eager startup placeholder; and for
+    // ADR 0054 (rename): SettingSource::Default serializes as "keystone default".
     assert_eq!(
         effective.recipe_fingerprint,
-        "d469543900111ea97c7040b561726a1e8023340b8a3741d31da491539e737c23"
+        "4e0c639047675a4ad1d24d4a420dcf41fe8d68c26fe8669d7e3e804bf9812501"
     );
     let model = serde_json::to_value(&effective.model).unwrap();
     assert_eq!(

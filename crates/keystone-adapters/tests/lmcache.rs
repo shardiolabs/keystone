@@ -496,8 +496,8 @@ fn the_server_env_is_exactly_its_names_with_telemetry_off() {
     assert_eq!(
         names(&plan),
         [
-            "KEYSTONE_ENGINE_LOG",
             "DO_NOT_TRACK",
+            "KEYSTONE_ENGINE_LOG",
             "LMCACHE_TRACK_USAGE",
             "PATH"
         ]

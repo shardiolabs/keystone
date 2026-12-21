@@ -112,7 +112,9 @@ impl Installation {
     /// line, and run `list deployments` as a client that names no address.
     fn client_reaches(&self, args: &[&str], env: &[(&str, &str)]) {
         let mut command = self.command();
-        command.args(["start", "standalone"]).args(args);
+        // Inherited stderr may be a terminal; ask for JSON explicitly so the
+        // ready banner is always JSON (ADR 0021).
+        command.args(["start", "standalone", "--json"]).args(args);
         for (name, value) in env {
             command.env(name, value);
         }

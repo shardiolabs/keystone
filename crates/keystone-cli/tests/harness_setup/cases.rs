@@ -6,9 +6,9 @@ use std::{io::Write, path::Path, process::Stdio};
 async fn omp_migration_comments_and_modes() {
     let f = user_fixture!(false, false);
     let dir = f.home.path().join(".omp/agent");
-    fs::create_dir_all(&dir).unwrap();
+    create_dir_owned(f.home.path(), &dir);
     for legacy in ["settings.json", "agent.db"] {
-        fs::write(dir.join(legacy), "legacy").unwrap();
+        write_owned(&dir.join(legacy), "legacy");
         f.fail(
             &["omp", "--make-default", "older", "--yes", "--json"],
             5,
@@ -22,7 +22,7 @@ async fn omp_migration_comments_and_modes() {
     let path = dir.join("models.yml");
     fs::write(&path, "# introductory comment\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-    fs::write(dir.join("config.yml"), "").unwrap();
+    write_owned(&dir.join("config.yml"), "");
     f.ok(&["omp", "--make-default", "older", "--yes", "--json"]);
     let mut block = fs::read_to_string(&path)
         .unwrap()
@@ -138,13 +138,13 @@ async fn discovery_refusals_leave_owned_files_unchanged() {
 async fn unsafe_files_refused_before_issuance() {
     let f = user_fixture!(false, false);
     let dir = f.home.path().join(".pi/agent");
-    fs::create_dir_all(&dir).unwrap();
+    create_dir_owned(f.home.path(), &dir);
     let path = dir.join("models.json");
     for text in [
         "{\"providers\":{},\"providers\":{}}",
         "{/* keep */\"providers\":{}}",
     ] {
-        fs::write(&path, text).unwrap();
+        write_owned(&path, text);
         f.fail(
             &["pi", "--force", "--yes", "--json"],
             2,
@@ -152,7 +152,7 @@ async fn unsafe_files_refused_before_issuance() {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
-    fs::write(&path, "{}").unwrap();
+    write_owned(&path, "{}");
     fs::hard_link(&path, dir.join("another")).unwrap();
     f.fail(
         &["pi", "--force", "--yes", "--json"],

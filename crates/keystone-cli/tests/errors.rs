@@ -121,10 +121,16 @@ fn internal_failures_exit_13_not_invalid_config() {
 fn a_start_store_fault_remains_internal() {
     let temp = support::safe_state_dir();
     let state = temp.path().join("state");
-    std::fs::create_dir_all(state.join("server")).unwrap();
+    let server = state.join("server");
+    std::fs::create_dir_all(&server).unwrap();
+    // Keep the state root owner-only under any umask so ownership checks pass
+    // and the test reaches SQLite's open fault.
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o700)).unwrap();
     // SQLite cannot open a directory as its database. Keeping the path
     // present also prevents first-run credential generation masking the fault.
-    std::fs::create_dir(state.join("server/srv.sqlite3")).unwrap();
+    std::fs::create_dir(server.join("srv.sqlite3")).unwrap();
     let config = temp.path().join("standalone.yaml");
     let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../docs/examples/standalone.yaml");
