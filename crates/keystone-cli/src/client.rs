@@ -2207,6 +2207,7 @@ mod tests {
             "source_incomplete:config",
             "source_incomplete:tokenizer",
             "source_incomplete:draft_config",
+            "draft_incompatible:tokenizer",
         ] {
             let reason = format!("host policy refused the launch before any effect: {code}");
             let snapshot = json!({

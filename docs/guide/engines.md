@@ -1691,7 +1691,11 @@ engine with [offline model loading](../operations/configuration.md#offline-model
 enabled. A vLLM or SGLang launch whose model directory has no config file or
 no tokenizer file is refused by name before anything starts
 (`source_incomplete:config`, `source_incomplete:tokenizer`,
-[what the source must hold](../operations/configuration.md#what-a-vllm-or-sglang-source-must-hold)).
+[what the source must hold](../operations/configuration.md#what-a-vllm-or-sglang-source-must-hold)),
+and a llama.cpp `draft-simple` or vLLM explicit `draft_model` pair whose
+offline metadata proves a tokenizer or vocabulary-size mismatch is refused
+with `draft_incompatible:tokenizer`
+([draft-model tokenizer and vocabulary check](../operations/configuration.md#draft-model-tokenizer-and-vocabulary-check)).
 For a custom
 engine, check its manifest and what the program does. basal's `--log-decisions <file>`
 would write every request's answer to a file, and its `--mcp on` adds a route

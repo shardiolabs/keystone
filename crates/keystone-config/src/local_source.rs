@@ -7,9 +7,11 @@
 //! name before any effect instead of failing late inside the engine. The
 //! refusal is one closed code naming what is missing, never a path or value.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::effective::EffectiveDeployment;
+use keystone_domain::launch::LaunchSettings;
+
+use crate::effective::{EffectiveDeployment, ModelSource};
 use crate::engine_policy::Engine;
 
 /// The model directory holds no config file.
@@ -18,9 +20,15 @@ pub const MISSING_CONFIG: &str = "source_incomplete:config";
 pub const MISSING_TOKENIZER: &str = "source_incomplete:tokenizer";
 /// The draft model's directory holds no config file.
 pub const MISSING_DRAFT_CONFIG: &str = "source_incomplete:draft_config";
+/// The target and draft models have proven incompatible tokenizers or
+/// vocabularies for draft-model speculative decoding.
+pub const DRAFT_TOKENIZER_MISMATCH: &str = "draft_incompatible:tokenizer";
 
-/// Every closed code this check refuses with.
+/// Every closed `source_incomplete:*` code this check refuses with.
 pub const CODES: &[&str] = &[MISSING_CONFIG, MISSING_TOKENIZER, MISSING_DRAFT_CONFIG];
+
+/// Every closed `draft_incompatible:*` code this check refuses with.
+pub const DRAFT_INCOMPATIBLE_CODES: &[&str] = &[DRAFT_TOKENIZER_MISMATCH];
 
 /// Config files that satisfy a local checkpoint for vLLM and SGLang loaders
 /// (`config.json` for standard Hugging Face checkpoints; `params.json` for
@@ -143,13 +151,25 @@ fn pass_through_holds(target: Option<&str>, names: &[&str]) -> bool {
 
 /// SPEC §13.3 / T67: the closed code a launch of `effective` is refused with
 /// on this machine when its model directory, or its draft model's, lacks a
-/// file the engine cannot start offline without. Only vLLM and SGLang are
-/// checked. A draft model needs a config file and no tokenizer. A vLLM
-/// `--tokenizer` or `--hf-config-path` pass-through stands in for the model
-/// directory's file, and is itself refused when it names an absolute local
-/// path that is missing or holds no such file.
+/// file the engine cannot start offline without, or when a `draft-model`
+/// speculative pair has proven incompatible tokenizer/vocabulary metadata
+/// (`draft_incompatible:tokenizer`).
+///
+/// Missing-file checks apply to vLLM and SGLang. Draft compatibility checks
+/// are negative checks only, scoped strictly to engine paths whose pinned
+/// upstream source unconditionally rejects the pair:
+/// - `llama.cpp` v1.1.0 (`17152752`): `--spec-type` explicitly enabling
+///   `draft-simple` (`common/speculative.cpp:285, 108-167, 3366`).
+/// - `vLLM` `v0.35.0`: `--speculative-config` with explicit
+///   `"method": "draft_model"` (`vllm/config/speculative.py:2063-2078`,
+///   `vllm/v1/worker/gpu/spec_decode/standalone_ar/config.py:11, 15`).
+///
+/// Unreadable files, absent metadata, omitted method selectors, and
+/// specialized drafter methods (EAGLE, MTP, DFlash, DSpark, LiLiCorr, n-gram)
+/// are never refused. SGLang is not checked until pinned upstream source
+/// confirms an unconditional vocabulary-size refusal for `STANDALONE`.
 pub fn check_effective(effective: &EffectiveDeployment) -> Result<(), &'static str> {
-    let check = match effective.profile.engine {
+    match effective.profile.engine {
         Engine::Vllm => {
             let args = || {
                 effective
@@ -165,22 +185,260 @@ pub fn check_effective(effective: &EffectiveDeployment) -> Result<(), &'static s
             if !pass_through_holds(pass_through(args(), "--tokenizer"), TOKENIZER_FILES) {
                 return Err(MISSING_TOKENIZER);
             }
-            LocalHfSourceCheck::from_vllm_args(args())
+            let check = LocalHfSourceCheck::from_vllm_args(args());
+            if let Some(root) = effective.model.resolved_path.as_deref() {
+                check_local_hf_source(Path::new(root), check).map_err(|missing| match missing {
+                    Missing::Config => MISSING_CONFIG,
+                    Missing::Tokenizer => MISSING_TOKENIZER,
+                })?;
+            }
+            if let Some(draft) = effective.drafter_location() {
+                check_local_hf_source(&draft.path, LocalHfSourceCheck::DRAFT)
+                    .map_err(|_| MISSING_DRAFT_CONFIG)?;
+            }
         }
-        Engine::Sglang => LocalHfSourceCheck::TARGET,
+        Engine::Sglang => {
+            if let Some(root) = effective.model.resolved_path.as_deref() {
+                check_local_hf_source(Path::new(root), LocalHfSourceCheck::TARGET).map_err(
+                    |missing| match missing {
+                        Missing::Config => MISSING_CONFIG,
+                        Missing::Tokenizer => MISSING_TOKENIZER,
+                    },
+                )?;
+            }
+            if let Some(draft) = effective.drafter_location() {
+                check_local_hf_source(&draft.path, LocalHfSourceCheck::DRAFT)
+                    .map_err(|_| MISSING_DRAFT_CONFIG)?;
+            }
+        }
+        Engine::Llamacpp => {}
         _ => return Ok(()),
+    }
+    check_draft_tokenizer_compatibility(effective)
+}
+
+/// Read `vocab_size` from a Hugging Face `config.json`, preferring
+/// `text_config.vocab_size` over top-level `vocab_size` to match vLLM
+/// `v0.35.0`'s `ModelConfig.get_vocab_size()` (`vllm/config/model.py:1875`,
+/// reading `hf_text_config` for multimodal checkpoints). Returns `None` when
+/// absent, unreadable, or non-positive.
+fn read_hf_vocab_size(path: &Path) -> Option<u64> {
+    let config_path = if path.is_file() {
+        path.to_path_buf()
+    } else if path.is_dir() {
+        path.join("config.json")
+    } else {
+        return None;
     };
-    if let Some(root) = effective.model.resolved_path.as_deref() {
-        check_local_hf_source(Path::new(root), check).map_err(|missing| match missing {
-            Missing::Config => MISSING_CONFIG,
-            Missing::Tokenizer => MISSING_TOKENIZER,
-        })?;
+    let text = std::fs::read_to_string(config_path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    json.get("text_config")
+        .and_then(|t| t.get("vocab_size"))
+        .or_else(|| json.get("vocab_size"))
+        .and_then(serde_json::Value::as_u64)
+        .filter(|&size| size > 0)
+}
+
+/// Extract every value passed to a long flag `canonical` (matching both `-`
+/// and `_` spellings, and both `--flag value` and `--flag=value` forms).
+fn long_option_values<'a>(args: &'a [String], canonical: &str) -> Vec<&'a str> {
+    let mut values = Vec::new();
+    let mut iter = args.iter();
+    while let Some(token) = iter.next() {
+        if !token.starts_with("--") {
+            continue;
+        }
+        let (raw_name, inline) = match token.split_once('=') {
+            Some((name, val)) => (name, Some(val)),
+            None => (token.as_str(), None),
+        };
+        let normalized = raw_name.replace('_', "-");
+        if normalized != canonical {
+            continue;
+        }
+        if let Some(val) = inline {
+            values.push(val);
+        } else if let Some(val) = iter.next() {
+            values.push(val.as_str());
+        }
     }
-    if let Some(draft) = effective.drafter_location() {
-        check_local_hf_source(&draft.path, LocalHfSourceCheck::DRAFT)
-            .map_err(|_| MISSING_DRAFT_CONFIG)?;
+    values
+}
+
+/// Whether vLLM's `--speculative-config` explicitly selects `draft_model`.
+///
+/// In vLLM `v0.35.0`, `SpeculativeConfig.verify_equal_vocab_size_if_draft_model`
+/// (`vllm/config/speculative.py:2063-2078`) raises `ValueError` unconditionally
+/// when `draft_has_own_vocab` is true, and `StandaloneARSpeculatorConfig`
+/// (`vllm/v1/worker/gpu/spec_decode/standalone_ar/config.py:11, 15`,
+/// `base_method = "draft_model"`) is the only speculator with
+/// `draft_has_own_vocab = True`. When `method` is omitted, vLLM auto-detects
+/// EAGLE/DFlash/DSpark/MTP/declared speculators from the draft checkpoint
+/// (`vllm/v1/worker/gpu/spec_decode/speculator_config.py:500-528`), so omitted
+/// `method` and non-object JSON return `false`.
+fn vllm_is_draft_model_method(args: &[String]) -> bool {
+    let Some(raw) = long_option_values(args, "--speculative-config")
+        .into_iter()
+        .last()
+    else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    map.get("method")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|method| method == "draft_model")
+}
+
+/// Whether llama.cpp's `--spec-type` arguments explicitly enable
+/// `draft-simple`.
+///
+/// In llama.cpp v1.1.0 (`17152752`):
+/// - `common/arg.cpp:4345-4352` appends every `--spec-type` occurrence's
+///   comma-separated items; within one occurrence, any `"none"` item yields
+///   `{NONE}` (`common/speculative.cpp:2955-2965`).
+/// - `common/speculative.cpp:285, 3366` calls `common_speculative_are_compatible`
+///   only from `common_speculative_impl_draft_simple` (`draft-simple`).
+/// - When `--spec-type` is omitted (`common/common.h:394`,
+///   `common/arg.cpp:581-586`), llama.cpp only auto-detects `draft-dflash`
+///   (including DFlash2/DSpark/LiLiCorr) or `draft-mtp`, never `draft-simple`.
+fn llamacpp_has_draft_simple_spec_type(args: &[String]) -> bool {
+    for raw in long_option_values(args, "--spec-type") {
+        let items: Vec<&str> = raw.split(',').collect();
+        if items.contains(&"none") {
+            continue;
+        }
+        if items.contains(&"draft-simple") {
+            return true;
+        }
     }
-    Ok(())
+    false
+}
+
+/// Offline negative check for proven tokenizer/vocabulary mismatch between the
+/// target checkpoint and its `draft-model` drafter. Never infers compatibility
+/// or training lineage; unreadable files and absent fields remain allowed.
+pub fn check_draft_tokenizer_compatibility(
+    effective: &EffectiveDeployment,
+) -> Result<(), &'static str> {
+    let all_args: Vec<String> = effective
+        .profile
+        .args
+        .iter()
+        .chain(effective.engine_config.extra_args())
+        .cloned()
+        .collect();
+
+    match effective.profile.engine {
+        Engine::Vllm => {
+            // vLLM v0.35.0: `vllm/config/speculative.py:2063-2078` raises
+            // `ValueError` on unequal `get_vocab_size()` when
+            // `draft_has_own_vocab` is true (`method == "draft_model"`).
+            let Some(draft) = effective.drafter_location() else {
+                return Ok(());
+            };
+            if !vllm_is_draft_model_method(&all_args) {
+                return Ok(());
+            }
+            // `--hf-overrides` can alter the target or draft `vocab_size` vLLM
+            // compares at load time, so raw `config.json` is not authoritative.
+            if !long_option_values(&all_args, "--hf-overrides").is_empty() {
+                return Ok(());
+            }
+            let target_path: Option<PathBuf> =
+                match pass_through(all_args.iter().map(String::as_str), "--hf-config-path") {
+                    Some(raw) => {
+                        let p = Path::new(raw);
+                        p.is_absolute().then(|| p.to_path_buf())
+                    }
+                    None => effective.model.resolved_path.as_deref().map(PathBuf::from),
+                };
+            let Some(target_path) = target_path else {
+                return Ok(());
+            };
+            if let (Some(target_vocab), Some(draft_vocab)) = (
+                read_hf_vocab_size(&target_path),
+                read_hf_vocab_size(&draft.path),
+            ) {
+                if target_vocab != draft_vocab {
+                    return Err(DRAFT_TOKENIZER_MISMATCH);
+                }
+            }
+            Ok(())
+        }
+        // SGLang v1.0.0 is deliberately omitted: no pinned upstream source
+        // check was confirmed to reject unequal `config.json` `vocab_size`
+        // (padded embedding row counts can differ across sizes sharing one
+        // tokenizer, e.g. 151936 vs 152064).
+        Engine::Llamacpp => {
+            // llama.cpp v1.1.0 (`17152752`): `common/speculative.cpp:285`
+            // calls `common_speculative_are_compatible` (`:108-167`) for
+            // `draft-simple`.
+            let LaunchSettings::Llamacpp(settings) = &effective.engine_config else {
+                return Ok(());
+            };
+            if !llamacpp_has_draft_simple_spec_type(&all_args) {
+                return Ok(());
+            }
+            let Some(target_root) = effective.model.resolved_path.as_deref() else {
+                return Ok(());
+            };
+            let target_dir = Path::new(target_root);
+            let draft_gguf = if let Some(draft) = effective.model.draft.as_ref() {
+                let Some(draft_dir) = draft.resolved_path.as_deref().map(Path::new) else {
+                    return Ok(());
+                };
+                let confinement = draft.store(&effective.host);
+                let outside_allowed = matches!(draft.source, ModelSource::Local { .. });
+                let Ok((pick, _)) = crate::checkpoint_layout::pick_draft_gguf_confined_measured(
+                    confinement,
+                    draft_dir,
+                    outside_allowed,
+                    settings.draft_gguf_file.as_deref(),
+                ) else {
+                    return Ok(());
+                };
+                draft_dir.join(pick.file)
+            } else if let Some(raw_draft) = crate::context_fit::llamacpp::draft_model(&all_args) {
+                let Some(shards) = crate::context_fit::llamacpp::draft_files(
+                    &raw_draft,
+                    &effective.profile.security.approved_paths,
+                ) else {
+                    return Ok(());
+                };
+                let Some(first) = shards.into_iter().next() else {
+                    return Ok(());
+                };
+                first
+            } else {
+                return Ok(());
+            };
+            let Ok(target_pick) = crate::checkpoint_layout::pick_gguf_with_ple(
+                target_dir,
+                settings.gguf_file.as_deref(),
+                settings.ple_file.as_deref(),
+            ) else {
+                return Ok(());
+            };
+            let Ok(target_header) =
+                crate::gguf::read_header_file(&target_dir.join(&target_pick.file))
+            else {
+                return Ok(());
+            };
+            let Ok(draft_header) = crate::gguf::read_header_file(&draft_gguf) else {
+                return Ok(());
+            };
+            if target_header
+                .tokenizer_facts()
+                .mismatches(&draft_header.tokenizer_facts())
+            {
+                return Err(DRAFT_TOKENIZER_MISMATCH);
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -348,5 +606,327 @@ mod tests {
             resolved.profile.engine = Engine::Llamacpp;
             assert_eq!(check_effective(&resolved), Ok(()));
         }
+    }
+
+    fn write_test_gguf(path: &Path, arch: &str, facts: &crate::gguf::GgufTokenizerFacts) {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
+        buf.extend_from_slice(&0u64.to_le_bytes()); // tensor_count
+        let key_count = 1u64
+            + u64::from(facts.model.is_some())
+            + u64::from(facts.vocab_size.is_some())
+            + u64::from(facts.add_bos_token.is_some())
+            + u64::from(facts.bos_token_id.is_some())
+            + u64::from(facts.add_eos_token.is_some())
+            + u64::from(facts.eos_token_id.is_some());
+        buf.extend_from_slice(&key_count.to_le_bytes());
+        let push_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut buf, crate::gguf::ARCHITECTURE_KEY);
+        buf.extend_from_slice(&8u32.to_le_bytes()); // TYPE_STRING
+        push_str(&mut buf, arch);
+        if let Some(m) = facts.model.as_deref() {
+            push_str(&mut buf, crate::gguf::TOKENIZER_MODEL_KEY);
+            buf.extend_from_slice(&8u32.to_le_bytes()); // TYPE_STRING
+            push_str(&mut buf, m);
+        }
+        if let Some(n) = facts.vocab_size {
+            push_str(&mut buf, crate::gguf::TOKENIZER_TOKENS_KEY);
+            buf.extend_from_slice(&9u32.to_le_bytes()); // TYPE_ARRAY
+            buf.extend_from_slice(&8u32.to_le_bytes()); // TYPE_STRING
+            buf.extend_from_slice(&n.to_le_bytes());
+            for _ in 0..n {
+                push_str(&mut buf, "t");
+            }
+        }
+        if let Some(flag) = facts.add_bos_token {
+            push_str(&mut buf, crate::gguf::TOKENIZER_ADD_BOS_KEY);
+            buf.extend_from_slice(&7u32.to_le_bytes()); // TYPE_BOOL
+            buf.push(u8::from(flag));
+        }
+        if let Some(id) = facts.bos_token_id {
+            push_str(&mut buf, crate::gguf::TOKENIZER_BOS_KEY);
+            buf.extend_from_slice(&4u32.to_le_bytes()); // TYPE_UINT32
+            buf.extend_from_slice(&(id as u32).to_le_bytes());
+        }
+        if let Some(flag) = facts.add_eos_token {
+            push_str(&mut buf, crate::gguf::TOKENIZER_ADD_EOS_KEY);
+            buf.extend_from_slice(&7u32.to_le_bytes()); // TYPE_BOOL
+            buf.push(u8::from(flag));
+        }
+        if let Some(id) = facts.eos_token_id {
+            push_str(&mut buf, crate::gguf::TOKENIZER_EOS_KEY);
+            buf.extend_from_slice(&4u32.to_le_bytes()); // TYPE_UINT32
+            buf.extend_from_slice(&(id as u32).to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    // T67 / SPEC §13.3: llama.cpp `draft-simple` tokenizer mismatch is refused
+    // fail-closed, mirroring llama.cpp v1.1.0 `common_speculative_are_compatible`
+    // (128-token tolerance, `add_bos`/`add_eos`-gated id checks), while
+    // non-`draft-simple` or omitted `--spec-type` launches stay allowed.
+    #[test]
+    fn t67_llamacpp_draft_simple_tokenizer_mismatch_refused_and_others_allowed() {
+        let store = tempfile::tempdir().unwrap();
+        let target_dir = store.path().join("target");
+        let draft_dir = store.path().join("draft");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&draft_dir).unwrap();
+
+        let make_llamacpp = |extra_args: Vec<String>| {
+            let mut resolved = effective();
+            resolved.host.model_store = store.path().to_path_buf();
+            resolved.profile.engine = Engine::Llamacpp;
+            resolved.profile.args = Vec::new();
+            resolved.model.resolved_path = Some(target_dir.to_str().unwrap().to_owned());
+            resolved.model.draft = Some(crate::effective::DraftModel {
+                source: ModelSource::Local {
+                    path: "draft".into(),
+                },
+                resolved_path: Some(draft_dir.to_str().unwrap().to_owned()),
+            });
+            resolved.engine_config =
+                LaunchSettings::Llamacpp(keystone_domain::launch::LlamacppLaunchSettings {
+                    common: resolved.engine_config.common().clone(),
+                    memory: resolved.engine_config.memory().clone(),
+                    n_gpu_layers: keystone_domain::launch::LlamacppGpuLayers::All,
+                    gguf_file: None,
+                    mmproj_file: None,
+                    ple_file: None,
+                    draft_gguf_file: None,
+                    extra_args,
+                    provenance: Default::default(),
+                });
+            resolved
+        };
+        let draft_simple = || vec!["--spec-type".into(), "draft-simple".into()];
+        let base_facts = crate::gguf::GgufTokenizerFacts {
+            model: Some("gpt2".into()),
+            vocab_size: Some(5000),
+            add_bos_token: Some(false),
+            bos_token_id: Some(1),
+            add_eos_token: Some(false),
+            eos_token_id: Some(2),
+        };
+
+        write_test_gguf(&target_dir.join("target.gguf"), "qwen3", &base_facts);
+        // Matching pair passes (even with vocab_count > MAX_KEPT_ARRAY = 4096).
+        write_test_gguf(&draft_dir.join("draft.gguf"), "qwen3", &base_facts);
+        assert_eq!(check_effective(&make_llamacpp(draft_simple())), Ok(()));
+
+        // 128-token difference is tolerated by llama.cpp (SPEC_VOCAB_MAX_SIZE_DIFFERENCE).
+        write_test_gguf(
+            &draft_dir.join("draft.gguf"),
+            "qwen3",
+            &crate::gguf::GgufTokenizerFacts {
+                vocab_size: Some(5128),
+                ..base_facts.clone()
+            },
+        );
+        assert_eq!(check_effective(&make_llamacpp(draft_simple())), Ok(()));
+
+        // 129-token difference is refused under `--spec-type draft-simple`
+        // and comma-separated `--spec-type draft-simple,ngram-mod`.
+        write_test_gguf(
+            &draft_dir.join("draft.gguf"),
+            "qwen3",
+            &crate::gguf::GgufTokenizerFacts {
+                vocab_size: Some(5129),
+                ..base_facts.clone()
+            },
+        );
+        assert_eq!(
+            check_effective(&make_llamacpp(draft_simple())),
+            Err(DRAFT_TOKENIZER_MISMATCH)
+        );
+        assert_eq!(
+            check_effective(&make_llamacpp(vec![
+                "--spec-type".into(),
+                "draft-simple,ngram-mod".into(),
+            ])),
+            Err(DRAFT_TOKENIZER_MISMATCH)
+        );
+
+        // Omitted `--spec-type` or non-`draft-simple` types (including DFlash
+        // family, EAGLE3, MTP, and `none`) skip the check.
+        assert_eq!(check_effective(&make_llamacpp(vec![])), Ok(()));
+        for skipped in [
+            "none",
+            "draft-dflash",
+            "draft-dflash2",
+            "draft-dspark",
+            "draft-lilicorr",
+            "draft-eagle3",
+            "draft-mtp",
+            "draft-simple,none",
+        ] {
+            assert_eq!(
+                check_effective(&make_llamacpp(vec!["--spec-type".into(), skipped.into()])),
+                Ok(()),
+                "{skipped}"
+            );
+        }
+
+        // Mismatched vocab type (BPE vs SPM) -> refused.
+        write_test_gguf(
+            &draft_dir.join("draft.gguf"),
+            "llama",
+            &crate::gguf::GgufTokenizerFacts {
+                model: Some("llama".into()),
+                ..base_facts.clone()
+            },
+        );
+        assert_eq!(
+            check_effective(&make_llamacpp(draft_simple())),
+            Err(DRAFT_TOKENIZER_MISMATCH)
+        );
+
+        // Different EOS id with add_eos_token = false (e.g. base vs instruct)
+        // stays allowed, matching llama.cpp.
+        write_test_gguf(
+            &draft_dir.join("draft.gguf"),
+            "qwen3",
+            &crate::gguf::GgufTokenizerFacts {
+                eos_token_id: Some(99),
+                ..base_facts.clone()
+            },
+        );
+        assert_eq!(check_effective(&make_llamacpp(draft_simple())), Ok(()));
+
+        // Different EOS id when both explicitly set add_eos_token = true -> refused.
+        write_test_gguf(
+            &target_dir.join("target.gguf"),
+            "qwen3",
+            &crate::gguf::GgufTokenizerFacts {
+                add_eos_token: Some(true),
+                ..base_facts.clone()
+            },
+        );
+        write_test_gguf(
+            &draft_dir.join("draft.gguf"),
+            "qwen3",
+            &crate::gguf::GgufTokenizerFacts {
+                add_eos_token: Some(true),
+                eos_token_id: Some(99),
+                ..base_facts.clone()
+            },
+        );
+        assert_eq!(
+            check_effective(&make_llamacpp(draft_simple())),
+            Err(DRAFT_TOKENIZER_MISMATCH)
+        );
+
+        // Missing tokenizer fields remain unknown and allowed.
+        write_test_gguf(
+            &draft_dir.join("draft.gguf"),
+            "qwen3",
+            &crate::gguf::GgufTokenizerFacts::default(),
+        );
+        assert_eq!(check_effective(&make_llamacpp(draft_simple())), Ok(()));
+    }
+
+    // T67 / SPEC §13.3: vLLM explicit `method: "draft_model"` refuses unequal
+    // `config.json` `vocab_size` (preferring `text_config.vocab_size` on
+    // multimodal checkpoints), while omitted `method`, non-object JSON, EAGLE,
+    // and SGLang stay allowed.
+    #[test]
+    fn t67_vllm_draft_model_vocab_mismatch_refused_and_other_methods_allowed() {
+        let store = tempfile::tempdir().unwrap();
+        let target_dir = store.path().join("target");
+        let draft_dir = store.path().join("draft");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&draft_dir).unwrap();
+        std::fs::write(target_dir.join("tokenizer.json"), "{}").unwrap();
+        // Multimodal target with both top-level and `text_config.vocab_size`:
+        // `text_config.vocab_size` (151936) wins over top-level (128256).
+        std::fs::write(
+            target_dir.join("config.json"),
+            r#"{"vocab_size":128256,"text_config":{"vocab_size":151936}}"#,
+        )
+        .unwrap();
+        std::fs::write(draft_dir.join("config.json"), r#"{"vocab_size":128256}"#).unwrap();
+
+        let make_hf = |engine: Engine, args: Vec<String>| {
+            let mut resolved = effective();
+            resolved.host.model_store = store.path().to_path_buf();
+            resolved.profile.engine = engine;
+            resolved.profile.args = args;
+            resolved.model.resolved_path = Some(target_dir.to_str().unwrap().to_owned());
+            resolved.model.draft = Some(crate::effective::DraftModel {
+                source: ModelSource::Local {
+                    path: "draft".into(),
+                },
+                resolved_path: Some(draft_dir.to_str().unwrap().to_owned()),
+            });
+            resolved
+        };
+
+        // vLLM explicit `draft_model` -> refused (`text_config.vocab_size` 151936 != 128256).
+        let vllm_draft = make_hf(
+            Engine::Vllm,
+            vec![
+                "--speculative-config".into(),
+                r#"{"method":"draft_model","num_speculative_tokens":4}"#.into(),
+            ],
+        );
+        assert_eq!(check_effective(&vllm_draft), Err(DRAFT_TOKENIZER_MISMATCH));
+
+        // vLLM `--hf-overrides` -> skipped (may override `vocab_size` at load).
+        let vllm_hf_overrides = make_hf(
+            Engine::Vllm,
+            vec![
+                "--hf-overrides".into(),
+                r#"{"vocab_size":128256}"#.into(),
+                "--speculative-config".into(),
+                r#"{"method":"draft_model","num_speculative_tokens":4}"#.into(),
+            ],
+        );
+        assert_eq!(check_effective(&vllm_hf_overrides), Ok(()));
+
+        // vLLM omitted `method` -> skipped (vLLM auto-detects EAGLE/DFlash/MTP
+        // from the draft checkpoint).
+        let vllm_omitted = make_hf(
+            Engine::Vllm,
+            vec![
+                "--speculative-config".into(),
+                r#"{"num_speculative_tokens":4}"#.into(),
+            ],
+        );
+        assert_eq!(check_effective(&vllm_omitted), Ok(()));
+
+        // Non-object JSON -> skipped safely.
+        let vllm_non_obj = make_hf(
+            Engine::Vllm,
+            vec![
+                "--speculative-config".into(),
+                r#"["not","an","object"]"#.into(),
+            ],
+        );
+        assert_eq!(check_effective(&vllm_non_obj), Ok(()));
+
+        // vLLM eagle -> skipped (pruned/different draft vocab allowed).
+        let vllm_eagle = make_hf(
+            Engine::Vllm,
+            vec![
+                "--speculative-config".into(),
+                r#"{"method":"eagle3","num_speculative_tokens":4}"#.into(),
+            ],
+        );
+        assert_eq!(check_effective(&vllm_eagle), Ok(()));
+
+        // SGLang STANDALONE -> not refused (no confirmed pinned SGLang refusal).
+        let sglang_standalone = make_hf(
+            Engine::Sglang,
+            vec!["--speculative-algorithm".into(), "STANDALONE".into()],
+        );
+        assert_eq!(check_effective(&sglang_standalone), Ok(()));
+
+        // Matching `text_config.vocab_size` passes on vLLM.
+        std::fs::write(draft_dir.join("config.json"), r#"{"vocab_size":151936}"#).unwrap();
+        assert_eq!(check_effective(&vllm_draft), Ok(()));
     }
 }

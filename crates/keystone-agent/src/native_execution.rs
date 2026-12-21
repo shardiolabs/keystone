@@ -5655,6 +5655,88 @@ mod tests {
         );
     }
 
+    /// SPEC §13.3 / T67, ADR 0017: a draft-model launch whose target and draft
+    /// checkpoints declare incompatible vocabulary sizes is refused with
+    /// `draft_incompatible:tokenizer` before any effect when the server
+    /// advertises `draft_incompatible`, and degrades to `unauthorized` toward
+    /// an older server that lacks the capability.
+    // T67 T34 T37
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mismatched_draft_model_is_refused_by_name_with_capability_gating() {
+        const CODE: &str = "draft_incompatible:tokenizer";
+        let root = directory();
+        let identity_dir = directory();
+        let draft = root.path().join("drafts/small");
+        std::fs::create_dir_all(&draft).unwrap();
+        std::fs::write(draft.join("config.json"), r#"{"vocab_size":128256}"#).unwrap();
+        let spec_cfg = serde_json::json!({
+            "method": "draft_model",
+            "model": draft,
+            "num_speculative_tokens": 4,
+        })
+        .to_string();
+        let (executor, deployment, policy) =
+            checkpoint_fixture_with(root.path(), identity_dir.path(), |host| {
+                host["runtime_profiles"]["local"]["args"] = serde_json::json!([
+                    "--max-model-len",
+                    "4096",
+                    "--speculative-config",
+                    spec_cfg,
+                ]);
+                host["runtime_profiles"]["local"]["security"]["approved_paths"] =
+                    serde_json::json!([root.path().join("drafts")]);
+            });
+        let toy = root.path().join("models/toy");
+        std::fs::write(toy.join("config.json"), r#"{"vocab_size":151936}"#).unwrap();
+        let measure = || {
+            crate::checkpoint::CheckpointVerifier::in_memory()
+                .measure(&root.path().join("models"), &toy)
+                .unwrap()
+                .manifest
+                .digest
+        };
+        let (mut launch, plan) = launch_with(&deployment, &policy, &measure());
+        launch.identity.payload_digest = launch.canonical_digest();
+
+        // ADR 0017: a server without `draft_incompatible` (even if it has
+        // `source_incomplete`) receives the baseline `unauthorized` refusal.
+        let older_caps: Vec<String> = keystone_protocol::capabilities::server_capabilities()
+            .into_iter()
+            .filter(|c| c != keystone_protocol::capabilities::DRAFT_INCOMPATIBLE)
+            .collect();
+        executor.server_ready(&older_caps);
+        assert_eq!(
+            executor.admit_launch(&launch, &plan, GpuReading::Now),
+            Err(LaunchVerdict::Refused("unauthorized"))
+        );
+
+        // Once the server advertises `draft_incompatible`, provisioning and
+        // execution both return the closed code with no side effects.
+        executor.server_ready(&keystone_protocol::capabilities::server_capabilities());
+        assert_eq!(
+            executor.provision(launch.clone(), [8; 32]).await.unwrap(),
+            Provisioned::Refused(CODE)
+        );
+        let scope = executor.scope(&launch).unwrap();
+        assert!(
+            executor
+                .identities
+                .load(&scope, launch.identity.payload_digest)
+                .is_err(),
+            "a refused provision stores no key"
+        );
+        let session = executor.journal.connect().unwrap();
+        executor.connected(session).unwrap();
+        let result = executor.execute(session, launch.clone()).await.unwrap();
+        keystone_protocol::execution::validate_result(&launch, &result).unwrap();
+        assert_eq!(result.refused, CODE);
+        assert_eq!(result.state, "completed");
+        assert!(!result.claim_retained && !result.model_usable);
+        assert!(result.processes.is_empty());
+        assert!(executor.journal.history(0, 100).unwrap().is_empty());
+        assert!(executor.ingress.load_targets().unwrap().is_empty());
+    }
+
     /// An SGLang host document from the same lab fixture, with the deployment
     /// declaring `residency`.
     fn sglang_fixture(

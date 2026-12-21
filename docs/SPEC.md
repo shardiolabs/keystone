@@ -988,6 +988,30 @@ host MUST NOT send these codes to a server that has not advertised
 `source_incomplete` (ADR 0017); it refuses with the baseline category instead
 and names the missing part in its own log.
 
+On the same pre-launch boundary (before the launch is accepted, journaled or
+started, as terminal evidence with no side effects), the owning host MUST
+also refuse a `draft-model` speculative pair with the closed code
+`draft_incompatible:tokenizer` (never naming a path or value) when offline
+metadata inspection proves the engine will reject the pair:
+- For llama.cpp launches whose `--spec-type` enables `draft-simple`, comparing
+  the target and draft GGUF headers against llama.cpp's compatibility rules
+  (mismatched `llama_vocab_type` from `tokenizer.ggml.model`, a
+  `tokenizer.ggml.tokens` count difference exceeding 128, or mismatched
+  `bos_token_id`/`eos_token_id` when both headers explicitly set the
+  corresponding `add_bos_token`/`add_eos_token` flag to true).
+- For vLLM launches whose `--speculative-config` explicitly states
+  `"method": "draft_model"`, comparing `config.json` `vocab_size` (preferring
+  `text_config.vocab_size` on multimodal targets, honoring a local
+  `--hf-config-path` override).
+
+This check is strictly negative: missing or unreadable metadata, omitted
+method selectors, and specialized drafter methods (EAGLE, MTP, DFlash,
+DSpark, LiLiCorr, n-gram) remain allowed and are never treated as proof of
+compatibility. A host MUST NOT send `draft_incompatible:tokenizer` to a
+server that has not advertised `draft_incompatible` (ADR 0017); it refuses
+with the baseline `unauthorized` category instead and names the reason in its
+own log.
+
 Run agents with the least privilege needed for their approved processes. Arbitrary privileged shell execution, automatic container-socket exposure, or unrestricted path access is not part of the management API. Host profiles authorize execution; deployment operators may only select them and use permitted overrides. Inference clients have neither permission.
 
 Allowlist normalized methods and paths, strip/replace internal routing headers, verify trusted upstream destinations, bound resource-amplifying requests, and prevent public access to administrative RPCs. Remote control and ingress use distinct authenticated identities/roles; do not pass end-user API secrets to unrelated upstream services. Local-only does not mean unauthenticated by default.
@@ -1842,7 +1866,7 @@ Every requirement below needs an automated test where feasible; real-engine and 
 | T62 | Default inference key (T02; ADR 0050 §§1, 4) | Fresh credentials work. Upgrading the released store imports its key atomically without changing the file; restart never resurrects a revoked key. |
 | T63 | Named keys and management authority (T03, T37; ADR 0050 §§2–5) | Stable IDs, reusable names, 1–16 active keys, hash-only storage, bounded audit and private one-time delivery. Only administrator, signed-in browser and desktop `manage` may manage keys. |
 | T64 | Per-request revocation (T17, T19; ADR 0050 §4) | A new request using a revoked key is refused while an accepted stream finishes. No-auth mode remains keyless. |
-| T67 | Offline model loading (§13.3) | vLLM, SGLang, custom engines and Python TensorFold always pin `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`; native TensorFold keeps the Hub pin only; llama.cpp passes `--offline`. A vLLM or SGLang launch from a local directory without a config or tokenizer file (a draft model: without a config file) is refused `source_incomplete:config`, `source_incomplete:tokenizer` or `source_incomplete:draft_config` before it is accepted or journaled, by a host agent (single launch and group member) and by the embedded host; the agent stores no key and registers no ingress entry, a group launch is answered at once, and status shows the code with its hint. A server without the `source_incomplete` capability is sent the baseline refusal. |
+| T67 | Offline model loading (§13.3) | vLLM, SGLang, custom engines and Python TensorFold always pin `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1`; native TensorFold keeps the Hub pin only; llama.cpp passes `--offline`. A vLLM or SGLang launch from a local directory without a config or tokenizer file (a draft model: without a config file) is refused `source_incomplete:config`, `source_incomplete:tokenizer` or `source_incomplete:draft_config` before it is accepted or journaled, by a host agent (single launch and group member) and by the embedded host; the agent stores no key and registers no ingress entry, a group launch is answered at once, and status shows the code with its hint. A server without the `source_incomplete` capability is sent the baseline refusal. On the same pre-launch boundary, a llama.cpp `--spec-type draft-simple` pair with a proven GGUF tokenizer mismatch (different `llama_vocab_type`, `>128` token-count difference, or differing BOS/EOS id with both `add_bos_token`/`add_eos_token` true) or a vLLM explicit `method: "draft_model"` pair with unequal `config.json` `vocab_size` (`text_config.vocab_size` preferred) is refused `draft_incompatible:tokenizer` before any effect; missing metadata, omitted selectors, and specialized drafter methods remain allowed; a server without the `draft_incompatible` capability is sent the baseline refusal. |
 | T68 | Removed engine | Open and list a store containing a saved TensorRT-LLM deployment. Refuse its start before reservation or launch, keep other deployments runnable, and list and remove its saved profile without inspecting its executable. |
 | T73 | Harness set-up and inverse (ADR 0052 §§1–4) | In a temporary home, configure each adapter for chat without the stored-completions parameter, filter routes including parked routes, deliver a distinct private key, inspect status offline, refresh with consent, and undo configuration. A fixture is not a real-engine qualification. |
 | T74 | Preserve harness configuration (ADR 0052 §5) | Refuse foreign and edited entries by default. Forced replacement saves exclusive private backups and leaves other providers and defaults alone. |
@@ -1891,6 +1915,8 @@ The first real-hardware proof is two managed deployments sharing one exclusive p
 Added standalone/remote role boundaries, per-host agents and head-only ingress, explicit deployment/attachment ownership, action-first CLI, control-plane deployment with durable IDs, host invitation enrollment, native/custom runtime contracts, aggregate resource-owner accounting, shared-cache capacity, default generation, and a traceable acceptance matrix. Replaced the previous combined host/deployment resource configuration. Remote control is now a first-class designed interface, with live verification staged in delivery.
 
 ### Later amendments
+
+- 2026-12-21, offline draft compatibility refusal (§13.3, T67, [ADR 0017](design/adr/0017-version-skew-and-capability-gating.md), [ADR 0029](design/adr/0029-llamacpp-engine.md) §8): pre-launch negative check `draft_incompatible:tokenizer` gated by server capability `draft_incompatible` for llama.cpp `--spec-type draft-simple` GGUF tokenizer headers and vLLM explicit `method: "draft_model"` `config.json` `vocab_size`.
 
 - 2026-12-03, [ADR 0038 removal amendment](design/adr/0038-tensorrt-llm-engine.md#amendment-removal-in-030-owner-decision-2026-12-03) (0.3.0): remove the built-in TensorRT-LLM implementation and its live qualification rows. Saved profiles remain readable and removable. Saved deployments still list, but cannot start or reserve resources (§1.1 R01, §9.4, §20 T68).
 

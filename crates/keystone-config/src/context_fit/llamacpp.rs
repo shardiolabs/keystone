@@ -427,7 +427,7 @@ pub fn measure(checkpoint: &Path, files: &LlamacppFiles) -> GgufFacts {
 /// missing or not a file, when a later shard names the set (llama.cpp
 /// refuses to load from one), or when a file lies outside the approved paths
 /// once symlinks resolve.
-fn draft_files(draft: &str, approved_paths: &[String]) -> Option<Vec<PathBuf>> {
+pub(crate) fn draft_files(draft: &str, approved_paths: &[String]) -> Option<Vec<PathBuf>> {
     let named = Path::new(draft);
     let shards: Vec<PathBuf> =
         match crate::checkpoint_layout::shard_of(named.file_name()?.to_str()?) {

@@ -596,6 +596,7 @@ fn live_profile_update_is_declared_both_ways() {
             INSTALLATION_UNSUPPORTED.to_owned(),
             FIXED_SHARE_MEMORY_TOTAL_CHANGED.to_owned(),
             SOURCE_INCOMPLETE.to_owned(),
+            DRAFT_INCOMPATIBLE.to_owned(),
             STOP_DURING_INITIALIZE.to_owned(),
             INFERENCE_BODY_LIMITS.to_owned(),
         ]
@@ -1266,6 +1267,7 @@ fn installation_unsupported_reaches_only_a_server_that_takes_it() {
             .iter()
             .filter(|reason| **reason != EDITABLE && **reason != FIXED_SHARE_MEMORY_TOTAL_CHANGED)
             .filter(|reason| !reason.starts_with("source_incomplete:"))
+            .filter(|reason| !reason.starts_with("draft_incompatible:"))
         {
             assert!(server_takes_refusal(&server, reason), "{reason}");
         }
@@ -1330,6 +1332,35 @@ fn source_incomplete_reaches_only_a_server_that_takes_it() {
     // The set is closed: no other suffix, and never a path.
     for reason in ["source_incomplete", "source_incomplete:/srv/models/toy"] {
         assert!(!keystone_protocol::execution::is_policy_refusal(reason));
+    }
+}
+
+// T67 — SPEC §13.3 / ADR 0017: a server without `draft_incompatible` cannot
+// decode `draft_incompatible:tokenizer`, so the host withholds it from older
+// servers and sends it only when advertised.
+#[test]
+fn draft_incompatible_reaches_only_a_server_that_takes_it() {
+    use capabilities::*;
+    assert_eq!(DRAFT_INCOMPATIBLE, "draft_incompatible");
+    assert!(CATALOGUE.contains(&(DRAFT_INCOMPATIBLE, Direction::HostToServer)));
+    assert!(agent_capabilities().contains(&DRAFT_INCOMPATIBLE.to_owned()));
+    assert!(!PLACEMENT_REQUIRED.contains(&DRAFT_INCOMPATIBLE));
+    assert!(agent_capabilities().len() <= MAX_DECLARED);
+    let older = vec![
+        LIVE_PROFILE_UPDATE.to_owned(),
+        LMCACHE.to_owned(),
+        INSTALLATION_UNSUPPORTED.to_owned(),
+        FIXED_SHARE_MEMORY_TOTAL_CHANGED.to_owned(),
+        SOURCE_INCOMPLETE.to_owned(),
+    ];
+    let reason = "draft_incompatible:tokenizer";
+    assert!(keystone_protocol::execution::is_policy_refusal(reason));
+    assert!(keystone_config::local_source::DRAFT_INCOMPATIBLE_CODES.contains(&reason));
+    assert!(server_takes_refusal(&server_capabilities(), reason));
+    assert!(!server_takes_refusal(&older, reason));
+    assert!(!server_takes_refusal(&[], reason));
+    for bad in ["draft_incompatible", "draft_incompatible:/srv/models/draft"] {
+        assert!(!keystone_protocol::execution::is_policy_refusal(bad));
     }
 }
 

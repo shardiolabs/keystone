@@ -238,6 +238,18 @@ A deployment on one machine can show these codes the same way:
   path on the host that is missing or holds no such file; correct that path.
   [What the source must hold](../operations/configuration.md#what-a-vllm-or-sglang-source-must-hold)
   lists the accepted file names.
+- `draft_incompatible:tokenizer` (llama.cpp, vLLM): the target and draft
+  models declare incompatible tokenizer or vocabulary-size metadata for
+  draft-model speculation (for llama.cpp `--spec-type draft-simple`: different
+  GGUF `llama_vocab_type`, `tokenizer.ggml.tokens` counts differing by more
+  than 128, or differing BOS/EOS IDs when both headers explicitly set
+  `add_bos_token`/`add_eos_token` true; for vLLM `--speculative-config` with
+  explicit `"method": "draft_model"`: unequal `config.json` `vocab_size`,
+  preferring `text_config.vocab_size`). Nothing starts. Pair a compatible draft
+  checkpoint or remove the draft configuration (`model.draft` or the engine's
+  draft arguments), deploy again and start it. Missing metadata, omitted method
+  selectors and specialized drafter methods (EAGLE, MTP, DFlash, DSpark,
+  LiLiCorr, n-gram) are not refused by this check.
 - `engine_config_file` (llama.cpp): `/etc/llama.cpp/config.ini` exists on the
   machine, so llama-server would read options Keystone cannot check. Nothing
   starts until the file is removed.

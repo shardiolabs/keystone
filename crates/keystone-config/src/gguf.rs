@@ -33,7 +33,23 @@ pub const MAX_ARRAY_ENTRIES: u64 = 1 << 20;
 const MAX_KEPT_ARRAY: u64 = 4096;
 /// The one string value sizing reads.
 pub const ARCHITECTURE_KEY: &str = "general.architecture";
-/// The longest architecture name kept.
+/// GGUF tokenizer family name (`"gpt2"`, `"llama"`, etc.).
+pub const TOKENIZER_MODEL_KEY: &str = "tokenizer.ggml.model";
+/// GGUF tokenizer vocabulary string array (only its length is recorded).
+pub const TOKENIZER_TOKENS_KEY: &str = "tokenizer.ggml.tokens";
+/// GGUF tokenizer BOS token id.
+pub const TOKENIZER_BOS_KEY: &str = "tokenizer.ggml.bos_token_id";
+/// GGUF tokenizer EOS token id.
+pub const TOKENIZER_EOS_KEY: &str = "tokenizer.ggml.eos_token_id";
+/// GGUF tokenizer flag enabling automatic BOS insertion.
+pub const TOKENIZER_ADD_BOS_KEY: &str = "tokenizer.ggml.add_bos_token";
+/// GGUF tokenizer flag enabling automatic EOS insertion.
+pub const TOKENIZER_ADD_EOS_KEY: &str = "tokenizer.ggml.add_eos_token";
+/// Maximum vocabulary size difference tolerated by llama.cpp v1.1.0
+/// (`17152752`, `common/speculative.cpp:32, 149`,
+/// `SPEC_VOCAB_MAX_SIZE_DIFFERENCE`).
+pub const SPEC_VOCAB_MAX_SIZE_DIFFERENCE: u64 = 128;
+/// The longest architecture or tokenizer model name kept.
 const MAX_ARCHITECTURE_BYTES: u64 = 256;
 
 const TYPE_UINT8: u32 = 0;
@@ -80,6 +96,99 @@ pub enum GgufValue {
     Integers(Vec<Option<u64>>),
 }
 
+/// `llama_vocab_type` classification mirrored from llama.cpp v1.1.0
+/// (`17152752`, `src/llama-vocab.cpp:2293-2447`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlamaVocabType {
+    None,
+    Spm,
+    Wpm,
+    Bpe,
+    Ugm,
+    Rwkv,
+    Test,
+    Plamo2,
+    Plamo3,
+}
+
+/// Map `tokenizer.ggml.model` to llama.cpp's `llama_vocab_type` (`17152752`,
+/// `src/llama-vocab.cpp:2293-2447`). Unknown strings return `None` so new
+/// upstream tokenizer names are never falsely refused.
+pub fn llama_vocab_type(model: &str) -> Option<LlamaVocabType> {
+    match model {
+        "no_vocab" | "none" => Some(LlamaVocabType::None),
+        "llama" => Some(LlamaVocabType::Spm),
+        "bert" => Some(LlamaVocabType::Wpm),
+        "gpt2" | "hybriddna" | "whitespace" | "gemma4" => Some(LlamaVocabType::Bpe),
+        "t5" => Some(LlamaVocabType::Ugm),
+        "rwkv" => Some(LlamaVocabType::Rwkv),
+        "test" => Some(LlamaVocabType::Test),
+        "plamo2" => Some(LlamaVocabType::Plamo2),
+        "plamo3" => Some(LlamaVocabType::Plamo3),
+        _ => None,
+    }
+}
+
+/// Tokenizer metadata read from a GGUF header without loading vocabulary
+/// strings. Used only as a negative compatibility check for llama.cpp
+/// `draft-simple` speculation: missing fields remain unknown and never cause
+/// a refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GgufTokenizerFacts {
+    pub model: Option<String>,
+    pub vocab_size: Option<u64>,
+    pub add_bos_token: Option<bool>,
+    pub bos_token_id: Option<u64>,
+    pub add_eos_token: Option<bool>,
+    pub eos_token_id: Option<u64>,
+}
+
+impl GgufTokenizerFacts {
+    /// True only when llama.cpp v1.1.0's `common_speculative_are_compatible`
+    /// (`17152752`, `common/speculative.cpp:108-167`) is guaranteed to reject
+    /// the pair based on header metadata alone:
+    ///
+    /// - Both declare a known `tokenizer.ggml.model` mapping to different
+    ///   `llama_vocab_type` values (`common/speculative.cpp:120`);
+    /// - Both declare `tokenizer.ggml.tokens` string arrays whose counts
+    ///   differ by more than `SPEC_VOCAB_MAX_SIZE_DIFFERENCE` (128,
+    ///   `common/speculative.cpp:32, 149`);
+    /// - Both explicitly set `tokenizer.ggml.add_bos_token = true` and declare
+    ///   different `bos_token_id` values (`common/speculative.cpp:126-132`;
+    ///   `false` or absent is left alone because defaults vary by vocab type
+    ///   and Gemma4 overrides `false` to `true` in `llama-vocab.cpp:3018`);
+    /// - Both explicitly set `tokenizer.ggml.add_eos_token = true` and declare
+    ///   different `eos_token_id` values (`common/speculative.cpp:134-140`;
+    ///   `false` or absent is left alone so base/instruct pairs with different
+    ///   EOS ids and `add_eos_token = false` are never falsely refused).
+    pub fn mismatches(&self, other: &Self) -> bool {
+        let vocab_type_mismatch = match (
+            self.model.as_deref().and_then(llama_vocab_type),
+            other.model.as_deref().and_then(llama_vocab_type),
+        ) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        };
+        let vocab_size_mismatch = match (self.vocab_size, other.vocab_size) {
+            (Some(a), Some(b)) => a.abs_diff(b) > SPEC_VOCAB_MAX_SIZE_DIFFERENCE,
+            _ => false,
+        };
+        let bos_mismatch = self.add_bos_token == Some(true)
+            && other.add_bos_token == Some(true)
+            && matches!(
+                (self.bos_token_id, other.bos_token_id),
+                (Some(a), Some(b)) if a != b
+            );
+        let eos_mismatch = self.add_eos_token == Some(true)
+            && other.add_eos_token == Some(true)
+            && matches!(
+                (self.eos_token_id, other.eos_token_id),
+                (Some(a), Some(b)) if a != b
+            );
+        vocab_type_mismatch || vocab_size_mismatch || bos_mismatch || eos_mismatch
+    }
+}
+
 /// What a GGUF header states that sizing reads.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct GgufHeader {
@@ -87,6 +196,8 @@ pub struct GgufHeader {
     pub tensor_count: u64,
     /// Every key the header names, kept or not.
     pub keys: BTreeSet<String>,
+    /// Length of `tokenizer.ggml.tokens` when present as a non-empty string array.
+    tokenizer_vocab_size: Option<u64>,
     values: BTreeMap<String, GgufValue>,
 }
 
@@ -99,6 +210,30 @@ impl GgufHeader {
     pub fn architecture(&self) -> Option<&str> {
         match self.values.get(ARCHITECTURE_KEY)? {
             GgufValue::String(name) => Some(name),
+            _ => None,
+        }
+    }
+
+    /// Bounded tokenizer metadata from this GGUF header (no token strings kept).
+    pub fn tokenizer_facts(&self) -> GgufTokenizerFacts {
+        let model = match self.values.get(TOKENIZER_MODEL_KEY) {
+            Some(GgufValue::String(name)) if !name.is_empty() => Some(name.clone()),
+            _ => None,
+        };
+        GgufTokenizerFacts {
+            model,
+            vocab_size: self.tokenizer_vocab_size.filter(|&count| count > 0),
+            add_bos_token: self.bool(TOKENIZER_ADD_BOS_KEY),
+            bos_token_id: self.uint(TOKENIZER_BOS_KEY),
+            add_eos_token: self.bool(TOKENIZER_ADD_EOS_KEY),
+            eos_token_id: self.uint(TOKENIZER_EOS_KEY),
+        }
+    }
+
+    /// A boolean scalar.
+    pub fn bool(&self, key: &str) -> Option<bool> {
+        match self.values.get(key)? {
+            GgufValue::Bool(value) => Some(*value),
             _ => None,
         }
     }
@@ -319,9 +454,12 @@ fn read_header_inner<R: Read>(source: R) -> Result<(GgufHeader, Bounded<R>), Ggu
             if count > MAX_ARRAY_ENTRIES {
                 return Err(GgufError::Bound("array length"));
             }
+            if key == TOKENIZER_TOKENS_KEY && element == TYPE_STRING && count > 0 {
+                header.tokenizer_vocab_size = Some(count);
+            }
             reader.array(element, count)?
         } else if kind == TYPE_STRING {
-            let keep = key == ARCHITECTURE_KEY;
+            let keep = key == ARCHITECTURE_KEY || key == TOKENIZER_MODEL_KEY;
             let length = reader.u64()?;
             if length > MAX_STRING_BYTES {
                 return Err(GgufError::Bound("string length"));
@@ -459,5 +597,209 @@ impl<R: Read> Bounded<R> {
             values.push(value);
         }
         Ok(Some(GgufValue::Integers(values)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn gguf_with_entries(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+        for (key, encoded_value) in entries {
+            push_str(&mut buf, key);
+            buf.extend_from_slice(encoded_value);
+        }
+        buf
+    }
+
+    fn encode_string(s: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&TYPE_STRING.to_le_bytes());
+        push_str(&mut out, s);
+        out
+    }
+
+    fn encode_bool(v: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&TYPE_BOOL.to_le_bytes());
+        out.push(u8::from(v));
+        out
+    }
+
+    fn encode_i32(v: i32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&TYPE_INT32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+        out
+    }
+
+    fn encode_u32(v: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&TYPE_UINT32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+        out
+    }
+
+    fn encode_string_array(count: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&TYPE_ARRAY.to_le_bytes());
+        out.extend_from_slice(&TYPE_STRING.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for _ in 0..count {
+            push_str(&mut out, "x");
+        }
+        out
+    }
+
+    fn encode_u32_array(values: &[u32]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&TYPE_ARRAY.to_le_bytes());
+        out.extend_from_slice(&TYPE_UINT32.to_le_bytes());
+        out.extend_from_slice(&(values.len() as u64).to_le_bytes());
+        for value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out
+    }
+
+    // T67: direct unit coverage of GGUF tokenizer header parsing edge cases.
+    #[test]
+    fn t67_tokenizer_facts_handles_edge_cases_bounded() {
+        // Non-string tokens array, over-long model string (>256 bytes), and
+        // negative BOS id all degrade cleanly to `None`.
+        let long_model = "a".repeat(257);
+        let raw = gguf_with_entries(&[
+            (TOKENIZER_MODEL_KEY, encode_string(&long_model)),
+            (TOKENIZER_TOKENS_KEY, encode_u32_array(&[1, 2, 3])),
+            (TOKENIZER_BOS_KEY, encode_i32(-1)),
+            (TOKENIZER_ADD_BOS_KEY, encode_bool(true)),
+            (TOKENIZER_ADD_EOS_KEY, encode_bool(false)),
+        ]);
+        let facts = read_header(raw.as_slice()).unwrap().tokenizer_facts();
+        assert_eq!(facts.model, None);
+        assert_eq!(facts.vocab_size, None);
+        assert_eq!(facts.bos_token_id, None);
+        assert_eq!(facts.add_bos_token, Some(true));
+        assert_eq!(facts.add_eos_token, Some(false));
+
+        // Empty string array records `None` for vocab_size.
+        let empty_tokens = gguf_with_entries(&[
+            (TOKENIZER_MODEL_KEY, encode_string("gpt2")),
+            (TOKENIZER_TOKENS_KEY, encode_string_array(0)),
+            (TOKENIZER_BOS_KEY, encode_u32(1)),
+            (TOKENIZER_EOS_KEY, encode_u32(2)),
+        ]);
+        let empty_facts = read_header(empty_tokens.as_slice())
+            .unwrap()
+            .tokenizer_facts();
+        assert_eq!(empty_facts.model.as_deref(), Some("gpt2"));
+        assert_eq!(empty_facts.vocab_size, None);
+        assert_eq!(empty_facts.bos_token_id, Some(1));
+        assert_eq!(empty_facts.eos_token_id, Some(2));
+    }
+
+    // T67: GgufTokenizerFacts::mismatches mirrors llama.cpp v1.1.0
+    // `common_speculative_are_compatible` without false positives.
+    #[test]
+    fn t67_tokenizer_facts_mismatch_mirrors_llamacpp_tolerance() {
+        let base = GgufTokenizerFacts {
+            model: Some("gpt2".into()),
+            vocab_size: Some(151_936),
+            add_bos_token: Some(false),
+            bos_token_id: Some(151_643),
+            add_eos_token: Some(false),
+            eos_token_id: Some(151_645),
+        };
+
+        // 128-token difference is tolerated by llama.cpp (SPEC_VOCAB_MAX_SIZE_DIFFERENCE).
+        let diff_128 = GgufTokenizerFacts {
+            vocab_size: Some(152_064),
+            ..base.clone()
+        };
+        assert!(!base.mismatches(&diff_128));
+
+        // 129-token difference is refused.
+        let diff_129 = GgufTokenizerFacts {
+            vocab_size: Some(152_065),
+            ..base.clone()
+        };
+        assert!(base.mismatches(&diff_129));
+
+        // Two strings mapping to the same llama_vocab_type (BPE) are compatible.
+        let gemma4_bpe = GgufTokenizerFacts {
+            model: Some("gemma4".into()),
+            ..base.clone()
+        };
+        assert!(!base.mismatches(&gemma4_bpe));
+
+        // Different llama_vocab_type (BPE vs SPM) is refused.
+        let spm = GgufTokenizerFacts {
+            model: Some("llama".into()),
+            ..base.clone()
+        };
+        assert!(base.mismatches(&spm));
+
+        // Unknown tokenizer model name stays unknown (never falsely refused).
+        let unknown = GgufTokenizerFacts {
+            model: Some("future_tokenizer_v9".into()),
+            ..base.clone()
+        };
+        assert!(!base.mismatches(&unknown));
+
+        // Different EOS id with add_eos_token = false (base vs instruct) is allowed.
+        let diff_eos_off = GgufTokenizerFacts {
+            eos_token_id: Some(151_643),
+            ..base.clone()
+        };
+        assert!(!base.mismatches(&diff_eos_off));
+
+        // Different EOS id with add_eos_token absent on one side is allowed.
+        let diff_eos_absent = GgufTokenizerFacts {
+            add_eos_token: None,
+            eos_token_id: Some(151_643),
+            ..base.clone()
+        };
+        assert!(!base.mismatches(&diff_eos_absent));
+
+        // Different EOS id with both add_eos_token = true is refused.
+        let eos_on_a = GgufTokenizerFacts {
+            add_eos_token: Some(true),
+            eos_token_id: Some(2),
+            ..base.clone()
+        };
+        let eos_on_b = GgufTokenizerFacts {
+            add_eos_token: Some(true),
+            eos_token_id: Some(9),
+            ..base.clone()
+        };
+        assert!(eos_on_a.mismatches(&eos_on_b));
+
+        // Different BOS id with add_bos_token = false is allowed; both true is refused.
+        let bos_off_b = GgufTokenizerFacts {
+            bos_token_id: Some(99),
+            ..base.clone()
+        };
+        assert!(!base.mismatches(&bos_off_b));
+        let bos_on_a = GgufTokenizerFacts {
+            add_bos_token: Some(true),
+            bos_token_id: Some(1),
+            ..base.clone()
+        };
+        let bos_on_b = GgufTokenizerFacts {
+            add_bos_token: Some(true),
+            bos_token_id: Some(99),
+            ..base.clone()
+        };
+        assert!(bos_on_a.mismatches(&bos_on_b));
     }
 }
