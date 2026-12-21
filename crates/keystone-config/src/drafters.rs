@@ -307,8 +307,14 @@ impl Catalog {
                         Some(_) => "equal",
                         None => "unknown",
                     };
+                    let evidence = if pair.is_some() {
+                        "measured"
+                    } else {
+                        "not_measured"
+                    };
                     json!({"id": m.id, "entry": m.entry, "baseline": m.baseline,
                 "scope": m.scope, "metrics": m.metrics, "metric": pair.map(|p| p.0),
+                "evidence": evidence,
                 "outcome": outcome, "reason": reason, "source": m.source,
                 "target": entry.map(|e| &e.target),
                 "drafter": entry.and_then(|e| e.drafter.as_ref()),
@@ -1179,5 +1185,36 @@ mod tests {
         bad_scope["measurements"][0]["scope"]["launch_settings"] =
             json!({"args": ["--dllm-algorithm", "LinearSpec"]});
         assert!(load(bad_scope).is_err());
+    }
+
+    // T51: every comparison row carries an explicit `evidence` label
+    // (`measured` vs `not_measured`) reflecting whether a paired throughput
+    // observation actually backs the outcome.
+    #[test]
+    fn comparisons_label_evidence_measured_versus_not_measured() {
+        let catalog = load(fixture()).unwrap();
+        let rows = catalog.comparisons(None);
+        // Plain baseline row has no baseline of its own -> not_measured.
+        assert_eq!(rows[0]["evidence"], "not_measured");
+        assert_eq!(rows[0]["outcome"], "unknown");
+        // Paired drafter row has both candidate and baseline decode_tps -> measured.
+        assert_eq!(rows[1]["evidence"], "measured");
+        assert_eq!(rows[1]["outcome"], "slower");
+
+        // When candidate lacks both decode_tps and aggregate_tps, even with a
+        // baseline, throughput comparison is not_measured.
+        let mut no_tps = fixture();
+        no_tps["measurements"][1]["metrics"] = json!({"ttft_s": 0.4});
+        let no_tps_rows = load(no_tps).unwrap().comparisons(None);
+        assert_eq!(no_tps_rows[1]["evidence"], "not_measured");
+        assert_eq!(no_tps_rows[1]["outcome"], "unknown");
+
+        // When non-speculative launch settings differ, comparison is not_measured.
+        let mut mismatched = fixture();
+        mismatched["entries"][0]["deployment"]["engine_config"] = json!({"context_length": 4096});
+        mismatched["entries"][1]["deployment"]["engine_config"]["context_length"] = json!(8192);
+        let mismatched_rows = load(mismatched).unwrap().comparisons(None);
+        assert_eq!(mismatched_rows[1]["evidence"], "not_measured");
+        assert_eq!(mismatched_rows[1]["outcome"], "unknown");
     }
 }

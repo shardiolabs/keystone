@@ -374,3 +374,183 @@ fn measured_only_entries_are_not_generation_candidates() {
         .contains("not supported by the declared-source adapter"));
     assert!(!dir.path().join("must-not-exist").exists());
 }
+
+// T51: catalogs, entries, and scopes without observations explicitly print
+// "not measured", and comparison rows label measured vs not measured evidence
+// without emitting recommendations.
+#[test]
+fn drafter_views_print_not_measured_explicitly_for_unobserved_scopes_and_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("drafters.yaml");
+    let scope_file = dir.path().join("scope.yaml");
+
+    // 1. Catalog with zero measurements: both `show` and `compare` print
+    // "not measured" explicitly; JSON `compare` stays `[]`.
+    std::fs::write(&file, catalog().to_string()).unwrap();
+    for action in ["show", "compare"] {
+        let output = run(
+            dir.path(),
+            &[action, "drafters", "--file", file.to_str().unwrap()],
+        );
+        let text = success(&output);
+        assert!(
+            text.contains("not measured"),
+            "{action}: expected explicit 'not measured': {text}"
+        );
+        assert!(
+            !text.to_ascii_lowercase().contains("recommended"),
+            "{action}: must not emit a recommendation: {text}"
+        );
+    }
+
+    // 2. Catalog with two entries where only one is measured, plus an
+    // unmatched `--scope` filter and a paired vs unpaired comparison.
+    let mut data = catalog();
+    let mut second = data["entries"][0].clone();
+    second["id"] = json!("unmeasured-candidate");
+    second["method"] = json!("dflash");
+    let pin = json!({"hf": format!("example/drafter@{}", "b".repeat(40))});
+    second["drafter"] = pin.clone();
+    second["lineage"]["relationship"] = json!("trained_for");
+    second["deployment"]
+        .as_object_mut()
+        .unwrap()
+        .remove("speculation");
+    second["deployment"]["model"]["draft"] = pin;
+    second["deployment"]["engine_config"]["accept_extra_args"] = json!(true);
+    second["deployment"]["engine_config"]["extra_args"] = json!([
+        "--speculative-config",
+        "{\"method\":\"dflash\",\"num_speculative_tokens\":4}"
+    ]);
+    data["entries"].as_array_mut().unwrap().push(second);
+    let recorded_scope = json!({
+        "engine_build": "0.32.0 test fixture",
+        "device": "one test GPU",
+        "context": "short prompts",
+        "concurrency": 1,
+        "workload": "chat",
+        "launch_settings": {},
+        "cache": "cold",
+        "uncertainty": "not reported"
+    });
+    data["measurements"] = json!([{
+        "id": "base-obs",
+        "entry": "plain",
+        "scope": recorded_scope,
+        "metrics": {"decode_tps": 50.0},
+        "source": "https://example.invalid/base",
+        "quality": "not assessed"
+    }]);
+    std::fs::write(&file, data.to_string()).unwrap();
+
+    // `show drafters` names the unmeasured entry under "not measured".
+    let show_out = run(
+        dir.path(),
+        &["show", "drafters", "--file", file.to_str().unwrap()],
+    );
+    let show_text = success(&show_out);
+    assert!(
+        show_text.contains("Unmeasured entries (not measured): unmeasured-candidate"),
+        "{show_text}"
+    );
+
+    // `compare drafters` on the single unpaired baseline row labels Evidence
+    // as "not measured" in text and "not_measured" in JSON.
+    let cmp_text = success(&run(
+        dir.path(),
+        &["compare", "drafters", "--file", file.to_str().unwrap()],
+    ))
+    .to_owned();
+    assert!(
+        cmp_text
+            .lines()
+            .any(|line| line.trim_start().starts_with("Evidence") && line.contains("not measured")),
+        "{cmp_text}"
+    );
+    let cmp_json: Value = serde_json::from_str(success(&run(
+        dir.path(),
+        &[
+            "compare",
+            "drafters",
+            "--file",
+            file.to_str().unwrap(),
+            "--json",
+        ],
+    )))
+    .unwrap();
+    assert_eq!(cmp_json[0]["evidence"], "not_measured");
+
+    // `compare drafters --scope` with an unmatched scope prints "not measured"
+    // in text while keeping `[]` in JSON.
+    let mut unmatched_scope = recorded_scope.clone();
+    unmatched_scope["context"] = json!("long prompts");
+    std::fs::write(&scope_file, unmatched_scope.to_string()).unwrap();
+    let scoped_text = success(&run(
+        dir.path(),
+        &[
+            "compare",
+            "drafters",
+            "--file",
+            file.to_str().unwrap(),
+            "--scope",
+            scope_file.to_str().unwrap(),
+        ],
+    ))
+    .to_owned();
+    assert!(
+        scoped_text.contains("Scope status: not measured"),
+        "{scoped_text}"
+    );
+    let scoped_json: Value = serde_json::from_str(success(&run(
+        dir.path(),
+        &[
+            "compare",
+            "drafters",
+            "--file",
+            file.to_str().unwrap(),
+            "--scope",
+            scope_file.to_str().unwrap(),
+            "--json",
+        ],
+    )))
+    .unwrap();
+    assert_eq!(scoped_json, json!([]));
+
+    // Adding a paired observation marks it "measured" in both text and JSON.
+    data["measurements"].as_array_mut().unwrap().push(json!({
+        "id": "draft-obs",
+        "entry": "unmeasured-candidate",
+        "baseline": "base-obs",
+        "scope": recorded_scope,
+        "metrics": {"decode_tps": 62.5},
+        "source": "https://example.invalid/draft",
+        "quality": "not assessed"
+    }));
+    std::fs::write(&file, data.to_string()).unwrap();
+    let paired_text = success(&run(
+        dir.path(),
+        &["compare", "drafters", "--file", file.to_str().unwrap()],
+    ))
+    .to_owned();
+    assert!(
+        paired_text.lines().any(|line| {
+            line.trim_start().starts_with("Evidence")
+                && line.contains("measured")
+                && !line.contains("not measured")
+        }),
+        "{paired_text}"
+    );
+    let paired_json: Value = serde_json::from_str(success(&run(
+        dir.path(),
+        &[
+            "compare",
+            "drafters",
+            "--file",
+            file.to_str().unwrap(),
+            "--json",
+        ],
+    )))
+    .unwrap();
+    assert_eq!(paired_json[1]["evidence"], "measured");
+    assert_eq!(paired_json[1]["outcome"], "faster");
+}
