@@ -290,10 +290,29 @@ fn release_137_environment_escapes_are_refused_even_when_approved() {
         "TF_MINIMAX_RANK",
         "TF_NEMOTRON_WORLD",
         "TF_Q27_IDLE_RELEASE",
+        "TF_SLIDE_AUTO",
+        "TF_SLIDE_AUTO_ALL",
+        "TF_DRM_CARD",
+        "TF_HEAT_ROOT",
+        "GLM_EP",
+        "HF_TOKEN_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "TF_STAGE_LAYOUT",
+        "TF_STAGE_PEERS",
+        "TF_STAGE_RANK",
+        "TF_STAGE_SECRET_FILE",
+        "TF_STAGE_TIMEOUT_S",
+        "TF_STAGE_WORLD",
+        "TF_TP_RANK",
+        "TF_TP_WORLD",
+        "TF_TP_MASTER",
+        "TF_TP_PORT",
+        "TF_TP_ROCE_HCA",
     ] {
         let (mut deployment, mut host) = native();
         host["runtime_profiles"]["local"]["security"]["approved_env"] =
-            json!(["TF_*", "TENSORFOLD_*"]);
+            json!(["TF_*", "TENSORFOLD_*", "GLM_*", "HF_*", "DYLD_*"]);
         deployment["engine_config"]["env"] = json!({name: "x"});
         let error = resolve_effective(&deployment, &host).unwrap_err();
         assert!(
@@ -302,6 +321,21 @@ fn release_137_environment_escapes_are_refused_even_when_approved() {
                 .starts_with(&format!("engine_env_reserved:{name}:")),
             "{name}: {error}"
         );
+    }
+    // NCCL_* is owned globally across all engines (engine_env::OWNED_PREFIXES).
+    for nccl in ["NCCL_DEBUG_FILE", "NCCL_GRAPH_FILE"] {
+        let (deployment, mut host) = native();
+        host["runtime_profiles"]["local"]["env"] = json!({nccl: "/tmp/nccl"});
+        let error = resolve_effective(&deployment, &host).unwrap_err();
+        assert_eq!(error.detail, format!("engine_env_reserved:{nccl}"));
+    }
+    // Offline local cache directories stay approvable alongside HF_HUB_OFFLINE=1.
+    for allowed in ["HF_HOME", "HF_HUB_CACHE"] {
+        let (mut deployment, mut host) = native();
+        host["runtime_profiles"]["local"]["security"]["approved_env"] = json!(["HF_*"]);
+        deployment["engine_config"]["env"] = json!({allowed: "/srv/hf"});
+        resolve_effective(&deployment, &host)
+            .unwrap_or_else(|error| panic!("{allowed} should stay approvable: {error}"));
     }
 }
 
