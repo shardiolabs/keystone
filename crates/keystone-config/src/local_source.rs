@@ -162,7 +162,7 @@ fn pass_through_holds(target: Option<&str>, names: &[&str]) -> bool {
 ///   `draft-simple` (`common/speculative.cpp:285, 108-167, 3366`).
 /// - `vLLM` `v0.35.0`: `--speculative-config` with explicit
 ///   `"method": "draft_model"` (`vllm/config/speculative.py:2063-2078`,
-///   `vllm/v1/worker/gpu/spec_decode/standalone_ar/config.py:16`).
+///   `vllm/v1/worker/gpu/spec_decode/standalone_ar/config.py:11, 15`).
 ///
 /// Unreadable files, absent metadata, omitted method selectors, and
 /// specialized drafter methods (EAGLE, MTP, DFlash, DSpark, LiLiCorr, n-gram)
@@ -270,7 +270,7 @@ fn long_option_values<'a>(args: &'a [String], canonical: &str) -> Vec<&'a str> {
 /// In vLLM `v0.35.0`, `SpeculativeConfig.verify_equal_vocab_size_if_draft_model`
 /// (`vllm/config/speculative.py:2063-2078`) raises `ValueError` unconditionally
 /// when `draft_has_own_vocab` is true, and `StandaloneARSpeculatorConfig`
-/// (`vllm/v1/worker/gpu/spec_decode/standalone_ar/config.py:16`,
+/// (`vllm/v1/worker/gpu/spec_decode/standalone_ar/config.py:11, 15`,
 /// `base_method = "draft_model"`) is the only speculator with
 /// `draft_has_own_vocab = True`. When `method` is omitted, vLLM auto-detects
 /// EAGLE/DFlash/DSpark/MTP/declared speculators from the draft checkpoint
@@ -339,6 +339,11 @@ pub fn check_draft_tokenizer_compatibility(
                 return Ok(());
             };
             if !vllm_is_draft_model_method(&all_args) {
+                return Ok(());
+            }
+            // `--hf-overrides` can alter the target or draft `vocab_size` vLLM
+            // compares at load time, so raw `config.json` is not authoritative.
+            if !long_option_values(&all_args, "--hf-overrides").is_empty() {
                 return Ok(());
             }
             let target_path: Option<PathBuf> =
@@ -869,6 +874,18 @@ mod tests {
             ],
         );
         assert_eq!(check_effective(&vllm_draft), Err(DRAFT_TOKENIZER_MISMATCH));
+
+        // vLLM `--hf-overrides` -> skipped (may override `vocab_size` at load).
+        let vllm_hf_overrides = make_hf(
+            Engine::Vllm,
+            vec![
+                "--hf-overrides".into(),
+                r#"{"vocab_size":128256}"#.into(),
+                "--speculative-config".into(),
+                r#"{"method":"draft_model","num_speculative_tokens":4}"#.into(),
+            ],
+        );
+        assert_eq!(check_effective(&vllm_hf_overrides), Ok(()));
 
         // vLLM omitted `method` -> skipped (vLLM auto-detects EAGLE/DFlash/MTP
         // from the draft checkpoint).

@@ -1,6 +1,6 @@
 # Status: Pre-launch draft tokenizer and vocabulary mismatch refusal (`draft_incompatible:tokenizer`) — 2026-12-21 (branch `feat/draft-tokenizer-mismatch`)
 
-Owner direction (2026-12-21, NeuralSplice 1.0 follow-up): add an offline,
+Owner direction (2026-12-21): add an offline,
 fail-closed negative compatibility check before launch for `draft-model`
 speculative pairs, gated by a version-skew server capability
 ([SPEC](../SPEC.md#133-local-authority-and-security) §13.3, T67;
@@ -34,10 +34,10 @@ What changed:
   - **vLLM (pinned `v0.35.0`):** runs only when `--speculative-config` is a
     JSON object explicitly declaring `"method": "draft_model"`
     (`vllm/config/speculative.py:2063-2078`,
-    `vllm/v1/worker/gpu/spec_decode/standalone_ar/config.py:16`), comparing
+    `vllm/v1/worker/gpu/spec_decode/standalone_ar/config.py:11, 15`), comparing
     `config.json` `vocab_size` (preferring `text_config.vocab_size` on
-    multimodal targets per `vllm/config/model.py:1875` and honoring local
-    `--hf-config-path` overrides).
+    multimodal targets per `vllm/config/model.py:1875`, honoring local
+    `--hf-config-path` overrides, and skipping when `--hf-overrides` is set).
   - **SGLang:** intentionally omitted until pinned upstream source confirms an
     unconditional `vocab_size` rejection for `STANDALONE`.
   - Strictly a negative check: unreadable files, missing metadata, omitted
@@ -61,10 +61,11 @@ Verification (CPU and Fake-engine tests only; not live qualification):
   and `keystone-cli` (`an_incomplete_source_refusal_is_named_with_its_hint`,
   `site_errors_page`, `wording_gate`).
 - Deep suites (`scripts/ci-local.sh --only core` and `--only workspace`):
-  5,584 passed; 42 pre-existing unrelated failures on `origin/main` / local
-  umask (`lmcache` env order, `vllm_frozen`, 8 `keystone-config` golden
-  fingerprint tests, 4 `protocol_v2` probe tests, and `keystone-cli` temp-dir
-  mode 775 checks); zero failures in any touched crate or test.
+  5,584 passed with no new failures against `origin/main` (`0ae83f44`); all 42
+  failures are pre-existing on `origin/main` or from local umask (`lmcache`
+  env order, `vllm_frozen`, 8 `keystone-config` integration golden fingerprint
+  tests, 4 `keystone-protocol` `protocol_v2` probe tests, and `keystone-cli`
+  temp-dir mode 775 checks).
 - CPU and Fake-engine tests are not live qualification; live verification on
   both `llama.cpp` (`--spec-type draft-simple`) and `vLLM`
   (`method: "draft_model"`) — one mismatched pair refused before launch and

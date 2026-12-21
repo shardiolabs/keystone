@@ -1335,7 +1335,7 @@ fn source_incomplete_reaches_only_a_server_that_takes_it() {
     }
 }
 
-// T51 — SPEC §13.3 / ADR 0017: a server without `draft_incompatible` cannot
+// T67 — SPEC §13.3 / ADR 0017: a server without `draft_incompatible` cannot
 // decode `draft_incompatible:tokenizer`, so the host withholds it from older
 // servers and sends it only when advertised.
 #[test]
