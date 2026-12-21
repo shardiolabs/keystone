@@ -118,7 +118,11 @@ conditions, uncertainty and source file. A missing no-drafter baseline is
 `unknown`; a drafter can be slower than plain generation. Quality evidence is
 separate: faster does not mean approved. To filter, copy one measurement's
 `scope` mapping into a local YAML file and pass `--scope scope.yaml`; only exact
-matches are shown, with no extrapolation to another workload or device.
+matches are shown, with no extrapolation to another workload or device. When a
+catalog, an entry, or a filtered scope has no matching observations, the text
+output prints `not measured` explicitly, and each comparison row reports its
+pairing status (`paired`, `baseline`, `unpaired`, `not comparable`, or
+`no common throughput metric`).
 
 Select an entry yourself and generate an ordinary deployment:
 

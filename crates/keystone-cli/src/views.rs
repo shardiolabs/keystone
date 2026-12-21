@@ -56,7 +56,7 @@ pub fn render(command: &Command, value: &Value, context: &Context) -> String {
         Command::Validate { .. } => validate(value),
         Command::ValidateDrafters { .. } => record("Drafter catalog valid", value),
         Command::ShowDrafters { .. } => show_drafters(value),
-        Command::CompareDrafters { .. } => compare_drafters(value),
+        Command::CompareDrafters { scope, .. } => compare_drafters(value, scope.is_some()),
         Command::GenerateDeployment { .. } => {
             keystone_config::yaml_emit::to_block_yaml(&value["deployment"])
         }
@@ -305,6 +305,19 @@ fn measurement_detail(value: &Value) -> Detail {
         .row("Source", unknown(&value["source"]))
 }
 
+fn comparison_label(value: &Value) -> String {
+    match value.as_str() {
+        Some("paired") => "paired".to_owned(),
+        Some("baseline") => "baseline".to_owned(),
+        Some("unpaired") => "unpaired (no baseline)".to_owned(),
+        Some("not_comparable") => "not comparable".to_owned(),
+        Some("no_common_metric") => "no common throughput metric".to_owned(),
+        Some(other) => other.to_owned(),
+        None if value.is_null() => "unknown".to_owned(),
+        None => s(value),
+    }
+}
+
 fn show_drafters(value: &Value) -> String {
     let mut text = record(
         "Drafter catalog (advisory only)",
@@ -314,16 +327,56 @@ fn show_drafters(value: &Value) -> String {
             "entries": value["entries"],
         }),
     );
-    for measurement in value["measurements"].as_array().into_iter().flatten() {
-        text.push('\n');
-        text.push_str(&measurement_detail(measurement).render());
+    let measurements = value["measurements"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if measurements.is_empty() {
+        text.push_str("\nMeasurements: not measured (no recorded observations in this catalog)\n");
+    } else {
+        let unmeasured: Vec<&str> = value["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["id"].as_str())
+            .filter(|id| {
+                !measurements
+                    .iter()
+                    .any(|m| m["entry"].as_str() == Some(*id))
+            })
+            .collect();
+        if !unmeasured.is_empty() {
+            let mut detail = Detail::new("Entries without observations (not measured)");
+            for id in unmeasured {
+                detail = detail.row("Entry", id);
+            }
+            text.push('\n');
+            text.push_str(&detail.render());
+        }
+        for measurement in measurements {
+            text.push('\n');
+            text.push_str(&measurement_detail(measurement).render());
+        }
     }
     text
 }
 
-fn compare_drafters(value: &Value) -> String {
+fn compare_drafters(value: &Value, scoped: bool) -> String {
     let mut text = "Measured comparisons (not recommendations)\n".to_owned();
-    for row in value.as_array().into_iter().flatten() {
+    let rows = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if rows.is_empty() {
+        if scoped {
+            text.push_str(
+                "\nFiltered scope: not measured (no matching observations in this catalog)\n",
+            );
+        } else {
+            text.push_str(
+                "\nMeasurements: not measured (no recorded observations in this catalog)\n",
+            );
+        }
+        return text;
+    }
+    for row in rows {
         let mut detail = measurement_detail(row)
             .row("Target", s(&row["target"]))
             .row(
@@ -336,6 +389,7 @@ fn compare_drafters(value: &Value) -> String {
             .row("Engine", s(&row["engine"]))
             .row("Engine build", s(&row["engine_build"]))
             .row("Method", s(&row["method"]))
+            .row("Comparison", comparison_label(&row["comparison"]))
             .row("Outcome", s(&row["outcome"]))
             .row("Reason", s(&row["reason"]))
             .row("Launch settings", s(&row["entry_launch_settings"]))
