@@ -352,7 +352,7 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
     ),
     ("TF_Q27_IDLE_RELEASE", "Keystone owns the idle policy"),
     // ADR 0039 amendment A4 (2026-12-21): source/interface audit through 1.4.7
-    // across `docs/environment-names.md`, `runtime-a.md`, and `runtime-b.md`.
+    // across all six `docs/environment-names*` inventory files.
     (
         "TF_BODY_GATE_DUMP",
         "it logs request-derived gate diagnostics",
@@ -534,6 +534,196 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
     ),
     (
         "TF_FLASHNEXT_TP_SHARED_DRAWS",
+        "the native line serves one GPU and no peer group",
+    ),
+    // ADR 0039 amendment A4 follow-up (2026-12-21): 1.3.7-era learning,
+    // external-path/loader, Hugging Face credential, and peer-group (TF_STAGE_*
+    // including 1.4.7's TF_STAGE_LAYOUT, TF_TP_*, GLM_EP) closure across all
+    // six v1.4.7 inventory files. `TF_SLIDE_AUTO` stays approvable because it
+    // defaults on under `--slide` and `0`/`false` is its only off-switch.
+    (
+        "TF_SLIDE_AUTO_ALL",
+        "it widens automatic learning to every key's chat turns under --slide",
+    ),
+    (
+        "TF_DRM_CARD",
+        "it opens a DRM device path for GPU carveout, which Keystone owns",
+    ),
+    (
+        "TF_HEAT_ROOT",
+        "it reads thermal files from an operator-supplied filesystem path",
+    ),
+    ("GLM_EP", "the native line serves one GPU and no peer group"),
+    (
+        "HF_TOKEN",
+        "Keystone runs the engine offline and never forwards Hugging Face credentials",
+    ),
+    (
+        "HUGGING_FACE_HUB_TOKEN",
+        "Keystone runs the engine offline and never forwards Hugging Face credentials",
+    ),
+    (
+        "HF_TOKEN_PATH",
+        "Keystone runs the engine offline and never forwards Hugging Face credentials",
+    ),
+    (
+        "DYLD_LIBRARY_PATH",
+        "it loads dynamic libraries outside the measured installation",
+    ),
+    (
+        "DYLD_FALLBACK_LIBRARY_PATH",
+        "it loads dynamic libraries outside the measured installation",
+    ),
+    (
+        "TF_STAGE_LAYOUT",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_STAGE_PEERS",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_STAGE_RANK",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_STAGE_SECRET_FILE",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_STAGE_TIMEOUT_S",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_STAGE_WORLD",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_DEVICE",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_FAILFAST",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_FAILFAST_GRACE_S",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_LINK",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_LOCAL",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_MAILBOX_MAX_KB",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_MAILBOX_TIMEOUT_S",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_MASTER",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_PEER_MEM_S",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_PLAN_LINK",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_PLAN_PIN",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_PLAN_PORT",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_PLAN_SPIN_US",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_PLAN_TIMEOUT",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_PORT",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_RANK",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_BLOCKS",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_CHUNKED_KB",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_CPU",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_FALLBACK",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_FAST",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_HCA",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_HCAS",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_POLLERS",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_RELAY",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_RELAY_MAX_KB",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_STAGGER_NS",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_TC",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_ROCE_WIRE",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_STATS",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_TRACE",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_TP_WORLD",
         "the native line serves one GPU and no peer group",
     ),
 ];
@@ -1134,5 +1324,16 @@ mod tests {
         );
         assert!(refused_env("TENSORFOLD_REQUEST_LOG").is_some());
         assert_eq!(refused_env("HF_HOME"), None);
+        assert_eq!(refused_env("HF_HUB_CACHE"), None);
+    }
+
+    // T41 T37: REFUSED_ENV has no duplicate or empty entries.
+    #[test]
+    fn refused_env_table_has_no_duplicates() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (name, why) in REFUSED_ENV {
+            assert!(!name.is_empty() && !why.is_empty());
+            assert!(seen.insert(*name), "duplicate REFUSED_ENV entry: {name}");
+        }
     }
 }
