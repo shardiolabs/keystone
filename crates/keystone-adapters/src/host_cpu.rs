@@ -296,14 +296,33 @@ pub fn cgroup_cpu_limit_from(
     (limit > 0 && limit < host_cpus).then_some(limit)
 }
 
+/// Host online CPU count as seen by `sysconf(_SC_NPROCESSORS_ONLN)` / C++
+/// `std::thread::hardware_concurrency()` (reads `/sys/devices/system/cpu/online`,
+/// ignoring cgroup CPU quotas).
+///
+/// Using `std::thread::available_parallelism()` here would be wrong on Linux:
+/// Rust's stdlib already clamps `available_parallelism()` to the container's
+/// cgroup v1/v2 CPU quota, which would make `limit < host_cpus` evaluate false
+/// inside quota-limited containers while `llama-server` still spawns threads
+/// for all online host cores.
+#[cfg(target_os = "linux")]
+fn host_online_cpus_from(sysfs_online_path: &Path) -> Option<u32> {
+    if let Ok(raw) = read_small(sysfs_online_path) {
+        if let Ok(Some(cpus)) = parse_cpuset_list(&raw) {
+            return Some(cpus);
+        }
+    }
+    std::thread::available_parallelism()
+        .ok()
+        .and_then(|n| u32::try_from(n.get()).ok())
+}
+
 /// Effective cgroup CPU limit for the running process, when tighter than host
-/// parallelism. Always `None` on non-Linux hosts or unconstrained Linux.
+/// online CPUs. Always `None` on non-Linux hosts or unconstrained Linux.
 pub fn effective_cgroup_cpu_limit() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        let host_cpus = std::thread::available_parallelism()
-            .ok()
-            .and_then(|n| u32::try_from(n.get()).ok())?;
+        let host_cpus = host_online_cpus_from(Path::new("/sys/devices/system/cpu/online"))?;
         let proc_cgroup = read_small(Path::new("/proc/self/cgroup")).ok();
         cgroup_cpu_limit_from(proc_cgroup.as_deref(), Path::new(CGROUP_ROOT), host_cpus)
     }
@@ -543,5 +562,36 @@ mod tests {
             None
         );
         assert_eq!(cgroup_cpu_limit_from(None, root.path(), 96), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn host_online_cpus_reads_sysfs_online_ignoring_cgroup_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let online = dir.path().join("online");
+        std::fs::write(&online, "0-63\n").unwrap();
+        assert_eq!(host_online_cpus_from(&online), Some(64));
+
+        // Verify the exact Runpod RTX 3090 container layout (8.5 vCPU quota on
+        // 64 online host CPUs) bounds llama-server to 8 threads.
+        let root = hierarchy(&[
+            (
+                "/cpu,cpuacct",
+                &[
+                    ("cpu.cfs_quota_us", "850000\n"),
+                    ("cpu.cfs_period_us", "100000\n"),
+                ],
+            ),
+            ("/cpuset", &[("cpuset.cpus", "0-63\n")]),
+        ]);
+        let host_cpus = host_online_cpus_from(&online).unwrap();
+        assert_eq!(
+            cgroup_cpu_limit_from(
+                Some("8:cpu,cpuacct:/docker/abc\n7:cpuset:/docker/abc\n0::/docker/abc\n"),
+                root.path(),
+                host_cpus
+            ),
+            Some(8)
+        );
     }
 }
