@@ -24,6 +24,8 @@ pub mod forward;
 // ADR 0028 §10: the engine-neutral arguments of a multi-node group member.
 pub mod group;
 pub mod kernel_builds;
+// Container cgroup v2 CPU quota observation for bounding llama-server threads.
+pub mod host_cpu;
 // SPEC §7.2: one host-memory interpretation for observation and build bounds.
 pub mod host_memory;
 // SPEC §§6.4, 13.2: the bounded summary of an engine that exited before readiness.
