@@ -178,7 +178,7 @@ pub fn plan_from_effective(
         // ADR 0036 §2: an embeddings deployment renders `--embeddings` and
         // its batch sizes.
         api: effective.api,
-        cpu_threads_limit: crate::host_cpu::effective_cgroup_v2_cpu_limit(),
+        cpu_threads_limit: crate::host_cpu::effective_cgroup_cpu_limit(),
     })
 }
 
