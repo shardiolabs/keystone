@@ -136,6 +136,32 @@ pub const RESERVED_FLAGS: &[&str] = &[
     "--rank",
     "--master",
     "--master-port",
+    // ADR 0039 amendment A4 (2026-12-21): source/interface audit through 1.4.7.
+    // Model hot-swapping inside one running server (`POST /v1/switch`) breaks
+    // deployment revision ownership (SPEC §1.2).
+    "--allow-switch",
+    // Keystone owns API-key authentication (ADR 0023 §3).
+    "--require-api-key",
+    // Valid only with `--confidential`, which is already reserved.
+    "--confidential-keep-seconds",
+    // Engine self-exit on stall conflicts with Keystone supervision.
+    "--stall-exit",
+    "--stall-seconds",
+    // Engine hardware auto-sizing conflicts with declared resource budgets.
+    "--auto-fit",
+    // One-shot request check mode exits without opening a server listener.
+    "--check-request",
+    // Multi-rank auth and remote prefill / paired-Metal topology.
+    "--rank-secret",
+    "--prefill-from",
+    "--mcdma-link",
+    "--mcdma-produce",
+    // Live Metal 4 kernel synthesis exposes mutable `/v1/myelin/*` control
+    // routes and a kernel cache directory.
+    "--myelin",
+    "--myelin-cache-dir",
+    "--myelin-day0",
+    "--myelin-no-cache",
 ];
 
 /// The protected entry's own family, refused as on every line.
@@ -181,6 +207,15 @@ pub const ENGINE_DISK_OPTIONS: &[&str] = &[
     "--slide-graph",
     "--fsr-route-trace",
     "--manage-voices",
+    // ADR 0039 amendment A4 (2026-12-21): 1.4.7 disk-backed state, handover,
+    // durable media jobs, activation lens traces, spill retention and slide forget.
+    "--workspace",
+    "--workspace-state",
+    "--handover",
+    "--media-jobs-dir",
+    "--record-lens",
+    "--spill-max-age",
+    "--slide-forget",
 ];
 const ENGINE_DISK_FAMILIES: &[&str] = &["--learn-", "--recall-"];
 
@@ -315,6 +350,88 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "it persists peer request data outside Keystone",
     ),
     ("TF_Q27_IDLE_RELEASE", "Keystone owns the idle policy"),
+    // ADR 0039 amendment A4 (2026-12-21): source/interface audit through 1.4.7.
+    (
+        "TF_BODY_GATE_DUMP",
+        "it logs request-derived gate diagnostics",
+    ),
+    (
+        "TF_CUDA_ROUND_CONDITIONS",
+        "it logs request-derived round conditions",
+    ),
+    (
+        "TF_CUDA_ROUND_TRACE",
+        "it logs request-derived round traces",
+    ),
+    ("TF_DRAFT_DEBUG", "it logs request-derived draft content"),
+    (
+        "TENSORFOLD_GEMMA_CACHE_POOL",
+        "it loads a cache pool outside the measured installation",
+    ),
+    (
+        "TENSORFOLD_LIBFDKAAC",
+        "it loads a library outside the measured installation",
+    ),
+    (
+        "TENSORFOLD_LIBMP3LAME",
+        "it loads a library outside the measured installation",
+    ),
+    (
+        "TENSORFOLD_LIBOPUS",
+        "it loads a library outside the measured installation",
+    ),
+    (
+        "TENSORFOLD_LIBZYPHRA_TEXTNORM",
+        "it loads a library outside the measured installation",
+    ),
+    (
+        "TF_BODY_FIXTURE",
+        "it loads an external fixture outside the measured installation",
+    ),
+    (
+        "TF_CUDA_CARVEOUT_KEY_FILE",
+        "it loads an external carveout key file",
+    ),
+    (
+        "TF_CUDA_CARVEOUT_SOCKET",
+        "it connects to an external carveout socket",
+    ),
+    (
+        "TF_CUDA_ROUND_POLICY_REPLAY",
+        "it loads an external round policy replay file",
+    ),
+    (
+        "TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S",
+        "Keystone owns model switching and drain policy",
+    ),
+    (
+        "TF_CUDA_CARVEOUT",
+        "Keystone owns GPU memory partitioning and residency",
+    ),
+    (
+        "TF_CUDA_CARVEOUT_KEY",
+        "Keystone owns authentication and carveout policy",
+    ),
+    (
+        "TF_CUDA_CARVEOUT_MIB",
+        "Keystone owns GPU memory partitioning and residency",
+    ),
+    (
+        "TF_CUDA_CARVEOUT_SOURCE",
+        "Keystone owns GPU memory partitioning and residency",
+    ),
+    (
+        "TF_CUDA_PEER_FORCE_HOST",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_CUDA_PEER_RING",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_CUDA_PEER_TIMEOUT_MS",
+        "the native line serves one GPU and no peer group",
+    ),
 ];
 
 /// Why `name` is never carried into a native engine's environment, or `None`.
@@ -790,9 +907,23 @@ mod tests {
             "--learn-dir",
             "--learn-conversations",
             "--learn-gib",
+            "--learn-reclaim-others",
             "--recall",
             "--recall-dir",
             "--recall-read-only",
+            "--prompt-cache-disk",
+            "--spill-gib",
+            "--spill-max-age",
+            "--slide",
+            "--slide-graph",
+            "--slide-forget",
+            "--fsr-route-trace",
+            "--manage-voices",
+            "--workspace",
+            "--workspace-state",
+            "--handover",
+            "--media-jobs-dir",
+            "--record-lens",
         ] {
             assert_eq!(
                 retention_zero_refusal(&args(&[option])),
@@ -801,7 +932,16 @@ mod tests {
             );
         }
         assert_eq!(
-            retention_zero_refusal(&args(&["--loop-guard", "on", "--no-drafts"])),
+            retention_zero_refusal(&args(&[
+                "--loop-guard",
+                "on",
+                "--no-drafts",
+                "--no-pull",
+                "--clamp-max-tokens",
+                "--responses-strict",
+                "--video-store-mib",
+                "256",
+            ])),
             None
         );
         let message = retention_zero_message(RETENTION_ZERO_COMPACTION, "--compact-at");

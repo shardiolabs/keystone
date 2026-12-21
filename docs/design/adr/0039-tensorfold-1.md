@@ -31,6 +31,96 @@ or idle (§11). The [release](https://github.com/ashhart/TensorFold/releases/tag
 and [runtime requirements](https://github.com/ashhart/TensorFold/blob/v1.2.6/RUNTIME.md)
 are installation evidence, not CapyCTL live qualification.
 
+### Amendment A4 (2026-12-21): native 1.4.7 compatibility audit, not certification
+
+**Accepted (owner direction 2026-12-21):** brings Keystone's native TensorFold
+flag, zero-retention, and closed-environment policy tables up to published
+[v1.4.7](https://github.com/ashhart/TensorFold/releases/tag/v1.4.7) (matching
+the native binary used for Amendment A3's live `cache_salt` check). This is a
+source/interface audit and policy update, not release certification: the
+certified version set (`CERTIFICATIONS`) and TF qualification tables do not
+change. CPU and Fake-engine tests are not qualification.
+
+#### Evidence and limits
+
+Compared the published source at [v1.3.7](https://github.com/ashhart/TensorFold/tree/v1.3.7)
+(`b336654937bfbee9035af9459f77c8d6fc8aebf1`) with
+[v1.4.7](https://github.com/ashhart/TensorFold/tree/v1.4.7)
+(`beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082`): `zig/src/server/cli.zig` and its
+twelve imported flag sub-tables (`admission_cli.zig`, `auto_fit_cli.zig`,
+`cli_gpu_flags.zig`, `cli_remote.zig`, `connection_cli.zig`, `drama_cfg.zig`,
+`glp_startup.zig`, `hc_cascade_cli.zig`, `speech_cli.zig`,
+`vision_limits_cli.zig`, `voice_cli.zig`, `zonos_steer.zig`), `main.zig`,
+`serve.zig`, `routes.zig`, `status_routes.zig`, `video_jobs.zig`,
+`docs/environment-names.md`, and `docs/api.md`. These are source/interface
+observations, not observations of the compiled release binaries.
+
+The 19 December release publishes `tensorfold-1.4.7-linux-aarch64.tar.gz`
+(161,860,724 bytes, SHA-256
+`6083bfb04371858f87b5a4f3831ffe34d89aadf2201f1fb4bae350241bc32571`) and
+`tensorfold-1.4.7-linux-x86_64.tar.gz` (162,811,035 bytes, SHA-256
+`63c7a03c68d1f973c9365e09fa76346d30d24a3e231cb76bbf885b55d0e1bdab`), each with
+`.sha256` and `.sha256.sig` assets. Archive bytes and signatures were not
+downloaded or verified by this audit.
+
+All twelve `REQUIRED_FLAGS` and `TENSORFOLD_CUDA_MEMORY_LIMIT_GB` remain
+present (zero flags removed). `serve.zig` still binds
+`.use_drafts = !args.no_drafts`, preserving ADR 0042's `speculation: off`
+contract.
+
+#### Command and configuration policy
+
+The combined `serve` flag tables add 49 options against 1.3.7 (137 to 186),
+remove none, and broaden 3 (`--backend` adds `vulkan` and `cpu`;
+`--fsr-route-trace` expands from macOS-only to Linux as well; `--loops` expands
+to macOS).
+
+| New option | Keystone decision |
+|---|---|
+| `--allow-switch` | Reserved: enables `POST /v1/switch` to swap checkpoints inside one running process, violating deployment revision ownership (SPEC §1.2). |
+| `--require-api-key` | Reserved beside `--api-key` and `--api-key-file`: Keystone owns authentication (ADR 0023 §3). |
+| `--confidential-keep-seconds` | Reserved beside `--confidential`: valid only when `--confidential` is enabled, which refuses the mandatory memory-cap environment. |
+| `--stall-exit`, `--stall-seconds` | Reserved: engine self-exit on stalls conflicts with Keystone supervision and lifecycle ownership. |
+| `--auto-fit` | Reserved: engine hardware auto-sizing conflicts with Keystone's declared resource budgets and refuses `--device` and `--drafter`. |
+| `--check-request` | Reserved: one-shot check mode exits without opening a server listener (`serve.zig`). |
+| `--rank-secret`, `--prefill-from`, `--mcdma-link`, `--mcdma-produce` | Reserved beside `--tp`/`--pp`/`--rank`/`--master`/`--master-port`: the native line serves one GPU with no peer or remote-prefill group (§13). |
+| `--myelin`, `--myelin-cache-dir`, `--myelin-day0`, `--myelin-no-cache` | Reserved: macOS Metal 4 live kernel synthesis exposes mutable `/myelin` and `/v1/myelin/*` control routes and a kernel cache directory. |
+| `--workspace`, `--workspace-state` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (creates a `0700` disk state directory for source-bound manifests). |
+| `--handover` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (requires disk prompt cache or `--learn-conversations` and exposes `/v1/imprint/handover`). |
+| `--media-jobs-dir` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (persists asynchronous image job outputs to disk). |
+| `--record-lens` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (writes activation/lens traces to disk). |
+| `--spill-max-age` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (pairs with `--spill-gib` disk spill). |
+| `--slide-forget` | Ordinary under standard retention; refused `retention_zero:engine_disk` under zero retention (pairs with `--slide` and exposes `/v1/imprint/forget`). |
+| `--learn-reclaim-others` | Already refused `retention_zero:engine_disk` under zero retention by the `--learn-` family prefix; ordinary under standard retention. |
+| `--no-pull` | Ordinary: prevents hub downloads on 1.4.7 without breaking older 1.0–1.3 binaries that do not serve `--no-pull`. |
+| `--hc-cascade`, `--hc-cascade-mode`, `--loop-adapter`, `--glp`, `--glp-alpha`, `--laci-heads`, `--short-text`, `--steer-bundle`, `--decoders`, `--loop-cd-omega`, `--loop-cd-ref`, `--loop-passes` | Ordinary under `accept_extra_args`, like `--chat-template` and `--voices`: any extra weights or steering overlays must be included in the operator's declared setup and memory budget. |
+| `--clamp-max-tokens`, `--embedding-residency`, `--responses-strict`, `--speech-speed`, `--variant`, `--vision-image-cache-mib`, `--vision-max-image-bytes`, `--vision-max-pixels`, `--vision-max-side`, `--video-store-mib`, `--video-ttl-seconds`, `--video-max-jobs`, `--video-queue-depth` | Ordinary bounded runtime/RAM controls (`video_jobs.zig` keeps async video job state in RAM when `--media-jobs-dir` is unset). |
+
+`--fsr-route-trace` was already listed in `ENGINE_DISK_OPTIONS`, so its
+expansion onto Linux in 1.4.7 remains refused under `retention: zero`.
+
+#### Closed environment updates
+
+`docs/environment-names.md` adds release-scoped variables tagged `logs-content`
+and `loads`, plus switch, carveout, and peer-group settings. Add all 21 to
+`REFUSED_ENV` (never carried, refused in `--approve-env` even under wildcard):
+
+- **Content-logging diagnostics (`logs-content`):** `TF_BODY_GATE_DUMP`,
+  `TF_CUDA_ROUND_CONDITIONS`, `TF_CUDA_ROUND_TRACE`, `TF_DRAFT_DEBUG`.
+- **External library, fixture, cache-pool, key-file, and socket loaders (`loads`):**
+  `TENSORFOLD_GEMMA_CACHE_POOL`, `TENSORFOLD_LIBFDKAAC`, `TENSORFOLD_LIBMP3LAME`,
+  `TENSORFOLD_LIBOPUS`, `TENSORFOLD_LIBZYPHRA_TEXTNORM`, `TF_BODY_FIXTURE`,
+  `TF_CUDA_CARVEOUT_KEY_FILE`, `TF_CUDA_CARVEOUT_SOCKET`,
+  `TF_CUDA_ROUND_POLICY_REPLAY`.
+- **Model-switch, GPU-carveout, and peer-group ownership:**
+  `TENSORFOLD_SWITCH_DRAIN_TIMEOUT_S`, `TF_CUDA_CARVEOUT`,
+  `TF_CUDA_CARVEOUT_KEY`, `TF_CUDA_CARVEOUT_MIB`, `TF_CUDA_CARVEOUT_SOURCE`,
+  `TF_CUDA_PEER_FORCE_HOST`, `TF_CUDA_PEER_RING`, `TF_CUDA_PEER_TIMEOUT_MS`.
+
+Note for future work: `1.4.7` also introduces a release-scoped
+`TF_CUDA_VMM_SLEEP_WAKE` switch; native TensorFold remains `restart_only` until
+a separate audit and live park/wake qualification establish safe deep parking.
+
 ### Amendment A3 (2026-12-19): launch-time `cache_salt` check on the native line
 
 Upstream [TensorFold 1.3.4](https://github.com/ashhart/TensorFold/releases/tag/v1.3.4)
