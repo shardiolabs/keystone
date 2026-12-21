@@ -5,6 +5,17 @@
 //! into a structured report with per-check status (`pass`, `warn`, `fail`) and
 //! exact safe follow-up commands. Never launches an engine, mutates durable
 //! state, or performs destructive park/restore qualification.
+//!
+//! Relationship to `keystone_agent::doctor`: the agent module runs direct
+//! local `--version` / `/proc/meminfo` checks on a host machine without a
+//! running role; this CLI module reads the running server or standalone role's
+//! published host and engine inventory remotely without spawning processes.
+//!
+//! Exit code contract: exits `0` whenever the diagnostic report is produced
+//! (matching `status deployment` and `inspect host`), even when checks report
+//! `warn` or `fail`; scripts should inspect `--format json` `.status`. Fails
+//! non-zero when the host is not found (`not_found`, exit 2), management is
+//! unreachable (exit 13), or authentication fails (exit 3).
 
 use serde_json::{json, Value};
 
@@ -125,7 +136,8 @@ fn format_bytes(bytes: i64) -> String {
 
 /// Compose a non-destructive host doctor report from `/hosts` (the selected
 /// host object), optional `/engines` rows filtered to that host (`None` when
-/// `/engines` was unavailable), and the server's reported version.
+/// `/engines` was not supported by an older server), and the server's reported
+/// version.
 pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<&str>) -> Value {
     let host_id = host["host_id"].as_str().unwrap_or_default();
     let name = host["name"]
@@ -248,7 +260,7 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
         ));
     }
 
-    // 3. Version skew and missing capabilities.
+    // 3. Version skew and missing capabilities (ADR 0017).
     let capabilities_missing: Vec<&str> = session
         .and_then(|s| s.get("capabilities_missing"))
         .and_then(Value::as_array)
@@ -257,6 +269,19 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
         .filter_map(Value::as_str)
         .filter(|s| !s.is_empty())
         .collect();
+    let missing_placement = capabilities_missing
+        .iter()
+        .any(|c| keystone_protocol::capabilities::PLACEMENT_REQUIRED.contains(c));
+    let missing_suffix = if capabilities_missing.is_empty() {
+        String::new()
+    } else {
+        let missing_list = capabilities_missing
+            .iter()
+            .map(|c| one_line(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("; missing capabilities: {missing_list}")
+    };
     let version_suffix = match (binary_version, server_version) {
         (Some(hv), Some(sv)) => format!(" (host {hv}, server {sv})"),
         (Some(hv), None) => format!(" (host {hv})"),
@@ -274,15 +299,8 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
             ));
         }
         Some("supported") => {
-            let missing_list = capabilities_missing
-                .iter()
-                .map(|c| one_line(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let summary = format!(
-                "Host version is supported{version_suffix}, but lacks capabilities: {missing_list}."
-            );
-            if !eligible && online && !revoked {
+            let summary = format!("Host version is supported{version_suffix}{missing_suffix}.");
+            if missing_placement {
                 checks.push(Check::fail(
                     "version_compatibility",
                     "host",
@@ -299,18 +317,31 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
             }
         }
         Some("upgrade_recommended") => {
-            checks.push(Check::warn(
-                "version_compatibility",
-                "host",
-                format!("Host upgrade recommended{version_suffix}{reason_suffix}."),
-                inspect_cmd(safe_target),
-            ));
+            let summary =
+                format!("Host upgrade recommended{version_suffix}{reason_suffix}{missing_suffix}.");
+            if missing_placement {
+                checks.push(Check::fail(
+                    "version_compatibility",
+                    "host",
+                    summary,
+                    inspect_cmd(safe_target),
+                ));
+            } else {
+                checks.push(Check::warn(
+                    "version_compatibility",
+                    "host",
+                    summary,
+                    inspect_cmd(safe_target),
+                ));
+            }
         }
         Some("upgrade_required") => {
             checks.push(Check::fail(
                 "version_compatibility",
                 "host",
-                format!("Host upgrade required (drain-only){version_suffix}{reason_suffix}."),
+                format!(
+                    "Host upgrade required (drain-only){version_suffix}{reason_suffix}{missing_suffix}."
+                ),
                 inspect_cmd(safe_target),
             ));
         }
@@ -359,7 +390,7 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
         }
     }
 
-    // 5. Memory domains, memory warnings, and outside GPU processes.
+    // 5. Memory domains, memory warnings, and diagnostic outside GPU holders.
     let mut domain_summaries = Vec::new();
     let memory_warnings: Vec<String> = session
         .and_then(|s| s.get("memory_warnings"))
@@ -370,7 +401,14 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
         .map(one_line)
         .filter(|s| !s.is_empty())
         .collect();
-    if let Some(session_obj) = session {
+    if !online || session.is_none() {
+        checks.push(Check::warn(
+            "memory_domains",
+            "memory",
+            "Memory domains are unavailable while the host is offline.",
+            None,
+        ));
+    } else if let Some(session_obj) = session {
         let domains = session_obj
             .get("domains")
             .and_then(Value::as_array)
@@ -387,6 +425,7 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
             let mut host_domains = 0usize;
             let mut device_domains = 0usize;
             let mut mem_issues: Vec<String> = Vec::new();
+            let mut outside_notes: Vec<String> = Vec::new();
             for domain in domains {
                 let domain_id = domain["domain_id"].as_str().unwrap_or("unknown");
                 let kind = domain["kind"].as_str().unwrap_or("host");
@@ -419,14 +458,19 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
                 let outside_count = listed_outside.len().saturating_add(rem_count);
                 let outside_bytes = listed_bytes.saturating_add(rem_bytes);
 
-                if cap <= 0 || avail <= 0 {
+                if cap <= 0 {
                     mem_issues.push(format!(
-                        "domain {} reports non-positive capacity or available memory",
+                        "domain {} reports unreadable capacity",
+                        one_line(domain_id)
+                    ));
+                } else if avail <= 0 {
+                    mem_issues.push(format!(
+                        "domain {} reports zero available memory",
                         one_line(domain_id)
                     ));
                 }
                 if outside_count > 0 {
-                    mem_issues.push(format!(
+                    outside_notes.push(format!(
                         "{outside_count} outside GPU process(es) holding {} on {}",
                         format_bytes(outside_bytes),
                         one_line(domain_id)
@@ -456,33 +500,34 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
             }
 
             if mem_issues.is_empty() {
-                let desc = if device_domains > 0 {
+                let mut desc = if device_domains > 0 {
                     format!(
-                        "Observed {host_domains} host domain(s) and {device_domains} device domain(s)."
+                        "Observed {host_domains} host domain(s) and {device_domains} device domain(s)"
                     )
                 } else {
-                    format!("Observed {host_domains} unified host domain(s).")
+                    format!("Observed {host_domains} unified host domain(s)")
                 };
+                if !outside_notes.is_empty() {
+                    desc.push_str(&format!("; note: {}", outside_notes.join("; ")));
+                }
+                desc.push('.');
                 checks.push(Check::pass("memory_domains", "memory", desc));
             } else {
+                let mut summary = mem_issues.join("; ");
+                if !outside_notes.is_empty() {
+                    summary.push_str(&format!("; {}", outside_notes.join("; ")));
+                }
                 checks.push(Check::warn(
                     "memory_domains",
                     "memory",
-                    mem_issues.join("; "),
+                    summary,
                     inspect_cmd(safe_target),
                 ));
             }
         }
-    } else {
-        checks.push(Check::warn(
-            "memory_domains",
-            "memory",
-            "Memory domains are unavailable while the host is offline.",
-            None,
-        ));
     }
 
-    // 6. Engine inventory endpoint availability (only when /engines failed).
+    // 6. Engine inventory endpoint availability (only when /engines unsupported).
     if engines.is_none() {
         checks.push(Check::warn(
             "engine_inventory",
@@ -507,7 +552,9 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
             let profile_name = row["profile"].as_str().unwrap_or("unknown");
             let engine_kind = row["engine"].as_str().unwrap_or("unknown");
             let version = row["version"].as_str().unwrap_or("unknown");
-            let fp_state = row["fingerprint"]["state"].as_str();
+            let fp_state = row["fingerprint"]["state"]
+                .as_str()
+                .filter(|s| !s.is_empty());
             let deep_park = row["deep_park"].as_str().unwrap_or("unknown");
             let deep_park_probe = row["deep_park_probe"].as_str().unwrap_or("unknown");
             let retiring = row["retiring"].as_bool().unwrap_or(false);
@@ -516,6 +563,9 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
                 .iter()
                 .find(|p| p["name"].as_str() == Some(profile_name));
             let session_eligibility = session_match.and_then(|p| p["eligibility"].as_str());
+            let lmcache_drifted = session_match
+                .and_then(|p| p["installation"]["lmcache"]["state"].as_str())
+                == Some("drifted");
 
             if engine_kind == "custom"
                 && row.as_object().is_some_and(|m| m.contains_key("manifest"))
@@ -549,6 +599,12 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
                         one_line(profile_name)
                     )),
                 }
+                if lmcache_drifted {
+                    profile_warnings.push(format!(
+                        "profile {} LMCache installation drifted",
+                        one_line(profile_name)
+                    ));
+                }
             }
             if retiring {
                 profile_warnings.push(format!("profile {} is retiring", one_line(profile_name)));
@@ -577,8 +633,11 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
             let version = profile["installation"]["version"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .or_else(|| profile["build_fingerprint"].as_str())
-                .unwrap_or("unknown");
+                .or_else(|| {
+                    profile["build_fingerprint"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                });
             let fp_state = profile["installation"]["state"]
                 .as_str()
                 .filter(|s| !s.is_empty());
@@ -586,6 +645,8 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
             let missing_deep_park = profile["installation"]["capabilities_missing"]
                 .as_array()
                 .is_some_and(|m| m.iter().any(|c| c.as_str() == Some("deep_park")));
+            let lmcache_drifted =
+                profile["installation"]["lmcache"]["state"].as_str() == Some("drifted");
 
             if let Some(elig) = eligibility.filter(|e| !e.is_empty() && *e != "eligible") {
                 profile_failures.push(format!(
@@ -610,6 +671,12 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
                         one_line(profile_name)
                     )),
                 }
+                if lmcache_drifted {
+                    profile_warnings.push(format!(
+                        "profile {} LMCache installation drifted",
+                        one_line(profile_name)
+                    ));
+                }
             }
             if missing_deep_park {
                 profile_warnings.push(format!(
@@ -620,29 +687,37 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
 
             engine_summaries.push(json!({
                 "profile": profile_name,
-                "engine": "unknown",
+                "engine": Value::Null,
                 "version": version,
                 "fingerprint_state": fp_state,
-                "deep_park": "unknown",
+                "deep_park": Value::Null,
                 "deep_park_probe": if missing_deep_park { "capability_missing" } else { "not_reported_missing" },
-                "retiring": false,
-                "deployments_count": 0,
+                "retiring": Value::Null,
+                "deployments_count": Value::Null,
             }));
         }
     }
 
     if engine_summaries.is_empty() {
-        checks.push(Check::fail(
-            "engine_profiles",
-            "engines",
-            "No engine runtime profiles are registered on this host.",
-            Some("keystone engine detect".to_owned()),
-        ));
+        let (summary, next_cmd) = if online && !revoked {
+            (
+                "No engine runtime profiles are registered on this host (run on the host machine).",
+                Some("keystone engine detect".to_owned()),
+            )
+        } else {
+            (
+                "No engine runtime profiles are published for this host.",
+                None,
+            )
+        };
+        checks.push(Check::fail("engine_profiles", "engines", summary, next_cmd));
     } else if !profile_failures.is_empty() {
+        let mut combined = profile_failures;
+        combined.extend(profile_warnings);
         checks.push(Check::fail(
             "engine_profiles",
             "engines",
-            profile_failures.join("; "),
+            combined.join("; "),
             Some("keystone list engines".to_owned()),
         ));
     } else if !profile_warnings.is_empty() {
@@ -796,8 +871,8 @@ pub fn evaluate(host: &Value, engines: Option<&[Value]>, server_version: Option<
     })
 }
 
-/// Render a doctor report as clean terminal text, sanitizing every untrusted
-/// field through [`Detail`] / [`one_line`].
+/// Render a doctor report as clean terminal text, sanitizing every displayed
+/// key and value through [`Detail`] / [`one_line`].
 pub fn render(value: &Value) -> String {
     let name = one_line(
         value["name"]
@@ -990,136 +1065,354 @@ mod tests {
             .unwrap_or_else(|| panic!("missing check {id} in {report}"))
     }
 
-    // T07 T02: healthy discrete host passes every non-destructive check and
-    // renders clean text without JSON syntax.
+    // T07: healthy discrete host (including a desktop GPU with an outside
+    // compositor holding some VRAM) passes every check while still noting the
+    // diagnostic outside holder.
     #[test]
-    fn healthy_discrete_host_passes_all_checks() {
-        let report = evaluate(&healthy_host(), Some(&healthy_engines()), Some("0.5.0"));
+    fn healthy_discrete_host_and_desktop_compositor_pass() {
+        let mut host = healthy_host();
+        host["session"]["domains"][1]["outside_processes"] = json!([
+            {"pid": 420, "name": "Xorg", "used_bytes": 256_i64 * 1024 * 1024}
+        ]);
+        let report = evaluate(&host, Some(&healthy_engines()), Some("0.5.0"));
         assert_eq!(report["status"], "ok", "{report}");
         assert_eq!(report["summary"]["fail"], 0);
         assert_eq!(report["summary"]["warn"], 0);
-        assert_eq!(check(&report, "enrollment")["status"], "pass");
-        assert_eq!(check(&report, "connectivity")["status"], "pass");
-        assert_eq!(check(&report, "version_compatibility")["status"], "pass");
-        assert_eq!(check(&report, "development_controls")["status"], "pass");
-        assert_eq!(check(&report, "memory_domains")["status"], "pass");
-        assert_eq!(check(&report, "engine_profiles")["status"], "pass");
+        let mem = check(&report, "memory_domains");
+        assert_eq!(mem["status"], "pass");
+        assert!(
+            mem["summary"]
+                .as_str()
+                .unwrap()
+                .contains("1 outside GPU process(es) holding 256 MiB"),
+            "{mem}"
+        );
 
         let text = render(&report);
         assert!(text.contains("Host doctor gpu-box: ok"), "{text}");
         assert!(text.contains("[PASS]"), "{text}");
         assert!(text.contains("Memory domains"), "{text}");
+        assert!(text.contains("256 MiB"), "{text}");
         assert!(text.contains("Engine profiles"), "{text}");
         assert!(text.contains("Non-destructive check only"), "{text}");
     }
 
     // T07: an online host with no registered engine profiles fails with the
-    // exact `keystone engine detect` remediation command.
+    // on-host `keystone engine detect` command; an offline host omits it.
     #[test]
-    fn host_without_engine_profiles_fails_with_engine_detect_hint() {
+    fn host_without_engine_profiles_reports_missing_profiles() {
         let mut host = healthy_host();
         host["session"]["profiles"] = json!([]);
         let report = evaluate(&host, Some(&[]), Some("0.5.0"));
         assert_eq!(report["status"], "fail");
         let engines = check(&report, "engine_profiles");
         assert_eq!(engines["status"], "fail");
+        assert!(engines["summary"]
+            .as_str()
+            .unwrap()
+            .contains("on the host machine"));
         assert_eq!(engines["next_command"], "keystone engine detect");
+
+        host["online"] = json!(false);
+        host["eligible"] = json!(false);
+        host["session"] = Value::Null;
+        let offline = evaluate(&host, Some(&[]), Some("0.5.0"));
+        assert_eq!(check(&offline, "engine_profiles")["status"], "fail");
+        assert!(check(&offline, "engine_profiles")["next_command"].is_null());
     }
 
-    // T07: drifted fingerprint, invalid custom manifest, outside GPU
-    // processes, version skew, exposed dev controls, group findings, and
-    // tracing drop errors each surface with actionable status.
+    // T07: version compatibility separates placement-required capability gaps
+    // (FAIL) from optional capability gaps (WARN) even on a draining host,
+    // and surfaces capabilities_missing on upgrade_recommended/required.
     #[test]
-    fn degraded_host_conditions_surface_exact_statuses_and_remediations() {
+    fn version_compatibility_distinguishes_placement_and_optional_capabilities() {
+        // Draining host missing only an optional capability must WARN, not FAIL.
+        let mut draining = healthy_host();
+        draining["eligible"] = json!(false);
+        draining["session"]["drain_pending"] = json!(true);
+        draining["session"]["capabilities_missing"] = json!(["trace_context"]);
+        let report = evaluate(&draining, Some(&healthy_engines()), Some("0.5.0"));
+        assert_eq!(check(&report, "connectivity")["status"], "warn");
+        assert_eq!(check(&report, "version_compatibility")["status"], "warn");
+        assert_eq!(report["status"], "warn");
+
+        // Missing a placement-required capability fails version_compatibility.
+        let mut missing_req = healthy_host();
+        missing_req["eligible"] = json!(false);
+        missing_req["session"]["capabilities_missing"] = json!(["checkpoint_digest"]);
+        let report = evaluate(&missing_req, Some(&healthy_engines()), Some("0.5.0"));
+        assert_eq!(check(&report, "version_compatibility")["status"], "fail");
+
+        // upgrade_recommended and upgrade_required include missing capabilities.
+        let mut skew = healthy_host();
+        skew["compatibility"] = json!("upgrade_recommended");
+        skew["compatibility_reason"] = json!("host is N-1");
+        skew["session"]["capabilities_missing"] = json!(["trace_context"]);
+        let rec = evaluate(&skew, Some(&healthy_engines()), Some("0.5.0"));
+        assert_eq!(check(&rec, "version_compatibility")["status"], "warn");
+        assert!(check(&rec, "version_compatibility")["summary"]
+            .as_str()
+            .unwrap()
+            .contains("trace_context"));
+
+        skew["compatibility"] = json!("upgrade_required");
+        let req = evaluate(&skew, Some(&healthy_engines()), Some("0.5.0"));
+        assert_eq!(check(&req, "version_compatibility")["status"], "fail");
+        assert!(check(&req, "version_compatibility")["summary"]
+            .as_str()
+            .unwrap()
+            .contains("trace_context"));
+
+        skew["compatibility"] = json!("refused");
+        let refused = evaluate(&skew, Some(&healthy_engines()), Some("0.5.0"));
+        assert_eq!(check(&refused, "version_compatibility")["status"], "fail");
+    }
+
+    // T07: engine failures and warnings are combined (warnings are never
+    // hidden behind a failure), custom invalid manifests fail, LMCache drift
+    // warns, and empty fingerprint states normalize to null.
+    #[test]
+    fn engine_profiles_surface_combined_failures_warnings_and_lmcache_drift() {
         let mut host = healthy_host();
-        host["compatibility"] = json!("upgrade_recommended");
-        host["compatibility_reason"] = json!("host is N-1");
-        host["development_controls"] = json!({"state": "exposed"});
-        host["session"]["domains"][1]["outside_processes"] = json!([
-            {"pid": 1234, "name": "python3", "used_bytes": 4_i64 * 1024 * 1024 * 1024}
+        host["session"]["profiles"] = json!([
+            {
+                "name": "vllm",
+                "eligibility": "eligible",
+                "installation": {
+                    "version": "0.35.0",
+                    "digest": "sha256:abc",
+                    "state": "drifted",
+                    "capabilities_missing": [],
+                    "lmcache": {"state": "drifted", "observed_digest": "sha256:new"}
+                }
+            },
+            {
+                "name": "custom-bad",
+                "eligibility": "eligible",
+                "installation": {"version": "", "digest": "", "state": "", "capabilities_missing": []}
+            }
         ]);
+        let engines = vec![
+            json!({
+                "host_id": "host-a",
+                "profile": "vllm",
+                "engine": "vllm",
+                "version": "0.35.0",
+                "fingerprint": {"version": "0.35.0", "digest": "sha256:abc", "state": "drifted"},
+                "deep_park": "enabled",
+                "deep_park_probe": "not_reported_missing",
+                "retiring": true,
+                "deployments": []
+            }),
+            json!({
+                "host_id": "host-a",
+                "profile": "custom-bad",
+                "engine": "custom",
+                "version": "1.0",
+                "fingerprint": {"version": "", "digest": "", "state": ""},
+                "deep_park": "disabled",
+                "deep_park_probe": "not_reported_missing",
+                "retiring": false,
+                "deployments": [],
+                "manifest": null
+            }),
+        ];
+        let report = evaluate(&host, Some(&engines), Some("0.5.0"));
+        let ep = check(&report, "engine_profiles");
+        assert_eq!(ep["status"], "fail");
+        let summary = ep["summary"].as_str().unwrap();
+        assert!(summary.contains("fingerprint drifted"), "{summary}");
+        assert!(summary.contains("invalid manifest"), "{summary}");
+        assert!(
+            summary.contains("LMCache installation drifted"),
+            "{summary}"
+        );
+        assert!(summary.contains("is retiring"), "{summary}");
+        assert!(report["engines"][1]["fingerprint_state"].is_null());
+    }
+
+    // T07: distinct messages for unreadable capacity vs zero available memory,
+    // unresponsive host, unknown development controls, group hard failure vs
+    // tuning warning, and tracing errors.
+    #[test]
+    fn memory_connectivity_security_group_and_tracing_edge_cases() {
+        let mut host = healthy_host();
+        host["session"]["unresponsive"] = json!(true);
+        host["development_controls"] = json!({"state": "unknown"});
+        host["session"]["domains"][0]["capacity_bytes"] = json!(0);
+        host["session"]["domains"][1]["available_bytes"] = json!(0);
         host["session"]["group"] = json!({
             "peer_address": "10.0.0.1",
-            "findings": ["host_tuning_warning:memlock"]
+            "findings": ["peer_address_not_local"]
         });
         host["tracing"] = json!({
             "on": true,
-            "endpoint": "http://127.0.0.1:4318",
-            "spans_dropped": 3,
+            "spans_dropped": 2,
             "last_export_error": "connection refused"
         });
-        let mut engines = healthy_engines();
-        engines[0]["fingerprint"]["state"] = json!("drifted");
-
-        let report = evaluate(&host, Some(&engines), Some("0.5.0"));
-        assert_eq!(report["status"], "fail", "{report}");
-        assert_eq!(check(&report, "version_compatibility")["status"], "warn");
+        let report = evaluate(&host, Some(&healthy_engines()), Some("0.5.0"));
+        assert_eq!(check(&report, "connectivity")["status"], "fail");
         assert_eq!(check(&report, "development_controls")["status"], "warn");
-        assert_eq!(check(&report, "memory_domains")["status"], "warn");
-        assert!(check(&report, "memory_domains")["summary"]
+        let mem = check(&report, "memory_domains");
+        assert_eq!(mem["status"], "warn");
+        assert!(mem["summary"]
             .as_str()
             .unwrap()
-            .contains("outside GPU process"));
-        assert_eq!(check(&report, "engine_profiles")["status"], "fail");
-        assert_eq!(
-            check(&report, "engine_profiles")["next_command"],
-            "keystone list engines"
-        );
-        assert_eq!(check(&report, "group_networking")["status"], "warn");
+            .contains("unreadable capacity"));
+        assert!(mem["summary"]
+            .as_str()
+            .unwrap()
+            .contains("zero available memory"));
+        assert_eq!(check(&report, "group_networking")["status"], "fail");
         assert_eq!(check(&report, "tracing")["status"], "warn");
+
+        // Tuning-only group findings stay WARN.
+        host["session"]["group"]["findings"] = json!(["host_tuning_warning:memlock"]);
+        let tuning = evaluate(&host, Some(&healthy_engines()), Some("0.5.0"));
+        assert_eq!(check(&tuning, "group_networking")["status"], "warn");
     }
 
-    // T05 T06: revoked and offline hosts fail with recovery / inspect hints,
-    // and offline published profiles warn rather than falsely reporting drift.
+    // T07: offline hosts (both with null session and with a retained stale
+    // session) fail connectivity and never pass memory_domains on stale data;
+    // revoked hosts point to `--recover`.
     #[test]
-    fn revoked_and_offline_hosts_report_expected_recovery_hints() {
+    fn offline_and_revoked_hosts_handle_null_and_retained_sessions() {
+        let mut offline_stale = healthy_host();
+        offline_stale["online"] = json!(false);
+        offline_stale["eligible"] = json!(false);
+        let stale_report = evaluate(&offline_stale, Some(&healthy_engines()), Some("0.5.0"));
+        assert_eq!(check(&stale_report, "connectivity")["status"], "fail");
+        assert_eq!(check(&stale_report, "memory_domains")["status"], "warn");
+        assert_eq!(check(&stale_report, "engine_profiles")["status"], "warn");
+
         let mut revoked = healthy_host();
         revoked["revoked"] = json!(true);
         revoked["online"] = json!(false);
         revoked["eligible"] = json!(false);
         revoked["session"] = Value::Null;
-        let report = evaluate(&revoked, Some(&healthy_engines()), Some("0.5.0"));
-        assert_eq!(report["status"], "fail");
-        assert_eq!(check(&report, "enrollment")["status"], "fail");
+        let rev_report = evaluate(&revoked, Some(&healthy_engines()), Some("0.5.0"));
+        assert_eq!(check(&rev_report, "enrollment")["status"], "fail");
         assert_eq!(
-            check(&report, "enrollment")["next_command"],
+            check(&rev_report, "enrollment")["next_command"],
             "keystone invite host gpu-box --recover"
         );
-        assert_eq!(check(&report, "engine_profiles")["status"], "warn");
+        assert_eq!(check(&rev_report, "memory_domains")["status"], "warn");
     }
 
-    // Fallback when `/engines` is unavailable uses session profiles and flags
-    // an explicit warning instead of silently omitting engine checks.
+    // T07: when `/engines` is unsupported, fallback uses session profiles and
+    // emits `null` for fields absent from session inventory rather than
+    // fabricating values.
     #[test]
-    fn unavailable_engines_endpoint_falls_back_to_session_with_warning() {
+    fn unavailable_engines_endpoint_emits_null_for_unknown_fields() {
         let report = evaluate(&healthy_host(), None, Some("0.5.0"));
         assert_eq!(report["status"], "warn");
         assert_eq!(check(&report, "engine_inventory")["status"], "warn");
         assert_eq!(check(&report, "engine_profiles")["status"], "pass");
-        assert_eq!(report["engines"].as_array().unwrap().len(), 1);
+        let row = &report["engines"][0];
+        assert!(row["engine"].is_null());
+        assert!(row["deep_park"].is_null());
+        assert!(row["retiring"].is_null());
+        assert!(row["deployments_count"].is_null());
     }
 
-    // T02: untrusted control characters in host names or warnings never leak
-    // ANSI escapes or forged lines into terminal output, and shell-unsafe host
+    // T07: real serialized `HostSessionView` from `keystone_controller`
+    // evaluates cleanly through `doctor::evaluate`.
+    #[test]
+    fn real_serialized_host_session_view_evaluates_cleanly() {
+        use keystone_controller::agent_sessions::{
+            DomainView, HostSessionView, InstallationView, ProfileView,
+        };
+        let session = HostSessionView {
+            host_id: "host-real".into(),
+            session_id: "sess-1".into(),
+            online: true,
+            reconciled: true,
+            eligible: true,
+            drain_pending: false,
+            unresponsive: false,
+            binary_version: "0.5.0".into(),
+            compatibility: "supported",
+            compatibility_reason: String::new(),
+            capabilities: vec!["checkpoint_digest".into()],
+            capabilities_missing: vec![],
+            domains: vec![DomainView {
+                domain_id: "host".into(),
+                kind: "host".into(),
+                observed_bytes: 0,
+                observed_at_unix: 100,
+                capacity_bytes: 64_i64 * 1024 * 1024 * 1024,
+                available_bytes: 50_i64 * 1024 * 1024 * 1024,
+                observed_at_unix_ms: 100_000,
+                device_id: String::new(),
+                memory_source: "host".into(),
+                outside_processes: vec![],
+                outside_processes_remainder: None,
+                residents: vec![],
+            }],
+            profiles: vec![ProfileView {
+                name: "vllm".into(),
+                build_fingerprint: "0.35.0".into(),
+                eligibility: "eligible".into(),
+                installation: InstallationView {
+                    version: "0.35.0".into(),
+                    digest: "sha256:abc".into(),
+                    state: "measured".into(),
+                    observed_digest: String::new(),
+                    capabilities_missing: vec![],
+                    lmcache: None,
+                },
+            }],
+            member_savers: vec![],
+            group: None,
+            memory_warnings: vec![],
+            tracing: None,
+        };
+        let host = json!({
+            "host_id": "host-real",
+            "name": "spark-1",
+            "revoked": false,
+            "online": true,
+            "eligible": true,
+            "binary_version": "0.5.0",
+            "compatibility": "supported",
+            "development_controls": {"state": "not_exposed"},
+            "session": serde_json::to_value(&session).unwrap(),
+        });
+        let report = evaluate(&host, Some(&healthy_engines()), Some("0.5.0"));
+        assert_eq!(report["status"], "ok", "{report}");
+    }
+
+    // T01: control characters in host names, domain IDs, and profile names
+    // cannot leak ANSI escapes or forge lines in terminal output, and unsafe
     // names are never interpolated into `next_command`.
     #[test]
-    fn control_characters_and_unsafe_names_are_sanitized() {
+    fn control_characters_in_names_keys_and_values_are_sanitized() {
         let mut host = healthy_host();
         host["host_id"] = json!("$(evil);id");
-        host["name"] = json!("bad\x1b[31mhost\nChecks");
+        host["name"] = json!("bad\x1b[31mhost\nFORGED_HOST");
+        host["session"]["domains"][0]["domain_id"] = json!("dom\x1b[32m\nFORGED_DOMAIN");
+        let mut engines = healthy_engines();
+        engines[0]["profile"] = json!("prof\x1b[33m\nFORGED_PROFILE");
+
+        let report = evaluate(&host, Some(&engines), Some("0.5.0"));
+        // Force a warning so next_command would be emitted if target were safe.
         host["online"] = json!(false);
         host["eligible"] = json!(false);
-        host["session"] = Value::Null;
-        let report = evaluate(&host, Some(&[]), Some("0.5.0"));
+        let offline = evaluate(&host, Some(&engines), Some("0.5.0"));
         assert!(
-            check(&report, "connectivity")["next_command"].is_null(),
-            "unsafe host name/id must not be interpolated into next_command: {report}"
+            check(&offline, "connectivity")["next_command"].is_null(),
+            "unsafe host name/id must not be interpolated into next_command: {offline}"
         );
+
         let text = render(&report);
         assert!(!text.contains('\x1b'), "ESC leaked: {text:?}");
-        assert!(
-            !text.lines().next().unwrap_or("").contains('\n'),
-            "newline broke summary line: {text:?}"
-        );
+        for forged in ["FORGED_HOST", "FORGED_DOMAIN", "FORGED_PROFILE"] {
+            assert!(
+                !text
+                    .lines()
+                    .any(|line| line.trim_start().starts_with(forged)),
+                "newline injected a forged line starting with {forged}: {text}"
+            );
+        }
     }
 }

@@ -2221,18 +2221,20 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                         .or_else(|| hosts.iter().find(|h| h["name"] == *host))
                 })
                 .cloned()
-                .ok_or_else(|| error("Host not found"))?;
+                .ok_or_else(|| StructuredError {
+                    code: "not_found",
+                    message: "Host not found".into(),
+                    retry_after_ms: None,
+                })?;
             let host_id = found["host_id"].as_str().unwrap_or_default();
-            let host_engines = match management_call(
+            let host_engines = match management_call_optional(
                 &target.endpoint,
                 &target.token,
-                reqwest::Method::GET,
                 "/engines",
-                None,
             )
-            .await
+            .await?
             {
-                Ok(engines_resp) => {
+                Some(engines_resp) => {
                     let filtered: Vec<Value> = engines_resp["engines"]
                         .as_array()
                         .into_iter()
@@ -2242,7 +2244,7 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                         .collect();
                     Some(filtered)
                 }
-                Err(_) => None,
+                None => None,
             };
             Ok(crate::doctor::evaluate(
                 &found,
@@ -2282,6 +2284,55 @@ pub(crate) fn server_admin_token(identity_dir: &Path) -> Result<String, Structur
     )?)
     .map_err(|_| unavailable())?;
     Ok(c.admin_token)
+}
+
+/// Optional read-only GET for endpoints an older server may not expose:
+/// returns `Ok(None)` only on HTTP 404 or a non-retryable `not_found` /
+/// `unsupported` response; propagates retryable (429/503), auth, and transport
+/// errors.
+async fn management_call_optional(
+    endpoint: &str,
+    token: &str,
+    path: &str,
+) -> Result<Option<Value>, StructuredError> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| unavailable())?;
+    let mut response = client
+        .get(format!("{endpoint}{path}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+        if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
+            return Err(unavailable());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        let err = match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) if value["error"]["code"].is_string() => {
+                crate::client::refusal(status, &value)
+            }
+            _ => error("Management command rejected"),
+        };
+        if err.retry_after_ms.is_none() && matches!(err.code, "not_found" | "unsupported") {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| unavailable())
 }
 
 /// One management request to `endpoint` with the admin `token`, whichever

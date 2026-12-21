@@ -190,14 +190,7 @@ Repeat steps 2 to 4 for each GPU machine. On the server:
 ```bash
 keystone list hosts
 keystone list engines
-keystone doctor host gpu-box
 ```
-
-`keystone doctor host <name>` runs non-destructive readiness checks against the
-host's published inventory (enrollment, connectivity, version compatibility,
-development controls, memory domains, registered engine fingerprints, group
-networking, and tracing) and reports per-check status with follow-up commands.
-Pass `--format json` for machine-readable output.
 
 ```text
 NAME      STATE    ELIGIBLE   VERSION   COMPATIBILITY   GPU (FREE / TOTAL)    RAM (FREE / TOTAL)    ENGINES
@@ -205,6 +198,31 @@ gpu-box   online   yes        0.4.0     supported       12.6 GiB / 16.0 GiB   34
 HOST      PROFILE   ENGINE   VERSION   CUSTOM   DEEP PARK   STATE    DEPLOYMENTS
 gpu-box   vllm      vllm     0.31.0    no       enabled     online   -
 ```
+
+To run a non-destructive readiness check on one host, run:
+
+```bash
+keystone doctor host gpu-box
+```
+
+```text
+Host doctor gpu-box: ok
+
+  Host ID         host-a
+  Checks          6 pass, 0 warn, 0 fail
+  Online          yes
+  Eligible        yes
+  Version         0.4.0
+  Compatibility   supported
+```
+
+`keystone doctor host <name>` inspects the host's published inventory
+(enrollment, connectivity, version compatibility, development controls, memory
+domains, registered engine fingerprints, group networking, and tracing) without
+starting engines or mutating state. Like `status` and `inspect`, it exits `0`
+when the report succeeds (even when checks report `warn` or `fail`), and
+exits non-zero when the host is not found or the management API cannot be
+reached; pass `--format json` in scripts to check `.status`.
 
 ## 5. Deploy
 
