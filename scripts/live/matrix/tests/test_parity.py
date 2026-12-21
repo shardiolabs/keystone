@@ -1,4 +1,4 @@
-"""Fake-server and unit tests for parity.py. Standard library only.
+"""Fake-server and unit tests for parity.py (T16, T17, T51, TF3). Standard library only.
 
     python3 -m unittest discover -s scripts/live/matrix/tests
 
@@ -140,6 +140,20 @@ class ParityUnitTests(unittest.TestCase):
         self.assertAlmostEqual(res["divergence_ref_margin_nats"], 0.12)
         self.assertAlmostEqual(res["divergence_cand_margin_nats"], 0.09)
 
+        # Exact 0-margin tie (equal top-2 logprobs on both arms, different tie-break) -> tie_divergence.
+        zero_ref = [("a", [("a", -0.5), ("b", -0.5)])]
+        zero_cand = [("b", [("a", -0.5), ("b", -0.5)])]
+        res_zero = parity.judge_prompt(
+            "p-zero",
+            [parity.extract_step_tokens(_make_record(zero_ref)) for _ in range(2)],
+            [parity.extract_step_tokens(_make_record(zero_cand)) for _ in range(2)],
+            prompt_text="prompt",
+            tie_margin=0.25,
+        )
+        self.assertEqual(res_zero["verdict"], "tie_divergence")
+        self.assertAlmostEqual(res_zero["divergence_ref_margin_nats"], 0.0)
+        self.assertAlmostEqual(res_zero["divergence_cand_margin_nats"], 0.0)
+
     def test_non_argmax_emission_never_passes_as_tie_divergence(self):
         # B1: both arms rank a > b with small margin 0.10, but candidate emits b!
         ref_toks = [("a", [("a", -0.60), ("b", -0.70)])]
@@ -177,6 +191,17 @@ class ParityUnitTests(unittest.TestCase):
         res_fr = parity.judge_prompt("p-fr", ref, cand_fr, prompt_text="p")
         self.assertEqual(res_fr["verdict"], "diverged")
         self.assertEqual(res_fr["reason"], "finish_reason_mismatch")
+
+        # R3: None vs "" content mismatch emits a receipt that passes verify_receipt_dict.
+        ref_none = [parity.extract_step_tokens({**_make_record(toks), "content": None}) for _ in range(2)]
+        cand_empty = [parity.extract_step_tokens({**_make_record(toks), "content": ""}) for _ in range(2)]
+        res_nc = parity.judge_prompt("p-nc", ref_none, cand_empty, prompt_text="p")
+        self.assertEqual(res_nc["verdict"], "diverged")
+        self.assertEqual(res_nc["reason"], "content_mismatch")
+        self.assertIsNone(res_nc["first_divergence"])
+        rec_nc = parity.build_receipt([res_nc], scope={"mode": "test"}, tie_margin=0.25)
+        ok_nc, errs_nc = parity.verify_receipt_dict(rec_nc)
+        self.assertTrue(ok_nc, errs_nc)
 
         # Within-arm finish_reason drift -> unstable_baseline.
         ref_mixed = [
@@ -324,6 +349,18 @@ class ParityUnitTests(unittest.TestCase):
         ok_t, errs_t = parity.verify_receipt_dict(bad_type)
         self.assertFalse(ok_t)
         self.assertTrue(any("must be a JSON object" in e for e in errs_t))
+
+        # R2: unhashable prompt verdict -> clean error list, never TypeError.
+        bad_verdict = json.loads(json.dumps(receipt))
+        bad_verdict["prompts"][0]["verdict"] = ["exact_tokens"]
+        ok_v, errs_v = parity.verify_receipt_dict(bad_verdict)
+        self.assertFalse(ok_v)
+        self.assertTrue(any("unknown verdict" in e for e in errs_v))
+
+        # Mixed bytes / no-bytes candidates at equal logprob never raise TypeError during sort.
+        mixed_rec = _make_record([("a", [("a", -0.5, [0x61]), ("a", -0.5)])])
+        ext_mixed = parity.extract_step_tokens(mixed_rec)
+        self.assertTrue(ext_mixed["ok"])
 
         # NaN/Inf tie_margin rejected.
         with self.assertRaises(ValueError):
@@ -534,6 +571,25 @@ class ParityFakeRouterTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx_tamp:
                 parity.main(["compare", "--reference", pre, "--candidate", tampered_path])
             self.assertIn("capture_sha256", str(ctx_tamp.exception))
+
+            # R1: re-hashed capture with malformed runs or forged temperature exits cleanly via SystemExit.
+            for label, mutator in (
+                ("empty_run_dict", lambda doc: doc["prompts"][0].update({"runs": [{}, {}]})),
+                ("non_dict_run", lambda doc: doc["prompts"][0].update({"runs": ["x", "y"]})),
+                ("missing_basis", lambda doc: doc["prompts"][0].update({"runs": [{"ok": True}, {"ok": True}]})),
+                ("bad_sequence", lambda doc: doc["prompts"][0]["runs"][0].update({"sequence": 5})),
+                ("bad_top2", lambda doc: doc["prompts"][0]["runs"][0].update({"top2": [[["a", "not-a-num"]]]})),
+                ("forged_temp", lambda doc: doc.update({"temperature": 0.7})),
+            ):
+                bad_path = os.path.join(d, f"bad_{label}.json")
+                with open(post, encoding="utf-8") as handle:
+                    b_doc = json.load(handle)
+                mutator(b_doc)
+                b_doc["capture_sha256"] = parity.compute_capture_sha256(b_doc)
+                with open(bad_path, "w", encoding="utf-8") as handle:
+                    json.dump(b_doc, handle)
+                with self.assertRaises(SystemExit, msg=label):
+                    parity.main(["compare", "--reference", pre, "--candidate", bad_path])
 
 
 if __name__ == "__main__":

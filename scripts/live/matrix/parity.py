@@ -216,14 +216,18 @@ def _token_identity(token, raw_bytes=None):
 
 def _token_key(ident):
     if isinstance(ident, list):
-        return (ident[0], tuple(ident[1]))
-    return (ident, None)
+        return (ident[0], True, tuple(ident[1]))
+    return (ident, False, ())
 
 
 def _error_class(record):
     if record.get("transport_error"):
-        head = str(record["transport_error"]).split(":", 1)[0].strip()
-        return f"transport_error:{head or 'unknown'}"
+        raw = str(record["transport_error"])
+        if ":" in raw:
+            head = raw.split(":", 1)[0].strip()
+            if head and all(ch.isalnum() or ch in "._" for ch in head):
+                return f"transport_error:{head}"
+        return "transport_error:unknown"
     status = record.get("status")
     if status != 200:
         return f"http_status_{status}"
@@ -264,6 +268,7 @@ def extract_step_tokens(record, *, logprobs_fallback=False):
             "top2": [],
             "content": None,
             "greedy_ok": False,
+            "greedy_verified_steps": 0,
             "first_non_greedy_step": None,
             "error": _error_class(record),
             "error_sha256": _error_digest(record),
@@ -281,6 +286,7 @@ def extract_step_tokens(record, *, logprobs_fallback=False):
                     "top2": [],
                     "content": None,
                     "greedy_ok": False,
+                    "greedy_verified_steps": 0,
                     "first_non_greedy_step": None,
                     "error": "empty_completion",
                     "error_sha256": None,
@@ -293,6 +299,7 @@ def extract_step_tokens(record, *, logprobs_fallback=False):
                 "top2": list(record.get("top2") or []),
                 "content": content,
                 "greedy_ok": True,
+                "greedy_verified_steps": 0,
                 "first_non_greedy_step": None,
                 "error": None,
                 "error_sha256": None,
@@ -304,6 +311,7 @@ def extract_step_tokens(record, *, logprobs_fallback=False):
         top2 = []
         valid_tokens = True
         first_non_greedy = None
+        greedy_verified = 0
         for step_idx, item in enumerate(lp_content):
             if not isinstance(item, dict) or not isinstance(item.get("token"), str):
                 valid_tokens = False
@@ -327,13 +335,15 @@ def extract_step_tokens(record, *, logprobs_fallback=False):
                     if key not in dedup or lp_f > dedup[key][1]:
                         dedup[key] = (ident, lp_f)
             candidates = sorted(dedup.values(), key=lambda pair: (-pair[1], _token_key(pair[0])))
-            if candidates and first_non_greedy is None:
-                top1_lp = candidates[0][1]
-                emitted_key = _token_key(emitted_ident)
-                # Greedy requires emitting a token tied for the highest logprob.
-                top_tied_keys = {_token_key(ident) for ident, lp_f in candidates if lp_f == top1_lp}
-                if emitted_key not in top_tied_keys:
-                    first_non_greedy = step_idx
+            if candidates:
+                greedy_verified += 1
+                if first_non_greedy is None:
+                    top1_lp = candidates[0][1]
+                    emitted_key = _token_key(emitted_ident)
+                    # Greedy requires emitting a token tied for the highest logprob.
+                    top_tied_keys = {_token_key(ident) for ident, lp_f in candidates if lp_f == top1_lp}
+                    if emitted_key not in top_tied_keys:
+                        first_non_greedy = step_idx
             if len(candidates) >= 2:
                 top2.append([[candidates[0][0], candidates[0][1]], [candidates[1][0], candidates[1][1]]])
             elif len(candidates) == 1:
@@ -349,6 +359,7 @@ def extract_step_tokens(record, *, logprobs_fallback=False):
                 "top2": top2,
                 "content": content,
                 "greedy_ok": first_non_greedy is None,
+                "greedy_verified_steps": greedy_verified,
                 "first_non_greedy_step": first_non_greedy,
                 "error": None,
                 "error_sha256": None,
@@ -363,6 +374,7 @@ def extract_step_tokens(record, *, logprobs_fallback=False):
             "top2": [],
             "content": content,
             "greedy_ok": True,
+            "greedy_verified_steps": 0,
             "first_non_greedy_step": None,
             "error": None,
             "error_sha256": None,
@@ -376,6 +388,7 @@ def extract_step_tokens(record, *, logprobs_fallback=False):
         "top2": [],
         "content": None,
         "greedy_ok": False,
+        "greedy_verified_steps": 0,
         "first_non_greedy_step": None,
         "error": "empty_completion",
         "error_sha256": None,
@@ -420,10 +433,10 @@ def _is_mutual_top2_tie(r_emit, c_emit, ref_step_top2, cand_step_top2, tie_margi
 
     Requires:
       1. Both arms expose at least 2 distinct top_logprobs at the diverging step.
-      2. Both arms actually emitted their own top-1 candidate (`r_emit == r_top1`,
-         `c_emit == c_top1`).
-      3. Their top-2 candidates swap identically (`r_top1 == c_top2` and
-         `r_top2 == c_top1`, with `r_top1 != r_top2`).
+      2. Their top-2 candidate sets are identical (`{r_top1, r_top2} == {c_top1, c_top2}`).
+      3. Both arms actually emitted an argmax token (`emit == top1`, or exact
+         0-margin tie `lp1 == lp2` with `emit in {top1, top2}`) and emitted
+         different tokens (`r_emit != c_emit`).
       4. Both top1-top2 margins are finite and strictly below `tie_margin`.
     """
     ref_margin = _top2_margin(ref_step_top2)
@@ -432,11 +445,13 @@ def _is_mutual_top2_tie(r_emit, c_emit, ref_step_top2, cand_step_top2, tie_margi
         return False, ref_margin, cand_margin
     r_top1, r_top2 = ref_step_top2[0][0], ref_step_top2[1][0]
     c_top1, c_top2 = cand_step_top2[0][0], cand_step_top2[1][0]
-    if r_top1 == r_top2 or c_top1 == c_top2:
+    if r_top1 == r_top2 or c_top1 == c_top2 or r_emit == c_emit:
         return False, ref_margin, cand_margin
-    if r_emit != r_top1 or c_emit != c_top1:
+    if {_token_key(r_top1), _token_key(r_top2)} != {_token_key(c_top1), _token_key(c_top2)}:
         return False, ref_margin, cand_margin
-    if r_top1 != c_top2 or r_top2 != c_top1:
+    r_emit_ok = r_emit == r_top1 or (ref_margin == 0.0 and r_emit == r_top2)
+    c_emit_ok = c_emit == c_top1 or (cand_margin == 0.0 and c_emit == c_top2)
+    if not (r_emit_ok and c_emit_ok):
         return False, ref_margin, cand_margin
     is_tie = ref_margin < tie_margin and cand_margin < tie_margin
     return is_tie, ref_margin, cand_margin
@@ -523,6 +538,12 @@ def judge_prompt(
         "candidate_models": sorted({r["model"] for r in cand_runs if isinstance(r.get("model"), str)}),
         "reference_finish_reasons": [r.get("finish_reason") for r in ref_runs],
         "candidate_finish_reasons": [r.get("finish_reason") for r in cand_runs],
+        "reference_greedy_verified_steps": min(
+            (r.get("greedy_verified_steps", 0) for r in ref_runs), default=0
+        ),
+        "candidate_greedy_verified_steps": min(
+            (r.get("greedy_verified_steps", 0) for r in cand_runs), default=0
+        ),
         "logprobs_fallback_count": sum(
             1 for r in (*ref_runs, *cand_runs) if r.get("logprobs_fallback")
         ),
@@ -798,7 +819,7 @@ def verify_receipt_dict(receipt):
             valid_prompt_verdicts = False
             continue
         verdict = p.get("verdict")
-        if verdict not in VERDICT_SEVERITY:
+        if not isinstance(verdict, str) or verdict not in VERDICT_SEVERITY:
             errors.append(f"prompt {idx} has unknown verdict {verdict!r}")
             valid_prompt_verdicts = False
             continue
@@ -831,11 +852,23 @@ def verify_receipt_dict(receipt):
                 errors.append(f"prompt {idx} exact_tokens requires token basis and both arms stable")
             if first_div is not None or not isinstance(compared_len, int) or compared_len <= 0:
                 errors.append(f"prompt {idx} exact_tokens requires first_divergence=None and compared_length > 0")
+            if (
+                "reference_length" in p
+                and "candidate_length" in p
+                and p["reference_length"] != p["candidate_length"]
+            ):
+                errors.append(f"prompt {idx} exact_tokens requires equal reference_length and candidate_length")
         elif verdict == "exact_text_only":
             if basis != "text" or ref_stable is not True or cand_stable is not True:
                 errors.append(f"prompt {idx} exact_text_only requires text basis and both arms stable")
             if first_div is not None or not isinstance(compared_len, int) or compared_len <= 0:
                 errors.append(f"prompt {idx} exact_text_only requires first_divergence=None and compared_length > 0")
+            if (
+                "reference_length" in p
+                and "candidate_length" in p
+                and p["reference_length"] != p["candidate_length"]
+            ):
+                errors.append(f"prompt {idx} exact_text_only requires equal reference_length and candidate_length")
         elif verdict == "tie_divergence":
             rm = p.get("divergence_ref_margin_nats")
             cm = p.get("divergence_cand_margin_nats")
@@ -865,8 +898,10 @@ def verify_receipt_dict(receipt):
         elif verdict == "diverged":
             if ref_stable is not True or cand_stable is not True:
                 errors.append(f"prompt {idx} diverged requires both arms stable")
-            if first_div is None and p.get("reason") not in ("finish_reason_mismatch",):
-                errors.append(f"prompt {idx} diverged requires first_divergence or finish_reason_mismatch")
+            if first_div is None and p.get("reason") not in ("finish_reason_mismatch", "content_mismatch"):
+                errors.append(
+                    f"prompt {idx} diverged requires first_divergence or finish_reason_mismatch/content_mismatch"
+                )
         elif verdict == "unstable_baseline":
             if ref_stable is not False:
                 errors.append(f"prompt {idx} unstable_baseline requires reference_stable=False")
@@ -1057,6 +1092,48 @@ def cmd_capture(args):
     return 0 if ok else 1
 
 
+VALID_BASES = ("token_ids", "tokens", "text", "unavailable")
+
+
+def _validate_captured_run(run, label, path, pid, run_idx):
+    if not isinstance(run, dict):
+        raise SystemExit(f"{label} capture {path} prompt {pid!r} run {run_idx} must be a JSON object")
+    if not isinstance(run.get("ok"), bool):
+        raise SystemExit(f"{label} capture {path} prompt {pid!r} run {run_idx} is missing boolean 'ok'")
+    basis = run.get("basis")
+    if not isinstance(basis, str) or basis not in VALID_BASES:
+        raise SystemExit(f"{label} capture {path} prompt {pid!r} run {run_idx} has invalid basis {basis!r}")
+    if run["ok"]:
+        if basis == "unavailable":
+            raise SystemExit(f"{label} capture {path} prompt {pid!r} run {run_idx} cannot be ok with unavailable basis")
+        seq = run.get("sequence")
+        if not isinstance(seq, list) or not seq:
+            raise SystemExit(f"{label} capture {path} prompt {pid!r} run {run_idx} must have a non-empty sequence list")
+        if basis == "text" and (not isinstance(run.get("content"), str) or run["content"] == ""):
+            raise SystemExit(f"{label} capture {path} prompt {pid!r} run {run_idx} text basis requires non-empty content")
+        top2 = run.get("top2")
+        if top2 is not None:
+            if not isinstance(top2, list):
+                raise SystemExit(f"{label} capture {path} prompt {pid!r} run {run_idx} top2 must be a list")
+            for step in top2:
+                if not isinstance(step, list):
+                    raise SystemExit(f"{label} capture {path} prompt {pid!r} run {run_idx} top2 step must be a list")
+                for pair in step:
+                    if (
+                        not isinstance(pair, list)
+                        or len(pair) != 2
+                        or isinstance(pair[1], bool)
+                        or not isinstance(pair[1], (int, float))
+                        or not math.isfinite(pair[1])
+                    ):
+                        raise SystemExit(
+                            f"{label} capture {path} prompt {pid!r} run {run_idx} has malformed top2 entry"
+                        )
+    else:
+        if not isinstance(run.get("error"), str) or not run["error"]:
+            raise SystemExit(f"{label} capture {path} prompt {pid!r} run {run_idx} failed run must carry string 'error'")
+
+
 def _load_and_validate_capture(path, label):
     try:
         with open(path, encoding="utf-8") as handle:
@@ -1081,6 +1158,18 @@ def _load_and_validate_capture(path, label):
             raise SystemExit(f"{label} capture {path} is missing required field {field!r}")
     if not isinstance(doc["repeats"], int) or isinstance(doc["repeats"], bool) or doc["repeats"] < 2:
         raise SystemExit(f"{label} capture {path} must have repeats >= 2")
+    if not isinstance(doc["max_tokens"], int) or isinstance(doc["max_tokens"], bool) or doc["max_tokens"] < 1:
+        raise SystemExit(f"{label} capture {path} must have max_tokens >= 1")
+    top_lp = doc["top_logprobs"]
+    if (
+        not isinstance(top_lp, int)
+        or isinstance(top_lp, bool)
+        or (top_lp != 0 and not (MIN_TOP_LOGPROBS <= top_lp <= MAX_TOP_LOGPROBS))
+    ):
+        raise SystemExit(f"{label} capture {path} has invalid top_logprobs {top_lp!r}")
+    temp = doc["temperature"]
+    if isinstance(temp, bool) or not isinstance(temp, (int, float)) or float(temp) != 0.0:
+        raise SystemExit(f"{label} capture {path} must have greedy temperature == 0.0")
     prompts = doc.get("prompts")
     if not isinstance(prompts, list) or not prompts:
         raise SystemExit(f"{label} capture {path} must contain a non-empty prompts list")
@@ -1100,8 +1189,9 @@ def _load_and_validate_capture(path, label):
         if pid in by_id:
             raise SystemExit(f"{label} capture {path} has duplicate prompt_id {pid!r}")
         by_id[pid] = p
-        for r in p["runs"]:
-            if isinstance(r, dict) and isinstance(r.get("marker"), str):
+        for run_idx, r in enumerate(p["runs"]):
+            _validate_captured_run(r, label, path, pid, run_idx)
+            if isinstance(r.get("marker"), str):
                 markers.add(r["marker"])
     return doc, by_id, markers
 
@@ -1110,6 +1200,8 @@ def cmd_compare(args):
     ref_doc, ref_prompts, ref_markers = _load_and_validate_capture(args.reference, "reference")
     cand_doc, cand_prompts, cand_markers = _load_and_validate_capture(args.candidate, "candidate")
 
+    if ref_doc["capture_sha256"] == cand_doc["capture_sha256"]:
+        raise SystemExit("reference and candidate captures have identical capture_sha256; refusing self-comparison")
     for field in ("max_tokens", "top_logprobs", "temperature"):
         if ref_doc[field] != cand_doc[field]:
             raise SystemExit(
