@@ -87,10 +87,11 @@ pub struct PlanInputLlamacpp {
     /// to the slot window unless its arguments state them; its own
     /// `--pooling` (never `none`) is ordinary.
     pub api: DeploymentApi,
-    /// Cgroup v2 CPU thread bound when the host container's CPU quota or cpuset
-    /// is tighter than host-visible cores. Emits `--threads`, `--threads-batch`,
-    /// and `--threads-http` unless the profile or deployment arguments state
-    /// them. `None` on unconstrained bare-metal hosts and non-Linux platforms.
+    /// Cgroup (v2 or v1) CPU thread bound when the host container's CPU quota or
+    /// cpuset is tighter than host-visible cores. Emits `--threads`,
+    /// `--threads-batch`, and `--threads-http` unless the profile or deployment
+    /// arguments state them. `None` on unconstrained bare-metal hosts and
+    /// non-Linux platforms.
     pub cpu_threads_limit: Option<u32>,
 }
 
