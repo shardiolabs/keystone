@@ -84,5 +84,45 @@ async fn standalone_lists_its_host_and_engines() {
     let table = render(View::Engines, &engines, &HostNames::new());
     assert!(table.lines().next().unwrap().starts_with("HOST"), "{table}");
     assert_eq!(table.lines().count(), 1 + profiles.len(), "{table}");
+
+    // SPEC §4.2, §14 / T07: `doctor host` runs non-destructively against the
+    // same management inventory routes and renders structured text and JSON.
+    let report = run(&["doctor", "host", name], dir.path()).await;
+    assert_eq!(report["schema_version"], 1, "{report}");
+    assert_eq!(report["host_id"], host["host_id"], "{report}");
+    assert_eq!(report["name"], name, "{report}");
+    assert_eq!(report["host"]["online"], true, "{report}");
+    assert_eq!(report["host"]["eligible"], true, "{report}");
+    assert!(
+        report["checks"].as_array().is_some_and(|checks| checks
+            .iter()
+            .any(|c| c["id"] == "connectivity" && c["status"] == "pass")),
+        "{report}"
+    );
+    assert_eq!(
+        report["engines"].as_array().unwrap().len(),
+        profiles.len(),
+        "{report}"
+    );
+    let rendered = keystone_cli::doctor::render(&report);
+    assert!(
+        rendered.contains(&format!("Host doctor {name}:")),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Checks"), "{rendered}");
+    assert!(rendered.contains("Memory domains"), "{rendered}");
+    assert!(rendered.contains("Engine profiles"), "{rendered}");
+
+    // Unknown host name returns an error without crashing.
+    let missing_invocation =
+        keystone_cli::grammar::parse_invocation(["keystone", "doctor", "host", "no-such-host"])
+            .unwrap();
+    let missing_err = keystone_cli::remote_roles::execute(&missing_invocation, dir.path())
+        .await
+        .unwrap_err();
+    assert!(
+        missing_err.message.contains("Host not found"),
+        "{missing_err:?}"
+    );
     server.abort();
 }

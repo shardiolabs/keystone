@@ -566,7 +566,7 @@ enum CliCommand {
         #[command(subcommand)]
         resource: InspectArgs,
     },
-    /// Check a host. Not available in this release.
+    /// Run non-destructive readiness and health checks on a host.
     Doctor {
         resource: HostWord,
         /// A host, by name or id.

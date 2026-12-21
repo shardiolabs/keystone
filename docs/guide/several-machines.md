@@ -190,7 +190,14 @@ Repeat steps 2 to 4 for each GPU machine. On the server:
 ```bash
 keystone list hosts
 keystone list engines
+keystone doctor host gpu-box
 ```
+
+`keystone doctor host <name>` runs non-destructive readiness checks against the
+host's published inventory (enrollment, connectivity, version compatibility,
+development controls, memory domains, registered engine fingerprints, group
+networking, and tracing) and reports per-check status with follow-up commands.
+Pass `--format json` for machine-readable output.
 
 ```text
 NAME      STATE    ELIGIBLE   VERSION   COMPATIBILITY   GPU (FREE / TOTAL)    RAM (FREE / TOTAL)    ENGINES

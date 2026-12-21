@@ -10,6 +10,8 @@ pub mod desktop_grants;
 pub mod desktop_watch;
 pub mod detail;
 pub mod device_inventory;
+/// SPEC §4.2, §14 / T07: non-destructive `keystone doctor host` checks.
+pub mod doctor;
 /// ADR 0042: local advisory catalogs and explicit deployment generation.
 pub mod drafters;
 pub mod drain;

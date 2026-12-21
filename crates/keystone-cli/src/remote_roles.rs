@@ -1769,6 +1769,7 @@ pub fn supports(command: &Command) -> bool {
                 resource: Resource::Host,
                 ..
             }
+            | Command::Doctor { .. }
     )
 }
 pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, StructuredError> {
@@ -2198,6 +2199,56 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                 None,
             )
             .await
+        }
+        Command::Doctor { host } => {
+            // SPEC §4.2, §14 / T07: non-destructive host diagnostics composed
+            // from read-only `/hosts` and `/engines` inventory reads.
+            let target = crate::local_role::resolve(root, invocation.config.as_deref())?;
+            let hosts_resp = management_call(
+                &target.endpoint,
+                &target.token,
+                reqwest::Method::GET,
+                "/hosts",
+                None,
+            )
+            .await?;
+            let found = hosts_resp["hosts"]
+                .as_array()
+                .and_then(|hosts| {
+                    hosts
+                        .iter()
+                        .find(|h| h["host_id"] == *host)
+                        .or_else(|| hosts.iter().find(|h| h["name"] == *host))
+                })
+                .cloned()
+                .ok_or_else(|| error("Host not found"))?;
+            let host_id = found["host_id"].as_str().unwrap_or_default();
+            let host_engines = match management_call(
+                &target.endpoint,
+                &target.token,
+                reqwest::Method::GET,
+                "/engines",
+                None,
+            )
+            .await
+            {
+                Ok(engines_resp) => {
+                    let filtered: Vec<Value> = engines_resp["engines"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|e| e["host_id"].as_str() == Some(host_id))
+                        .cloned()
+                        .collect();
+                    Some(filtered)
+                }
+                Err(_) => None,
+            };
+            Ok(crate::doctor::evaluate(
+                &found,
+                host_engines.as_deref(),
+                hosts_resp["server_version"].as_str(),
+            ))
         }
         _ => Err(error("Unsupported remote role command")),
     }
