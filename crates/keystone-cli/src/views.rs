@@ -56,7 +56,7 @@ pub fn render(command: &Command, value: &Value, context: &Context) -> String {
         Command::Validate { .. } => validate(value),
         Command::ValidateDrafters { .. } => record("Drafter catalog valid", value),
         Command::ShowDrafters { .. } => show_drafters(value),
-        Command::CompareDrafters { .. } => compare_drafters(value),
+        Command::CompareDrafters { scope, .. } => compare_drafters(value, scope.is_some()),
         Command::GenerateDeployment { .. } => {
             keystone_config::yaml_emit::to_block_yaml(&value["deployment"])
         }
@@ -305,11 +305,16 @@ fn measurement_detail(value: &Value) -> Detail {
         .row("Source", unknown(&value["source"]))
 }
 
-fn evidence_label(value: &Value) -> &'static str {
+fn comparison_label(value: &Value) -> String {
     match value.as_str() {
-        Some("measured") => "measured",
-        Some("not_measured") => "not measured",
-        _ => "unknown",
+        Some("paired") => "paired".to_owned(),
+        Some("baseline") => "baseline".to_owned(),
+        Some("unpaired") => "unpaired (no baseline)".to_owned(),
+        Some("not_comparable") => "not comparable".to_owned(),
+        Some("no_common_metric") => "no common throughput metric".to_owned(),
+        Some(other) => other.to_owned(),
+        None if value.is_null() => "unknown".to_owned(),
+        None => s(value),
     }
 }
 
@@ -341,10 +346,12 @@ fn show_drafters(value: &Value) -> String {
             })
             .collect();
         if !unmeasured.is_empty() {
-            text.push_str(&format!(
-                "\nUnmeasured entries (not measured): {}\n",
-                unmeasured.join(", ")
-            ));
+            let mut detail = Detail::new("Entries without observations (not measured)");
+            for id in unmeasured {
+                detail = detail.row("Entry", id);
+            }
+            text.push('\n');
+            text.push_str(&detail.render());
         }
         for measurement in measurements {
             text.push('\n');
@@ -354,11 +361,19 @@ fn show_drafters(value: &Value) -> String {
     text
 }
 
-fn compare_drafters(value: &Value) -> String {
+fn compare_drafters(value: &Value, scoped: bool) -> String {
     let mut text = "Measured comparisons (not recommendations)\n".to_owned();
     let rows = value.as_array().map(Vec::as_slice).unwrap_or(&[]);
     if rows.is_empty() {
-        text.push_str("\nScope status: not measured (no matching observations in this catalog)\n");
+        if scoped {
+            text.push_str(
+                "\nFiltered scope: not measured (no matching observations in this catalog)\n",
+            );
+        } else {
+            text.push_str(
+                "\nMeasurements: not measured (no recorded observations in this catalog)\n",
+            );
+        }
         return text;
     }
     for row in rows {
@@ -374,7 +389,7 @@ fn compare_drafters(value: &Value) -> String {
             .row("Engine", s(&row["engine"]))
             .row("Engine build", s(&row["engine_build"]))
             .row("Method", s(&row["method"]))
-            .row("Evidence", evidence_label(&row["evidence"]))
+            .row("Comparison", comparison_label(&row["comparison"]))
             .row("Outcome", s(&row["outcome"]))
             .row("Reason", s(&row["reason"]))
             .row("Launch settings", s(&row["entry_launch_settings"]))

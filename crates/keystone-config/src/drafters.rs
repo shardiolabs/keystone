@@ -307,14 +307,20 @@ impl Catalog {
                         Some(_) => "equal",
                         None => "unknown",
                     };
-                    let evidence = if pair.is_some() {
-                        "measured"
+                    let comparison = if pair.is_some() {
+                        "paired"
+                    } else if baseline.is_some() && reason.is_some() {
+                        "not_comparable"
+                    } else if baseline.is_some() {
+                        "no_common_metric"
+                    } else if entry.is_some_and(|e| e.method == "none") {
+                        "baseline"
                     } else {
-                        "not_measured"
+                        "unpaired"
                     };
                     json!({"id": m.id, "entry": m.entry, "baseline": m.baseline,
                 "scope": m.scope, "metrics": m.metrics, "metric": pair.map(|p| p.0),
-                "evidence": evidence,
+                "comparison": comparison,
                 "outcome": outcome, "reason": reason, "source": m.source,
                 "target": entry.map(|e| &e.target),
                 "drafter": entry.and_then(|e| e.drafter.as_ref()),
@@ -1187,34 +1193,43 @@ mod tests {
         assert!(load(bad_scope).is_err());
     }
 
-    // T51: every comparison row carries an explicit `evidence` label
-    // (`measured` vs `not_measured`) reflecting whether a paired throughput
-    // observation actually backs the outcome.
+    // T51: every comparison row carries an explicit `comparison` status
+    // distinguishing paired comparisons, plain baselines, unpaired drafter
+    // observations, launch-setting mismatches, and missing common metrics.
     #[test]
-    fn comparisons_label_evidence_measured_versus_not_measured() {
+    fn comparisons_classify_pairing_status_accurately() {
         let catalog = load(fixture()).unwrap();
         let rows = catalog.comparisons(None);
-        // Plain baseline row has no baseline of its own -> not_measured.
-        assert_eq!(rows[0]["evidence"], "not_measured");
+        // Plain baseline row (`method: none`, no baseline) -> `baseline`.
+        assert_eq!(rows[0]["comparison"], "baseline");
         assert_eq!(rows[0]["outcome"], "unknown");
-        // Paired drafter row has both candidate and baseline decode_tps -> measured.
-        assert_eq!(rows[1]["evidence"], "measured");
+        // Paired drafter row has both candidate and baseline decode_tps -> `paired`.
+        assert_eq!(rows[1]["comparison"], "paired");
         assert_eq!(rows[1]["outcome"], "slower");
 
-        // When candidate lacks both decode_tps and aggregate_tps, even with a
-        // baseline, throughput comparison is not_measured.
+        // Drafter observation with no baseline -> `unpaired`.
+        let mut unpaired = fixture();
+        unpaired["measurements"][1]
+            .as_object_mut()
+            .unwrap()
+            .remove("baseline");
+        let unpaired_rows = load(unpaired).unwrap().comparisons(None);
+        assert_eq!(unpaired_rows[1]["comparison"], "unpaired");
+        assert_eq!(unpaired_rows[1]["outcome"], "unknown");
+
+        // Candidate with baseline but lacking both decode_tps and aggregate_tps -> `no_common_metric`.
         let mut no_tps = fixture();
         no_tps["measurements"][1]["metrics"] = json!({"ttft_s": 0.4});
         let no_tps_rows = load(no_tps).unwrap().comparisons(None);
-        assert_eq!(no_tps_rows[1]["evidence"], "not_measured");
+        assert_eq!(no_tps_rows[1]["comparison"], "no_common_metric");
         assert_eq!(no_tps_rows[1]["outcome"], "unknown");
 
-        // When non-speculative launch settings differ, comparison is not_measured.
+        // Paired measurements whose non-speculative launch settings differ -> `not_comparable`.
         let mut mismatched = fixture();
         mismatched["entries"][0]["deployment"]["engine_config"] = json!({"context_length": 4096});
         mismatched["entries"][1]["deployment"]["engine_config"]["context_length"] = json!(8192);
         let mismatched_rows = load(mismatched).unwrap().comparisons(None);
-        assert_eq!(mismatched_rows[1]["evidence"], "not_measured");
+        assert_eq!(mismatched_rows[1]["comparison"], "not_comparable");
         assert_eq!(mismatched_rows[1]["outcome"], "unknown");
     }
 }

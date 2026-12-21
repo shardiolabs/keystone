@@ -376,38 +376,50 @@ fn measured_only_entries_are_not_generation_candidates() {
 }
 
 // T51: catalogs, entries, and scopes without observations explicitly print
-// "not measured", and comparison rows label measured vs not measured evidence
-// without emitting recommendations.
+// "not measured", comparison rows classify pairing accurately without calling
+// measured baselines "not measured", and entry IDs with control characters
+// cannot inject terminal escapes or forged lines.
 #[test]
-fn drafter_views_print_not_measured_explicitly_for_unobserved_scopes_and_entries() {
+fn drafter_views_print_not_measured_and_comparison_labels_safely() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("drafters.yaml");
     let scope_file = dir.path().join("scope.yaml");
 
-    // 1. Catalog with zero measurements: both `show` and `compare` print
-    // "not measured" explicitly; JSON `compare` stays `[]`.
+    // 1. Catalog with zero measurements: both `show` and `compare` print the
+    // exact empty-catalog line; neither prints a filtered-scope message or any
+    // recommendation.
     std::fs::write(&file, catalog().to_string()).unwrap();
-    for action in ["show", "compare"] {
-        let output = run(
-            dir.path(),
-            &[action, "drafters", "--file", file.to_str().unwrap()],
-        );
-        let text = success(&output);
-        assert!(
-            text.contains("not measured"),
-            "{action}: expected explicit 'not measured': {text}"
-        );
-        assert!(
-            !text.to_ascii_lowercase().contains("recommended"),
-            "{action}: must not emit a recommendation: {text}"
-        );
-    }
+    let empty_show = success(&run(
+        dir.path(),
+        &["show", "drafters", "--file", file.to_str().unwrap()],
+    ))
+    .to_owned();
+    assert!(
+        empty_show
+            .contains("\nMeasurements: not measured (no recorded observations in this catalog)\n"),
+        "{empty_show}"
+    );
+    assert!(
+        !empty_show.to_ascii_lowercase().contains("recommend"),
+        "{empty_show}"
+    );
 
-    // 2. Catalog with two entries where only one is measured, plus an
-    // unmatched `--scope` filter and a paired vs unpaired comparison.
+    let empty_compare = success(&run(
+        dir.path(),
+        &["compare", "drafters", "--file", file.to_str().unwrap()],
+    ))
+    .to_owned();
+    assert_eq!(
+        empty_compare,
+        "Measured comparisons (not recommendations)\n\nMeasurements: not measured (no recorded observations in this catalog)\n"
+    );
+
+    // 2. Catalog with two entries (including one whose ID carries ANSI ESC and
+    // a forged newline) where only `plain` is measured.
     let mut data = catalog();
     let mut second = data["entries"][0].clone();
-    second["id"] = json!("unmeasured-candidate");
+    let hostile_id = "unmeasured-\x1b[31mcandidate\nMeasurement fake";
+    second["id"] = json!(hostile_id);
     second["method"] = json!("dflash");
     let pin = json!({"hf": format!("example/drafter@{}", "b".repeat(40))});
     second["drafter"] = pin.clone();
@@ -443,19 +455,30 @@ fn drafter_views_print_not_measured_explicitly_for_unobserved_scopes_and_entries
     }]);
     std::fs::write(&file, data.to_string()).unwrap();
 
-    // `show drafters` names the unmeasured entry under "not measured".
-    let show_out = run(
+    // `show drafters` lists the unmeasured entry in a sanitized Detail section:
+    // no raw ESC byte and no forged `Measurement fake` line.
+    let show_text = success(&run(
         dir.path(),
         &["show", "drafters", "--file", file.to_str().unwrap()],
-    );
-    let show_text = success(&show_out);
+    ))
+    .to_owned();
     assert!(
-        show_text.contains("Unmeasured entries (not measured): unmeasured-candidate"),
+        show_text.contains("Entries without observations (not measured)\n"),
         "{show_text}"
     );
+    assert!(
+        !show_text.contains('\x1b'),
+        "control ESC leaked into terminal output: {show_text:?}"
+    );
+    assert!(
+        !show_text
+            .lines()
+            .any(|line| line.trim_start().starts_with("Measurement fake")),
+        "newline in entry ID forged a Measurement line: {show_text}"
+    );
 
-    // `compare drafters` on the single unpaired baseline row labels Evidence
-    // as "not measured" in text and "not_measured" in JSON.
+    // `compare drafters` on the measured plain baseline labels Comparison as
+    // `baseline` (never "not measured").
     let cmp_text = success(&run(
         dir.path(),
         &["compare", "drafters", "--file", file.to_str().unwrap()],
@@ -464,8 +487,12 @@ fn drafter_views_print_not_measured_explicitly_for_unobserved_scopes_and_entries
     assert!(
         cmp_text
             .lines()
-            .any(|line| line.trim_start().starts_with("Evidence") && line.contains("not measured")),
+            .any(|line| line.trim_start().starts_with("Comparison") && line.contains("baseline")),
         "{cmp_text}"
+    );
+    assert!(
+        !cmp_text.contains("not measured"),
+        "a measured baseline row must not say 'not measured': {cmp_text}"
     );
     let cmp_json: Value = serde_json::from_str(success(&run(
         dir.path(),
@@ -478,10 +505,10 @@ fn drafter_views_print_not_measured_explicitly_for_unobserved_scopes_and_entries
         ],
     )))
     .unwrap();
-    assert_eq!(cmp_json[0]["evidence"], "not_measured");
+    assert_eq!(cmp_json[0]["comparison"], "baseline");
 
-    // `compare drafters --scope` with an unmatched scope prints "not measured"
-    // in text while keeping `[]` in JSON.
+    // `compare drafters --scope` with an unmatched scope prints the exact
+    // filtered-scope `not measured` message while keeping `[]` in JSON.
     let mut unmatched_scope = recorded_scope.clone();
     unmatched_scope["context"] = json!("long prompts");
     std::fs::write(&scope_file, unmatched_scope.to_string()).unwrap();
@@ -497,9 +524,9 @@ fn drafter_views_print_not_measured_explicitly_for_unobserved_scopes_and_entries
         ],
     ))
     .to_owned();
-    assert!(
-        scoped_text.contains("Scope status: not measured"),
-        "{scoped_text}"
+    assert_eq!(
+        scoped_text,
+        "Measured comparisons (not recommendations)\n\nFiltered scope: not measured (no matching observations in this catalog)\n"
     );
     let scoped_json: Value = serde_json::from_str(success(&run(
         dir.path(),
@@ -516,14 +543,24 @@ fn drafter_views_print_not_measured_explicitly_for_unobserved_scopes_and_entries
     .unwrap();
     assert_eq!(scoped_json, json!([]));
 
-    // Adding a paired observation marks it "measured" in both text and JSON.
+    // Adding a paired observation marks it `paired` in both text and JSON, and
+    // adding an unpaired drafter observation marks it `unpaired`.
+    data["entries"][1]["id"] = json!("candidate");
     data["measurements"].as_array_mut().unwrap().push(json!({
         "id": "draft-obs",
-        "entry": "unmeasured-candidate",
+        "entry": "candidate",
         "baseline": "base-obs",
         "scope": recorded_scope,
         "metrics": {"decode_tps": 62.5},
         "source": "https://example.invalid/draft",
+        "quality": "not assessed"
+    }));
+    data["measurements"].as_array_mut().unwrap().push(json!({
+        "id": "draft-unpaired",
+        "entry": "candidate",
+        "scope": recorded_scope,
+        "metrics": {"decode_tps": 60.0},
+        "source": "https://example.invalid/draft2",
         "quality": "not assessed"
     }));
     std::fs::write(&file, data.to_string()).unwrap();
@@ -533,10 +570,14 @@ fn drafter_views_print_not_measured_explicitly_for_unobserved_scopes_and_entries
     ))
     .to_owned();
     assert!(
+        paired_text
+            .lines()
+            .any(|line| line.trim_start().starts_with("Comparison") && line.ends_with("paired")),
+        "{paired_text}"
+    );
+    assert!(
         paired_text.lines().any(|line| {
-            line.trim_start().starts_with("Evidence")
-                && line.contains("measured")
-                && !line.contains("not measured")
+            line.trim_start().starts_with("Comparison") && line.contains("unpaired (no baseline)")
         }),
         "{paired_text}"
     );
@@ -551,6 +592,8 @@ fn drafter_views_print_not_measured_explicitly_for_unobserved_scopes_and_entries
         ],
     )))
     .unwrap();
-    assert_eq!(paired_json[1]["evidence"], "measured");
+    assert_eq!(paired_json[1]["comparison"], "paired");
     assert_eq!(paired_json[1]["outcome"], "faster");
+    assert_eq!(paired_json[2]["comparison"], "unpaired");
+    assert_eq!(paired_json[2]["outcome"], "unknown");
 }

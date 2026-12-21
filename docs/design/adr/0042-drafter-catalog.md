@@ -56,3 +56,24 @@ Performance output never confers quality approval. Quality failures and unmeasur
 No catalog is required to run an existing deployment. Updating catalog data cannot mutate deployed intent, host policy or active engines. Catalog IDs are local data identifiers, not new durable control-plane objects. There is no runtime selection or new database table.
 
 T51 covers pins, lineage and methods; explicit off and host-fixed conflicts; ordinary validation on generated deployments; exact-scope comparisons, unknown baselines, slower drafts and the quality boundary. T01, T03, T14, T21 and T23 continue to cover the relevant existing boundaries. CPU and Fake-engine tests are not qualification. Live qualification remains plain generation versus each candidate at short and long contexts and several concurrency levels, with TTFT, decode throughput, peak memory and prefix-cache behavior, plus separate quality checks.
+
+## Amendment A1 (owner direction, 2026-12-21): explicit not-measured and comparison-status labels
+
+To prevent empty catalogs, unmeasured entries, or unmatched `--scope` filters
+from printing silently blank in default text output:
+
+- `show drafters` prints `Measurements: not measured` when a catalog records no
+  observations, and lists entries that have no observations in a sanitized
+  `Entries without observations (not measured)` section.
+- `compare drafters` prints `Measurements: not measured` when the catalog has
+  no observations and `Filtered scope: not measured` when `--scope` matches
+  none, while JSON output remains `[]`.
+- Each row returned by `Catalog::comparisons` carries an additive `comparison`
+  field classifying the row's pairing state without conflating a measured
+  baseline or an incomparable pair with an unmeasured scope: `paired`,
+  `baseline` (`method: none` with no baseline), `unpaired` (drafter with no
+  baseline), `not_comparable` (baseline launch settings differ), or
+  `no_common_metric` (neither `decode_tps` nor `aggregate_tps` present on both).
+  Default text output prints a `Comparison` row alongside `Outcome`; absent
+  metrics and missing baselines stay `unknown`, and no recommendation line is
+  emitted.
