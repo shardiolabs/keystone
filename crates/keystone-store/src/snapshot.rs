@@ -604,6 +604,9 @@ pub enum ActionRefusal {
     /// `LifecycleError::Stale`: the instance's incarnation is already being
     /// replaced by a stop in flight.
     Stale,
+    /// The deployment's engine or residency does not support this action (for
+    /// example, parking a `restart_only` deployment).
+    UnsupportedCapability,
 }
 
 /// ADR 0040 §8: one action and whether the current state lets it through.

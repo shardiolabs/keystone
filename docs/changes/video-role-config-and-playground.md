@@ -45,6 +45,12 @@ future Image (`api: images`) and Audio/Voice (`api: audio`) APIs.
   a zero-dependency AST Markdown renderer (no `{@html}`, raw HTML kept literal,
   safe link allowlist, fenced code copy buttons, and scrollable tables), and a
   **Stop** button during streaming.
+- **Non-parking model action hints:** Aligned snapshot `actions` hints in
+  `keystone-management::action_hints` with `ordinary_lifecycle::park` and
+  `desktop.rs` so `restart_only` / non-parking revisions mark `park` unavailable
+  with `unsupported_capability`; updated `ActionBar.svelte` to promote **Stop**
+  as the primary button for ready models that do not park and explain `"This
+  model stops instead of parking."` in the overflow menu.
 - **Proposed ADRs:** Added [ADR 0055](../design/adr/0055-image-generation.md)
   (`api: images`) and [ADR 0056](../design/adr/0056-audio-and-realtime-voice.md)
   (`api: audio` TTS, STT, and realtime duplex voice) for owner review.
