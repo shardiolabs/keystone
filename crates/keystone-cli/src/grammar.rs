@@ -363,6 +363,7 @@ pub enum Command {
         selector: String,
         reference: Option<String>,
         path: Option<String>,
+        replace: bool,
     },
     BundlePlan {
         bundle_id: String,
@@ -370,6 +371,7 @@ pub enum Command {
         variant: Option<String>,
         engine: Option<String>,
         name: Option<String>,
+        activate: bool,
     },
     BundleDeploy {
         bundle_id: String,
@@ -905,6 +907,9 @@ enum BundleArgs {
         /// Subdirectory inside the Git repository (for Git URL selectors).
         #[arg(long, value_name = "PATH")]
         path: Option<String>,
+        /// Explicitly replace an already-imported bundle with the same ID.
+        #[arg(long)]
+        replace: bool,
     },
     /// Compute a read-only plan, fit check, and confirmation digest from a retained snapshot.
     Plan {
@@ -922,6 +927,9 @@ enum BundleArgs {
         /// Optional deployment name override.
         #[arg(long)]
         name: Option<String>,
+        /// Compute the confirmation digest for a deploy with `--activate`.
+        #[arg(long)]
+        activate: bool,
     },
     /// Create an ordinary managed deployment from a verified bundle snapshot.
     Deploy {
@@ -2143,10 +2151,12 @@ impl From<CliCommand> for Command {
                     selector,
                     reference,
                     path,
+                    replace,
                 } => Command::BundleAdd {
                     selector,
                     reference,
                     path,
+                    replace,
                 },
                 BundleArgs::Plan {
                     bundle_id,
@@ -2154,12 +2164,14 @@ impl From<CliCommand> for Command {
                     variant,
                     engine,
                     name,
+                    activate,
                 } => Command::BundlePlan {
                     bundle_id,
                     host,
                     variant,
                     engine,
                     name,
+                    activate,
                 },
                 BundleArgs::Deploy {
                     bundle_id,

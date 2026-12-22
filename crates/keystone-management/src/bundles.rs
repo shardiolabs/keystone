@@ -30,7 +30,8 @@ use keystone_agent::bundles::{
 };
 use keystone_config::bundle::{
     bind_deployment_for_deploy, bundle_deploy_confirmation_digest, bundle_install_confirm_phrase,
-    bundle_plan_digest, bundle_standard_install_disclosure, sha256_hex, validate_bundle_id,
+    bundle_install_confirmation_digest, bundle_plan_digest, bundle_standard_install_disclosure,
+    is_hex_pin, parse_manifest, sha256_hex, validate_bundle_id, validate_display_text,
     validate_git_ref, validate_git_url, validate_payload_path, validate_registry_name, BundleError,
     BundleLock, BundleManifest, BundleProvenance, LockedVariant, VariantManagement,
     MAX_REGISTRY_BUNDLES, PAYLOAD_MAX_FILES,
@@ -42,8 +43,8 @@ use keystone_controller::{
 };
 use keystone_store::{
     bundles::{
-        DiscoveredBundleSummary, DiscoveredVariantSummary, ImportedBundleRecord,
-        RegistryDiscoverySnapshot, RegistryKind, RegistryRecord,
+        BundleInstallPreviewRecord, DiscoveredBundleSummary, DiscoveredVariantSummary,
+        ImportedBundleRecord, RegistryDiscoverySnapshot, RegistryKind, RegistryRecord,
     },
     managed_configuration::HostFit,
     StoreError,
@@ -55,6 +56,7 @@ use crate::{
     actions::{Action, ActionCommand, ActionSource, OwnedActionSource},
     configuration::{ConfigurationCommand, ConfigurationSource},
     error,
+    host_admin::{HostAdminSource, Operation},
     hosts::StandaloneHost,
 };
 
@@ -78,6 +80,7 @@ enum RoleTarget {
 struct BundleState {
     owner: SharedCoordinatorState,
     actions: Arc<OwnedActionSource>,
+    host_admin: Arc<dyn HostAdminSource>,
     role: RoleTarget,
     git_policy: GitFetchPolicy,
 }
@@ -85,11 +88,13 @@ struct BundleState {
 pub fn standalone_router(
     owner: SharedCoordinatorState,
     actions: Arc<OwnedActionSource>,
+    host_admin: Arc<dyn HostAdminSource>,
     host: &StandaloneHost,
 ) -> Router {
     build_router(Arc::new(BundleState {
         owner,
         actions,
+        host_admin,
         role: RoleTarget::Standalone {
             host_id: host.host_id.clone(),
             document: host.document.clone(),
@@ -102,11 +107,13 @@ pub fn standalone_router(
 pub fn server_router(
     owner: SharedCoordinatorState,
     actions: Arc<OwnedActionSource>,
+    host_admin: Arc<dyn HostAdminSource>,
     sessions: Arc<AgentSessions>,
 ) -> Router {
     build_router(Arc::new(BundleState {
         owner,
         actions,
+        host_admin,
         role: RoleTarget::Server { sessions },
         git_policy: GitFetchPolicy::default(),
     }))
@@ -134,6 +141,14 @@ fn build_router(state: Arc<BundleState>) -> Router {
         .route(
             "/management/v1/bundles/{id}/engine-inputs",
             get(bundle_engine_inputs),
+        )
+        .route(
+            "/management/v1/bundles/{id}/install/preview",
+            post(bundle_install_preview),
+        )
+        .route(
+            "/management/v1/bundles/{id}/install",
+            post(bundle_install_start),
         )
         .route("/management/v1/bundles/{id}/plan", post(plan_bundle))
         .route("/management/v1/bundles/{id}/deploy", post(deploy_bundle))
@@ -182,9 +197,10 @@ fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Resp
 fn bundle_err_response(err: BundleError) -> Response {
     let status = match err.code {
         "not_found" | "bundle_not_found" | "git_ref_not_found" => StatusCode::NOT_FOUND,
-        "registry_duplicate_bundle_id" | "bundle_concurrent_change" | "bundle_snapshot_corrupt" => {
-            StatusCode::CONFLICT
-        }
+        "registry_duplicate_bundle_id"
+        | "bundle_concurrent_change"
+        | "bundle_snapshot_corrupt"
+        | "bundle_already_imported" => StatusCode::CONFLICT,
         "bundle_payload_too_large"
         | "bundle_manifest_too_large"
         | "bundle_deployment_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
@@ -282,6 +298,46 @@ fn validate_staged_discovery_snapshot(snap: &RegistryDiscoverySnapshot) -> Resul
         validate_bundle_id(&b.id)?;
         if b.path != "." {
             validate_payload_path(&b.path)?;
+        }
+        validate_display_text(&b.publisher_claim, "publisher_claim", 128)?;
+        validate_display_text(&b.description, "description", 2048)?;
+        validate_display_text(&b.license_bundle, "license_bundle", 128)?;
+        validate_display_text(&b.license_model, "license_model", 128)?;
+        if !b
+            .bundle_digest
+            .strip_prefix("sha256:")
+            .is_some_and(|h| is_hex_pin(h, 64))
+        {
+            return Err(BundleError::new(
+                "invalid_request",
+                format!("staged bundle {} has invalid bundle_digest", b.id),
+            ));
+        }
+        if !is_hex_pin(&b.manifest_sha256, 64) {
+            return Err(BundleError::new(
+                "invalid_request",
+                format!("staged bundle {} has invalid manifest_sha256", b.id),
+            ));
+        }
+        if !b.unsigned {
+            return Err(BundleError::new(
+                "invalid_request",
+                "all v1 registries are unsigned",
+            ));
+        }
+        for v in &b.variants {
+            validate_display_text(&v.id, "variant.id", 64)?;
+            if !matches!(v.management.as_str(), "managed" | "outside_keystone") {
+                return Err(BundleError::new(
+                    "invalid_request",
+                    format!("invalid variant management {}", v.management),
+                ));
+            }
+            validate_display_text(&v.os, "variant.os", 32)?;
+            validate_display_text(&v.arch, "variant.arch", 32)?;
+            if let Some(ref reason) = v.reason {
+                validate_display_text(reason, "variant.reason", 512)?;
+            }
         }
         if let Some(prev) = seen.insert(b.id.as_str(), b.path.as_str()) {
             return Err(BundleError::new(
@@ -795,7 +851,13 @@ struct StagedBundleUpload {
     manifest_hex: String,
     content_manifest_hex: String,
     files_hex: BTreeMap<String, String>,
-    provenance: BundleProvenance,
+    /// Optional informational local work-tree HEAD (validated 40-hex only).
+    /// Staged uploads ALWAYS receive server-constructed `Local` provenance;
+    /// clients cannot fabricate `Git` provenance for un-fetched bytes.
+    #[serde(default)]
+    observed_git_head: Option<String>,
+    #[serde(default)]
+    observed_git_dirty: Option<bool>,
     registry_name: Option<String>,
 }
 
@@ -821,6 +883,10 @@ struct ImportBundleBody {
     staged: Option<StagedBundleUpload>,
     registry: Option<RegistryImportRef>,
     git: Option<GitImportRef>,
+    /// Explicit replacement of an already-imported bundle with the same ID.
+    /// Defaults to false so imports are never silent last-writer-wins.
+    #[serde(default)]
+    replace: bool,
 }
 
 async fn import_bundle(State(state): State<Arc<BundleState>>, request: Request) -> Response {
@@ -880,12 +946,32 @@ async fn import_bundle(State(state): State<Arc<BundleState>>, request: Request) 
             };
             payload_files.insert(path, bytes);
         }
+        if let Some(ref head) = upload.observed_git_head {
+            if !is_hex_pin(head, 40) {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "observed_git_head must be a 40-character lowercase hex SHA",
+                );
+            }
+        }
+        let attribution_repository = std::str::from_utf8(&manifest_bytes)
+            .ok()
+            .and_then(|s| parse_manifest(s).ok())
+            .and_then(|m| m.source)
+            .and_then(|s| s.repository);
+        let provenance = BundleProvenance::Local {
+            content_digest: String::new(),
+            attribution_repository,
+            observed_git_head: upload.observed_git_head,
+            observed_git_dirty: upload.observed_git_dirty,
+        };
         (
             StagedBundle {
                 manifest_bytes,
                 content_manifest_bytes,
                 payload_files,
-                provenance: upload.provenance,
+                provenance,
             },
             upload.registry_name,
         )
@@ -1033,6 +1119,7 @@ async fn import_bundle(State(state): State<Arc<BundleState>>, request: Request) 
     };
 
     let owner = state.owner.clone();
+    let replace = body.replace;
     let now = now_ms();
     let outcome = tokio::task::spawn_blocking(move || -> Result<Value, BundleError> {
         let state_dir = {
@@ -1067,9 +1154,25 @@ async fn import_bundle(State(state): State<Arc<BundleState>>, request: Request) 
                 .lock()
                 .map_err(|_| BundleError::new("internal", "coordinator lock poisoned"))?;
             let store = guard.store();
-            let prev = store
-                .upsert_imported_bundle(&record)
-                .map_err(|e| BundleError::new("internal", e.to_string()))?;
+            let prev = match store.save_imported_bundle(&record, replace) {
+                Ok(prev) => prev,
+                Err(StoreError::Conflict) => {
+                    let existing = store.get_imported_bundle(&record.id).ok().flatten();
+                    let detail = existing
+                        .map(|e| {
+                            format!(
+                                " (existing digest {}; pass replace: true / --replace to replace)",
+                                e.bundle_digest
+                            )
+                        })
+                        .unwrap_or_default();
+                    return Err(BundleError::new(
+                        "bundle_already_imported",
+                        format!("Bundle {} is already imported{detail}", record.id),
+                    ));
+                }
+                Err(e) => return Err(BundleError::new("internal", e.to_string())),
+            };
             match prev {
                 Some(old_dir)
                     if !store
@@ -1355,6 +1458,405 @@ async fn bundle_engine_inputs(
 }
 
 // ---------------------------------------------------------------------------
+// Server-enforced ADR 0044 §3 bundle engine installation preview & start
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleInstallPreviewBody {
+    host: String,
+    variant: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundleInstallStartBody {
+    host: String,
+    variant: Option<String>,
+    digest: String,
+    confirm_phrase: String,
+}
+
+struct VariantEngineFiles {
+    engine: String,
+    spec_path: String,
+    spec_bytes: Vec<u8>,
+    extra_files: Vec<(String, Vec<u8>)>,
+}
+
+#[allow(clippy::result_large_err)]
+fn extract_variant_engine_files(
+    retained: &RetainedSnapshot,
+    variant: &keystone_config::bundle::BundleVariant,
+) -> Result<VariantEngineFiles, Response> {
+    if variant.management == VariantManagement::OutsideKeystone {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "bundle_outside_keystone",
+            format!(
+                "Variant {} runs outside Keystone ({})",
+                variant.id,
+                variant
+                    .reason
+                    .as_deref()
+                    .unwrap_or("see bundle documentation")
+            ),
+        ));
+    }
+    let Some(spec_path) = retained.verified.manifest.effective_engine_spec(variant) else {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "bundle_no_engine_spec",
+            format!("Variant {} has no declarative engine spec", variant.id),
+        ));
+    };
+    let Some(locked_spec) = retained.verified.lock.engine_specs.get(spec_path) else {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Missing verified engine spec metadata",
+        ));
+    };
+    let Some(spec_bytes) = retained.payload_files.get(spec_path) else {
+        return Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Missing engine spec payload bytes",
+        ));
+    };
+    let spec_parent = std::path::Path::new(spec_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
+    let relative_to_spec = |full_path: &str| -> String {
+        if let Some(parent) = spec_parent {
+            let prefix = format!("{}/", parent.to_string_lossy());
+            full_path
+                .strip_prefix(&prefix)
+                .unwrap_or(full_path)
+                .to_owned()
+        } else {
+            full_path.to_owned()
+        }
+    };
+    let mut extra_files = Vec::new();
+    for patch_path in &locked_spec.patch_paths {
+        if let Some(bytes) = retained.payload_files.get(patch_path) {
+            extra_files.push((relative_to_spec(patch_path), bytes.clone()));
+        }
+    }
+    if let Some(lock_path) = &locked_spec.lock_path {
+        if let Some(bytes) = retained.payload_files.get(lock_path) {
+            extra_files.push((relative_to_spec(lock_path), bytes.clone()));
+        }
+    }
+    Ok(VariantEngineFiles {
+        engine: locked_spec.engine.clone(),
+        spec_path: spec_path.to_owned(),
+        spec_bytes: spec_bytes.clone(),
+        extra_files,
+    })
+}
+
+#[allow(clippy::result_large_err)]
+async fn upload_host_install_bytes(
+    host_admin: &Arc<dyn HostAdminSource>,
+    host: &str,
+    bytes: &[u8],
+) -> Result<String, Response> {
+    let digest = sha256_hex(bytes);
+    for (index, chunk) in bytes.chunks(16 * 1024).enumerate() {
+        let offset = index * 16 * 1024;
+        let payload = json!({
+            "action": "upload",
+            "digest": digest,
+            "offset": offset,
+            "hex": hex::encode(chunk),
+            "complete": offset + chunk.len() == bytes.len(),
+        });
+        host_admin
+            .execute(host.to_owned(), Operation::EngineInstall(payload))
+            .await
+            .map_err(|f| f.response())?;
+    }
+    Ok(digest)
+}
+
+async fn bundle_install_preview(
+    State(state): State<Arc<BundleState>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    if let Err(err) = validate_bundle_id(&id) {
+        return bundle_err_response(err);
+    }
+    let body: BundleInstallPreviewBody = match read_json_body(request, MAX_JSON_BODY).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if body.host.trim().is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "host is required",
+        );
+    }
+    let (_, retained) = match load_verified_imported_bundle(&state.owner, &id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let variant = match select_variant(&retained.verified.manifest, body.variant.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let host_ctx = match resolve_host_context(&state, &body.host).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    let VariantEngineFiles {
+        engine: engine_name,
+        spec_path,
+        spec_bytes,
+        extra_files,
+    } = match extract_variant_engine_files(&retained, variant) {
+        Ok(files) => files,
+        Err(resp) => return resp,
+    };
+    let spec_digest =
+        match upload_host_install_bytes(&state.host_admin, &body.host, &spec_bytes).await {
+            Ok(d) => d,
+            Err(resp) => return resp,
+        };
+    let mut uploaded_files = Vec::with_capacity(extra_files.len());
+    for (fpath, bytes) in &extra_files {
+        let digest = match upload_host_install_bytes(&state.host_admin, &body.host, bytes).await {
+            Ok(d) => d,
+            Err(resp) => return resp,
+        };
+        uploaded_files.push(json!({"path": fpath, "digest": digest}));
+    }
+    let host_plan = match state
+        .host_admin
+        .execute(
+            body.host.clone(),
+            Operation::EngineInstall(json!({
+                "action": "preview",
+                "spec_digest": spec_digest,
+                "files": uploaded_files,
+            })),
+        )
+        .await
+    {
+        Ok(plan) => plan,
+        Err(failure) => return failure.response(),
+    };
+    let Some(host_plan_digest) = host_plan["digest"].as_str() else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Host installation preview omitted confirmation digest",
+        );
+    };
+    let source_summary = retained.verified.lock.source.summary();
+    let disclosure = bundle_standard_install_disclosure(&id, &source_summary);
+    let confirm_phrase = bundle_install_confirm_phrase(&engine_name, &id);
+    let bundle_confirm_digest = bundle_install_confirmation_digest(
+        &id,
+        &retained.verified.lock.bundle_digest,
+        &variant.id,
+        &source_summary,
+        &engine_name,
+        &host_ctx.host_id,
+        host_plan_digest,
+    );
+    let preview_rec = BundleInstallPreviewRecord {
+        digest: bundle_confirm_digest.clone(),
+        bundle_id: id.clone(),
+        bundle_digest: retained.verified.lock.bundle_digest.clone(),
+        variant_id: variant.id.clone(),
+        host_id: host_ctx.host_id.clone(),
+        engine: engine_name.clone(),
+        source_summary: source_summary.clone(),
+        host_plan_digest: host_plan_digest.to_owned(),
+        spec_digest,
+        files_json: serde_json::to_string(&uploaded_files).unwrap_or_else(|_| "[]".to_owned()),
+        created_at_ms: now_ms(),
+    };
+    let owner = state.owner.clone();
+    let save_res = tokio::task::spawn_blocking(move || {
+        let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+        guard.store().save_bundle_install_preview(&preview_rec)
+    })
+    .await;
+    if !matches!(save_res, Ok(Ok(()))) {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Could not retain bundle installation preview",
+        );
+    }
+
+    Json(json!({
+        "api_version": "1",
+        "digest": bundle_confirm_digest,
+        "host_digest": host_plan_digest,
+        "bundle_id": id,
+        "bundle_digest": retained.verified.lock.bundle_digest,
+        "variant": variant.id,
+        "host": host_ctx.host_id,
+        "engine": engine_name,
+        "spec_path": spec_path,
+        "unsigned": true,
+        "publisher_claim": retained.verified.lock.publisher_claim,
+        "source": retained.verified.lock.source,
+        "source_summary": source_summary,
+        "disclosure": disclosure,
+        "confirm_phrase": confirm_phrase,
+        "plan": host_plan,
+    }))
+    .into_response()
+}
+
+async fn bundle_install_start(
+    State(state): State<Arc<BundleState>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    if let Err(err) = validate_bundle_id(&id) {
+        return bundle_err_response(err);
+    }
+    let body: BundleInstallStartBody = match read_json_body(request, MAX_JSON_BODY).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(norm_digest) = normalize_confirmation_digest(&body.digest) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "confirmation_required",
+            "Supply the complete sha256: confirmation digest from the bundle install preview",
+        );
+    };
+    let (_, retained) = match load_verified_imported_bundle(&state.owner, &id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let variant = match select_variant(&retained.verified.manifest, body.variant.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let host_ctx = match resolve_host_context(&state, &body.host).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+    let VariantEngineFiles {
+        engine: engine_name,
+        ..
+    } = match extract_variant_engine_files(&retained, variant) {
+        Ok(files) => files,
+        Err(resp) => return resp,
+    };
+
+    // ADR 0044 §3: server-enforced typed consent binding MORE than the engine name.
+    let expected_phrase = bundle_install_confirm_phrase(&engine_name, &id);
+    if body.confirm_phrase.trim() != expected_phrase {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "confirmation_phrase_mismatch",
+            format!(
+                "Typed confirmation must match {expected_phrase} (engine name alone is not sufficient)"
+            ),
+        );
+    }
+
+    let owner = state.owner.clone();
+    let lookup_digest = norm_digest.as_ref().to_owned();
+    let preview = match tokio::task::spawn_blocking(move || {
+        let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+        guard.store().get_bundle_install_preview(&lookup_digest)
+    })
+    .await
+    {
+        Ok(Ok(Some(rec))) => rec,
+        Ok(Ok(None)) => return api_error(
+            StatusCode::CONFLICT,
+            "confirmation_stale",
+            "No retained bundle installation preview matches this digest; request a fresh preview",
+        ),
+        _ => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "snapshot_unavailable",
+                "Could not read retained bundle installation preview",
+            )
+        }
+    };
+
+    let current_source_summary = retained.verified.lock.source.summary();
+    let recomputed = bundle_install_confirmation_digest(
+        &id,
+        &retained.verified.lock.bundle_digest,
+        &variant.id,
+        &current_source_summary,
+        &engine_name,
+        &host_ctx.host_id,
+        &preview.host_plan_digest,
+    );
+    if preview.bundle_id != id
+        || preview.variant_id != variant.id
+        || preview.host_id != host_ctx.host_id
+        || preview.bundle_digest != retained.verified.lock.bundle_digest
+        || preview.source_summary != current_source_summary
+        || recomputed != norm_digest.as_ref()
+    {
+        return api_error(
+            StatusCode::CONFLICT,
+            "confirmation_stale",
+            "Bundle snapshot, source provenance, variant, or host changed since preview; request a fresh preview",
+        );
+    }
+
+    let files: Value = serde_json::from_str(&preview.files_json).unwrap_or_else(|_| json!([]));
+    let mut started = match state
+        .host_admin
+        .execute(
+            body.host.clone(),
+            Operation::EngineInstall(json!({
+                "action": "start",
+                "digest": preview.host_plan_digest,
+                "confirm_name": preview.engine,
+                "spec_digest": preview.spec_digest,
+                "files": files,
+            })),
+        )
+        .await
+    {
+        Ok(res) => res,
+        Err(failure) => return failure.response(),
+    };
+
+    let owner = state.owner.clone();
+    let del_digest = preview.digest.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(guard) = owner.lock() {
+            let _ = guard.store().delete_bundle_install_preview(&del_digest);
+        }
+    })
+    .await;
+
+    let disclosure = bundle_standard_install_disclosure(&id, &current_source_summary);
+    if let Some(obj) = started.as_object_mut() {
+        obj.insert("bundle_id".into(), json!(id));
+        obj.insert(
+            "bundle_digest".into(),
+            json!(retained.verified.lock.bundle_digest),
+        );
+        obj.insert("unsigned".into(), json!(true));
+        obj.insert("source_summary".into(), json!(current_source_summary));
+        obj.insert("disclosure".into(), json!(disclosure));
+    }
+    Json(started).into_response()
+}
+
+// ---------------------------------------------------------------------------
 // Read-only planning & separate confirmed deployment
 // ---------------------------------------------------------------------------
 
@@ -1365,6 +1867,8 @@ struct PlanBundleBody {
     variant: Option<String>,
     engine: Option<String>,
     deployment_name: Option<String>,
+    #[serde(default)]
+    activate: bool,
 }
 
 async fn plan_bundle(
@@ -1414,6 +1918,7 @@ async fn plan_bundle(
         &host_ctx,
         body.engine.as_deref(),
         body.deployment_name.as_deref(),
+        body.activate,
     )
     .await;
     Json(json!({"api_version": "1", "plan": plan})).into_response()
@@ -1506,7 +2011,10 @@ async fn deploy_bundle(
         &variant.id,
         &host_ctx.host_id,
         &body.engine,
+        profile_info.revision,
+        profile_info.fingerprint_digest(),
         body.deployment_name.as_deref(),
+        body.activate,
         dep_sha,
         &host_ctx.policy_revision,
         &retained.verified.manifest.license.bundle,
@@ -1521,6 +2029,7 @@ async fn deploy_bundle(
             &host_ctx,
             Some(&body.engine),
             body.deployment_name.as_deref(),
+            body.activate,
         )
         .await;
         return (
@@ -1625,9 +2134,10 @@ async fn deploy_bundle(
             Ok(Ok(act_receipt)) => Some(json!({
                 "accepted": true,
                 "operation_id": act_receipt.operation_id,
+                "deadline_ms": deadline_ms,
                 "joined": act_receipt.joined,
             })),
-            Ok(Err(failure)) => {
+            Ok(Err(_failure)) => {
                 return (
                     StatusCode::CONFLICT,
                     Json(json!({
@@ -1637,7 +2147,7 @@ async fn deploy_bundle(
                         "activated": false,
                         "error": {
                             "code": "activation_refused",
-                            "message": format!("Deployment was created stopped, but activation was refused: {failure:?}"),
+                            "message": "Deployment was created stopped, but activation was refused; inspect deployment status and host capacity before starting it",
                             "retryable": false,
                         }
                     })),
@@ -1697,14 +2207,18 @@ async fn load_verified_imported_bundle(
                 })?;
             (rec, state_dir)
         };
-        let retained =
-            verify_and_read_snapshot(&state_dir, &record.snapshot_dir, &record.bundle_digest)?;
         let stored_lock: BundleLock = serde_json::from_str(&record.lock_json).map_err(|_| {
             BundleError::new(
                 "bundle_snapshot_corrupt",
                 "stored bundle lock metadata is unreadable",
             )
         })?;
+        let retained = verify_and_read_snapshot(
+            &state_dir,
+            &record.snapshot_dir,
+            &record.bundle_digest,
+            &stored_lock.source,
+        )?;
         if retained.verified.lock != stored_lock {
             return Err(BundleError::new(
                 "bundle_snapshot_corrupt",
@@ -1871,6 +2385,29 @@ async fn resolve_host_context(
     }
 }
 
+impl HostProfileInfo {
+    fn fingerprint_digest(&self) -> Option<&str> {
+        self.fingerprint
+            .as_ref()
+            .and_then(|fp| fp.get("digest"))
+            .and_then(Value::as_str)
+            .filter(|d| !d.is_empty())
+    }
+
+    /// True ONLY when the measured identity holds (`state == "measured"` with
+    /// a non-empty digest); drifted or unmeasured profiles never qualify for
+    /// `receipt_matched` (ADR 0045 §4).
+    fn has_measured_identity(&self) -> bool {
+        self.fingerprint.as_ref().is_some_and(|fp| {
+            fp.get("state").and_then(Value::as_str) == Some("measured")
+                && fp
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| !d.is_empty())
+        })
+    }
+}
+
 fn parse_host_profile(name: &str, prof: &Value, fingerprint: Option<Value>) -> HostProfileInfo {
     let engine = prof["engine"].as_str().unwrap_or("unknown").to_owned();
     let revision = prof.get("revision").and_then(Value::as_i64);
@@ -1883,8 +2420,12 @@ fn parse_host_profile(name: &str, prof: &Value, fingerprint: Option<Value>) -> H
         .and_then(|r| r.get("operation_id"))
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    // Host schema stores approvals under `security.{approved_options,approved_paths,approved_env,trust_remote_code}`.
+    let security = prof.get("security");
     let read_set = |key: &str| -> BTreeSet<String> {
-        prof.get(key)
+        security
+            .and_then(|s| s.get(key))
+            .or_else(|| prof.get(key))
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
@@ -1892,8 +2433,10 @@ fn parse_host_profile(name: &str, prof: &Value, fingerprint: Option<Value>) -> H
             .map(ToOwned::to_owned)
             .collect()
     };
-    let allow_remote_code = prof
-        .get("allow_remote_code")
+    let allow_remote_code = security
+        .and_then(|s| s.get("trust_remote_code"))
+        .or_else(|| prof.get("trust_remote_code"))
+        .or_else(|| prof.get("allow_remote_code"))
         .or_else(|| prof.get("remote_code"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
@@ -1911,6 +2454,7 @@ fn parse_host_profile(name: &str, prof: &Value, fingerprint: Option<Value>) -> H
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_bundle_plan(
     state: &BundleState,
     retained: &RetainedSnapshot,
@@ -1919,6 +2463,7 @@ async fn build_bundle_plan(
     host_ctx: &HostContext,
     requested_engine: Option<&str>,
     deployment_name: Option<&str>,
+    activate: bool,
 ) -> Value {
     let manifest = &retained.verified.manifest;
     let lock = &retained.verified.lock;
@@ -1928,12 +2473,12 @@ async fn build_bundle_plan(
         .and_then(|p| lock.engine_specs.get(p));
 
     // ADR 0045 §4: match existing installations ONLY by matching engine-spec
-    // receipt + measured output identity, or explicit manual binding marked
-    // provenance unknown. Never match solely by profile name or version string!
+    // receipt + verified non-drifted measured output identity, or explicit
+    // manual binding marked provenance unknown. Never match solely by name/version!
     let (engine_match_json, selected_profile) = if let Some(spec) = locked_engine_spec {
         let receipt_match = host_ctx.profiles.values().find(|p| {
             p.install_receipt_spec_digest.as_deref() == Some(spec.spec_digest.as_str())
-                && p.fingerprint.is_some()
+                && p.has_measured_identity()
                 && requested_engine.is_none_or(|req| req == p.name)
         });
         if let Some(matched) = receipt_match {
@@ -2060,7 +2605,10 @@ async fn build_bundle_plan(
                 &variant.id,
                 &host_ctx.host_id,
                 &p.name,
+                p.revision,
+                p.fingerprint_digest(),
                 deployment_name,
+                activate,
                 locked_variant.deployment_sha256.as_deref().unwrap_or(""),
                 &host_ctx.policy_revision,
                 &manifest.license.bundle,

@@ -156,6 +156,7 @@ pub fn standalone(
             crate::bundles::standalone_router(
                 routes.owner.clone(),
                 routes.actions.clone(),
+                routes.host_admin.clone(),
                 &routes.host,
             ),
             crate::check::router(
@@ -228,6 +229,7 @@ pub fn server(
             crate::bundles::server_router(
                 routes.owner.clone(),
                 routes.actions.clone(),
+                routes.host_admin.clone(),
                 routes.sessions.clone(),
             ),
             crate::check::router(

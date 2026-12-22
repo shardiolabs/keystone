@@ -119,9 +119,21 @@ fn local_import_snapshot_is_immutable_private_and_detects_tampering() {
         &state,
         &retained.snapshot_dir,
         &retained.verified.lock.bundle_digest,
+        &verified.lock.source,
     )
     .expect("retained snapshot stays intact");
     assert_eq!(re_read.payload_files["LICENSE"], b"Apache-2.0\n");
+
+    // B1 regression: importing identical bytes from a second provenance does NOT inherit the first import's provenance!
+    let mut staged_git_b = staged.clone();
+    staged_git_b.provenance = keystone_config::bundle::BundleProvenance::Git {
+        repository: "https://second.example.org/repo.git".to_owned(),
+        commit: COMMIT_A.to_owned(),
+        path: "small".to_owned(),
+        content_digest: verified.lock.bundle_digest.clone(),
+    };
+    let retained_b = write_immutable_snapshot(&state, &staged_git_b).unwrap();
+    assert_eq!(retained_b.verified.lock.source, staged_git_b.provenance);
 
     // Re-importing the mutated local source without updating content.json fails content mismatch!
     assert_eq!(
@@ -136,11 +148,26 @@ fn local_import_snapshot_is_immutable_private_and_detects_tampering() {
             &state,
             &retained.snapshot_dir,
             &retained.verified.lock.bundle_digest,
+            &verified.lock.source,
         )
         .unwrap_err()
         .code,
         "bundle_content_mismatch"
     );
+
+    // M1 regression: a symlink at `<state>/bundles` is refused without writing outside state dir!
+    let sym_state = tmp.path().join("sym-state");
+    let escape_dir = tmp.path().join("escape");
+    fs::create_dir_all(&sym_state).unwrap();
+    fs::create_dir_all(&escape_dir).unwrap();
+    std::os::unix::fs::symlink(&escape_dir, sym_state.join("bundles")).unwrap();
+    assert_eq!(
+        write_immutable_snapshot(&sym_state, &staged)
+            .unwrap_err()
+            .code,
+        "bundle_symlink_refused"
+    );
+    assert!(fs::read_dir(&escape_dir).unwrap().next().is_none());
 
     remove_snapshot_dir(&state, &retained.snapshot_dir).expect("remove snapshot");
     assert!(!snap_abs.exists());

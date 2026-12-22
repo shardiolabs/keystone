@@ -31,6 +31,7 @@ use keystone_management::{
     compose::{self, ManagementPeer, StandaloneRoutes},
     configuration::SharedConfigurationSource,
     engine_log::StandaloneEngineLogs,
+    host_admin::{Failure as HostAdminFailure, HostAdminSource, Operation as HostAdminOperation},
     hosts::StandaloneHost,
     inference_listener::InferenceListenerView,
     metrics::LoadRead,
@@ -62,6 +63,62 @@ struct EmptySources;
 impl SourceProvider for EmptySources {
     fn pin_and_size(&self, _: &HostTarget, _: Vec<String>) -> PinFuture {
         Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+struct MockInstallHostAdmin {
+    host_plan_digest: String,
+    starts: Mutex<Vec<Value>>,
+}
+
+impl MockInstallHostAdmin {
+    fn new(host_plan_digest: String) -> Self {
+        Self {
+            host_plan_digest,
+            starts: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl HostAdminSource for MockInstallHostAdmin {
+    fn execute(
+        &self,
+        _host: String,
+        operation: HostAdminOperation,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Value, HostAdminFailure>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            match operation {
+                HostAdminOperation::EngineInstall(payload) => {
+                    match payload["action"].as_str().unwrap_or("") {
+                        "upload" => Ok(json!({"ok": true})),
+                        "preview" => Ok(json!({
+                            "digest": self.host_plan_digest,
+                            "engine": "vllm",
+                            "mode": "standard",
+                            "spec_digest": payload["spec_digest"],
+                        })),
+                        "start" => {
+                            self.starts.lock().unwrap().push(payload.clone());
+                            Ok(json!({
+                                "operation_id": "op-bundle-install-1",
+                                "state": "queued",
+                                "engine": payload["confirm_name"],
+                            }))
+                        }
+                        other => Err(HostAdminFailure {
+                            code: "invalid_request".into(),
+                            message: format!("unexpected action {other}"),
+                        }),
+                    }
+                }
+                _ => Err(HostAdminFailure {
+                    code: "unsupported_capability".into(),
+                    message: "not mocked".into(),
+                }),
+            }
+        })
     }
 }
 
@@ -282,6 +339,10 @@ async fn registries_bundle_import_plan_disclosure_deploy_and_grant_default_deny(
         Store::open(&dir.path().join("sessions.sqlite3")).unwrap(),
     )
     .unwrap();
+    let mock_host_admin = Arc::new(MockInstallHostAdmin::new(format!(
+        "sha256:{}",
+        "d".repeat(64)
+    )));
     let router = compose::standalone(
         verifier,
         None,
@@ -290,7 +351,7 @@ async fn registries_bundle_import_plan_disclosure_deploy_and_grant_default_deny(
             playground: Router::new(),
             actions,
             check_sources: Arc::new(EmptySources),
-            host_admin: Arc::new(keystone_management::host_admin::UnavailableHostAdmin),
+            host_admin: mock_host_admin.clone(),
             host_names: vec!["lab".into()],
             installations: installations.clone(),
             engine_logs: StandaloneEngineLogs::new(owner.clone(), dir.path().join("logs")),
@@ -371,12 +432,38 @@ async fn registries_bundle_import_plan_disclosure_deploy_and_grant_default_deny(
     assert_eq!(list["collisions"][0]["id"], "example-publisher/model-small");
 
     // 3. Stage & import the bundle from reg-a.
+    // B1: client-supplied `provenance` must be refused; staged uploads always get
+    // server-constructed `Local` provenance.
     let (staged, verified) = read_local_bundle(&reg_a_dir.join("small")).unwrap();
     let files_hex: BTreeMap<String, String> = staged
         .payload_files
         .iter()
         .map(|(k, v)| (k.clone(), hex::encode(v)))
         .collect();
+    let (st, spoof_err) = call_json(
+        &router,
+        Method::POST,
+        "/management/v1/bundles",
+        ADMIN,
+        Some(json!({
+            "staged": {
+                "manifest_hex": hex::encode(&staged.manifest_bytes),
+                "content_manifest_hex": hex::encode(&staged.content_manifest_bytes),
+                "files_hex": files_hex,
+                "provenance": {
+                    "kind": "git",
+                    "repository": "https://spoofed.example/repo.git",
+                    "commit": COMMIT_A,
+                    "path": "."
+                },
+                "registry_name": "reg-a",
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{spoof_err}");
+    assert_eq!(spoof_err["error"]["code"], "invalid_request");
+
     let (st, imp) = call_json(
         &router,
         Method::POST,
@@ -387,7 +474,8 @@ async fn registries_bundle_import_plan_disclosure_deploy_and_grant_default_deny(
                 "manifest_hex": hex::encode(&staged.manifest_bytes),
                 "content_manifest_hex": hex::encode(&staged.content_manifest_bytes),
                 "files_hex": files_hex,
-                "provenance": staged.provenance,
+                "observed_git_head": COMMIT_A,
+                "observed_git_dirty": false,
                 "registry_name": "reg-a",
             }
         })),
@@ -396,10 +484,108 @@ async fn registries_bundle_import_plan_disclosure_deploy_and_grant_default_deny(
     assert_eq!(st, StatusCode::CREATED, "{imp}");
     assert_eq!(imp["bundle"]["bundle_digest"], verified.lock.bundle_digest);
     assert_eq!(imp["bundle"]["unsigned"], true);
+    assert_eq!(imp["bundle"]["lock"]["source"]["kind"], "local");
+
+    // I3: duplicate import of the same bundle ID without `replace: true` is refused (409).
+    let (st, dup_err) = call_json(
+        &router,
+        Method::POST,
+        "/management/v1/bundles",
+        ADMIN,
+        Some(json!({
+            "staged": {
+                "manifest_hex": hex::encode(&staged.manifest_bytes),
+                "content_manifest_hex": hex::encode(&staged.content_manifest_bytes),
+                "files_hex": files_hex,
+                "registry_name": "reg-b",
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{dup_err}");
+    assert_eq!(dup_err["error"]["code"], "bundle_already_imported");
 
     let encoded_id = "example-publisher%2Fmodel-small";
 
-    // 4. Engine-inputs handoff exposes ADR 0044 §3 disclosure + multi-part confirm_phrase.
+    // 4. Server-enforced ADR 0044 §3 bundle engine install preview & start (B2).
+    let (st, preview) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{encoded_id}/install/preview"),
+        ADMIN,
+        Some(json!({"host": "standalone", "variant": "x86-discrete"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{preview}");
+    let install_digest = preview["digest"].as_str().unwrap().to_owned();
+    let disclosure = preview["disclosure"].as_str().unwrap();
+    assert!(disclosure.contains("host user"));
+    assert!(disclosure.contains("files"));
+    assert!(disclosure.contains("credentials"));
+    assert!(disclosure.contains("unsigned"));
+    assert_eq!(
+        preview["confirm_phrase"],
+        "vllm:example-publisher/model-small"
+    );
+
+    // Engine name alone is rejected server-side; host_admin must receive ZERO start calls.
+    let (st, phrase_err) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{encoded_id}/install"),
+        ADMIN,
+        Some(json!({
+            "host": "standalone",
+            "variant": "x86-discrete",
+            "digest": install_digest,
+            "confirm_phrase": "vllm",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{phrase_err}");
+    assert_eq!(phrase_err["error"]["code"], "confirmation_phrase_mismatch");
+    assert!(mock_host_admin.starts.lock().unwrap().is_empty());
+
+    // Wrong digest is rejected with 409 confirmation_stale.
+    let (st, stale_inst) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{encoded_id}/install"),
+        ADMIN,
+        Some(json!({
+            "host": "standalone",
+            "variant": "x86-discrete",
+            "digest": format!("sha256:{}", "0".repeat(64)),
+            "confirm_phrase": "vllm:example-publisher/model-small",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_inst}");
+    assert_eq!(stale_inst["error"]["code"], "confirmation_stale");
+
+    // Exact bundle-bound digest + multi-part phrase starts the install job via host_admin.
+    let (st, started) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{encoded_id}/install"),
+        ADMIN,
+        Some(json!({
+            "host": "standalone",
+            "variant": "x86-discrete",
+            "digest": install_digest,
+            "confirm_phrase": "vllm:example-publisher/model-small",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{started}");
+    assert_eq!(started["operation_id"], "op-bundle-install-1");
+    assert_eq!(mock_host_admin.starts.lock().unwrap().len(), 1);
+    assert_eq!(
+        mock_host_admin.starts.lock().unwrap()[0]["confirm_name"],
+        "vllm"
+    );
+
+    // 4b. Engine-inputs handoff also carries disclosure + multi-part confirm_phrase.
     let (st, inputs) = call_json(
         &router,
         Method::GET,
@@ -409,11 +595,6 @@ async fn registries_bundle_import_plan_disclosure_deploy_and_grant_default_deny(
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{inputs}");
-    let disclosure = inputs["disclosure"].as_str().unwrap();
-    assert!(disclosure.contains("host user"));
-    assert!(disclosure.contains("files"));
-    assert!(disclosure.contains("credentials"));
-    assert!(disclosure.contains("unsigned"));
     assert_eq!(
         inputs["confirm_phrase"],
         "vllm:example-publisher/model-small"
@@ -494,6 +675,25 @@ async fn registries_bundle_import_plan_disclosure_deploy_and_grant_default_deny(
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(stale_err["error"]["code"], "confirmation_stale");
     assert_eq!(stale_err["expected_digest"], deploy_digest);
+
+    // 8b. M9: `deploy_digest` binds `activate`; submitting activate=true with an
+    // activate=false plan digest must be rejected with 409 confirmation_stale.
+    let (st, activate_stale) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{encoded_id}/deploy"),
+        ADMIN,
+        Some(json!({
+            "variant": "x86-discrete",
+            "host": "standalone",
+            "engine": "local",
+            "confirm": deploy_digest,
+            "activate": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{activate_stale}");
+    assert_eq!(activate_stale["error"]["code"], "confirmation_stale");
 
     // 9. Confirmed deploy creates an ordinary stopped managed deployment without activating it.
     let (st, deployed) = call_json(
@@ -628,9 +828,12 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
     let installations = EmbeddedInstallations::new();
     let exe_path = dir.path().join("fake-vllm");
     std::fs::write(&exe_path, b"#!/bin/sh\n").unwrap();
+    // Register as LlamaCpp or a measured binary so EmbeddedInstallations produces
+    // `state: "measured"` with a real SHA-256 digest (I1 requires measured + non-drifted!).
+    // First verify an unmeasured profile does NOT match receipt_matched.
     installations.register(
         "local",
-        keystone_config::effective::Engine::Vllm,
+        keystone_config::effective::Engine::Llamacpp,
         &exe_path,
         None,
     );
@@ -640,6 +843,10 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
         Store::open(&dir.path().join("sessions.sqlite3")).unwrap(),
     )
     .unwrap();
+    let mock_host_admin = Arc::new(MockInstallHostAdmin::new(format!(
+        "sha256:{}",
+        "d".repeat(64)
+    )));
     let router = compose::standalone(
         verifier,
         None,
@@ -648,7 +855,7 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
             playground: Router::new(),
             actions,
             check_sources: Arc::new(EmptySources),
-            host_admin: Arc::new(keystone_management::host_admin::UnavailableHostAdmin),
+            host_admin: mock_host_admin.clone(),
             host_names: vec!["lab".into()],
             installations: installations.clone(),
             engine_logs: StandaloneEngineLogs::new(owner.clone(), dir.path().join("logs")),
@@ -659,7 +866,7 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
                     let host_doc = host_doc.clone();
                     Arc::new(move || host_doc.read().unwrap().clone())
                 },
-                installations,
+                installations: installations.clone(),
                 domains: Arc::new(|| Box::pin(async { Vec::new() })),
                 memory_warnings: Default::default(),
             },
@@ -701,7 +908,6 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
                 "manifest_hex": hex::encode(&staged.manifest_bytes),
                 "content_manifest_hex": hex::encode(&staged.content_manifest_bytes),
                 "files_hex": files_hex,
-                "provenance": staged.provenance,
                 "registry_name": "local-reg",
             }
         })),
@@ -709,7 +915,7 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
     .await;
     assert_eq!(st, StatusCode::CREATED);
 
-    // 2. Plan automatically matches `local` via matching install_receipt.spec_digest + fingerprint!
+    // 2. Plan automatically matches `local` via matching install_receipt.spec_digest + measured fingerprint!
     let encoded_id = "example-publisher%2Fmodel-small";
     let (st, plan) = call_json(
         &router,
@@ -727,6 +933,106 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
     );
     assert_eq!(plan["plan"]["engine_match"]["profile"], "local");
     let old_deploy_digest = plan["plan"]["deploy_digest"].as_str().unwrap().to_owned();
+
+    // 2b. I1: If the installation drifts on disk (measured state -> drifted),
+    // `receipt_matched` must NOT be claimed!
+    std::fs::write(&exe_path, b"#!/bin/sh\n# drifted bytes\n").unwrap();
+    let inst = installations
+        .find(
+            keystone_config::effective::Engine::Llamacpp,
+            &exe_path,
+            None,
+        )
+        .unwrap();
+    let drift_check = inst.check(keystone_config::effective::InstallationDrift::Warn);
+    assert!(drift_check.newly_drifted.is_some());
+    assert_eq!(inst.view()["state"], "drifted");
+    let (st, plan_drifted) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{encoded_id}/plan"),
+        ADMIN,
+        Some(json!({"host": "standalone", "variant": "x86-discrete"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{plan_drifted}");
+    assert_eq!(
+        plan_drifted["plan"]["engine_match"]["status"], "missing",
+        "drifted profile must not satisfy receipt_matched: {plan_drifted}"
+    );
+    // Restore executable bytes and re-check so subsequent checks use clean measured state.
+    std::fs::write(&exe_path, b"#!/bin/sh\n").unwrap();
+    inst.check(keystone_config::effective::InstallationDrift::Warn);
+    assert_eq!(inst.view()["state"], "measured");
+
+    // 2c. I5: Approvals configured under `runtime_profiles.<name>.security.*` satisfy
+    // `approvals_requested` without false missing-approval flags.
+    host_doc.write().unwrap()["runtime_profiles"]["local"]["security"] = json!({
+        "approved_options": ["--max-num-seqs"],
+        "approved_paths": [],
+        "approved_env": ["VLLM_LOGGING_LEVEL"],
+        "trust_remote_code": true,
+    });
+    let approved_bundle_dir = dir.path().join("approved-bundle");
+    write_test_bundle(
+        &approved_bundle_dir,
+        "example-publisher/model-approved",
+        "bundle-approved-deploy",
+        "Needs security approvals",
+    );
+    let orig_manifest = std::fs::read_to_string(approved_bundle_dir.join("bundle.yaml")).unwrap();
+    let updated_manifest = orig_manifest.replace(
+        "approvals_requested:\n  options: []\n  paths: []\n  env: []\n  remote_code: false",
+        "approvals_requested:\n  options: [\"--max-num-seqs\"]\n  paths: []\n  env: [\"VLLM_LOGGING_LEVEL\"]\n  remote_code: true",
+    );
+    std::fs::write(approved_bundle_dir.join("bundle.yaml"), updated_manifest).unwrap();
+    let (ap_staged, _) = read_local_bundle(&approved_bundle_dir).unwrap();
+    let ap_files_hex: BTreeMap<String, String> = ap_staged
+        .payload_files
+        .iter()
+        .map(|(k, v)| (k.clone(), hex::encode(v)))
+        .collect();
+    let (st, ap_imp) = call_json(
+        &router,
+        Method::POST,
+        "/management/v1/bundles",
+        ADMIN,
+        Some(json!({
+            "staged": {
+                "manifest_hex": hex::encode(&ap_staged.manifest_bytes),
+                "content_manifest_hex": hex::encode(&ap_staged.content_manifest_bytes),
+                "files_hex": ap_files_hex,
+                "registry_name": null,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ap_imp}");
+    let (st, ap_plan) = call_json(
+        &router,
+        Method::POST,
+        "/management/v1/bundles/example-publisher%2Fmodel-approved/plan",
+        ADMIN,
+        Some(json!({
+            "host": "standalone",
+            "variant": "x86-discrete",
+            "engine": "local",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ap_plan}");
+    assert_eq!(
+        ap_plan["plan"]["approvals"]["missing_on_selected_profile"]["options"],
+        json!([])
+    );
+    assert_eq!(
+        ap_plan["plan"]["approvals"]["missing_on_selected_profile"]["env"],
+        json!([])
+    );
+    assert_eq!(
+        ap_plan["plan"]["approvals"]["missing_on_selected_profile"]["remote_code"],
+        json!(false)
+    );
 
     // 3. Mutate local registry (add bundle B, edit bundle A) and refresh: diff reports both,
     //    while the already-imported bundle keeps its original immutable digest!

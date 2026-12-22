@@ -333,22 +333,52 @@ fn rejects_non_portable_deployments_and_disallowed_git_transports() {
     .unwrap_err();
     assert_eq!(err.code, "non_portable_bundle_deployment");
 
-    // Unpinned HF model in portable deployment rejected.
-    files.insert(
-        "deployment.yaml".to_owned(),
-        b"name: bad\nengine: vllm\nmodel: {hf: Qwen/Qwen3-4B}\n".to_vec(),
+    // Unpinned HF model in portable deployment rejected (shorthand AND canonical forms).
+    for (yaml, expected_code) in [
+        (
+            "name: bad\nengine: vllm\nmodel: {hf: Qwen/Qwen3-4B}\n",
+            "unpinned_bundle_model",
+        ),
+        (
+            "name: bad\nengine: vllm\nmodel:\n  source:\n    type: local\n    path: /etc/private/model\n",
+            "non_portable_bundle_deployment",
+        ),
+        (
+            "name: bad\nengine: vllm\nmodel:\n  source:\n    local:\n      path: /etc/private/model\n",
+            "non_portable_bundle_deployment",
+        ),
+        (
+            "name: bad\nengine: vllm\nmodel:\n  source:\n    huggingface:\n      repo: Qwen/Qwen3-4B\n      revision: main\n",
+            "unpinned_bundle_model",
+        ),
+        (
+            "name: bad\nengine: vllm\nmodel:\n  source:\n    type: huggingface\n    repo: Qwen/Qwen3-4B\n    revision: main\n",
+            "unpinned_bundle_model",
+        ),
+    ] {
+        files.insert("deployment.yaml".to_owned(), yaml.as_bytes().to_vec());
+        let content_bytes = build_content_json(&files);
+        let err = verify_bundle_payload(&manifest_bytes, &content_bytes, &files, |d| {
+            BundleProvenance::Local {
+                content_digest: d,
+                attribution_repository: None,
+                observed_git_head: None,
+                observed_git_dirty: None,
+            }
+        })
+        .unwrap_err();
+        assert_eq!(err.code, expected_code, "for {yaml}");
+    }
+
+    // Reserved filename `bundle.lock.json` is rejected in content.json.
+    let reserved_lock = serde_json::json!([
+        {"path": "bundle.lock.json", "bytes": 2, "sha256": "a".repeat(64)}
+    ])
+    .to_string();
+    assert_eq!(
+        parse_content_manifest(&reserved_lock).unwrap_err().code,
+        "unsafe_bundle_path"
     );
-    let content_bytes = build_content_json(&files);
-    let err = verify_bundle_payload(&manifest_bytes, &content_bytes, &files, |d| {
-        BundleProvenance::Local {
-            content_digest: d,
-            attribution_repository: None,
-            observed_git_head: None,
-            observed_git_dirty: None,
-        }
-    })
-    .unwrap_err();
-    assert_eq!(err.code, "unpinned_bundle_model");
 }
 
 // T80 / T82
@@ -394,14 +424,17 @@ fn evidence_pin_mismatch_disclosure_and_domain_separated_confirmation() {
     assert!(phrase.contains("vllm"));
     assert!(phrase.contains("example-publisher/model-small"));
 
-    // Deploy confirmation digest changes when host, engine, policy, or bundle digest changes.
+    // Deploy confirmation digest changes when bundle digest, activate, or profile revision changes.
     let d1 = bundle_deploy_confirmation_digest(
         "example-publisher/model-small",
         "sha256:aaa",
         "x86-discrete",
         "host-a",
         "vllm-1",
+        Some(1),
+        Some("sha256:fp1"),
         None,
+        false,
         "dep-sha",
         "pol-1",
         "Apache-2.0",
@@ -413,13 +446,32 @@ fn evidence_pin_mismatch_disclosure_and_domain_separated_confirmation() {
         "x86-discrete",
         "host-a",
         "vllm-1",
+        Some(1),
+        Some("sha256:fp1"),
         None,
+        false,
+        "dep-sha",
+        "pol-1",
+        "Apache-2.0",
+        "Apache-2.0",
+    );
+    let d3 = bundle_deploy_confirmation_digest(
+        "example-publisher/model-small",
+        "sha256:aaa",
+        "x86-discrete",
+        "host-a",
+        "vllm-1",
+        Some(1),
+        Some("sha256:fp1"),
+        None,
+        true,
         "dep-sha",
         "pol-1",
         "Apache-2.0",
         "Apache-2.0",
     );
     assert_ne!(d1, d2);
+    assert_ne!(d1, d3);
 
     // bind_deployment_for_deploy sets engine & placement cleanly without injecting approvals.
     let bound = bind_deployment_for_deploy(

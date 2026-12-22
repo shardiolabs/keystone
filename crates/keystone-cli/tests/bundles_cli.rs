@@ -61,6 +61,16 @@ fn registry_bundle_and_engine_install_bundle_grammar() {
             selector: "./my-bundle".into(),
             reference: None,
             path: None,
+            replace: false,
+        }
+    );
+    assert_eq!(
+        parse(["keystone", "bundle", "add", "./my-bundle", "--replace"]).unwrap(),
+        Command::BundleAdd {
+            selector: "./my-bundle".into(),
+            reference: None,
+            path: None,
+            replace: true,
         }
     );
     assert_eq!(
@@ -75,6 +85,7 @@ fn registry_bundle_and_engine_install_bundle_grammar() {
             "x86-discrete",
             "--engine",
             "vllm-035",
+            "--activate",
         ])
         .unwrap(),
         Command::BundlePlan {
@@ -83,6 +94,7 @@ fn registry_bundle_and_engine_install_bundle_grammar() {
             variant: Some("x86-discrete".into()),
             engine: Some("vllm-035".into()),
             name: None,
+            activate: true,
         }
     );
     assert_eq!(
@@ -242,6 +254,7 @@ fn bundle_and_registry_views_escape_hostile_controls_and_show_unsigned_and_colli
             variant: None,
             engine: None,
             name: None,
+            activate: false,
         },
         &plan_val,
     );
@@ -250,4 +263,78 @@ fn bundle_and_registry_views_escape_hostile_controls_and_show_unsigned_and_colli
     assert!(plan_text.contains("Step 2 (register)"), "{plan_text}");
     assert!(plan_text.contains("Step 3 (deploy)"), "{plan_text}");
     assert!(plan_text.contains("host user"), "{plan_text}");
+}
+
+// T82: ADR 0044 §3 terminal confirmation gate for bundle engine install.
+#[test]
+fn bundle_install_confirmation_requires_full_phrase_and_sanitizes_disclosure() {
+    use keystone_cli::engine::confirm_bundle_install_io;
+
+    let disclosure = "Runs as host user \u{1b}[31munsigned\u{9b}0m";
+    let phrase = "vllm:example/small";
+
+    // Engine name alone is refused.
+    let mut input = std::io::Cursor::new(b"vllm\n");
+    let mut out = Vec::new();
+    let err = confirm_bundle_install_io(phrase, disclosure, false, true, &mut input, &mut out)
+        .unwrap_err();
+    assert_eq!(err.code, "declined");
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(!rendered.contains('\u{1b}'), "ESC leaked: {rendered:?}");
+    assert!(!rendered.contains('\u{9b}'), "CSI leaked: {rendered:?}");
+    assert!(rendered.contains("host user"));
+
+    // Exact multi-part phrase succeeds.
+    let mut input = std::io::Cursor::new(b"vllm:example/small\n");
+    let mut out = Vec::new();
+    confirm_bundle_install_io(phrase, disclosure, false, true, &mut input, &mut out).unwrap();
+
+    // Non-interactive without --yes is refused.
+    let mut input = std::io::Cursor::new(b"vllm:example/small\n");
+    let mut out = Vec::new();
+    let err = confirm_bundle_install_io(phrase, disclosure, false, false, &mut input, &mut out)
+        .unwrap_err();
+    assert_eq!(err.code, "not_interactive");
+
+    // With --yes, disclosure is still written sanitized and no prompt is read.
+    let mut input = std::io::Cursor::new(b"");
+    let mut out = Vec::new();
+    confirm_bundle_install_io(phrase, disclosure, true, false, &mut input, &mut out).unwrap();
+    let rendered = String::from_utf8(out).unwrap();
+    assert!(rendered.contains("host user"));
+    assert!(!rendered.contains('\u{1b}'));
+}
+
+// I8: Local registry roots live in client-owned private state, never trusted from server.
+#[test]
+fn client_local_registry_root_store_roundtrip_and_symlink_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("my-local-reg");
+    std::fs::create_dir_all(&root).unwrap();
+
+    // Unconfigured registry refuses rather than falling back to server paths.
+    let err = bundles::load_local_registry_root(dir.path(), "my-reg").unwrap_err();
+    assert_eq!(err.code, "local_source_not_configured");
+
+    bundles::save_local_registry_root(dir.path(), "my-reg", &root).unwrap();
+    assert_eq!(
+        bundles::load_local_registry_root(dir.path(), "my-reg").unwrap(),
+        root
+    );
+
+    bundles::remove_local_registry_root(dir.path(), "my-reg");
+    assert_eq!(
+        bundles::load_local_registry_root(dir.path(), "my-reg")
+            .unwrap_err()
+            .code,
+        "local_source_not_configured"
+    );
+
+    // Symlinked local-registries.json is refused.
+    let symlink_dir = tempfile::tempdir().unwrap();
+    let target = symlink_dir.path().join("elsewhere.json");
+    std::fs::write(&target, b"{}").unwrap();
+    std::os::unix::fs::symlink(&target, symlink_dir.path().join("local-registries.json")).unwrap();
+    let err = bundles::save_local_registry_root(symlink_dir.path(), "evil", &root).unwrap_err();
+    assert_eq!(err.code, "local_source_unreadable");
 }

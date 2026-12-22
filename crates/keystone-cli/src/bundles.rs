@@ -6,7 +6,9 @@
 //! never opens arbitrary client-supplied paths.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use keystone_agent::bundles::{
@@ -15,14 +17,183 @@ use keystone_agent::bundles::{
 };
 use keystone_config::bundle::{
     parse_bundle_selector, validate_bundle_id, validate_git_ref, validate_git_url,
-    validate_registry_name, BundleError, BundleSelector,
+    validate_registry_name, BundleError, BundleProvenance, BundleSelector,
 };
 use keystone_config::engine_install::normalize_confirmation_digest;
 use keystone_store::bundles::{
     DiscoveredBundleSummary, DiscoveredVariantSummary, RegistryDiscoverySnapshot,
 };
 use reqwest::Method;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+
+const LOCAL_REGISTRIES_FILE: &str = "local-registries.json";
+const MAX_LOCAL_REGISTRIES_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalRegistryRoots {
+    schema_version: u32,
+    roots: BTreeMap<String, String>,
+}
+
+fn read_local_registry_roots(state_dir: &Path) -> Result<LocalRegistryRoots, StructuredError> {
+    let path = state_dir.join(LOCAL_REGISTRIES_FILE);
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LocalRegistryRoots {
+                schema_version: 1,
+                roots: BTreeMap::new(),
+            });
+        }
+        Err(e) => {
+            return Err(err(
+                "local_source_unreadable",
+                format!("Cannot open client local registry table: {e}"),
+            ));
+        }
+    };
+    let meta = file.metadata().map_err(|e| {
+        err(
+            "local_source_unreadable",
+            format!("Cannot inspect client local registry table: {e}"),
+        )
+    })?;
+    if !meta.is_file() || meta.len() as usize > MAX_LOCAL_REGISTRIES_BYTES {
+        return Err(err(
+            "local_source_unreadable",
+            "Client local registry table is not a bounded regular file",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.read_to_end(&mut bytes).map_err(|e| {
+        err(
+            "local_source_unreadable",
+            format!("Cannot read client local registry table: {e}"),
+        )
+    })?;
+    let parsed: LocalRegistryRoots = serde_json::from_slice(&bytes).map_err(|e| {
+        err(
+            "invalid_config",
+            format!("Invalid client local registry table: {e}"),
+        )
+    })?;
+    if parsed.schema_version != 1 {
+        return Err(err(
+            "invalid_config",
+            format!(
+                "Unsupported client local registry table schema {}",
+                parsed.schema_version
+            ),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn write_local_registry_roots(
+    state_dir: &Path,
+    roots: &LocalRegistryRoots,
+) -> Result<(), StructuredError> {
+    if let Err(e) = std::fs::create_dir_all(state_dir) {
+        return Err(err(
+            "local_source_unreadable",
+            format!("Cannot create CLI state directory: {e}"),
+        ));
+    }
+    let _ = std::fs::set_permissions(state_dir, std::fs::Permissions::from_mode(0o700));
+    let dest = state_dir.join(LOCAL_REGISTRIES_FILE);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(err(
+                "local_source_unreadable",
+                "Refusing to overwrite non-regular or symlinked client local registry table",
+            ));
+        }
+    }
+    let encoded = serde_json::to_vec_pretty(roots).map_err(|e| {
+        err(
+            "internal",
+            format!("Cannot encode local registry table: {e}"),
+        )
+    })?;
+    let tmp = state_dir.join(format!(
+        ".{LOCAL_REGISTRIES_FILE}.tmp.{}",
+        ulid::Ulid::new()
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+        .map_err(|e| {
+            err(
+                "local_source_unreadable",
+                format!("Cannot stage client local registry table: {e}"),
+            )
+        })?;
+    if let Err(e) = file.write_all(&encoded).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err(
+            "local_source_unreadable",
+            format!("Cannot write client local registry table: {e}"),
+        ));
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err(
+            "local_source_unreadable",
+            format!("Cannot save client local registry table: {e}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Record a client-local directory root for an owner-added local registry.
+///
+/// The CLI never treats server-returned `registry.source` strings as local
+/// filesystem paths; local refreshes and imports resolve ONLY from this
+/// client-owned table.
+pub fn save_local_registry_root(
+    state_dir: &Path,
+    name: &str,
+    canonical_dir: &Path,
+) -> Result<(), StructuredError> {
+    let mut table = read_local_registry_roots(state_dir)?;
+    table.roots.insert(
+        name.to_owned(),
+        canonical_dir.to_string_lossy().into_owned(),
+    );
+    write_local_registry_roots(state_dir, &table)
+}
+
+/// Look up a previously recorded client-local directory root for `name`.
+pub fn load_local_registry_root(state_dir: &Path, name: &str) -> Result<PathBuf, StructuredError> {
+    let table = read_local_registry_roots(state_dir)?;
+    table.roots.get(name).map(PathBuf::from).ok_or_else(|| {
+        err(
+            "local_source_not_configured",
+            format!(
+                "Local registry {name} has no local directory configured on this client; never trusting server-supplied paths. Re-add it from this machine with `keystone registry add <DIR> --name {name}`."
+            ),
+        )
+    })
+}
+
+/// Remove a client-local directory root when its registry is removed.
+pub fn remove_local_registry_root(state_dir: &Path, name: &str) {
+    if let Ok(mut table) = read_local_registry_roots(state_dir) {
+        if table.roots.remove(name).is_some() {
+            let _ = write_local_registry_roots(state_dir, &table);
+        }
+    }
+}
 
 use crate::client::RoleClient;
 use crate::detail::Detail;
@@ -120,20 +291,30 @@ fn encode_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn staged_upload_json(staged: &StagedBundle, registry_name: Option<&str>) -> Value {
+fn staged_upload_json(staged: &StagedBundle, registry_name: Option<&str>, replace: bool) -> Value {
     let files_hex: BTreeMap<String, String> = staged
         .payload_files
         .iter()
         .map(|(k, v)| (k.clone(), encode_hex(v)))
         .collect();
+    let (observed_git_head, observed_git_dirty) = match &staged.provenance {
+        BundleProvenance::Local {
+            observed_git_head,
+            observed_git_dirty,
+            ..
+        } => (observed_git_head.clone(), *observed_git_dirty),
+        BundleProvenance::Git { .. } => (None, None),
+    };
     json!({
         "staged": {
             "manifest_hex": encode_hex(&staged.manifest_bytes),
             "content_manifest_hex": encode_hex(&staged.content_manifest_bytes),
             "files_hex": files_hex,
-            "provenance": staged.provenance,
+            "observed_git_head": observed_git_head,
+            "observed_git_dirty": observed_git_dirty,
             "registry_name": registry_name,
-        }
+        },
+        "replace": replace,
     })
 }
 
@@ -182,19 +363,22 @@ pub async fn execute(
                     .map_err(|e| err("local_source_unreadable", format!("{source}: {e}")))?;
                 let scanned = scan_local_registry(&canonical).map_err(from_bundle_err)?;
                 let snapshot = scanned_to_snapshot(&scanned);
-                api.request(
-                    Method::POST,
-                    "/registries",
-                    Some(json!({
-                        "name": name,
-                        "kind": "local",
-                        "source": canonical.to_string_lossy(),
-                        "staged_snapshot": snapshot,
-                        "observed_head": scanned.observed_git_head,
-                        "observed_dirty": scanned.observed_git_dirty,
-                    })),
-                )
-                .await
+                let result = api
+                    .request(
+                        Method::POST,
+                        "/registries",
+                        Some(json!({
+                            "name": name,
+                            "kind": "local",
+                            "source": canonical.to_string_lossy(),
+                            "staged_snapshot": snapshot,
+                            "observed_head": scanned.observed_git_head,
+                            "observed_dirty": scanned.observed_git_dirty,
+                        })),
+                    )
+                    .await?;
+                save_local_registry_root(state_dir, name, &canonical)?;
+                Ok(result)
             }
         }
         Command::RegistryRefresh { name } => {
@@ -208,10 +392,8 @@ pub async fn execute(
             };
             let seg = encode_segment(name);
             if reg["kind"] == "local" {
-                let source = reg["source"]
-                    .as_str()
-                    .ok_or_else(|| err("internal", "Registry missing source path"))?;
-                let scanned = scan_local_registry(Path::new(source)).map_err(from_bundle_err)?;
+                let local_root = load_local_registry_root(state_dir, name)?;
+                let scanned = scan_local_registry(&local_root).map_err(from_bundle_err)?;
                 let snapshot = scanned_to_snapshot(&scanned);
                 api.request(
                     Method::POST,
@@ -236,8 +418,11 @@ pub async fn execute(
         Command::RegistryRemove { name } => {
             validate_registry_name(name).map_err(from_bundle_err)?;
             let seg = encode_segment(name);
-            api.request(Method::DELETE, &format!("/registries/{seg}"), None)
-                .await
+            let res = api
+                .request(Method::DELETE, &format!("/registries/{seg}"), None)
+                .await?;
+            remove_local_registry_root(state_dir, name);
+            Ok(res)
         }
         Command::BundleList { registry } => {
             let path = if let Some(reg) = registry {
@@ -274,6 +459,7 @@ pub async fn execute(
             selector,
             reference,
             path,
+            replace,
         } => {
             let parsed = parse_bundle_selector(selector, reference.as_deref(), path.as_deref())
                 .map_err(from_bundle_err)?;
@@ -283,7 +469,7 @@ pub async fn execute(
                     api.request(
                         Method::POST,
                         "/bundles",
-                        Some(staged_upload_json(&staged, None)),
+                        Some(staged_upload_json(&staged, None, *replace)),
                     )
                     .await
                 }
@@ -300,7 +486,8 @@ pub async fn execute(
                                 "url": url,
                                 "ref": reference,
                                 "path": path,
-                            }
+                            },
+                            "replace": replace,
                         })),
                     )
                     .await
@@ -317,9 +504,7 @@ pub async fn execute(
                         return Err(err("not_found", format!("Registry {registry} not found")));
                     };
                     if reg["kind"] == "local" {
-                        let source = reg["source"]
-                            .as_str()
-                            .ok_or_else(|| err("internal", "Registry missing source path"))?;
+                        let local_root = load_local_registry_root(state_dir, &registry)?;
                         let entry = reg["bundles"]
                             .as_array()
                             .and_then(|arr| arr.iter().find(|b| b["id"] == bundle_id.as_str()))
@@ -331,12 +516,12 @@ pub async fn execute(
                             })?;
                         let rel = entry["path"].as_str().unwrap_or(".");
                         // Always reread local source bytes at import time under invoking user's permissions.
-                        let (staged, _) = read_local_bundle_at_subpath(Path::new(source), rel)
+                        let (staged, _) = read_local_bundle_at_subpath(&local_root, rel)
                             .map_err(from_bundle_err)?;
                         api.request(
                             Method::POST,
                             "/bundles",
-                            Some(staged_upload_json(&staged, Some(&registry))),
+                            Some(staged_upload_json(&staged, Some(&registry), *replace)),
                         )
                         .await
                     } else {
@@ -347,7 +532,8 @@ pub async fn execute(
                                 "registry": {
                                     "name": registry,
                                     "bundle_id": bundle_id,
-                                }
+                                },
+                                "replace": replace,
                             })),
                         )
                         .await
@@ -361,6 +547,7 @@ pub async fn execute(
             variant,
             engine,
             name,
+            activate,
         } => {
             validate_bundle_id(bundle_id).map_err(from_bundle_err)?;
             let seg = encode_segment(bundle_id);
@@ -372,6 +559,7 @@ pub async fn execute(
                     "variant": variant,
                     "engine": engine,
                     "deployment_name": name,
+                    "activate": activate,
                 })),
             )
             .await
@@ -415,37 +603,27 @@ pub async fn execute(
                 )
                 .await?;
             if *wait {
-                if let Some(op_id) = result
-                    .pointer("/activation/operation_id")
-                    .and_then(Value::as_str)
-                    .map(ToOwned::to_owned)
-                {
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
-                    loop {
-                        let snap = api.request(Method::GET, "/snapshot", None).await?;
-                        if let Some(op) = snap["operations"]
-                            .as_array()
-                            .and_then(|ops| ops.iter().find(|o| o["id"] == op_id.as_str()))
-                        {
-                            let state = op["state"].as_str().unwrap_or("");
-                            if state == "succeeded" {
-                                result["activation"]["state"] = json!("succeeded");
-                                break;
-                            }
-                            if matches!(state, "failed" | "cancelled") {
-                                let detail =
-                                    op["failure_reason"].as_str().unwrap_or("activation failed");
-                                return Err(err("operation_failed", detail));
-                            }
-                        }
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(err(
-                                "activation_timeout",
-                                "timed out waiting for bundle deployment activation",
-                            ));
-                        }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
+                if let (Some(dep_id), Some(op_id)) = (
+                    result["deployment_id"].as_str().map(ToOwned::to_owned),
+                    result
+                        .pointer("/activation/operation_id")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                ) {
+                    let deadline_ms = result
+                        .pointer("/activation/deadline_ms")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let waited = crate::client::wait_for_activation(
+                        state_dir,
+                        config,
+                        &dep_id,
+                        &op_id,
+                        deadline_ms,
+                    )
+                    .await?;
+                    result["activation"]["state"] = json!("succeeded");
+                    result["deployment"] = waited["deployment"].clone();
                 }
             }
             Ok(result)

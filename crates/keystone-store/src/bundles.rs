@@ -33,6 +33,19 @@ CREATE TABLE IF NOT EXISTS bundles (
   manifest_json TEXT NOT NULL,
   imported_at_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS bundle_install_previews (
+  digest TEXT PRIMARY KEY,
+  bundle_id TEXT NOT NULL,
+  bundle_digest TEXT NOT NULL,
+  variant_id TEXT NOT NULL,
+  host_id TEXT NOT NULL,
+  engine TEXT NOT NULL,
+  source_summary TEXT NOT NULL,
+  host_plan_digest TEXT NOT NULL,
+  spec_digest TEXT NOT NULL,
+  files_json TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL
+);
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,6 +141,21 @@ pub struct ImportedBundleRecord {
     pub lock_json: String,
     pub manifest_json: String,
     pub imported_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BundleInstallPreviewRecord {
+    pub digest: String,
+    pub bundle_id: String,
+    pub bundle_digest: String,
+    pub variant_id: String,
+    pub host_id: String,
+    pub engine: String,
+    pub source_summary: String,
+    pub host_plan_digest: String,
+    pub spec_digest: String,
+    pub files_json: String,
+    pub created_at_ms: i64,
 }
 
 impl crate::Store {
@@ -257,12 +285,14 @@ impl crate::Store {
         Ok(changed > 0)
     }
 
-    /// Persist or replace an imported bundle's active immutable snapshot reference.
-    /// Returns the previous snapshot_dir (if any and distinct) so callers can
-    /// clean up unreferenced snapshot bytes outside the SQLite transaction.
-    pub fn upsert_imported_bundle(
+    /// Persist an imported bundle's active immutable snapshot reference.
+    /// When `replace` is false, refuses to overwrite an existing imported bundle
+    /// with the same ID (`StoreError::Conflict`, never silent last-writer-wins).
+    /// When `replace` is true, returns the previous `snapshot_dir` if changed.
+    pub fn save_imported_bundle(
         &self,
         record: &ImportedBundleRecord,
+        replace: bool,
     ) -> Result<Option<String>, StoreError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let previous: Option<String> = tx
@@ -272,6 +302,9 @@ impl crate::Store {
                 |r| r.get(0),
             )
             .optional()?;
+        if previous.is_some() && !replace {
+            return Err(StoreError::Conflict);
+        }
         tx.execute(
             "INSERT INTO bundles(
                id, registry_name, source_kind, bundle_digest, manifest_sha256,
@@ -300,6 +333,81 @@ impl crate::Store {
         )?;
         tx.commit()?;
         Ok(previous.filter(|old| old != &record.snapshot_dir))
+    }
+
+    pub fn save_bundle_install_preview(
+        &self,
+        record: &BundleInstallPreviewRecord,
+    ) -> Result<(), StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // Prune expired previews (> 24h old) to keep the table bounded.
+        let cutoff = record.created_at_ms.saturating_sub(24 * 60 * 60 * 1000);
+        tx.execute(
+            "DELETE FROM bundle_install_previews WHERE created_at_ms < ?1",
+            [cutoff],
+        )?;
+        tx.execute(
+            "INSERT INTO bundle_install_previews(
+               digest, bundle_id, bundle_digest, variant_id, host_id, engine,
+               source_summary, host_plan_digest, spec_digest, files_json, created_at_ms
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(digest) DO UPDATE SET
+               host_plan_digest = excluded.host_plan_digest,
+               created_at_ms = excluded.created_at_ms",
+            params![
+                record.digest,
+                record.bundle_id,
+                record.bundle_digest,
+                record.variant_id,
+                record.host_id,
+                record.engine,
+                record.source_summary,
+                record.host_plan_digest,
+                record.spec_digest,
+                record.files_json,
+                record.created_at_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_bundle_install_preview(
+        &self,
+        digest: &str,
+    ) -> Result<Option<BundleInstallPreviewRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT digest, bundle_id, bundle_digest, variant_id, host_id, engine,
+                        source_summary, host_plan_digest, spec_digest, files_json, created_at_ms
+                 FROM bundle_install_previews WHERE digest = ?1",
+                [digest],
+                |row| {
+                    Ok(BundleInstallPreviewRecord {
+                        digest: row.get(0)?,
+                        bundle_id: row.get(1)?,
+                        bundle_digest: row.get(2)?,
+                        variant_id: row.get(3)?,
+                        host_id: row.get(4)?,
+                        engine: row.get(5)?,
+                        source_summary: row.get(6)?,
+                        host_plan_digest: row.get(7)?,
+                        spec_digest: row.get(8)?,
+                        files_json: row.get(9)?,
+                        created_at_ms: row.get(10)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn delete_bundle_install_preview(&self, digest: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM bundle_install_previews WHERE digest = ?1",
+            [digest],
+        )?;
+        Ok(())
     }
 
     pub fn list_imported_bundles(&self) -> Result<Vec<ImportedBundleRecord>, StoreError> {
@@ -512,7 +620,12 @@ mod tests {
             manifest_json: "{}".to_owned(),
             imported_at_ms: 1500,
         };
-        assert_eq!(store.upsert_imported_bundle(&imported).unwrap(), None);
+        assert_eq!(store.save_imported_bundle(&imported, false).unwrap(), None);
+        // Second import without explicit replace is refused (no silent last-writer-wins).
+        assert!(matches!(
+            store.save_imported_bundle(&imported, false),
+            Err(StoreError::Conflict)
+        ));
 
         let new_snap = RegistryDiscoverySnapshot {
             schema_version: 1,

@@ -692,6 +692,8 @@ fn isolated_git_cmd(
         "-c",
         "transfer.fsckObjects=true",
         "-c",
+        "http.followRedirects=false",
+        "-c",
         "fetch.fsckObjects=true",
         "-c",
         "core.sshCommand=ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
@@ -708,12 +710,17 @@ fn run_git_bounded(
     cwd: Option<&Path>,
     max_stdout: usize,
 ) -> Result<Vec<u8>, BundleError> {
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
-    }
+    use std::os::unix::process::CommandExt;
+    // Never inherit the process working directory (an enclosing repo's `.git/config`
+    // must never apply to isolated Git invocations).
+    cmd.current_dir(cwd.unwrap_or_else(|| Path::new("/")));
+    // Place Git and any remote helper children in their own process group so a
+    // timeout can terminate the entire group cleanly.
+    cmd.process_group(0);
     let mut child = cmd
         .spawn()
         .map_err(|e| BundleError::new("git_unavailable", format!("failed to run git: {e}")))?;
+    let pid = child.id();
     let mut stdout = child
         .stdout
         .take()
@@ -746,8 +753,16 @@ fn run_git_bounded(
             break status;
         }
         if std::time::Instant::now() >= deadline {
+            if let Ok(pgid) = i32::try_from(pid) {
+                if pgid > 1 {
+                    // SAFETY: child was spawned with process_group(0), so -pgid targets only its group.
+                    unsafe { libc::kill(-pgid, libc::SIGKILL) };
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
             return Err(BundleError::new(
                 "git_timeout",
                 "Git data fetch exceeded time bound",
@@ -854,7 +869,9 @@ fn screen_and_pin_git_origin(
                 &policy.allowed_mirror_origins,
             )
             .map_err(|e| BundleError::new("disallowed_remote_origin", e.to_string()))?;
-        } else if is_private_or_local_ip(*ip) {
+        } else if is_private_or_local_ip(*ip)
+            && !ssh_origin_mirror_allowed(hostname, port, &policy.allowed_mirror_origins)
+        {
             return Err(BundleError::new(
                 "disallowed_remote_origin",
                 format!("SSH Git origin {hostname} resolves to disallowed address {ip}"),
@@ -874,21 +891,46 @@ fn screen_and_pin_git_origin(
     }
 }
 
+fn ssh_origin_mirror_allowed(hostname: &str, port: u16, mirrors: &[String]) -> bool {
+    mirrors.iter().any(|m| {
+        reqwest::Url::parse(m).ok().is_some_and(|u| {
+            u.scheme() == "ssh"
+                && u.host_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(hostname))
+                && u.port_or_known_default().unwrap_or(22) == port
+        })
+    })
+}
+
 fn is_private_or_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_broadcast()
                 || v4.is_unspecified()
-                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+                || v4.is_multicast()
+                || a == 0 // 0.0.0.0/8 ("this network")
+                || (a == 100 && (64..=127).contains(&b)) // CGNAT 100.64.0.0/10
+                || (a == 192 && b == 0 && (c == 0 || c == 2)) // IETF/TEST-NET-1
+                || (a == 198 && (b == 18 || b == 19)) // benchmarking 198.18.0.0/15
+                || (a == 198 && b == 51 && c == 100) // TEST-NET-2
+                || (a == 203 && b == 0 && c == 113) // TEST-NET-3
+                || a >= 240 // reserved 240.0.0.0/4
         }
         IpAddr::V6(v6) => {
+            let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6.is_multicast()
+                || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
+                || (seg[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (seg[0] & 0xffc0) == 0xfec0 // deprecated site-local fec0::/10
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 64:ff9b::/96
+                || seg[0] == 0x2002 // 6to4 2002::/16
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8) // documentation 2001:db8::/32
                 || v6
                     .to_ipv4_mapped()
                     .is_some_and(|v4| is_private_or_local_ip(IpAddr::V4(v4)))
@@ -998,6 +1040,8 @@ fn fetch_commit_objects(
     let pin = screen_and_pin_git_origin(url, transport, policy)?;
     let repo = BareTempRepo::create(&git_bin)?;
     let fetch_args = vec![
+        "-c".to_owned(),
+        "fetch.unpackLimit=1".to_owned(),
         "fetch".to_owned(),
         "--depth=1".to_owned(),
         "--no-tags".to_owned(),
@@ -1011,6 +1055,29 @@ fn fetch_commit_objects(
         Some(&repo.path),
         256 * 1024,
     )?;
+
+    // Enforce bounded fetched pack/object storage (64 MiB cap).
+    let fetched_bytes = bounded_dir_bytes(&repo.path, 64 * 1024 * 1024)?;
+    if fetched_bytes > 64 * 1024 * 1024 {
+        return Err(BundleError::new(
+            "bundle_payload_too_large",
+            "fetched Git repository objects exceed 64 MiB bound",
+        ));
+    }
+
+    // Verify the resolved 40-hex OID is genuinely a commit object (not a blob or tree).
+    let type_args = vec!["cat-file".to_owned(), "-t".to_owned(), commit.to_owned()];
+    let obj_type = run_git_bounded(
+        isolated_git_cmd(&git_bin, None, &type_args),
+        Some(&repo.path),
+        64,
+    )?;
+    if std::str::from_utf8(&obj_type).map(str::trim) != Ok("commit") {
+        return Err(BundleError::new(
+            "invalid_git_ref",
+            "resolved Git object is not a commit",
+        ));
+    }
 
     let ls_args = vec![
         "ls-tree".to_owned(),
@@ -1026,6 +1093,30 @@ fn fetch_commit_objects(
     )?;
     let objects = parse_ls_tree_z(&raw)?;
     Ok((repo, objects))
+}
+
+fn bounded_dir_bytes(root: &Path, limit: u64) -> Result<u64, BundleError> {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| BundleError::new("git_failed", format!("inspect fetched repo: {e}")))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| BundleError::new("git_failed", e.to_string()))?;
+            let meta = entry
+                .metadata()
+                .map_err(|e| BundleError::new("git_failed", e.to_string()))?;
+            if meta.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(meta.len());
+                if total > limit {
+                    return Ok(total);
+                }
+            }
+        }
+    }
+    Ok(total)
 }
 
 fn parse_ls_tree_z(raw: &[u8]) -> Result<Vec<GitTreeObject>, BundleError> {
@@ -1252,9 +1343,18 @@ pub fn scan_git_registry(
     let commit = resolve_git_commit(url, reference, policy)?;
     let git_bin = trusted_git_binary(policy);
     let (repo, objects) = fetch_commit_objects(url, &commit, policy)?;
+    scan_git_objects(&git_bin, &repo.path, url, &commit, &objects)
+}
 
+fn scan_git_objects(
+    git_bin: &Path,
+    repo_dir: &Path,
+    url: &str,
+    commit: &str,
+    objects: &[GitTreeObject],
+) -> Result<ScannedRegistry, BundleError> {
     let mut bundle_dirs: Vec<String> = Vec::new();
-    for obj in &objects {
+    for obj in objects {
         let depth = obj.path.split('/').count();
         if depth > MAX_TRAVERSAL_DEPTH + 1 {
             return Err(BundleError::new(
@@ -1280,18 +1380,29 @@ pub fn scan_git_registry(
     }
     bundle_dirs.sort();
     bundle_dirs.dedup();
-    if bundle_dirs.len() > MAX_REGISTRY_BUNDLES {
+    // Match local registry discovery semantics: do not descend into nested
+    // bundle directories beneath an already-discovered bundle root.
+    let mut top_bundle_dirs: Vec<String> = Vec::new();
+    for dir in bundle_dirs {
+        let nested_under_existing = top_bundle_dirs
+            .iter()
+            .any(|parent| parent.is_empty() || dir.starts_with(&format!("{parent}/")));
+        if !nested_under_existing {
+            top_bundle_dirs.push(dir);
+        }
+    }
+    if top_bundle_dirs.len() > MAX_REGISTRY_BUNDLES {
         return Err(BundleError::new(
             "registry_limit_exceeded",
             format!("Git registry exceeds maximum of {MAX_REGISTRY_BUNDLES} bundles"),
         ));
     }
 
-    let mut bundles = Vec::with_capacity(bundle_dirs.len());
+    let mut bundles = Vec::with_capacity(top_bundle_dirs.len());
     let mut seen_ids: BTreeMap<String, String> = BTreeMap::new();
-    for dir in bundle_dirs {
+    for dir in top_bundle_dirs {
         let (_, verified) =
-            extract_git_bundle_from_objects(&git_bin, &repo.path, url, &commit, &dir, &objects)?;
+            extract_git_bundle_from_objects(git_bin, repo_dir, url, commit, &dir, objects)?;
         let display_path = if dir.is_empty() { ".".to_owned() } else { dir };
         if let Some(prev) = seen_ids.insert(verified.manifest.id.clone(), display_path.clone()) {
             return Err(BundleError::new(
@@ -1311,7 +1422,7 @@ pub fn scan_git_registry(
     }
     bundles.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(ScannedRegistry {
-        pinned_commit: Some(commit),
+        pinned_commit: Some(commit.to_owned()),
         observed_git_head: None,
         observed_git_dirty: None,
         bundles,
@@ -1322,29 +1433,72 @@ pub fn scan_git_registry(
 // Owner-protected immutable snapshot storage (`0700` dirs, `0600` files)
 // ---------------------------------------------------------------------------
 
-fn ensure_private_dir(path: &Path) -> Result<(), BundleError> {
-    if !path.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)
+/// Ensure `base/<rel>` exists as real owner-only (`0700`) directories,
+/// refusing any symbolic link component beneath `base`.
+fn ensure_private_dir_under(base: &Path, rel: &Path) -> Result<PathBuf, BundleError> {
+    let base_meta = fs::symlink_metadata(base)
+        .map_err(|e| BundleError::new("snapshot_io_error", format!("state root: {e}")))?;
+    if base_meta.file_type().is_symlink() || !base_meta.file_type().is_dir() {
+        return Err(BundleError::new(
+            "bundle_symlink_refused",
+            "state root cannot be a symbolic link or non-directory",
+        ));
+    }
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let std::path::Component::Normal(part) = comp else {
+            return Err(BundleError::new(
+                "unsafe_bundle_path",
+                "snapshot path contains non-normal component",
+            ));
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(BundleError::new(
+                        "bundle_symlink_refused",
+                        format!(
+                            "refusing to traverse symlink inside snapshot storage: {}",
+                            cur.display()
+                        ),
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(BundleError::new(
+                        "snapshot_io_error",
+                        format!("expected directory in snapshot storage: {}", cur.display()),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&cur)
+                    .map_err(|e| BundleError::new("snapshot_io_error", e.to_string()))?;
+            }
+            Err(e) => return Err(BundleError::new("snapshot_io_error", e.to_string())),
+        }
+        fs::set_permissions(&cur, fs::Permissions::from_mode(0o700))
             .map_err(|e| BundleError::new("snapshot_io_error", e.to_string()))?;
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|e| BundleError::new("snapshot_io_error", e.to_string()))?;
-    Ok(())
+    Ok(cur)
 }
 
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), BundleError> {
-    if let Some(parent) = path.parent() {
-        ensure_private_dir(parent)?;
+fn write_private_file_under(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), BundleError> {
+    if let Some(parent) = Path::new(rel)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        ensure_private_dir_under(root, parent)?;
     }
+    let path = root.join(rel);
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
+        .open(&path)
         .map_err(|e| BundleError::new("snapshot_io_error", e.to_string()))?;
     f.write_all(bytes)
         .map_err(|e| BundleError::new("snapshot_io_error", e.to_string()))?;
@@ -1353,9 +1507,34 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), BundleError> {
     Ok(())
 }
 
+fn sweep_stale_staging_dirs(snapshots_root: &Path) {
+    let Ok(entries) = fs::read_dir(snapshots_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".staging-") {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+            if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
 /// Verify `staged` bytes and persist them atomically into an immutable
-/// owner-protected snapshot directory under `<state_dir>/bundles/snapshots/<hex>`.
-/// Re-reads and hashes the written snapshot from disk before returning.
+/// owner-protected content snapshot directory under
+/// `<state_dir>/bundles/snapshots/<hex>`.
+///
+/// The snapshot directory stores ONLY verified content (`bundle.yaml`,
+/// `content.json`, and payload files). Import provenance stays per-import in
+/// the lock record so importing identical content from a second source never
+/// inherits the first import's provenance (ADR 0045 §1 / ADR 0044 §3).
 pub fn write_immutable_snapshot(
     state_dir: &Path,
     staged: &StagedBundle,
@@ -1397,26 +1576,38 @@ pub fn write_immutable_snapshot(
         .strip_prefix("sha256:")
         .ok_or_else(|| BundleError::new("internal", "invalid bundle digest format"))?;
     let snapshot_rel = format!("bundles/snapshots/{hex_digest}");
-    let snapshots_root = state_dir.join("bundles").join("snapshots");
-    ensure_private_dir(&state_dir.join("bundles"))?;
-    ensure_private_dir(&snapshots_root)?;
+    let snapshots_root = ensure_private_dir_under(state_dir, Path::new("bundles/snapshots"))?;
+    sweep_stale_staging_dirs(&snapshots_root);
     let final_dir = snapshots_root.join(hex_digest);
 
-    if !final_dir.exists() {
-        let staging_dir = snapshots_root.join(format!(".staging-{}", ulid::Ulid::new()));
-        ensure_private_dir(&staging_dir)?;
+    // If an existing content snapshot is present, verify it; if corrupt, remove
+    // and replace atomically so corruption cannot permanently block re-import.
+    let existing_valid = if fs::symlink_metadata(&final_dir).is_ok() {
+        match verify_and_read_snapshot(
+            state_dir,
+            &snapshot_rel,
+            &verified.lock.bundle_digest,
+            &verified.lock.source,
+        ) {
+            Ok(_) => true,
+            Err(_) => {
+                let _ = remove_snapshot_dir(state_dir, &snapshot_rel);
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    if !existing_valid {
+        let staging_name = format!(".staging-{}", ulid::Ulid::new());
+        let staging_dir = ensure_private_dir_under(&snapshots_root, Path::new(&staging_name))?;
         let write_result = (|| -> Result<(), BundleError> {
-            write_private_file(&staging_dir.join("bundle.yaml"), &staged.manifest_bytes)?;
-            write_private_file(
-                &staging_dir.join("content.json"),
-                &staged.content_manifest_bytes,
-            )?;
-            let lock_bytes = serde_json::to_vec_pretty(&verified.lock)
-                .map_err(|e| BundleError::new("snapshot_io_error", e.to_string()))?;
-            write_private_file(&staging_dir.join("bundle.lock.json"), &lock_bytes)?;
+            write_private_file_under(&staging_dir, "bundle.yaml", &staged.manifest_bytes)?;
+            write_private_file_under(&staging_dir, "content.json", &staged.content_manifest_bytes)?;
             for (rel, bytes) in &staged.payload_files {
                 validate_payload_path(rel)?;
-                write_private_file(&staging_dir.join(rel), bytes)?;
+                write_private_file_under(&staging_dir, rel, bytes)?;
             }
             Ok(())
         })();
@@ -1426,14 +1617,19 @@ pub fn write_immutable_snapshot(
         }
         if let Err(e) = fs::rename(&staging_dir, &final_dir) {
             let _ = fs::remove_dir_all(&staging_dir);
-            if !final_dir.exists() {
+            if fs::symlink_metadata(&final_dir).is_err() {
                 return Err(BundleError::new("snapshot_io_error", e.to_string()));
             }
         }
     }
 
-    // Re-read and verify the persisted snapshot on disk before succeeding.
-    verify_and_read_snapshot(state_dir, &snapshot_rel, &verified.lock.bundle_digest)
+    // Re-read and verify the persisted snapshot on disk using THIS import's provenance.
+    verify_and_read_snapshot(
+        state_dir,
+        &snapshot_rel,
+        &verified.lock.bundle_digest,
+        &verified.lock.source,
+    )
 }
 
 /// Validate a relative snapshot directory path (`bundles/snapshots/<64-hex>`).
@@ -1451,20 +1647,41 @@ fn validate_snapshot_rel(snapshot_rel: &str) -> Result<&str, BundleError> {
 }
 
 /// Read an already-persisted immutable snapshot via `O_NOFOLLOW`, re-hash every
-/// file, and verify its digest equals `expected_bundle_digest`.
+/// file, and verify its digest equals `expected_bundle_digest` while preserving
+/// the caller's authoritative per-import `provenance`.
 pub fn verify_and_read_snapshot(
     state_dir: &Path,
     snapshot_rel: &str,
     expected_bundle_digest: &str,
+    provenance: &BundleProvenance,
 ) -> Result<RetainedSnapshot, BundleError> {
-    let _ = validate_snapshot_rel(snapshot_rel)?;
-    let dir_path = state_dir.join(snapshot_rel);
-    let root_dir = open_root_dir(&dir_path).map_err(|_| {
+    let hex = validate_snapshot_rel(snapshot_rel)?;
+    // Walk `bundles` -> `snapshots` -> `<hex>` with O_NOFOLLOW at every component.
+    let state_fd = open_root_dir(state_dir).map_err(|_| {
+        BundleError::new(
+            "bundle_snapshot_corrupt",
+            "state directory is unavailable or unsafe",
+        )
+    })?;
+    let bundles_fd = openat_dir(&state_fd, "bundles").map_err(|_| {
         BundleError::new(
             "bundle_snapshot_corrupt",
             format!("retained bundle snapshot is unavailable: {snapshot_rel}"),
         )
     })?;
+    let snapshots_fd = openat_dir(&bundles_fd, "snapshots").map_err(|_| {
+        BundleError::new(
+            "bundle_snapshot_corrupt",
+            format!("retained bundle snapshot is unavailable: {snapshot_rel}"),
+        )
+    })?;
+    let root_dir = openat_dir(&snapshots_fd, hex).map_err(|_| {
+        BundleError::new(
+            "bundle_snapshot_corrupt",
+            format!("retained bundle snapshot is unavailable: {snapshot_rel}"),
+        )
+    })?;
+
     let manifest_bytes = read_regular_file_at(
         &root_dir,
         "bundle.yaml",
@@ -1479,19 +1696,6 @@ pub fn verify_and_read_snapshot(
         BUNDLE_MANIFEST_MAX_BYTES,
         true,
     )?;
-    let lock_bytes = read_regular_file_at(
-        &root_dir,
-        "bundle.lock.json",
-        "bundle.lock.json",
-        BUNDLE_MANIFEST_MAX_BYTES * 2,
-        true,
-    )?;
-    let stored_lock: BundleLock = serde_json::from_slice(&lock_bytes).map_err(|e| {
-        BundleError::new(
-            "bundle_snapshot_corrupt",
-            format!("corrupt bundle.lock.json: {e}"),
-        )
-    })?;
 
     // Read every listed payload file (and ensure no unlisted files were injected).
     let mut payload_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -1511,12 +1715,7 @@ pub fn verify_and_read_snapshot(
             ));
         }
         for name in read_dir_entries(dir)? {
-            if prefix.is_empty()
-                && matches!(
-                    name.as_str(),
-                    "bundle.yaml" | "content.json" | "bundle.lock.json"
-                )
-            {
+            if prefix.is_empty() && (name == "bundle.yaml" || name == "content.json") {
                 continue;
             }
             let rel = if prefix.is_empty() {
@@ -1559,11 +1758,9 @@ pub fn verify_and_read_snapshot(
         &manifest_bytes,
         &content_manifest_bytes,
         &payload_files,
-        |_| stored_lock.source.clone(),
+        |_| provenance.clone(),
     )?;
-    if verified.lock.bundle_digest != expected_bundle_digest
-        || stored_lock.bundle_digest != expected_bundle_digest
-    {
+    if verified.lock.bundle_digest != expected_bundle_digest {
         return Err(BundleError::new(
             "bundle_snapshot_corrupt",
             "retained bundle snapshot digest does not match expected lock digest",
@@ -1652,4 +1849,163 @@ pub fn summarize_scanned_bundle(entry: &ScannedBundleEntry) -> ScannedBundleSumm
 /// Compute SHA-256 hex digest of bytes (re-exported for convenience).
 pub fn payload_sha256(bytes: &[u8]) -> String {
     sha256_hex(bytes)
+}
+
+#[cfg(test)]
+mod git_and_ip_unit_tests {
+    use super::*;
+    use std::str::FromStr;
+
+    // T80 / I7: parse_ls_tree_z accepts regular blobs and refuses symlinks (120000) and submodules (160000).
+    #[test]
+    fn ls_tree_parser_accepts_blobs_and_rejects_symlinks_and_submodules() {
+        let oid = "a".repeat(40);
+        let ok =
+            format!("100644 blob {oid}      12\tbundle.yaml\0100755 blob {oid}       4\trun.txt\0");
+        let parsed = parse_ls_tree_z(ok.as_bytes()).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].path, "bundle.yaml");
+        assert_eq!(parsed[0].size, 12);
+
+        let symlink = format!("120000 blob {oid}      10\tescape\0");
+        assert_eq!(
+            parse_ls_tree_z(symlink.as_bytes()).unwrap_err().code,
+            "bundle_symlink_refused"
+        );
+
+        let submodule = format!("160000 commit {oid}       -\tsubmod\0");
+        assert_eq!(
+            parse_ls_tree_z(submodule.as_bytes()).unwrap_err().code,
+            "unsafe_bundle_entry"
+        );
+    }
+
+    // T80 / M4: private/special IP screening covers 0.0.0.0/8, multicast, NAT64, 6to4, site-local, mapped v4.
+    #[test]
+    fn ssh_private_ip_screening_covers_reserved_and_transition_ranges() {
+        for blocked in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.0.2.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "64:ff9b::1.2.3.4",
+            "2002:c000:0201::1",
+            "2001:db8::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+        ] {
+            let ip = IpAddr::from_str(blocked).unwrap();
+            assert!(is_private_or_local_ip(ip), "expected blocked IP {blocked}");
+        }
+        for public in ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+            let ip = IpAddr::from_str(public).unwrap();
+            assert!(!is_private_or_local_ip(ip), "expected public IP {public}");
+        }
+    }
+
+    // T80, T81 / I7: real Git object reading via ls-tree + cat-file without working-tree checkout.
+    #[test]
+    fn real_git_bare_object_extraction_and_registry_scan_without_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let run = |dir: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.org")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.org")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&work, &["init", "-q"]);
+        let bdir = work.join("recipes/small");
+        fs::create_dir_all(&bdir).unwrap();
+        let engine_yaml = "schema_version: 1\nkind: engine_install\nengine: vllm\nplatform: {os: linux, arch: x86_64}\npython: {version: \"3.12.12\"}\npackage: {name: vllm, version: \"0.35.0\", index: primary}\npackage_indexes:\n  - {id: primary, url: \"https://pypi.org/simple\"}\ninstall: {mode: standard}\nbuild:\n  backend: python_wheel\n  limits: {memory: 8GiB, swap: 0GiB, cpus: 2, timeout: 30m, disk: 16GiB}\n";
+        let dep_yaml = "name: small\nengine: vllm\nmodel: {hf: \"Qwen/Qwen3-4B@1cfa9a7208912126459214e8b04321603b3df60c\"}\n";
+        let license = "Apache-2.0\n";
+        let content_json = serde_json::json!([
+            {"path": "LICENSE", "bytes": license.len(), "sha256": sha256_hex(license.as_bytes())},
+            {"path": "deployment.yaml", "bytes": dep_yaml.len(), "sha256": sha256_hex(dep_yaml.as_bytes())},
+            {"path": "engine.yaml", "bytes": engine_yaml.len(), "sha256": sha256_hex(engine_yaml.as_bytes())},
+        ])
+        .to_string();
+        let manifest = "schema_version: 1\nkind: bundle\nid: example/small\npublisher: example\ndescription: Git test\nlicense: {bundle: Apache-2.0, model: Apache-2.0, notices: [LICENSE]}\ncontent_manifest: content.json\nengine: {spec: engine.yaml}\nvariants:\n  - id: x86\n    hardware: {os: linux, arch: x86_64}\n    deployment: deployment.yaml\n    management: managed\n";
+        fs::write(bdir.join("bundle.yaml"), manifest).unwrap();
+        fs::write(bdir.join("content.json"), content_json).unwrap();
+        fs::write(bdir.join("LICENSE"), license).unwrap();
+        fs::write(bdir.join("deployment.yaml"), dep_yaml).unwrap();
+        fs::write(bdir.join("engine.yaml"), engine_yaml).unwrap();
+        run(&work, &["add", "."]);
+        run(&work, &["commit", "-q", "-m", "initial"]);
+
+        let commit = String::from_utf8(
+            Command::new("git")
+                .current_dir(&work)
+                .args(["rev-parse", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+
+        // Clone into a bare repo and run ls-tree + scan_git_objects directly (no checkout!).
+        let bare = tmp.path().join("bare.git");
+        run(
+            tmp.path(),
+            &[
+                "clone",
+                "--bare",
+                "-q",
+                work.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+        let git_bin = trusted_git_binary(&GitFetchPolicy::default());
+        let ls_args = vec![
+            "ls-tree".to_owned(),
+            "-r".to_owned(),
+            "-l".to_owned(),
+            "-z".to_owned(),
+            commit.clone(),
+        ];
+        let raw = run_git_bounded(
+            isolated_git_cmd(&git_bin, None, &ls_args),
+            Some(&bare),
+            8 * 1024 * 1024,
+        )
+        .unwrap();
+        let objects = parse_ls_tree_z(&raw).unwrap();
+        let scanned = scan_git_objects(
+            &git_bin,
+            &bare,
+            "https://example.org/recipes.git",
+            &commit,
+            &objects,
+        )
+        .unwrap();
+        assert_eq!(scanned.pinned_commit.as_deref(), Some(commit.as_str()));
+        assert_eq!(scanned.bundles.len(), 1);
+        assert_eq!(scanned.bundles[0].id, "example/small");
+        assert_eq!(scanned.bundles[0].relative_path, "recipes/small");
+        assert!(
+            !bare.join("recipes").exists(),
+            "must never check out a working tree"
+        );
+    }
 }

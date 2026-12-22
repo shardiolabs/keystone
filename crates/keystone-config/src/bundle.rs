@@ -141,7 +141,7 @@ fn validate_variant_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_display_text(value: &str, field: &str, max_len: usize) -> Result<()> {
+pub fn validate_display_text(value: &str, field: &str, max_len: usize) -> Result<()> {
     if value.trim().is_empty() || value.len() > max_len {
         return refuse(
             "invalid_bundle",
@@ -938,10 +938,13 @@ fn validate_manifest(manifest: &BundleManifest) -> Result<()> {
 
 fn validate_payload_member_path(path: &str) -> Result<()> {
     validate_payload_path(path)?;
-    if path.eq_ignore_ascii_case("bundle.yaml") || path.eq_ignore_ascii_case("content.json") {
+    if path.eq_ignore_ascii_case("bundle.yaml")
+        || path.eq_ignore_ascii_case("content.json")
+        || path.eq_ignore_ascii_case("bundle.lock.json")
+    {
         return refuse(
             "unsafe_bundle_path",
-            format!("payload path cannot reference manifest file {path}"),
+            format!("payload path cannot reference reserved manifest or lock file {path}"),
         );
     }
     Ok(())
@@ -1628,54 +1631,167 @@ fn extract_and_check_model_pin(section: Option<&Value>, label: &str) -> Result<O
         return Ok(None);
     };
     if let Some(p) = map.get("path").and_then(Value::as_str) {
-        if p.starts_with('/') || p.starts_with("file://") {
-            return refuse(
-                "non_portable_bundle_deployment",
-                format!(
-                    "portable bundle deployment {label}.path cannot use an absolute local path"
-                ),
-            );
-        }
+        check_portable_local_path(p, &format!("{label}.path"))?;
     }
     if let Some(source) = map.get("source") {
-        if let Some(s) = source.as_str() {
-            return normalize_model_ref(s, &format!("{label}.source")).map(Some);
-        }
-        if let Some(sobj) = source.as_object() {
-            if let Some(hf) = sobj.get("hf").and_then(Value::as_str) {
-                return normalize_hf_pin(hf, &format!("{label}.source.hf")).map(Some);
-            }
-            if let Some(repo) = sobj.get("repo").and_then(Value::as_str) {
-                if let Some(rev) = sobj.get("revision").and_then(Value::as_str) {
-                    return normalize_hf_pin(&format!("{repo}@{rev}"), &format!("{label}.source"))
-                        .map(Some);
-                }
-                return refuse(
-                    "unpinned_bundle_model",
-                    format!("{label}.source requires an explicit 40-hex revision commit"),
-                );
-            }
-            if let Some(local) = sobj.get("local").and_then(Value::as_str) {
-                if local.starts_with('/') {
-                    return refuse(
-                        "non_portable_bundle_deployment",
-                        format!("portable bundle deployment {label}.source.local cannot use an absolute local path"),
-                    );
-                }
-            }
-            if let Some(url) = sobj.get("url").and_then(Value::as_str) {
-                if url.to_ascii_lowercase().starts_with("file:") {
-                    return refuse(
-                        "non_portable_bundle_deployment",
-                        format!("portable bundle deployment {label}.source.url cannot use file:"),
-                    );
-                }
-                return Ok(Some(url.to_owned()));
-            }
-        }
+        return inspect_model_source_value(source, &format!("{label}.source"));
     }
     if let Some(hf) = map.get("hf").and_then(Value::as_str) {
         return normalize_hf_pin(hf, &format!("{label}.hf")).map(Some);
+    }
+    if map.contains_key("type")
+        || map.contains_key("local")
+        || map.contains_key("huggingface")
+        || map.contains_key("http")
+    {
+        return inspect_model_source_value(section, label);
+    }
+    Ok(None)
+}
+
+fn check_portable_local_path(path: &str, label: &str) -> Result<()> {
+    if path.starts_with('/')
+        || path.starts_with('~')
+        || path.to_ascii_lowercase().starts_with("file:")
+        || path.contains("..")
+    {
+        return refuse(
+            "non_portable_bundle_deployment",
+            format!(
+                "portable bundle deployment {label} cannot use an absolute or escaping local path"
+            ),
+        );
+    }
+    Ok(())
+}
+
+fn inspect_model_source_value(source: &Value, label: &str) -> Result<Option<String>> {
+    if let Some(s) = source.as_str() {
+        return normalize_model_ref(s, label).map(Some);
+    }
+    let Some(sobj) = source.as_object() else {
+        return refuse(
+            "invalid_bundle_deployment",
+            format!("{label} must be a string or object"),
+        );
+    };
+    if let Some(kind) = sobj.get("type").and_then(Value::as_str) {
+        return match kind {
+            "local" => {
+                let p = sobj.get("path").and_then(Value::as_str).ok_or_else(|| {
+                    BundleError::new(
+                        "invalid_bundle_deployment",
+                        format!("{label} with type: local requires path"),
+                    )
+                })?;
+                check_portable_local_path(p, &format!("{label}.path"))?;
+                Ok(Some(format!("local:{p}")))
+            }
+            "huggingface" => {
+                let repo = sobj.get("repo").and_then(Value::as_str).ok_or_else(|| {
+                    BundleError::new(
+                        "invalid_bundle_deployment",
+                        format!("{label} with type: huggingface requires repo"),
+                    )
+                })?;
+                let rev = sobj
+                    .get("revision")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        BundleError::new(
+                            "unpinned_bundle_model",
+                            format!("{label} requires an explicit 40-hex revision commit"),
+                        )
+                    })?;
+                normalize_hf_pin(&format!("{repo}@{rev}"), label).map(Some)
+            }
+            "http" => {
+                if let Some(url) = sobj.get("url").and_then(Value::as_str) {
+                    if url.to_ascii_lowercase().starts_with("file:") {
+                        return refuse(
+                            "non_portable_bundle_deployment",
+                            format!("portable bundle deployment {label}.url cannot use file:"),
+                        );
+                    }
+                    return Ok(Some(url.to_owned()));
+                }
+                Ok(None)
+            }
+            other => refuse(
+                "invalid_bundle_deployment",
+                format!("unsupported model source type {other} in {label}"),
+            ),
+        };
+    }
+    if let Some(hf) = sobj.get("hf").and_then(Value::as_str) {
+        return normalize_hf_pin(hf, &format!("{label}.hf")).map(Some);
+    }
+    if let Some(hf_obj) = sobj.get("huggingface").and_then(Value::as_object) {
+        let repo = hf_obj.get("repo").and_then(Value::as_str).ok_or_else(|| {
+            BundleError::new(
+                "invalid_bundle_deployment",
+                format!("{label}.huggingface requires repo"),
+            )
+        })?;
+        let rev = hf_obj
+            .get("revision")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BundleError::new(
+                    "unpinned_bundle_model",
+                    format!("{label}.huggingface requires an explicit 40-hex revision commit"),
+                )
+            })?;
+        return normalize_hf_pin(&format!("{repo}@{rev}"), &format!("{label}.huggingface"))
+            .map(Some);
+    }
+    if let Some(repo) = sobj.get("repo").and_then(Value::as_str) {
+        let rev = sobj
+            .get("revision")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                BundleError::new(
+                    "unpinned_bundle_model",
+                    format!("{label} requires an explicit 40-hex revision commit"),
+                )
+            })?;
+        return normalize_hf_pin(&format!("{repo}@{rev}"), label).map(Some);
+    }
+    if let Some(local) = sobj.get("local") {
+        if let Some(p) = local.as_str() {
+            check_portable_local_path(p, &format!("{label}.local"))?;
+            return Ok(Some(format!("local:{p}")));
+        }
+        if let Some(lobj) = local.as_object() {
+            if let Some(p) = lobj.get("path").and_then(Value::as_str) {
+                check_portable_local_path(p, &format!("{label}.local.path"))?;
+                return Ok(Some(format!("local:{p}")));
+            }
+        }
+        return refuse(
+            "invalid_bundle_deployment",
+            format!("{label}.local must be a path string or {{path: ...}}"),
+        );
+    }
+    if let Some(http_obj) = sobj.get("http").and_then(Value::as_object) {
+        if let Some(url) = http_obj.get("url").and_then(Value::as_str) {
+            if url.to_ascii_lowercase().starts_with("file:") {
+                return refuse(
+                    "non_portable_bundle_deployment",
+                    format!("portable bundle deployment {label}.http.url cannot use file:"),
+                );
+            }
+            return Ok(Some(url.to_owned()));
+        }
+    }
+    if let Some(url) = sobj.get("url").and_then(Value::as_str) {
+        if url.to_ascii_lowercase().starts_with("file:") {
+            return refuse(
+                "non_portable_bundle_deployment",
+                format!("portable bundle deployment {label}.url cannot use file:"),
+            );
+        }
+        return Ok(Some(url.to_owned()));
     }
     Ok(None)
 }
@@ -1801,15 +1917,21 @@ fn validate_evidence(
                 ));
             }
             if let Some(dep) = variant_deployments.get(&variant.id) {
-                if let Some(dep_ec) = dep.get("engine_config").and_then(Value::as_object) {
-                    for (k, expected) in &measurement.scope.launch_settings {
-                        if let Some(actual) = dep_ec.get(k) {
-                            if actual != expected {
-                                variant_mismatches.push(format!(
-                                    "variant {} engine_config.{k} differs from evidence launch_settings",
-                                    variant.id
-                                ));
-                            }
+                let dep_ec = dep.get("engine_config").and_then(Value::as_object);
+                for (k, expected) in &measurement.scope.launch_settings {
+                    match dep_ec.and_then(|ec| ec.get(k)) {
+                        Some(actual) if actual == expected => {}
+                        Some(_) => {
+                            variant_mismatches.push(format!(
+                                "variant {} engine_config.{k} differs from evidence launch_settings",
+                                variant.id
+                            ));
+                        }
+                        None => {
+                            variant_mismatches.push(format!(
+                                "variant {} omits engine_config.{k} declared in evidence launch_settings",
+                                variant.id
+                            ));
                         }
                     }
                 }
@@ -1862,6 +1984,33 @@ pub fn bundle_install_confirm_phrase(engine: &str, bundle_id: &str) -> String {
     format!("{engine}:{bundle_id}")
 }
 
+/// Domain-separated confirmation digest for bundle-sourced `engine install`
+/// (ADR 0044 §3 / ADR 0045 §4): binds bundle identity, verified snapshot digest,
+/// source provenance summary, variant, engine, host, and the host's own plan digest.
+#[allow(clippy::too_many_arguments)]
+pub fn bundle_install_confirmation_digest(
+    bundle_id: &str,
+    bundle_digest: &str,
+    variant_id: &str,
+    source_summary: &str,
+    engine: &str,
+    host_id: &str,
+    host_plan_digest: &str,
+) -> String {
+    let payload = serde_json::json!({
+        "domain": "keystone-bundle-install-v1",
+        "bundle_id": bundle_id,
+        "bundle_digest": bundle_digest,
+        "variant_id": variant_id,
+        "source_summary": source_summary,
+        "engine": engine,
+        "host_id": host_id,
+        "host_plan_digest": host_plan_digest,
+    });
+    let bytes = serde_json::to_vec(&payload).expect("canonical JSON serialization");
+    sha256_prefixed(&bytes)
+}
+
 /// Domain-separated confirmation digest for `keystone bundle deploy` (ADR 0045 §4).
 #[allow(clippy::too_many_arguments)]
 pub fn bundle_deploy_confirmation_digest(
@@ -1870,7 +2019,10 @@ pub fn bundle_deploy_confirmation_digest(
     variant_id: &str,
     host_id: &str,
     engine_profile: &str,
+    profile_revision: Option<i64>,
+    profile_fingerprint_digest: Option<&str>,
     deployment_name: Option<&str>,
+    activate: bool,
     deployment_sha256: &str,
     policy_revision: &str,
     license_bundle: &str,
@@ -1883,7 +2035,10 @@ pub fn bundle_deploy_confirmation_digest(
         "variant_id": variant_id,
         "host_id": host_id,
         "engine_profile": engine_profile,
+        "profile_revision": profile_revision,
+        "profile_fingerprint_digest": profile_fingerprint_digest,
         "deployment_name": deployment_name,
+        "activate": activate,
         "deployment_sha256": deployment_sha256,
         "policy_revision": policy_revision,
         "license_bundle": license_bundle,

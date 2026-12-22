@@ -50,9 +50,11 @@ pub(super) async fn execute(
             yes,
             ..
         } => {
-            // ADR 0044 §3 gate: bundle-sourced installation reads ONLY the verified
-            // retained snapshot, discloses source/unsigned/host-user-credentials
-            // risk in plain words, and binds typed confirmation beyond the engine name.
+            // ADR 0044 §3 gate: bundle-sourced installation runs through the
+            // server-enforced `/bundles/{id}/install[/preview]` routes. Management
+            // reads ONLY the verified retained snapshot, discloses source, unsigned
+            // status, and host-user-credentials risk in plain words, and binds the
+            // typed confirmation phrase `<engine>:<bundle_id>` server-side.
             if *yes && confirm.is_none() {
                 return Err(error(
                     "confirmation_required",
@@ -62,86 +64,44 @@ pub(super) async fn execute(
             let confirm = confirm.as_deref().map(validate_digest).transpose()?;
             let api = crate::client::RoleClient::new(state_dir, config)?;
             let encoded_id = segment(bundle_id)?;
-            let inputs_url = match variant {
-                Some(v) => format!(
-                    "/bundles/{encoded_id}/engine-inputs?variant={}",
-                    segment(v)?
-                ),
-                None => format!("/bundles/{encoded_id}/engine-inputs"),
-            };
-            let bundle_inputs = api.request(Method::GET, &inputs_url, None).await?;
-            let spec_hex = bundle_inputs["spec_hex"]
-                .as_str()
-                .ok_or_else(|| error("internal", "bundle engine inputs missing spec_hex"))?;
-            let spec_bytes = decode_hex(spec_hex)?;
-            let engine_name = bundle_inputs["engine"]
-                .as_str()
-                .ok_or_else(|| error("internal", "bundle engine inputs missing engine"))?;
-            let disclosure = bundle_inputs["disclosure"]
-                .as_str()
-                .ok_or_else(|| error("internal", "bundle engine inputs missing disclosure"))?;
-            let confirm_phrase = bundle_inputs["confirm_phrase"]
-                .as_str()
-                .ok_or_else(|| error("internal", "bundle engine inputs missing confirm_phrase"))?;
-            let mut extra_files: Vec<(String, Vec<u8>)> = Vec::new();
-            if let Some(arr) = bundle_inputs["files"].as_array() {
-                for item in arr {
-                    let fpath = item["path"]
-                        .as_str()
-                        .ok_or_else(|| error("internal", "bundle file missing path"))?;
-                    let fhex = item["bytes_hex"]
-                        .as_str()
-                        .ok_or_else(|| error("internal", "bundle file missing bytes_hex"))?;
-                    extra_files.push((fpath.to_owned(), decode_hex(fhex)?));
-                }
-            }
-            let path = host_path(host.as_deref())?;
+            let host_name = host.as_deref().unwrap_or("standalone");
             if let Some(digest) = confirm {
+                let inputs_url = match variant {
+                    Some(v) => format!(
+                        "/bundles/{encoded_id}/engine-inputs?variant={}",
+                        segment(v)?
+                    ),
+                    None => format!("/bundles/{encoded_id}/engine-inputs"),
+                };
+                let bundle_inputs = api.request(Method::GET, &inputs_url, None).await?;
+                let disclosure = bundle_inputs["disclosure"]
+                    .as_str()
+                    .ok_or_else(|| error("internal", "bundle engine inputs missing disclosure"))?;
+                let confirm_phrase = bundle_inputs["confirm_phrase"].as_str().ok_or_else(|| {
+                    error("internal", "bundle engine inputs missing confirm_phrase")
+                })?;
                 confirm_bundle_install(confirm_phrase, disclosure, *yes)?;
-                let files: Vec<_> = extra_files
-                    .iter()
-                    .map(|(p, bytes)| json!({"path": p, "digest": sha256(bytes)}))
-                    .collect();
                 api.request(
                     Method::POST,
-                    &path,
+                    &format!("/bundles/{encoded_id}/install"),
                     Some(json!({
-                        "digest": digest,
-                        "confirm_name": engine_name,
-                        "spec_digest": sha256(&spec_bytes),
-                        "files": files,
+                        "host": host_name,
+                        "variant": variant,
+                        "digest": digest.as_ref(),
+                        "confirm_phrase": confirm_phrase,
                     })),
                 )
                 .await
             } else {
-                let spec_digest = upload(&api, &path, &spec_bytes).await?;
-                let mut files = Vec::with_capacity(extra_files.len());
-                for (name, bytes) in &extra_files {
-                    let digest = upload(&api, &path, bytes).await?;
-                    files.push(json!({"path": name, "digest": digest}));
-                }
-                let mut plan = api
-                    .request(
-                        Method::POST,
-                        &format!("{path}/preview"),
-                        Some(json!({"spec_digest": spec_digest, "files": files})),
-                    )
-                    .await?;
-                if let Some(obj) = plan.as_object_mut() {
-                    obj.insert("bundle_id".into(), bundle_inputs["bundle_id"].clone());
-                    obj.insert(
-                        "bundle_digest".into(),
-                        bundle_inputs["bundle_digest"].clone(),
-                    );
-                    obj.insert("unsigned".into(), json!(true));
-                    obj.insert(
-                        "source_summary".into(),
-                        bundle_inputs["source_summary"].clone(),
-                    );
-                    obj.insert("disclosure".into(), json!(disclosure));
-                    obj.insert("confirm_phrase".into(), json!(confirm_phrase));
-                }
-                Ok(plan)
+                api.request(
+                    Method::POST,
+                    &format!("/bundles/{encoded_id}/install/preview"),
+                    Some(json!({
+                        "host": host_name,
+                        "variant": variant,
+                    })),
+                )
+                .await
             }
         }
         Command::EngineInstall {
@@ -371,29 +331,57 @@ fn confirm_bundle_install(
     disclosure: &str,
     yes: bool,
 ) -> Result<(), StructuredError> {
-    use std::io::{BufRead, IsTerminal, Write};
+    use std::io::IsTerminal;
+    let is_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let mut stderr = std::io::stderr();
+    confirm_bundle_install_io(
+        confirm_phrase,
+        disclosure,
+        yes,
+        is_tty,
+        &mut std::io::stdin().lock(),
+        &mut stderr,
+    )
+}
+
+/// ADR 0044 §3 terminal confirmation gate for bundle-sourced engine installation.
+///
+/// Always sanitizes `disclosure` and `confirm_phrase` through `terminal_text`,
+/// writes the disclosure to `output` even under `--yes`, and requires the caller
+/// to type the exact multi-part confirmation phrase when interactive.
+pub fn confirm_bundle_install_io(
+    confirm_phrase: &str,
+    disclosure: &str,
+    yes: bool,
+    is_tty: bool,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> Result<(), StructuredError> {
+    let safe_disclosure = crate::output::terminal_text(disclosure);
+    let safe_phrase = crate::output::terminal_text(confirm_phrase);
+    writeln!(output, "{safe_disclosure}").map_err(|e| error("not_interactive", e.to_string()))?;
+    output
+        .flush()
+        .map_err(|e| error("not_interactive", e.to_string()))?;
     if yes {
         return Ok(());
     }
-    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+    if !is_tty {
         return Err(error(
             "not_interactive",
             "confirmation requires a terminal, or --yes with --confirm DIGEST",
         ));
     }
-    let mut stderr = std::io::stderr();
-    writeln!(stderr, "{disclosure}").map_err(|e| error("not_interactive", e.to_string()))?;
     write!(
-        stderr,
-        "Type {confirm_phrase} to confirm the reviewed bundle installation plan: "
+        output,
+        "Type {safe_phrase} to confirm the reviewed bundle installation plan: "
     )
     .map_err(|e| error("not_interactive", e.to_string()))?;
-    stderr
+    output
         .flush()
         .map_err(|e| error("not_interactive", e.to_string()))?;
     let mut answer = String::new();
-    std::io::stdin()
-        .lock()
+    input
         .read_line(&mut answer)
         .map_err(|e| error("not_interactive", e.to_string()))?;
     if answer.trim() != confirm_phrase {
@@ -403,28 +391,6 @@ fn confirm_bundle_install(
         ));
     }
     Ok(())
-}
-
-fn decode_hex(text: &str) -> Result<Vec<u8>, StructuredError> {
-    if !text.len().is_multiple_of(2) {
-        return Err(error("internal", "invalid hex length"));
-    }
-    let mut out = Vec::with_capacity(text.len() / 2);
-    for &[hi_b, lo_b] in text.as_bytes().as_chunks::<2>().0 {
-        let hi = hex_nibble(hi_b)?;
-        let lo = hex_nibble(lo_b)?;
-        out.push((hi << 4) | lo);
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8, StructuredError> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(error("internal", "invalid hex character")),
-    }
 }
 
 fn write_confirmation_prompt(

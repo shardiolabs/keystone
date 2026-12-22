@@ -352,6 +352,14 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
     reason: 'The deployment was created stopped, but starting it was refused.',
     action: 'Inspect the deployment status and host capacity, then start it separately.',
   },
+  bundle_already_imported: {
+    reason: 'A bundle with this ID is already imported.',
+    action: 'Inspect the imported bundle, or re-import explicitly with replace enabled.',
+  },
+  confirmation_phrase_mismatch: {
+    reason: 'The typed confirmation phrase did not match the required bundle and engine identity.',
+    action: 'Review the installation disclosure and enter the exact confirmation phrase shown in the preview.',
+  },
   bundle_no_engine_spec: {
     reason: 'This bundle variant does not include a declarative engine specification.',
     action: 'Choose a managed variant that declares an engine specification, or register an engine manually.',
@@ -363,6 +371,10 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
   bundle_outside_keystone: {
     reason: 'This variant is marked outside Keystone and cannot be deployed through Keystone.',
     action: 'Read the bundle documentation for manual instructions, or choose a managed variant.',
+  },
+  bundle_payload_too_large: {
+    reason: 'The bundle payload exceeds the maximum size allowed.',
+    action: 'Remove large or weight files from the bundle payload and keep only declarative recipes, patches, and documentation.',
   },
   bundle_payload_too_many_files: {
     reason: 'The bundle exceeds the maximum number of payload files allowed.',
