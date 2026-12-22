@@ -821,6 +821,51 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
     reason: 'This host runs an older Keystone that does not support separate kernel-build timing.',
     action: 'Update Keystone on the host and reconnect it, or remove timeouts.kernel_build settings from this deployment.',
   },
+  // ADR 0051: required, opt-in engine filesystem isolation refusals.
+  engine_isolation_value_invalid: {
+    reason: 'The isolation value is not supported.',
+    action: 'Choose `off` or `files`.',
+  },
+  'host_capability_missing:engine_isolation_v1': {
+    reason: 'This host cannot enforce the isolation launch contract.',
+    action: 'Upgrade the host before placing this deployment there.',
+  },
+  engine_isolation_landlock_unavailable: {
+    reason: 'Landlock is missing, disabled or blocked by host policy. The engine was not started.',
+    action: 'Ask the administrator to enable Landlock, or set engine_isolation to off.',
+  },
+  engine_isolation_landlock_abi_too_old: {
+    reason: 'The host kernel’s Landlock ABI lacks required truncation protection; files needs ABI 3. The engine was not started.',
+    action: 'Use a supporting kernel (Linux 6.2+), or set engine_isolation to off.',
+  },
+  engine_isolation_no_new_privs_unavailable: {
+    reason: 'No-new-privileges could not be set for this launch. The engine was not started.',
+    action: 'Correct the host launcher policy and try again.',
+  },
+  engine_isolation_policy_invalid: {
+    reason: 'A path, descriptor or policy fingerprint is undeclared, unsafe or changed. The engine was not started.',
+    action: 'Re-resolve the approved path manifest and try again.',
+  },
+  engine_isolation_gpu_unavailable: {
+    reason: 'The selected GPU devices or matching driver files are not available under this isolation policy. The engine was not started.',
+    action: 'Correct the selected GPU manifest; do not expose all devices.',
+  },
+  engine_isolation_source_incomplete: {
+    reason: 'The local model source lacks a required artifact. The engine was not started.',
+    action: 'Materialize the complete pinned source first.',
+  },
+  engine_isolation_ipc_unsupported: {
+    reason: 'Unrelated host paths or shared-memory locations cannot be excluded for this recipe. The engine was not started.',
+    action: 'Use a recipe with a qualified private path, or set engine_isolation to off.',
+  },
+  engine_isolation_sidecar_unsupported: {
+    reason: 'A helper or retained server cannot go through the isolation shim. The engine was not started.',
+    action: 'Disable that feature or set engine_isolation to off.',
+  },
+  engine_isolation_setup_failed: {
+    reason: 'Confinement setup or its receipt failed before exec. The engine was not started.',
+    action: 'Correct the named setup step and try again; no unconfined retry is made.',
+  },
 };
 
 // Every code the router envelope carries today

@@ -1,6 +1,7 @@
 pub mod completion;
 pub mod diagnostics;
 pub mod disk_tables;
+pub mod engine_isolation;
 pub mod error;
 pub mod gguf;
 pub mod group;

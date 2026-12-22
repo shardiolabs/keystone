@@ -191,6 +191,7 @@ pub(super) fn factory(
             keystone_launchers::SpawnPolicy {
                 no_core_dumps: retention_zero,
                 memory_logs: retention_zero,
+                isolation: None,
             },
         );
         let engine = bindings.adapter(declared, spec, tools.clone())?;

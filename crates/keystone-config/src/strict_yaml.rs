@@ -86,7 +86,42 @@ pub fn parse_strict_value(kind: ConfigKind, mut root: Value) -> Result<Value, Co
     check_schema_version(obj)?;
     check_required(obj, sch.required)?;
     check_object(obj, sch.fields, "")?;
+    check_engine_isolation(kind, obj)?;
     Ok(root)
+}
+
+fn check_engine_isolation(kind: ConfigKind, obj: &Map<String, Value>) -> Result<(), ConfigError> {
+    let check_field = |val: Option<&Value>, path: &str| -> Result<(), ConfigError> {
+        let Some(val) = val else {
+            return Ok(());
+        };
+        let valid = val.as_str().is_some_and(|s| {
+            keystone_domain::engine_isolation::EngineIsolationMode::parse_strict(s).is_ok()
+        });
+        if !valid {
+            return Err(ConfigError::new(
+                ConfigErrorCode::InvalidValue,
+                path,
+                format!(
+                    "{}: unsupported engine_isolation value; choose `off` or `files`",
+                    keystone_domain::engine_isolation::ENGINE_ISOLATION_VALUE_INVALID
+                ),
+            ));
+        }
+        Ok(())
+    };
+    match kind {
+        ConfigKind::Deployment | ConfigKind::Host => {
+            check_field(obj.get("engine_isolation"), "engine_isolation")?;
+        }
+        ConfigKind::Standalone => {
+            if let Some(host) = obj.get("host").and_then(Value::as_object) {
+                check_field(host.get("engine_isolation"), "host.engine_isolation")?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Validate `text` as `expected`, discarding the normalized view.

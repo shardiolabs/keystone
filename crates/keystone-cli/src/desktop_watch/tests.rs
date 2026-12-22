@@ -50,6 +50,7 @@ fn legacy_capability_metadata_remains_readable_without_grant_authority() {
         "credential_kind",
         "grant_scope",
         "kernel_build_phase",
+        "engine_isolation",
     ] {
         capabilities.remove(field);
     }
@@ -57,6 +58,7 @@ fn legacy_capability_metadata_remains_readable_without_grant_authority() {
     let decoded: Status = serde_json::from_value(status).unwrap();
     assert!(!decoded.capabilities.desktop_grants);
     assert!(!decoded.capabilities.kernel_build_phase);
+    assert!(!decoded.capabilities.engine_isolation);
     assert_eq!(decoded.capabilities.credential_kind, "unknown");
     assert!(decoded.capabilities.grant_scope.is_none());
 }

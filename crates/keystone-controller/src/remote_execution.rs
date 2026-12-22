@@ -514,6 +514,19 @@ impl RemoteEngine {
                 .map_err(|_| RuntimeError::Uncertain("readiness ledger unavailable".into()))?
                 .insert(c.binding_id.clone(), session);
         }
+        if let Some(ref wire_receipt) = result.isolation_receipt {
+            if let Some(receipt) =
+                keystone_protocol::execution::isolation_receipt_from_wire(wire_receipt)
+            {
+                if let Ok(owner) = self.owner.lock() {
+                    let _ = owner.store().record_launch_isolation_receipt(
+                        &c.binding_id,
+                        &receipt,
+                        result.observed_at_unix_ms,
+                    );
+                }
+            }
+        }
         Ok(EffectObservation {
             token: c.token.clone(),
             binding_id: c.binding_id.clone(),
@@ -808,6 +821,19 @@ impl EngineAdapter for RemoteEngine {
             .lock()
             .map_err(|_| RuntimeError::Uncertain("readiness ledger unavailable".into()))?
             .insert(c.binding_id.clone(), session);
+        if let Some(ref wire_receipt) = result.isolation_receipt {
+            if let Some(receipt) =
+                keystone_protocol::execution::isolation_receipt_from_wire(wire_receipt)
+            {
+                if let Ok(owner) = self.owner.lock() {
+                    let _ = owner.store().record_launch_isolation_receipt(
+                        &c.binding_id,
+                        &receipt,
+                        result.observed_at_unix_ms,
+                    );
+                }
+            }
+        }
         Ok(EffectObservation {
             token: c.token.clone(),
             binding_id: c.binding_id.clone(),

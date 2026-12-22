@@ -1650,6 +1650,41 @@ impl HostJournal {
         Ok(())
     }
 
+    /// ADR 0051 §§2, 5: attach the verified Landlock enforcement receipt to a
+    /// completed launch result so the server persists it durably.
+    pub fn record_isolation_receipt(
+        &self,
+        session: u64,
+        command_id: &str,
+        receipt: &keystone_domain::engine_isolation::IsolationReceipt,
+    ) -> Result<(), JournalError> {
+        let _gate = self.transition.lock().map_err(|_| JournalError::Storage)?;
+        self.check_session(session)?;
+        receipt.validate().map_err(|_| JournalError::Conflict)?;
+        let command = self.retained_command(command_id)?;
+        let db = self.db.lock().map_err(|_| JournalError::Storage)?;
+        let raw: Vec<u8> = db
+            .query_row(
+                "SELECT result FROM native_results WHERE command_id=?1",
+                [command_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or(JournalError::Conflict)?;
+        let mut result =
+            pb::MemberExecutionResult::decode(raw.as_slice()).map_err(|_| JournalError::Storage)?;
+        result.isolation_receipt = Some(keystone_protocol::execution::isolation_receipt_to_wire(
+            receipt,
+        ));
+        keystone_protocol::execution::validate_result(&command, &result)
+            .map_err(|_| JournalError::Conflict)?;
+        db.execute(
+            "UPDATE native_results SET result=?2 WHERE command_id=?1",
+            params![command_id, result.encode_to_vec()],
+        )?;
+        Ok(())
+    }
+
     /// ADR 0035 §6: the rank processes readiness named for the launch
     /// `command_id` on several GPUs. Each one named `rank-N` is journaled
     /// under that role (a later scan keeps a recorded process's role), so the
@@ -2330,6 +2365,7 @@ impl HostJournal {
             probe_extraction: None,
             cache_salt_supported: false,
             build_terminal_cause: String::new(),
+            isolation_receipt: None,
             // ADR 0033 §§8, 9: a LaunchSingle's or a Restore's own LMCache
             // report, as journaled when its Initialize ended.
             lmcache: match command.action {

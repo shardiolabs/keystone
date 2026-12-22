@@ -232,6 +232,7 @@ fn a_no_core_dumps_launch_starts_with_a_zero_core_limit() {
     let tools = DurableProcessLaunch::new(Arc::new(Recorder::default())).with_policy(SpawnPolicy {
         no_core_dumps: true,
         memory_logs: false,
+        isolation: None,
     });
     let engine = tools
         .spawn_durable(
@@ -270,6 +271,7 @@ fn a_per_launch_memory_log_writes_no_file_under_host_files_mode() {
         .with_policy(SpawnPolicy {
             no_core_dumps: false,
             memory_logs: true,
+            isolation: None,
         })
         .with_log_relay(relay());
     let engine = tools

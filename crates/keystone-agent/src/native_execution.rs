@@ -2226,13 +2226,16 @@ impl NativeHostExecution {
             .await
             .map_err(|_| SessionError)?
             .map_err(|_| SessionError)?;
+        let (policy, isolation_spec) = self
+            .spawn_policy_for(&effective, &command.identity.command_id)
+            .map_err(|_| SessionError)?;
         let tools = self
             .journal
             .launch_tools(
                 ticket,
                 keystone_protocol::now_unix_ms(),
                 Arc::new(self.clone()),
-                spawn_policy(&effective),
+                policy,
             )
             .map_err(|_| SessionError)?;
         let adapter = self.launch_adapter(
@@ -2413,6 +2416,12 @@ impl NativeHostExecution {
         self.journal
             .record_launch_ready(session, &id.command_id, &observation)
             .map_err(|_| SessionError)?;
+        if let Some(spec) = isolation_spec {
+            let receipt = spec.recorded_receipt().ok_or(SessionError)?;
+            self.journal
+                .record_isolation_receipt(session, &id.command_id, &receipt)
+                .map_err(|_| SessionError)?;
+        }
         Ok(self.publish_ready(session, &id.command_id, &id.command_id, &scope)?)
     }
 
@@ -3380,12 +3389,143 @@ impl From<SessionError> for LaunchError {
 /// ADR 0033 §10: under the host's or the deployment's zero retention every
 /// process a launch starts (its engine, its server, a wake's engine) runs
 /// with `RLIMIT_CORE` 0 and keeps its output in memory.
+#[allow(dead_code)]
 fn spawn_policy(effective: &EffectiveDeployment) -> keystone_launchers::SpawnPolicy {
     let zero = effective.retention == keystone_config::lmcache::Retention::Zero
         || effective.host.retention == keystone_config::lmcache::Retention::Zero;
     keystone_launchers::SpawnPolicy {
         no_core_dumps: zero,
         memory_logs: zero,
+        isolation: None,
+    }
+}
+
+impl NativeHostExecution {
+    fn isolation_cache_roots(&self, effective: &EffectiveDeployment) -> Vec<PathBuf> {
+        let mut roots = keystone_adapters::isolation_manifest::default_kernel_cache_roots(
+            effective.profile.engine,
+            effective.profile.line,
+        );
+        if let Some(cache) = &self.engine_cache {
+            let dir = cache.dir().to_path_buf();
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+        if let Some(rdv) = &self.rendezvous {
+            let dir = rdv.dir().to_path_buf();
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+        roots
+    }
+
+    fn isolation_forbidden_roots(&self) -> Vec<PathBuf> {
+        let mut forbidden = Vec::new();
+        if let Some(state_root) = self.log_dir.parent() {
+            for sub in ["journal", "identities", "credentials", "secrets", "keys"] {
+                let p = state_root.join(sub);
+                if p.exists() {
+                    forbidden.push(p);
+                }
+            }
+        }
+        forbidden
+    }
+
+    /// ADR 0051 §§3, 5: live, non-cached pre-exec check for
+    /// `engine_isolation: files`. Refuses with one of ADR 0051's closed codes
+    /// before accepting, journaling, or spawning anything.
+    pub(super) fn check_engine_isolation(
+        &self,
+        effective: &EffectiveDeployment,
+    ) -> Result<(), LaunchVerdict> {
+        if effective.engine_isolation.is_off() {
+            return Ok(());
+        }
+        keystone_launchers::isolation::probe_landlock_abi()
+            .map_err(|e| LaunchVerdict::Refused(e.code))?;
+        let (shim_program, shim_prefix_args) =
+            keystone_launchers::isolation::resolve_default_shim()
+                .map_err(|e| LaunchVerdict::Refused(e.code))?;
+        let private_root = self
+            .log_dir
+            .join("isolation")
+            .join(format!("check-{}", effective.name));
+        let forbidden = self.isolation_forbidden_roots();
+        let caches = self.isolation_cache_roots(effective);
+        let lmcache_active = self.lmcache_plan(effective, false).is_on();
+        let policy = keystone_adapters::isolation_manifest::build_isolation_policy(
+            &keystone_adapters::isolation_manifest::IsolationManifestInputs {
+                effective,
+                target_program: std::path::Path::new(&effective.profile.executable),
+                runtime_dir: Some(self.runtime_dir.as_path()),
+                private_root: &private_root,
+                forbidden_role_roots: &forbidden,
+                log_path: None,
+                cache_roots: &caches,
+                require_gpu_devices: effective
+                    .selected_devices
+                    .iter()
+                    .any(|d| d.id.starts_with("gpu")),
+                lmcache_active,
+                dry_run: true,
+            },
+        )
+        .map_err(|(code, _)| LaunchVerdict::Refused(code))?;
+        keystone_launchers::IsolationLaunchSpec::new(policy, shim_program, shim_prefix_args)
+            .map_err(|e| LaunchVerdict::Refused(e.code))?;
+        Ok(())
+    }
+
+    fn spawn_policy_for(
+        &self,
+        effective: &EffectiveDeployment,
+        command_id: &str,
+    ) -> Result<
+        (
+            keystone_launchers::SpawnPolicy,
+            Option<Arc<keystone_launchers::IsolationLaunchSpec>>,
+        ),
+        keystone_launchers::IsolationError,
+    > {
+        let mut policy = spawn_policy(effective);
+        if effective.engine_isolation.is_off() {
+            return Ok((policy, None));
+        }
+        keystone_launchers::isolation::probe_landlock_abi()?;
+        let (shim_program, shim_prefix_args) =
+            keystone_launchers::isolation::resolve_default_shim()?;
+        let private_root = self.log_dir.join("isolation").join(command_id);
+        let forbidden = self.isolation_forbidden_roots();
+        let caches = self.isolation_cache_roots(effective);
+        let lmcache_active = self.lmcache_plan(effective, false).is_on();
+        let iso_policy = keystone_adapters::isolation_manifest::build_isolation_policy(
+            &keystone_adapters::isolation_manifest::IsolationManifestInputs {
+                effective,
+                target_program: std::path::Path::new(&effective.profile.executable),
+                runtime_dir: Some(self.runtime_dir.as_path()),
+                private_root: &private_root,
+                forbidden_role_roots: &forbidden,
+                log_path: None,
+                cache_roots: &caches,
+                require_gpu_devices: effective
+                    .selected_devices
+                    .iter()
+                    .any(|d| d.id.starts_with("gpu")),
+                lmcache_active,
+                dry_run: false,
+            },
+        )
+        .map_err(|(code, detail)| keystone_launchers::IsolationError::new(code, detail))?;
+        let spec = Arc::new(keystone_launchers::IsolationLaunchSpec::new(
+            iso_policy,
+            shim_program,
+            shim_prefix_args,
+        )?);
+        policy.isolation = Some(spec.clone());
+        Ok((policy, Some(spec)))
     }
 }
 

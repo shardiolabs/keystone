@@ -303,6 +303,9 @@ struct Shared {
     traces: crate::activation_trace::ActivationTraces,
     /// ADR 0049 §§6–7: controller-owned live startup phase and build progress cache.
     startup_observations: Arc<crate::startup_observations::StartupObservationCache>,
+    /// ADR 0051 §2: standalone isolation launch specs keyed by binding_id,
+    /// carrying the shim-verified confinement receipt back to completion.
+    isolation_specs: Arc<Mutex<BTreeMap<String, Arc<keystone_launchers::IsolationLaunchSpec>>>>,
     // Drop retained adapters and queues before releasing process ownership.
     owner: SharedCoordinatorState,
 }
@@ -1758,6 +1761,7 @@ impl OwnedCoordinator {
             true,
             None,
             groups,
+            Arc::default(),
         )
     }
 
@@ -1784,6 +1788,10 @@ impl OwnedCoordinator {
         let cleanup_clock = clock.clone();
         let grace = options.terminate_grace;
         let factory_owner = owner.clone();
+        let isolation_specs: Arc<
+            Mutex<BTreeMap<String, Arc<keystone_launchers::IsolationLaunchSpec>>>,
+        > = Arc::default();
+        let isolation_specs_for_factory = isolation_specs.clone();
         let adoption = local_adoption::factory(
             owner.clone(),
             bindings.clone(),
@@ -1954,11 +1962,71 @@ impl OwnedCoordinator {
                 // ADR 0033 §10: under `retention: zero` the launch's processes
                 // start with no core dumps and their output in memory.
                 let retention_zero = work.lmcache().is_some_and(|plan| plan.retention_zero);
+                // ADR 0051 §§2, 3, 5: when `engine_isolation: files` is active
+                // on standalone, probe Landlock live and build the sealed
+                // manifest fail-closed before launching; never fall back to
+                // an unconfined start.
+                let isolation_spec = if work.effective().engine_isolation.is_files() {
+                    keystone_launchers::isolation::probe_landlock_abi()
+                        .map_err(|e| CoordinatorError::Service(e.message()))?;
+                    let (shim_program, shim_prefix_args) =
+                        keystone_launchers::isolation::resolve_default_shim()
+                            .map_err(|e| CoordinatorError::Service(e.message()))?;
+                    let private_root = std::env::temp_dir()
+                        .join("keystone-isolation")
+                        .join(work.binding_id());
+                    let caches = keystone_adapters::isolation_manifest::default_kernel_cache_roots(
+                        work.effective().profile.engine,
+                        work.effective().profile.line,
+                    );
+                    let lmcache_active = work.lmcache().is_some_and(|plan| plan.grant().is_some());
+                    let policy = keystone_adapters::isolation_manifest::build_isolation_policy(
+                        &keystone_adapters::isolation_manifest::IsolationManifestInputs {
+                            effective: work.effective(),
+                            target_program: std::path::Path::new(
+                                &work.effective().profile.executable,
+                            ),
+                            runtime_dir: None,
+                            private_root: &private_root,
+                            forbidden_role_roots: &[],
+                            log_path: None,
+                            cache_roots: &caches,
+                            require_gpu_devices: work
+                                .effective()
+                                .selected_devices
+                                .iter()
+                                .any(|d| d.id.starts_with("gpu")),
+                            lmcache_active,
+                            dry_run: false,
+                        },
+                    )
+                    .map_err(|(code, detail)| {
+                        CoordinatorError::Service(
+                            keystone_domain::engine_isolation::refusal_message(code, Some(&detail)),
+                        )
+                    })?;
+                    Some(Arc::new(
+                        keystone_launchers::IsolationLaunchSpec::new(
+                            policy,
+                            shim_program,
+                            shim_prefix_args,
+                        )
+                        .map_err(|e| CoordinatorError::Service(e.message()))?,
+                    ))
+                } else {
+                    None
+                };
+                if let Some(ref spec) = isolation_spec {
+                    if let Ok(mut specs) = isolation_specs_for_factory.lock() {
+                        specs.insert(work.binding_id().to_owned(), spec.clone());
+                    }
+                }
                 let tools = tools_factory(
                     association,
                     keystone_launchers::SpawnPolicy {
                         no_core_dumps: retention_zero,
                         memory_logs: retention_zero,
+                        isolation: isolation_spec,
                     },
                 );
                 // ADR 0033 (lifecycle design §2.3): the one state the adapter,
@@ -2016,6 +2084,7 @@ impl OwnedCoordinator {
             false,
             Some(adoption),
             None,
+            isolation_specs,
         )
     }
 
@@ -2037,6 +2106,7 @@ impl OwnedCoordinator {
             false,
             None,
             None,
+            Arc::default(),
         )
     }
 
@@ -2055,6 +2125,7 @@ impl OwnedCoordinator {
         adopt_remote: bool,
         local_adoption: Option<DriverFactory>,
         groups: Option<Arc<dyn crate::group_activation::GroupHosts>>,
+        isolation_specs: Arc<Mutex<BTreeMap<String, Arc<keystone_launchers::IsolationLaunchSpec>>>>,
     ) -> Result<Self, CoordinatorError> {
         if options.poll_interval.is_zero()
             || options.poll_interval > Duration::from_secs(1)
@@ -2136,6 +2207,7 @@ impl OwnedCoordinator {
             stalls: Default::default(),
             traces: Default::default(),
             startup_observations: crate::startup_observations::StartupObservationCache::new(),
+            isolation_specs,
         });
         // ADR 0047: wake the scheduler immediately when the role hold is released.
         // Hold a Weak reference so the listener never forms an Arc cycle with
@@ -3658,6 +3730,97 @@ async fn drive(
                 )
             })
             .await?;
+    }
+    // ADR 0051 §§2, 5: record or verify the launch's isolation receipt before
+    // Ready. For `files`, a verified `Files` receipt MUST exist (from the
+    // standalone shim or the remote host's LaunchSingle result) before Ready;
+    // never promote a `files` launch without confinement evidence. For `off`,
+    // record an `off` receipt so status distinguishes explicit `off` launches
+    // from legacy pre-v74 launches (`not_recorded`).
+    let standalone_iso_spec = shared
+        .isolation_specs
+        .lock()
+        .ok()
+        .and_then(|mut specs| specs.remove(work.binding_id()));
+    if work.effective().engine_isolation.is_files() {
+        let binding = work.binding_id().to_owned();
+        let now_ms = (shared.clock)().unwrap_or(0);
+        if let Some(spec) = standalone_iso_spec {
+            let Some(receipt) = spec.recorded_receipt() else {
+                return Err(service(keystone_domain::engine_isolation::refusal_message(
+                    keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
+                    Some("standalone confinement shim produced no verified receipt"),
+                )));
+            };
+            receipt.validate().map_err(|reason| {
+                service(keystone_domain::engine_isolation::refusal_message(
+                    keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
+                    Some(reason),
+                ))
+            })?;
+            shared
+                .with_owner(move |owner| {
+                    owner
+                        .store()
+                        .record_launch_isolation_receipt(&binding, &receipt, now_ms)
+                        .map_err(|e| {
+                            CoordinatorError::Service(format!("isolation receipt not stored: {e}"))
+                        })
+                })
+                .await?;
+        } else if driver.settle.is_some() || driver.tools.is_some() {
+            // Remote host or local process driver must already have persisted a
+            // verified `Files` receipt; only pure in-process FakeEngine tests
+            // (neither `settle` nor `tools`) have no process boundary.
+            let existing = shared
+                .with_owner(move |owner| {
+                    owner
+                        .store()
+                        .launch_isolation_receipt(&binding)
+                        .map_err(|e| {
+                            CoordinatorError::Service(format!(
+                                "isolation receipt lookup failed: {e}"
+                            ))
+                        })
+                })
+                .await?;
+            let valid_files = existing.is_some_and(|r| {
+                r.mode == keystone_domain::engine_isolation::EngineIsolationMode::Files
+                    && r.validate().is_ok()
+            });
+            if !valid_files {
+                return Err(service(keystone_domain::engine_isolation::refusal_message(
+                    keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
+                    Some("launch completed without a verified confinement receipt"),
+                )));
+            }
+        }
+    } else {
+        let binding = work.binding_id().to_owned();
+        let now_ms = (shared.clock)().unwrap_or(0);
+        let _ = shared
+            .with_owner(move |owner| {
+                if owner
+                    .store()
+                    .launch_isolation_receipt(&binding)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    let _ = owner.store().record_launch_isolation_receipt(
+                        &binding,
+                        &keystone_domain::engine_isolation::IsolationReceipt {
+                            mode: keystone_domain::engine_isolation::EngineIsolationMode::Off,
+                            landlock_abi: None,
+                            handled_access_fs: None,
+                            policy_digest: None,
+                        },
+                        now_ms,
+                    );
+                }
+                Ok(())
+            })
+            .await;
     }
     // ADR 0033 §6 (lifecycle design §7): the server's own charge, kept out
     // of the engine's measured startup peak.

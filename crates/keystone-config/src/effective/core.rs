@@ -30,6 +30,9 @@ pub(super) struct NormalizedRecipe {
     pub(super) lmcache: LmcacheMode,
     pub(super) lmcache_pool_bytes: Option<u64>,
     pub(super) retention: Retention,
+    /// ADR 0051 §1: resolved filesystem confinement mode (`off` | `files`),
+    /// part of the recipe identity when `files`.
+    pub(super) engine_isolation: EngineIsolationMode,
     pub(super) model: ModelIdentity,
     pub(super) recipe: String,
     pub(super) residency: Residency,
@@ -549,6 +552,12 @@ pub(super) fn normalize_host(h: HostInput) -> Result<HostPolicy, ConfigError> {
         kernel_build,
         lmcache: h.lmcache,
         retention: h.retention,
+        engine_isolation: h
+            .engine_isolation
+            .as_deref()
+            .map(|raw| super::parse_engine_isolation("host.engine_isolation", raw))
+            .transpose()?
+            .unwrap_or(EngineIsolationMode::Off),
     };
     ResourceControls::from_host(&host).validate(&ResourceContext::from_host(&host))?;
     Ok(host)
@@ -1019,6 +1028,8 @@ pub(super) fn recipe_fingerprint(
         lmcache_pool_bytes: Option<u64>,
         #[serde(skip_serializing_if = "Retention::is_standard")]
         retention: Retention,
+        #[serde(skip_serializing_if = "EngineIsolationMode::is_off")]
+        engine_isolation: EngineIsolationMode,
         recipe: &'a str,
         residency: Residency,
         recovery: Recovery,
@@ -1069,6 +1080,7 @@ pub(super) fn recipe_fingerprint(
         lmcache: d.lmcache,
         lmcache_pool_bytes: d.lmcache_pool_bytes,
         retention: d.retention,
+        engine_isolation: d.engine_isolation,
         model: &d.model,
         recipe: &d.recipe,
         residency: d.residency,

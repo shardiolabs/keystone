@@ -1015,6 +1015,17 @@ fn status(value: &Value, names: &HostNames) -> String {
             out.push_str(&line);
         }
     }
+    // ADR 0051 §5: each instance's (or deployment's) engine filesystem isolation
+    // status — requested + source, effective (`off`, `files`, `not_recorded`),
+    // Landlock ABI, handled rights, policy digest, restart_required, and fixed
+    // summary when confined.
+    let isolation_lines = isolation_lines(d);
+    if !isolation_lines.is_empty() {
+        out.push('\n');
+        for line in isolation_lines {
+            out.push_str(&line);
+        }
+    }
     // ADR 0037 §13: each instance's engine tracing, on or off with why.
     let tracing: Vec<String> = d["instances"]
         .as_array()
@@ -1154,6 +1165,65 @@ fn topology_line(instance: &Value) -> Option<String> {
         "Instance {}  TP {size}{on}\n",
         text(&instance["index"])
     ))
+}
+
+/// ADR 0051 §5: format one `IsolationStatusView` object into operator-safe
+/// status lines (never includes keys, full environment or private paths).
+fn format_isolation_view(prefix: &str, iso: &Value) -> Option<String> {
+    if !iso.is_object() {
+        return None;
+    }
+    let requested = iso["requested"].as_str()?;
+    let source = iso["source"].as_str().unwrap_or("default");
+    let effective = iso["effective"].as_str().unwrap_or("not_recorded");
+    let mut line =
+        format!("{prefix}isolation: requested {requested} ({source}), effective {effective}");
+    if let Some(abi) = iso["landlock_abi"].as_u64() {
+        line.push_str(&format!(", landlock ABI {abi}"));
+    }
+    if let Some(rights) = iso["handled_rights"].as_array() {
+        let names: Vec<String> = rights
+            .iter()
+            .filter_map(|v| v.as_str().map(clean))
+            .collect();
+        if !names.is_empty() {
+            line.push_str(&format!(", rights {}", names.join(",")));
+        }
+    } else if let Some(rights) = iso["handled_rights"].as_str() {
+        line.push_str(&format!(", rights {}", clean(rights)));
+    }
+    if let Some(digest) = iso["policy_digest"].as_str() {
+        line.push_str(&format!(", digest {}", clean(digest)));
+    }
+    if iso["restart_required"].as_bool().unwrap_or(false) {
+        line.push_str(" (restart required)");
+    }
+    line.push('\n');
+    if let Some(summary) = iso["summary"].as_str() {
+        line.push_str(&format!("{prefix}  {}\n", clean(summary)));
+    }
+    Some(line)
+}
+
+fn isolation_lines(d: &Value) -> Vec<String> {
+    let mut lines: Vec<String> = d["instances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|inst| {
+            let iso = inst.get("isolation").filter(|v| v.is_object())?;
+            let index = text(&inst["index"]);
+            format_isolation_view(&format!("Instance {index}  "), iso)
+        })
+        .collect();
+    if lines.is_empty() {
+        if let Some(iso) = d.get("isolation").filter(|v| v.is_object()) {
+            if let Some(line) = format_isolation_view("Isolation  ", iso) {
+                lines.push(line);
+            }
+        }
+    }
+    lines
 }
 
 /// ADR 0037 §13: one instance's engine tracing line, absent when status has
@@ -2867,5 +2937,68 @@ Group of instance 0: vllm, TP 2 x PP 1 on 2 hosts
         assert!(waiting.contains("elapsed 2m"), "{waiting}");
         assert!(!waiting.contains('\x1b'));
         assert_eq!(waiting.lines().count(), 1);
+    }
+
+    // T37 (ADR 0051 §5): status deployment renders isolation fields,
+    // `not_recorded`, `restart_required`, and exact confinement summary.
+    #[test]
+    fn status_renders_engine_isolation_files_not_recorded_and_restart_required() {
+        let confined = json!({
+            "name": "m",
+            "observed_state": "ready",
+            "instances": [{
+                "index": 0,
+                "host_id": "01HOSTA",
+                "observed_state": "ready",
+                "lifecycle": "active",
+                "isolation": {
+                    "requested": "files",
+                    "source": "deployment",
+                    "effective": "files",
+                    "landlock_abi": 5,
+                    "handled_rights": ["execute", "write_file", "read_file", "truncate"],
+                    "policy_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "restart_required": false,
+                    "summary": "Files confined; network allowed; kernel cache shared",
+                }
+            }]
+        });
+        let text = render(View::Status, &confined, &HostNames::new());
+        assert!(
+            text.contains("isolation: requested files (deployment), effective files, landlock ABI 5, rights execute,write_file,read_file,truncate"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Files confined; network allowed; kernel cache shared"),
+            "{text}"
+        );
+
+        let legacy = json!({
+            "name": "m",
+            "observed_state": "ready",
+            "instances": [{
+                "index": 0,
+                "host_id": "01HOSTA",
+                "observed_state": "ready",
+                "lifecycle": "active",
+                "isolation": {
+                    "requested": "files",
+                    "source": "host",
+                    "effective": "not_recorded",
+                    "restart_required": true,
+                }
+            }]
+        });
+        let legacy_text = render(View::Status, &legacy, &HostNames::new());
+        assert!(
+            legacy_text.contains(
+                "isolation: requested files (host), effective not_recorded (restart required)"
+            ),
+            "{legacy_text}"
+        );
+        assert!(
+            !legacy_text.contains("Files confined"),
+            "not_recorded must never claim confined: {legacy_text}"
+        );
     }
 }
