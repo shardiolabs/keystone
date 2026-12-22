@@ -947,6 +947,7 @@ async fn crashed_request_leases_close_only_on_quiescence_after_a_fresh_probe() {
             kv_usage_ppm: 0,
         }),
         max_running: None,
+        speculation: None,
     };
     let ledger = crate::remote_execution::ReadinessLedger::default();
     let supervisor = crate::remote_readiness::RemoteReadiness::new(
@@ -1584,6 +1585,7 @@ async fn the_router_sees_each_instance_with_its_host_load_and_generation_fence()
         }),
         latency: None,
         max_running: None,
+        speculation: None,
     };
     load.accept(
         "lab",
@@ -1936,6 +1938,7 @@ async fn a_remote_cancelling_lease_settles_only_on_an_idle_sample_after_the_hang
                     }),
                     latency: None,
                     max_running: None,
+                    speculation: None,
                 }],
                 lmcache: Vec::new(),
             },
@@ -2132,6 +2135,7 @@ async fn a_remote_cancelling_lease_settles_while_a_stop_drains() {
                     }),
                     latency: None,
                     max_running: None,
+                    speculation: None,
                 }],
                 lmcache: Vec::new(),
             },

@@ -201,6 +201,41 @@ pub struct EngineLoad {
     pub kv_usage_ppm: u32,
 }
 
+/// ADR 0042 A2: cumulative speculative decoding counters reported by an
+/// engine's loopback `/metrics` exposition. Every field is `None` when the
+/// engine does not export it (unknown, never zero). Read-only status
+/// telemetry: never routing, readiness, admission or release evidence; never
+/// journaled or persisted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpeculationCounters {
+    pub draft_tokens: Option<u64>,
+    pub accepted_tokens: Option<u64>,
+    pub drafts: Option<u64>,
+}
+
+impl SpeculationCounters {
+    pub fn is_empty(&self) -> bool {
+        self.draft_tokens.is_none() && self.accepted_tokens.is_none() && self.drafts.is_none()
+    }
+
+    fn from_wire(wire: pb::SpeculationCounters) -> Option<Self> {
+        let counters = Self {
+            draft_tokens: wire.draft_tokens,
+            accepted_tokens: wire.accepted_tokens,
+            drafts: wire.drafts,
+        };
+        (!counters.is_empty()).then_some(counters)
+    }
+
+    pub fn to_wire(&self) -> pb::SpeculationCounters {
+        pb::SpeculationCounters {
+            draft_tokens: self.draft_tokens,
+            accepted_tokens: self.accepted_tokens,
+            drafts: self.drafts,
+        }
+    }
+}
+
 /// SPEC §10: a routing hint for one Ready scope. It is never readiness,
 /// admission or release evidence, and it is never journaled or persisted.
 #[derive(Clone, Debug, PartialEq)]
@@ -217,6 +252,10 @@ pub struct LoadSample {
     /// SPEC §§10, 17 (owner decision 2026-10-08): the running-request limit
     /// the engine reports for this launch; `None` when it reports none.
     pub max_running: Option<u32>,
+    /// ADR 0042 A2: cumulative speculative decoding counters reported by the
+    /// engine on loopback `/metrics`; `None` when none were exported or the
+    /// scrape failed.
+    pub speculation: Option<SpeculationCounters>,
 }
 
 impl LoadSample {
@@ -368,7 +407,10 @@ impl TryFrom<pb::ReportLoad> for LoadReport {
                     .is_some_and(|limit| limit == 0 || limit > MAX_LOAD_GAUGE)
                 // A failed scrape carries no engine numbers at all.
                 || (!sample.scrape_ok
-                    && (sample.running != 0 || sample.waiting != 0 || sample.kv_usage_ppm != 0))
+                    && (sample.running != 0
+                        || sample.waiting != 0
+                        || sample.kv_usage_ppm != 0
+                        || sample.speculation.is_some()))
                 // One sample per scope and generation per report.
                 || !seen.insert((sample.deployment_id.clone(), sample.generation))
             {
@@ -378,9 +420,16 @@ impl TryFrom<pb::ReportLoad> for LoadReport {
                 Some(latency) => SampleLatency::try_from_wire(latency)?,
                 None => None,
             };
+            // ADR 0042 A2: do not reject `accepted_tokens > draft_tokens` on
+            // the wire (two un-locked Prometheus counters across cores can
+            // transiently race), and decode a message with fields 1..=3 absent
+            // as `None` so a future additive field on `SpeculationCounters`
+            // never terminates a host session.
+            let speculation = sample.speculation.and_then(SpeculationCounters::from_wire);
             samples.push(LoadSample {
                 latency,
                 max_running: sample.max_running,
+                speculation,
                 engine: sample.scrape_ok.then_some(EngineLoad {
                     running: sample.running,
                     waiting: sample.waiting,
@@ -435,6 +484,7 @@ impl LoadReport {
                         scrape_ok: s.engine.is_some(),
                         latency: s.latency.as_ref().map(SampleLatency::to_wire),
                         max_running: s.max_running,
+                        speculation: s.speculation.as_ref().map(SpeculationCounters::to_wire),
                     }
                 })
                 .collect(),

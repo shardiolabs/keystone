@@ -54,6 +54,10 @@ pub const LAUNCH_FAILURE: &str = "launch_failure";
 pub const POLICY_REFUSAL: &str = "policy_refusal";
 /// SPEC §17 (M80): `LoadSample.latency`.
 pub const LOAD_LATENCY: &str = "load_latency";
+/// ADR 0042 A2: `LoadSample.speculation`, read-only cumulative speculative
+/// decoding counters from loopback `/metrics`. Status only; never required for
+/// placement or any server-to-host command.
+pub const LOAD_SPECULATION: &str = "load_speculation";
 /// SPEC §4.3: the HostDraining notice and its acknowledgement.
 pub const HOST_DRAINING: &str = "host_draining";
 /// ADR 0007: `DomainObservation.residents`.
@@ -297,6 +301,7 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (LAUNCH_FAILURE, Direction::HostToServer),
     (POLICY_REFUSAL, Direction::HostToServer),
     (LOAD_LATENCY, Direction::HostToServer),
+    (LOAD_SPECULATION, Direction::HostToServer),
     (HOST_DRAINING, Direction::HostToServer),
     (PROCESS_RESIDENCY, Direction::HostToServer),
     (INSTALLATION_FINGERPRINT, Direction::HostToServer),

@@ -167,6 +167,20 @@ message LoadSample {
   // max_running_requests, summed over data-parallel ranks), 1..=MAX_LOAD_GAUGE.
   // Absent when the engine reports none. Additive: an older receiver ignores it.
   optional uint32 max_running = 11;
+  // ADR 0042 A2 (capability `load_speculation`): cumulative speculative
+  // decoding counters reported by the engine on loopback `/metrics`. Absent
+  // when the engine reports none or the scrape failed. Additive: an older
+  // receiver ignores it.
+  SpeculationCounters speculation = 12;
+}
+// ADR 0042 A2: cumulative speculative decoding counters reported by an
+// engine's loopback `/metrics` exposition. Every field is absent when the
+// engine does not export it (unknown, never zero). Read-only status telemetry:
+// never routing, readiness, admission or release evidence; never journaled.
+message SpeculationCounters {
+  optional uint64 draft_tokens = 1;
+  optional uint64 accepted_tokens = 2;
+  optional uint64 drafts = 3;
 }
 // SPEC §17: host-side latency distributions for one load sample's scope. Series
 // names come from a fixed set (reports::HOST_LATENCY_SERIES), so cardinality is

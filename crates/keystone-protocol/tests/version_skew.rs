@@ -1397,6 +1397,79 @@ fn historical_tensorrt_refusals_and_launch_commands_still_decode() {
     assert_eq!(document["runtime_profile"], "tensorrt-llm");
 }
 
+// T51 T34 (ADR 0042 A2, ADR 0017): engine-reported speculation counters are
+// optional host-to-server status telemetry; they never gate placement or
+// server-to-host commands, and an older server ignores LoadSample field 12.
+#[test]
+fn load_speculation_is_optional_host_to_server_evidence() {
+    use capabilities::*;
+    assert_eq!(LOAD_SPECULATION, "load_speculation");
+    assert!(CATALOGUE.contains(&(LOAD_SPECULATION, Direction::HostToServer)));
+    assert!(agent_capabilities().contains(&LOAD_SPECULATION.to_owned()));
+    assert!(!PLACEMENT_REQUIRED.contains(&LOAD_SPECULATION));
+    assert!(agent_capabilities().len() <= MAX_DECLARED);
+    let mut older: BTreeSet<_> = agent_capabilities().into_iter().collect();
+    older.remove(LOAD_SPECULATION);
+    for command in [
+        wire(launch(true, true), 0),
+        wire(MemberAction::Inspect, 0),
+        wire(local_launch(&["gpu0", "gpu1"], true), 0),
+    ] {
+        assert!(!required(&command).contains(&LOAD_SPECULATION));
+        assert_eq!(refusal(false, &older, &command), None);
+    }
+
+    // The pre-addition server's LoadSample schema (fields 1..=11 only).
+    #[derive(Clone, PartialEq, Message)]
+    struct OlderLoadSample {
+        #[prost(string, tag = "1")]
+        deployment_id: String,
+        #[prost(int64, tag = "2")]
+        generation: i64,
+        #[prost(string, tag = "3")]
+        owned_handle: String,
+        #[prost(int64, tag = "4")]
+        sampled_at_unix_ms: i64,
+        #[prost(uint32, tag = "5")]
+        ingress_in_flight: u32,
+        #[prost(uint32, tag = "6")]
+        running: u32,
+        #[prost(uint32, tag = "7")]
+        waiting: u32,
+        #[prost(uint32, tag = "8")]
+        kv_usage_ppm: u32,
+        #[prost(bool, tag = "9")]
+        scrape_ok: bool,
+        #[prost(message, optional, tag = "10")]
+        latency: Option<pb::SampleLatency>,
+        #[prost(uint32, optional, tag = "11")]
+        max_running: Option<u32>,
+    }
+    let newer = pb::LoadSample {
+        deployment_id: "dep-1".into(),
+        generation: 7,
+        owned_handle: "launch-7".into(),
+        sampled_at_unix_ms: 1_800_000_000_000,
+        ingress_in_flight: 1,
+        running: 2,
+        waiting: 0,
+        kv_usage_ppm: 125_000,
+        scrape_ok: true,
+        latency: None,
+        max_running: Some(16),
+        speculation: Some(pb::SpeculationCounters {
+            draft_tokens: Some(120),
+            accepted_tokens: Some(90),
+            drafts: Some(30),
+        }),
+    };
+    let decoded = OlderLoadSample::decode(newer.encode_to_vec().as_slice()).unwrap();
+    assert_eq!(decoded.deployment_id, "dep-1");
+    assert_eq!(decoded.generation, 7);
+    assert_eq!(decoded.running, 2);
+    assert_eq!(decoded.max_running, Some(16));
+}
+
 // T16 T26 T34 (ADR 0035 §8 / SPEC §7.2): diagnostics never gate placement
 // or commands, and old servers skip their additive fields.
 #[test]

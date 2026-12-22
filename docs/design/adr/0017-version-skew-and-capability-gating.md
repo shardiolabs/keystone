@@ -139,6 +139,7 @@ reports. Every feature added since is named in `mllm_protocol::capabilities::CAT
 | `launch_failure` | host to server | `MemberExecutionResult.launch_failure` |
 | `policy_refusal` | host to server | `MemberExecutionResult.refused`, `IngressProvisioned.refused` |
 | `load_latency` | host to server | `LoadSample.latency` |
+| `load_speculation` | host to server | Optional `LoadSample.speculation` (`SpeculationCounters`); read-only cumulative engine speculation counters for status, never required for placement or any server-to-host command ([ADR 0042](0042-drafter-catalog.md) A2). |
 | `host_draining` | host to server | HostDraining and its acknowledgement |
 | `process_residency` | host to server | `DomainObservation.residents` |
 | `outside_gpu_processes` | host to server | Optional `DomainObservation.outside_processes` and `outside_processes_remainder`; read-only diagnostics, never required for placement (ADR 0035 §8, owner decision 2026-11-13) |

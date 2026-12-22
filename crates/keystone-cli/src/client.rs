@@ -1562,11 +1562,12 @@ pub async fn execute_with_start_options(
                     }
                 }
             }
-            // ADR 0033 §9: each instance's LMCache cache figures (used
-            // bytes, lookups, hits), from its server's latest sample in the
-            // load read. A server without the view, or an instance whose
-            // server has not reported, leaves the instance as it was.
-            if has_lmcache(&view) {
+            // ADR 0033 §9, ADR 0042 A2: each instance's LMCache cache figures
+            // (used bytes, lookups, hits) and engine-reported speculation
+            // counters, from the latest sample in the load read. A server
+            // without the view, or an instance with no reported counters,
+            // leaves the instance as it was.
+            if has_lmcache(&view) || has_ready_instance(&view) {
                 if let Some(id) = view["id"].as_str().map(str::to_owned) {
                     if let Ok((status, load)) = api
                         .exchange(Method::GET, &format!("/metrics/load?deployment={id}"), None)
@@ -1574,6 +1575,7 @@ pub async fn execute_with_start_options(
                     {
                         if status.is_success() {
                             add_lmcache_figures(&mut view, &load);
+                            add_speculation_figures(&mut view, &load);
                         }
                     }
                 }
@@ -1665,6 +1667,70 @@ fn has_lmcache(deployment: &Value) -> bool {
     deployment["instances"]
         .as_array()
         .is_some_and(|instances| instances.iter().any(|i| i["lmcache"]["state"] == "on"))
+}
+
+fn has_ready_instance(deployment: &Value) -> bool {
+    deployment["instances"]
+        .as_array()
+        .is_some_and(|instances| instances.iter().any(|i| i["observed_state"] == "ready"))
+}
+
+/// ADR 0042 A2: attaches engine-reported cumulative speculation counters
+/// (`draft_tokens`, `accepted_tokens`, `drafts`, and sample `fresh`) to each
+/// matching instance (index and generation) from a `GET /metrics/load` answer.
+/// Absent or unexported counters stay absent: unknown, never zero.
+pub fn add_speculation_figures(deployment: &mut Value, load: &Value) {
+    let Some(reported) = load["deployments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["deployment_id"] == deployment["id"])
+        .and_then(|d| d["instances"].as_array())
+        .cloned()
+    else {
+        return;
+    };
+    let Some(instances) = deployment
+        .get_mut("instances")
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for instance in instances {
+        // The snapshot carries the generation as a decimal string.
+        let Some(generation) = instance["generation"]
+            .as_str()
+            .and_then(|g| g.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        let Some(sample) = reported
+            .iter()
+            .find(|r| {
+                r["index"] == instance["index"] && r["generation"].as_i64() == Some(generation)
+            })
+            .and_then(|r| r.get("sample"))
+            .filter(|s| s.is_object() && s["engine"].is_object())
+        else {
+            continue;
+        };
+        let Some(spec) = sample.get("speculation").filter(|s| s.is_object()) else {
+            continue;
+        };
+        let mut out = serde_json::Map::new();
+        for field in ["draft_tokens", "accepted_tokens", "drafts"] {
+            if let Some(value) = spec.get(field).filter(|v| v.is_u64()) {
+                out.insert(field.to_owned(), value.clone());
+            }
+        }
+        if out.is_empty() {
+            continue;
+        }
+        if let Some(fresh) = sample.get("fresh").and_then(Value::as_bool) {
+            out.insert("fresh".to_owned(), Value::Bool(fresh));
+        }
+        instance["speculation"] = Value::Object(out);
+    }
 }
 
 /// ADR 0033 §9: sets `used_bytes`, `lookups` and `hits` on each instance
@@ -2498,6 +2564,167 @@ mod tests {
         assert!(!has_lmcache(
             &json!({"instances": [instance(0, 7, "h1", &off)]})
         ));
+    }
+
+    // T51 T19 (ADR 0042 A2): `status deployment` merges engine-reported
+    // speculation counters from `GET /metrics/load` by matching (index,
+    // generation), omits unexported fields and absent/unscraped instances,
+    // and leaves unrelated deployments unchanged.
+    #[test]
+    fn status_merges_speculation_counters_and_keeps_absent_unknown() {
+        use keystone_controller::load_table::{LoadTable, LOAD_STALE_AFTER_MS};
+        use keystone_protocol::reports::{EngineLoad, LoadReport, LoadSample, SpeculationCounters};
+        use keystone_router::admission::InFlight;
+        use keystone_router::capacity::capacity_report;
+        use keystone_store::snapshot::{DeploymentCapacity, InstanceCapacity};
+        const NOW: i64 = 1_800_000_000_000;
+
+        let mk_sample = |generation: i64, speculation: Option<SpeculationCounters>| LoadSample {
+            deployment_id: "dep-1".into(),
+            generation,
+            owned_handle: format!("launch-{generation}"),
+            sampled_at_ms: NOW,
+            ingress_in_flight: 0,
+            engine: Some(EngineLoad {
+                running: 1,
+                waiting: 0,
+                kv_usage_ppm: 100_000,
+            }),
+            latency: None,
+            max_running: None,
+            speculation,
+        };
+        let loads = LoadTable::new();
+        loads
+            .accept(
+                "h1",
+                LoadReport {
+                    host_id: "h1".into(),
+                    samples: vec![
+                        mk_sample(
+                            7,
+                            Some(SpeculationCounters {
+                                draft_tokens: Some(120),
+                                accepted_tokens: Some(90),
+                                drafts: Some(30),
+                            }),
+                        ),
+                        mk_sample(
+                            8,
+                            Some(SpeculationCounters {
+                                draft_tokens: Some(64),
+                                accepted_tokens: Some(48),
+                                drafts: None,
+                            }),
+                        ),
+                        mk_sample(9, None),
+                    ],
+                    lmcache: Vec::new(),
+                },
+                NOW,
+            )
+            .unwrap();
+        let cap = |index: u32, generation: i64| InstanceCapacity {
+            index,
+            host_id: Some("h1".into()),
+            generation: Some(generation),
+            observed_state: "ready".into(),
+        };
+        let deps = [DeploymentCapacity {
+            id: "dep-1".into(),
+            name: "chat".into(),
+            max_running: None,
+            request_limit: None,
+            instances: vec![cap(0, 7), cap(1, 8), cap(2, 9)],
+        }];
+        let fresh_load = capacity_report(&deps, &InFlight::default(), 32, Some(&loads), NOW + 500);
+        let stale_load = capacity_report(
+            &deps,
+            &InFlight::default(),
+            32,
+            Some(&loads),
+            NOW + LOAD_STALE_AFTER_MS + 1,
+        );
+
+        let pristine = json!({
+            "id": "dep-1",
+            "name": "chat",
+            "observed_state": "ready",
+            "revision": "1",
+            "ready_instances": 3,
+            "desired_instances": 4,
+            "instances": [
+                {"index": 0, "generation": "7", "host_id": "h1", "observed_state": "ready", "lifecycle": "active"},
+                {"index": 1, "generation": "8", "host_id": "h1", "observed_state": "ready", "lifecycle": "active"},
+                {"index": 2, "generation": "9", "host_id": "h1", "observed_state": "ready", "lifecycle": "active"},
+                {"index": 3, "generation": "99", "host_id": "h1", "observed_state": "stopped", "lifecycle": "stopped"}
+            ]
+        });
+        assert!(has_ready_instance(&pristine));
+        assert!(!has_ready_instance(
+            &json!({"instances": [{"index": 0, "observed_state": "stopped"}]})
+        ));
+
+        let mut view = pristine.clone();
+        add_speculation_figures(&mut view, &fresh_load);
+        assert_eq!(
+            view["instances"][0]["speculation"],
+            json!({"draft_tokens": 120, "accepted_tokens": 90, "drafts": 30, "fresh": true})
+        );
+        assert_eq!(
+            view["instances"][1]["speculation"],
+            json!({"draft_tokens": 64, "accepted_tokens": 48, "fresh": true})
+        );
+        assert!(view["instances"][1]["speculation"].get("drafts").is_none());
+        assert!(view["instances"][2].get("speculation").is_none());
+        assert!(view["instances"][3].get("speculation").is_none());
+
+        let out = crate::table::render(
+            crate::table::View::Status,
+            &view,
+            &crate::table::HostNames::new(),
+        );
+        let lines: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("Speculation"))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                "Speculation  instance 0: 90 accepted / 120 drafted (75.0%), 30 drafts",
+                "Speculation  instance 1: 48 accepted / 64 drafted (75.0%)",
+            ],
+            "{out}"
+        );
+
+        let mut stale_view = pristine.clone();
+        add_speculation_figures(&mut stale_view, &stale_load);
+        assert_eq!(stale_view["instances"][0]["speculation"]["fresh"], false);
+        let stale_out = crate::table::render(
+            crate::table::View::Status,
+            &stale_view,
+            &crate::table::HostNames::new(),
+        );
+        assert!(
+            stale_out.contains(
+                "Speculation  instance 0: 90 accepted / 120 drafted (75.0%), 30 drafts (stale)"
+            ),
+            "{stale_out}"
+        );
+
+        // Missing load read, mismatched deployment id, empty speculation object,
+        // or failed engine scrape leave the snapshot view untouched.
+        let malformed_empty = json!({"deployments": [{"deployment_id": "dep-1", "instances": [
+            {"index": 0, "generation": 7, "sample": {"fresh": true, "engine": {"running": 0}, "speculation": {}}},
+            {"index": 1, "generation": 8, "sample": {"fresh": true, "engine": null, "speculation": {"draft_tokens": 10}}}
+        ]}]});
+        let other = json!({"deployments": [{"deployment_id": "dep-2",
+            "instances": fresh_load["deployments"][0]["instances"].clone()}]});
+        for unread in [json!({}), other, malformed_empty] {
+            let mut untouched = pristine.clone();
+            add_speculation_figures(&mut untouched, &unread);
+            assert_eq!(untouched, pristine);
+        }
     }
 
     // T45 (ADR 0034 §§3a, 4, 5): status names an automatic pool's basis, says

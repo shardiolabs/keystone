@@ -835,6 +835,20 @@ fn status(value: &Value, names: &HostNames) -> String {
             out.push_str(&line);
         }
     }
+    // ADR 0042 A2: each instance's engine-reported cumulative speculation
+    // counters, shown only when the engine reported at least one.
+    let speculation: Vec<String> = d["instances"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(speculation_line)
+        .collect();
+    if !speculation.is_empty() {
+        out.push('\n');
+        for line in speculation {
+            out.push_str(&line);
+        }
+    }
     // ADR 0037 §13: each instance's engine tracing, on or off with why.
     let tracing: Vec<String> = d["instances"]
         .as_array()
@@ -1050,6 +1064,62 @@ fn lmcache_line(instance: &Value) -> Option<String> {
         line.push_str(&format!("warning: {}\n", clean(warning)));
     }
     Some(line)
+}
+
+/// ADR 0042 A2: one instance's engine-reported cumulative speculation counters,
+/// absent when the engine reported none:
+/// `Speculation  instance 0: 90 accepted / 120 drafted (75.0%), 30 drafts`.
+/// Zero drafted tokens prints `(rate unknown)`; `accepted > drafted` (possible
+/// during a concurrent multi-core scrape) omits the percentage rather than
+/// printing a nonsensical rate. Stale samples append ` (stale)`.
+fn speculation_line(instance: &Value) -> Option<String> {
+    let spec = instance.get("speculation").filter(|s| s.is_object())?;
+    let draft_tokens = spec.get("draft_tokens").and_then(Value::as_u64);
+    let accepted_tokens = spec.get("accepted_tokens").and_then(Value::as_u64);
+    let drafts = spec.get("drafts").and_then(Value::as_u64);
+    let mut parts = Vec::new();
+    match (accepted_tokens, draft_tokens) {
+        (Some(accepted), Some(drafted)) => {
+            if drafted == 0 {
+                if accepted == 0 {
+                    parts.push(format!(
+                        "{accepted} accepted / {drafted} drafted (rate unknown)"
+                    ));
+                } else {
+                    parts.push(format!("{accepted} accepted / {drafted} drafted"));
+                }
+            } else if accepted > drafted {
+                parts.push(format!("{accepted} accepted / {drafted} drafted"));
+            } else {
+                let rate = accepted as f64 / drafted as f64 * 100.0;
+                parts.push(format!(
+                    "{accepted} accepted / {drafted} drafted ({rate:.1}%)"
+                ));
+            }
+        }
+        (Some(accepted), None) => parts.push(format!("{accepted} accepted")),
+        (None, Some(drafted)) => parts.push(format!("{drafted} drafted")),
+        (None, None) => {}
+    }
+    if let Some(drafts) = drafts {
+        parts.push(format!(
+            "{drafts} {}",
+            if drafts == 1 { "draft" } else { "drafts" }
+        ));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let stale = if spec.get("fresh") == Some(&Value::Bool(false)) {
+        " (stale)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "Speculation  instance {}: {}{stale}\n",
+        text(&instance["index"]),
+        parts.join(", ")
+    ))
 }
 
 /// ADR 0034 §§3a, 4: what `deploy` warns about one instance's LMCache: an
@@ -2444,5 +2514,84 @@ Group of instance 0: vllm, TP 2 x PP 1 on 2 hosts
             "{text}"
         );
         assert!(!text.contains("warnings"), "{text}");
+    }
+
+    // T51 (ADR 0042 A2): speculation_line formats full, partial, zero,
+    // racing (`accepted > drafted`), singular draft, stale, and control-char
+    // cases without dividing by zero or printing >100% rates.
+    #[test]
+    fn speculation_line_formats_counters_and_handles_edge_cases() {
+        assert_eq!(
+            speculation_line(&json!({"index": 0})),
+            None,
+            "absent stays omitted"
+        );
+        assert_eq!(
+            speculation_line(&json!({"index": 0, "speculation": {}})),
+            None
+        );
+        assert_eq!(
+            speculation_line(&json!({
+                "index": 0,
+                "speculation": {"draft_tokens": 120, "accepted_tokens": 90, "drafts": 30, "fresh": true}
+            }))
+            .as_deref(),
+            Some("Speculation  instance 0: 90 accepted / 120 drafted (75.0%), 30 drafts\n")
+        );
+        assert_eq!(
+            speculation_line(&json!({
+                "index": 1,
+                "speculation": {"draft_tokens": 0, "accepted_tokens": 0, "drafts": 0, "fresh": true}
+            }))
+            .as_deref(),
+            Some("Speculation  instance 1: 0 accepted / 0 drafted (rate unknown), 0 drafts\n")
+        );
+        assert_eq!(
+            speculation_line(&json!({
+                "index": 2,
+                "speculation": {"draft_tokens": 90, "accepted_tokens": 95, "drafts": 1, "fresh": true}
+            }))
+            .as_deref(),
+            Some("Speculation  instance 2: 95 accepted / 90 drafted, 1 draft\n")
+        );
+        assert_eq!(
+            speculation_line(&json!({
+                "index": 3,
+                "speculation": {"draft_tokens": 0, "accepted_tokens": 5, "fresh": false}
+            }))
+            .as_deref(),
+            Some("Speculation  instance 3: 5 accepted / 0 drafted (stale)\n")
+        );
+        assert_eq!(
+            speculation_line(&json!({
+                "index": 4,
+                "speculation": {"draft_tokens": 12, "fresh": true}
+            }))
+            .as_deref(),
+            Some("Speculation  instance 4: 12 drafted\n")
+        );
+        assert_eq!(
+            speculation_line(&json!({
+                "index": 5,
+                "speculation": {"accepted_tokens": 7, "fresh": true}
+            }))
+            .as_deref(),
+            Some("Speculation  instance 5: 7 accepted\n")
+        );
+        assert_eq!(
+            speculation_line(&json!({
+                "index": 6,
+                "speculation": {"drafts": 4, "fresh": true}
+            }))
+            .as_deref(),
+            Some("Speculation  instance 6: 4 drafts\n")
+        );
+        let sanitized = speculation_line(&json!({
+            "index": "0\x1b[31m\nfake",
+            "speculation": {"draft_tokens": 10, "accepted_tokens": 5, "fresh": true}
+        }))
+        .unwrap();
+        assert!(!sanitized.contains('\x1b'));
+        assert_eq!(sanitized.lines().count(), 1);
     }
 }

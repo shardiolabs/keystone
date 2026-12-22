@@ -389,6 +389,7 @@ fn sample(deployment: &str, generation: i64) -> pb::LoadSample {
         scrape_ok: true,
         latency: None,
         max_running: None,
+        speculation: None,
     }
 }
 fn load(samples: Vec<pb::LoadSample>) -> pb::ReportLoad {
@@ -470,6 +471,104 @@ fn load_report_is_bounded() {
     let mut anonymous = load(vec![sample("model", 1)]);
     anonymous.host_id.clear();
     assert!(LoadReport::try_from(anonymous).is_err());
+}
+
+// T51 T34 (ADR 0042 A2): cumulative speculation counters ride on LoadSample
+// field 12 as optional status telemetry. Full, partial (no draft-round
+// counter), zero, and transiently racing (`accepted > drafted`) counters
+// round-trip; empty messages and counters on a failed scrape are refused.
+#[test]
+fn load_report_speculation_counters_roundtrip_and_validate() {
+    use keystone_protocol::reports::SpeculationCounters;
+    let mut full = sample("vllm", 1);
+    full.speculation = Some(pb::SpeculationCounters {
+        draft_tokens: Some(120),
+        accepted_tokens: Some(90),
+        drafts: Some(30),
+    });
+    let mut partial = sample("tensorfold", 2);
+    partial.speculation = Some(pb::SpeculationCounters {
+        draft_tokens: Some(64),
+        accepted_tokens: Some(48),
+        drafts: None,
+    });
+    let mut zeros = sample("llamacpp", 3);
+    zeros.speculation = Some(pb::SpeculationCounters {
+        draft_tokens: Some(0),
+        accepted_tokens: Some(0),
+        drafts: Some(0),
+    });
+    // Concurrent multi-core scrapes can transiently observe accepted > drafted;
+    // the wire decoder must accept it rather than terminating the host session.
+    let mut raced = sample("raced", 4);
+    raced.speculation = Some(pb::SpeculationCounters {
+        draft_tokens: Some(90),
+        accepted_tokens: Some(95),
+        drafts: Some(10),
+    });
+    let absent = sample("sglang", 5);
+    let report = LoadReport::try_from(load(vec![full, partial, zeros, raced, absent])).unwrap();
+    assert_eq!(
+        report.samples[0].speculation,
+        Some(SpeculationCounters {
+            draft_tokens: Some(120),
+            accepted_tokens: Some(90),
+            drafts: Some(30),
+        })
+    );
+    assert_eq!(
+        report.samples[1].speculation,
+        Some(SpeculationCounters {
+            draft_tokens: Some(64),
+            accepted_tokens: Some(48),
+            drafts: None,
+        })
+    );
+    assert_eq!(
+        report.samples[2].speculation,
+        Some(SpeculationCounters {
+            draft_tokens: Some(0),
+            accepted_tokens: Some(0),
+            drafts: Some(0),
+        })
+    );
+    assert_eq!(
+        report.samples[3].speculation,
+        Some(SpeculationCounters {
+            draft_tokens: Some(90),
+            accepted_tokens: Some(95),
+            drafts: Some(10),
+        })
+    );
+    assert_eq!(report.samples[4].speculation, None);
+
+    let bytes = report.to_wire().encode_to_vec();
+    let decoded = pb::ReportLoad::decode(bytes.as_slice()).unwrap();
+    assert_eq!(LoadReport::try_from(decoded).unwrap(), report);
+
+    // An empty SpeculationCounters message (e.g. a future host sending only an
+    // unknown additive field 4) decodes to None so it never kills a session.
+    let mut empty = sample("future-field", 1);
+    empty.speculation = Some(pb::SpeculationCounters {
+        draft_tokens: None,
+        accepted_tokens: None,
+        drafts: None,
+    });
+    let empty_report = LoadReport::try_from(load(vec![empty])).unwrap();
+    assert_eq!(empty_report.samples[0].speculation, None);
+
+    // A failed scrape cannot carry speculation counters.
+    let mut failed = sample("bad-failed", 1);
+    failed.scrape_ok = false;
+    failed.running = 0;
+    failed.waiting = 0;
+    failed.kv_usage_ppm = 0;
+    failed.speculation = Some(pb::SpeculationCounters {
+        draft_tokens: Some(10),
+        accepted_tokens: Some(5),
+        drafts: None,
+    });
+    assert!(LoadReport::try_from(load(vec![failed])).is_err());
 }
 
 // SPEC §§10, 17 (owner decision 2026-10-08): the running limit an engine

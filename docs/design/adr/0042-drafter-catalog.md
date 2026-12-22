@@ -77,3 +77,58 @@ from printing silently blank in default text output:
   Default text output prints a `Comparison` row alongside `Outcome`; absent
   metrics and missing baselines stay `unknown`, and no recommendation line is
   emitted.
+
+## Amendment A2 (owner direction, 2026-12-21): read-only speculation counters in status
+
+To give operators live visibility into engine-reported speculative decoding
+activity without inferring counters or altering routing policy:
+
+- **Audited per-engine Prometheus counters only.** The host load reporter reads
+  exact cumulative integer counters from the same loopback `/metrics` body when
+  a built-in or native TensorFold scrape succeeds, summing across labels without
+  retaining any label:
+  - vLLM (`v0.35.0`, `vllm/v1/spec_decode/metrics.py`):
+    `vllm:spec_decode_num_draft_tokens_total`,
+    `vllm:spec_decode_num_accepted_tokens_total`,
+    `vllm:spec_decode_num_drafts_total` (absent when speculation is off).
+  - llama.cpp (`v1.1.0`, commit `17152752`, `tools/server/server-task.cpp:1605-1616`):
+    `llamacpp:spec_decode_num_draft_tokens_total`,
+    `llamacpp:spec_decode_num_accepted_tokens_total`,
+    `llamacpp:spec_decode_num_drafts_total`.
+  - TensorFold native (`v1.3.7` and `v1.4.7`, `zig/src/server/metrics.zig:153-154, 228-229, 254-255`):
+    `tensorfold:mtp_drafted_total` and `tensorfold:mtp_accepted_total`, falling
+    back to their mirrored `tensorfold:spec_decode_num_draft_tokens_total` /
+    `tensorfold:spec_decode_num_accepted_tokens_total` names only when the
+    primary `mtp_*_total` metric is absent (never double-counted). TensorFold
+    exports no draft-round counter (`drafts` stays absent).
+  - SGLang (`v1.0.0`, `python/sglang/srt/observability/metrics_collector.py`)
+    exports no cumulative draft/accepted token counters (only gauges and
+    verify-call counts), so it reports none. TensorFold 0.6 (Python line),
+    custom engines, and failed scrapes report none.
+  - Non-finite, negative, fractional, or out-of-range values are rejected as
+    unknown rather than rounded or coerced to zero.
+- **Additive wire contract (`load_speculation`).** `LoadSample` field 12 carries
+  optional `SpeculationCounters` (`draft_tokens`, `accepted_tokens`, `drafts`),
+  declared as host-to-server capability `load_speculation` in
+  [ADR 0017](0017-version-skew-and-capability-gating.md). Any counter on a
+  failed scrape (`!scrape_ok`) is refused on the wire; a `SpeculationCounters`
+  message with fields 1–3 absent decodes to `None` (forward-compatible with
+  future additive fields on `SpeculationCounters` without ending a host
+  session), and `accepted_tokens > draft_tokens` is tolerated on the wire so
+  concurrent un-locked counter scrapes across cores never terminate a host
+  session. Older servers ignore field 12; older hosts omit it.
+- **Read-only status telemetry.** `LoadTable` retains `speculation` per
+  `(deployment_id, generation)` under the existing host-ownership, freshness
+  (`3 s`) and retention (`30 s`) rules; it is never journaled, persisted, or
+  used in routing scores, quiescence, readiness, admission, or release.
+- **API and CLI presentation.** `GET /management/v1/metrics/load` includes
+  `sample.speculation` (`draft_tokens`, `accepted_tokens`, `drafts`, each
+  integer or `null`) only when the engine reported at least one counter, and
+  omits `sample.speculation` otherwise. `keystone status deployment <name>`
+  attaches `instance.speculation` in JSON with only the reported integer fields
+  plus sample `fresh` (omitting unexported keys and omitting `speculation` when
+  none were reported), and renders `Speculation  instance <idx>: ...` beneath
+  `LMCache` only when present, printing `(rate unknown)` when
+  `draft_tokens == 0`, suppressing the acceptance percentage if
+  `accepted_tokens > draft_tokens`, and appending ` (stale)` when `fresh` is
+  `false`. Absent counters stay absent.

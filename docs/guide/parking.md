@@ -399,6 +399,14 @@ curl -s -H "Authorization: Bearer $ADMIN_TOKEN" \
   metrics (SGLang reports them only with metrics on), and `sample` is `null`
   when no sample is held (the instance is not loaded, or the server restarted
   less than a second ago). Absent figures are unknown, never zero.
+  When an engine exports cumulative speculative decoding counters on its
+  loopback `/metrics` (vLLM, llama.cpp, or native TensorFold), `sample` also
+  carries a `speculation` object with `draft_tokens`, `accepted_tokens`, and
+  `drafts` (`null` for any counter that engine does not export, such as
+  `drafts` on native TensorFold). When the engine exports no cumulative
+  speculation counters (including SGLang and custom engines, or a failed
+  scrape), `speculation` is omitted. `keystone status deployment` renders
+  these counters on a `Speculation` line per instance only when reported.
 
 Standalone reads the same figures from its own engine, about once a second,
 so its instances carry a `sample` and, for SGLang, `max_running` with

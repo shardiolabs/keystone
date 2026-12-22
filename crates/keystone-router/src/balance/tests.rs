@@ -34,6 +34,7 @@ fn sample(of: &ServingInstance, running: u32, waiting: u32, kv_ppm: u32) -> Load
             kv_usage_ppm: kv_ppm,
         }),
         max_running: None,
+        speculation: None,
     }
 }
 
@@ -229,4 +230,25 @@ fn choices_count_immediately_and_release_to_zero() {
     assert!(counts.lock().counts.is_empty());
     counts.release("d", 5);
     assert_eq!(counts.current("d", 5), 0);
+}
+
+// T51 T17 (ADR 0042 A2): read-only speculation counters never change routing
+// scores or tie-breaking.
+#[test]
+fn speculation_counters_never_affect_routing_scores() {
+    use keystone_controller::load_table::SpeculationView;
+    let mut a = instance(0, 5, "a");
+    let mut b = instance(1, 6, "b");
+    let mut load_a = sample(&a, 2, 1, 200_000);
+    let load_b = sample(&b, 2, 1, 200_000);
+    load_a.speculation = Some(SpeculationView {
+        draft_tokens: Some(1_000_000),
+        accepted_tokens: Some(900_000),
+        drafts: Some(250_000),
+    });
+    a.load = Some(load_a);
+    b.load = Some(load_b);
+    let ranking = rank(&[a, b], |_| 0, 0);
+    assert_eq!(ranking.order.len(), 2);
+    assert_eq!(ranking.order[0].score, ranking.order[1].score);
 }

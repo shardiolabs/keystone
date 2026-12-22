@@ -204,6 +204,7 @@ impl keystone_controller::LifecyclePort for Authority {
                 kv_usage_ppm: 0,
             }),
             max_running: None,
+            speculation: None,
         });
         Ok(Some(vec![live, instance(1, DEAD_GENERATION, "host-b")]))
     }

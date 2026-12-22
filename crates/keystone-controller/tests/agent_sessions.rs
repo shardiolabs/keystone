@@ -1009,6 +1009,7 @@ impl keystone_agent::session::SessionExecution for LoadingExecutor {
                     }),
                     latency: None,
                     max_running: None,
+                    speculation: None,
                 }],
                 lmcache: Vec::new(),
             }
@@ -2413,6 +2414,7 @@ async fn a_replaced_session_leaves_no_load_behind() {
                         engine: None,
                         latency: None,
                         max_running: None,
+                        speculation: None,
                     }],
                     lmcache: Vec::new(),
                 }
