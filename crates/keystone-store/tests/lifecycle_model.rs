@@ -120,7 +120,6 @@ struct ModelState {
     stop_session: u8,
     retiring: bool,
     rev_drift: bool,
-    pending_start: bool,
     row_deleted: bool,
     leases: [Option<LeaseSlot>; MAX_LEASES],
 }
@@ -144,7 +143,6 @@ impl ModelState {
             stop_session: 0,
             retiring: false,
             rev_drift: false,
-            pending_start: false,
             row_deleted: false,
             leases: [None; MAX_LEASES],
         }
@@ -362,17 +360,14 @@ impl ModelState {
             n.dispatch_open = true;
             n.closures = 0;
             n.rev_drift = false;
-            n.pending_start = false;
             out.push(("CompleteColdStart", n));
         }
 
-        // GrantDispatch
+        // GrantDispatch (matches dispatch.rs `grant_in`: ready, dispatch_open, !suspended, bound)
         if !self.row_deleted
             && self.inst_state == InstState::Ready
             && self.dispatch_open
             && !self.suspended
-            && self.closures == 0
-            && !self.has_retired_leases()
         {
             if let Some(slot) = self.first_empty_slot() {
                 let mut n = *self;
@@ -396,12 +391,14 @@ impl ModelState {
                 n.leases[i] = None;
                 out.push(("FinishDispatch", n));
 
-                if slot.disp == LeaseDisp::Inflight {
-                    // MarkDispatchUncertain
+                // MarkDispatchUncertain (dispatch.rs `settle_in` has no disposition guard)
+                if slot.disp != LeaseDisp::Uncertain {
                     let mut n = *self;
                     n.leases[i].as_mut().unwrap().disp = LeaseDisp::Uncertain;
                     out.push(("MarkDispatchUncertain", n));
+                }
 
+                if slot.disp == LeaseDisp::Inflight {
                     // CancelDispatchAnswered
                     let mut n = *self;
                     n.leases[i].as_mut().unwrap().disp = LeaseDisp::CancellingAnswered;
@@ -738,10 +735,11 @@ impl ModelState {
             out.push(("ReissueStop", n));
         }
 
-        // CompleteStopOnGoneEvidence
+        // CompleteStopOnGoneEvidence (cleanup.rs `unproven` refuses cross-generation leases)
         if self.stop_step == StepState::Armed
             && self.stop_session == self.epoch
             && self.binding == BindingState::Uncertain
+            && self.leases.iter().flatten().all(|l| l.gen == self.gen)
         {
             let mut n = *self;
             n.inst_state = InstState::Stopped;
@@ -774,7 +772,6 @@ impl ModelState {
         {
             let mut n = *self;
             n.rev_drift = true;
-            n.pending_start = true;
             out.push(("DeclareRevisionDrift", n));
         }
 
@@ -810,7 +807,6 @@ impl ModelState {
         {
             let mut n = *self;
             n.row_deleted = true;
-            n.pending_start = false;
             out.push(("ReconcileDeleteRetiredRow", n));
         }
 
@@ -907,34 +903,87 @@ fn bounded_tla_model_exhaustively_satisfies_all_safety_invariants() {
     assert!(saw_adopt_residency);
 }
 
-// T20 T33 T34 (ADR 0009): negative controls proving the formal invariants
-// actually reject buggy transitions (re-arming uncertain residency, arming
-// park over a held lease, shrinking peak footprint in flight, reopening over
-// a recorded closure, granting while suspended, and deleting a held row).
+// T20 T33 T34 (ADR 0009 A1): constructed negative-control states and
+// transitions proving every one of the 9 state invariants (plus TypeOK) and
+// every one of the 4 ActionSafety branches rejects violations.
 #[test]
-fn negative_control_mutations_trigger_their_safety_invariants() {
-    // 1. Re-arming an uncertain park violates ActionSafety:NoRearmUncertain.
-    let uncertain_park = ModelState {
+fn negative_control_states_and_transitions_trigger_every_safety_invariant() {
+    // TypeOK
+    let bad_type = ModelState {
+        epoch: MAX_EPOCH + 1,
+        ..ModelState::init()
+    };
+    assert_eq!(bad_type.check_invariants(), Err("TypeOK"));
+
+    // 1. InvNoDispatchWhenClosedOrNotReady
+    let closed_by_exit = ModelState {
         gen: 1,
         inst_state: InstState::Ready,
         binding: BindingState::Live,
-        owner_phase: OwnerPhase::ParkingPeak,
+        owner_phase: OwnerPhase::Ready,
+        dispatch_open: false,
+        closures: CLOSURE_ENGINE_EXIT,
+        ..ModelState::init()
+    };
+    let bad_reopen = ModelState {
+        dispatch_open: true,
+        ..closed_by_exit
+    };
+    assert_eq!(
+        bad_reopen.check_invariants(),
+        Err("InvNoDispatchWhenClosedOrNotReady")
+    );
+
+    // 2. InvUncertaintyRetainsAccounting
+    let bad_uncertain_released = ModelState {
+        gen: 1,
+        inst_state: InstState::Ready,
+        binding: BindingState::Released,
+        owner_phase: OwnerPhase::None,
         res_kind: ResKind::Park,
         res_step: StepState::Uncertain,
         res_session: 1,
         ..ModelState::init()
     };
-    uncertain_park.check_invariants().unwrap();
-    let rearmed = ModelState {
-        res_step: StepState::Armed,
-        ..uncertain_park
-    };
     assert_eq!(
-        uncertain_park.check_transition(&rearmed),
-        Err("ActionSafety:NoRearmUncertain")
+        bad_uncertain_released.check_invariants(),
+        Err("InvUncertaintyRetainsAccounting")
     );
 
-    // 2. Arming a park while an uncertain lease remains violates InvParkRequiresZeroLeases.
+    // 3. InvPeakNeverShrinksWhileInFlight
+    let bad_shrink = ModelState {
+        gen: 1,
+        inst_state: InstState::Parked,
+        binding: BindingState::Live,
+        owner_phase: OwnerPhase::Parked,
+        res_kind: ResKind::Restore,
+        res_step: StepState::Armed,
+        res_session: 1,
+        ..ModelState::init()
+    };
+    assert_eq!(
+        bad_shrink.check_invariants(),
+        Err("InvPeakNeverShrinksWhileInFlight")
+    );
+
+    // 4. InvActiveSessionOwnsArmedSteps
+    let stale_armed = ModelState {
+        epoch: 2,
+        gen: 1,
+        inst_state: InstState::Ready,
+        binding: BindingState::Live,
+        owner_phase: OwnerPhase::ParkingPeak,
+        res_kind: ResKind::Park,
+        res_step: StepState::Armed,
+        res_session: 1,
+        ..ModelState::init()
+    };
+    assert_eq!(
+        stale_armed.check_invariants(),
+        Err("InvActiveSessionOwnsArmedSteps")
+    );
+
+    // 5. InvParkRequiresZeroLeases
     let mut bad_park_with_lease = ModelState {
         gen: 1,
         inst_state: InstState::Ready,
@@ -955,46 +1004,112 @@ fn negative_control_mutations_trigger_their_safety_invariants() {
         Err("InvParkRequiresZeroLeases")
     );
 
-    // 3. Shrinking peak footprint while an armed restore is in flight violates InvPeakNeverShrinksWhileInFlight.
-    let bad_shrink = ModelState {
+    // 6. InvNoReleaseWithoutGoneEvidence
+    let bad_owner_without_binding = ModelState {
+        gen: 1,
+        inst_state: InstState::Stopped,
+        binding: BindingState::Released,
+        owner_phase: OwnerPhase::Ready,
+        ..ModelState::init()
+    };
+    assert_eq!(
+        bad_owner_without_binding.check_invariants(),
+        Err("InvNoReleaseWithoutGoneEvidence")
+    );
+
+    // 7. InvReconcileNeverDeletesHeld
+    let bad_delete = ModelState {
+        gen: 1,
+        inst_state: InstState::Ready,
+        binding: BindingState::Live,
+        owner_phase: OwnerPhase::Ready,
+        retiring: true,
+        row_deleted: true,
+        ..ModelState::init()
+    };
+    assert_eq!(
+        bad_delete.check_invariants(),
+        Err("InvReconcileNeverDeletesHeld")
+    );
+
+    // 8. InvLeaseBoundsIncludeUncertain (fixed-size slot array enforces <= MAX_LEASES;
+    //    verify saturating the array with uncertain leases still passes the invariant
+    //    and leaves no empty slot for GrantDispatch).
+    let mut full_uncertain = ModelState {
+        gen: 1,
+        inst_state: InstState::Ready,
+        binding: BindingState::Live,
+        owner_phase: OwnerPhase::Ready,
+        dispatch_open: true,
+        ..ModelState::init()
+    };
+    full_uncertain.leases.fill(Some(LeaseSlot {
+        gen: 1,
+        sess: 1,
+        disp: LeaseDisp::Uncertain,
+    }));
+    full_uncertain.check_invariants().unwrap();
+    assert!(full_uncertain.first_empty_slot().is_none());
+    assert!(
+        !full_uncertain
+            .successors()
+            .iter()
+            .any(|(name, _)| *name == "GrantDispatch"),
+        "uncertain leases must occupy capacity and block further GrantDispatch"
+    );
+
+    // 9. InvResidencyConsistency
+    let bad_consistency = ModelState {
         gen: 1,
         inst_state: InstState::Parked,
         binding: BindingState::Live,
         owner_phase: OwnerPhase::Parked,
         res_kind: ResKind::Restore,
-        res_step: StepState::Armed,
+        res_step: StepState::Planned,
         res_session: 1,
+        reopens_dispatch: true,
         ..ModelState::init()
     };
     assert_eq!(
-        bad_shrink.check_invariants(),
-        Err("InvPeakNeverShrinksWhileInFlight")
+        bad_consistency.check_invariants(),
+        Err("InvResidencyConsistency")
     );
 
-    // 4. Reopening dispatch despite an EngineExit closure violates InvNoDispatchWhenClosedOrNotReady & ActionSafety.
-    let closed_by_exit = ModelState {
+    // ActionSafety branch 1: NoRearmUncertain
+    let uncertain_park = ModelState {
         gen: 1,
         inst_state: InstState::Ready,
         binding: BindingState::Live,
-        owner_phase: OwnerPhase::Ready,
-        dispatch_open: false,
-        closures: CLOSURE_ENGINE_EXIT,
+        owner_phase: OwnerPhase::ParkingPeak,
+        res_kind: ResKind::Park,
+        res_step: StepState::Uncertain,
+        res_session: 1,
         ..ModelState::init()
     };
-    let bad_reopen = ModelState {
-        dispatch_open: true,
-        ..closed_by_exit
+    uncertain_park.check_invariants().unwrap();
+    let rearmed = ModelState {
+        res_step: StepState::Armed,
+        ..uncertain_park
     };
     assert_eq!(
-        bad_reopen.check_invariants(),
-        Err("InvNoDispatchWhenClosedOrNotReady")
-    );
-    assert_eq!(
-        closed_by_exit.check_transition(&bad_reopen),
-        Err("ActionSafety:NoReopenOverClosureOrRestart")
+        uncertain_park.check_transition(&rearmed),
+        Err("ActionSafety:NoRearmUncertain")
     );
 
-    // 5. Granting a lease while suspended violates ActionSafety:NoGrantWhenClosed.
+    // ActionSafety branch 2: UncertainClearedWithoutGoneEvidence
+    let cleared_while_live = ModelState {
+        res_kind: ResKind::None,
+        res_step: StepState::None,
+        res_session: 0,
+        owner_phase: OwnerPhase::Ready,
+        ..uncertain_park
+    };
+    assert_eq!(
+        uncertain_park.check_transition(&cleared_while_live),
+        Err("ActionSafety:UncertainClearedWithoutGoneEvidence")
+    );
+
+    // ActionSafety branch 3: NoGrantWhenClosed
     let suspended_ready = ModelState {
         gen: 1,
         inst_state: InstState::Ready,
@@ -1015,19 +1130,10 @@ fn negative_control_mutations_trigger_their_safety_invariants() {
         Err("ActionSafety:NoGrantWhenClosed")
     );
 
-    // 6. Deleting a retiring row while binding/owner is still held violates InvReconcileNeverDeletesHeld.
-    let bad_delete = ModelState {
-        gen: 1,
-        inst_state: InstState::Ready,
-        binding: BindingState::Live,
-        owner_phase: OwnerPhase::Ready,
-        retiring: true,
-        row_deleted: true,
-        ..ModelState::init()
-    };
+    // ActionSafety branch 4: NoReopenOverClosureOrRestart
     assert_eq!(
-        bad_delete.check_invariants(),
-        Err("InvReconcileNeverDeletesHeld")
+        closed_by_exit.check_transition(&bad_reopen),
+        Err("ActionSafety:NoReopenOverClosureOrRestart")
     );
 }
 
@@ -1284,9 +1390,10 @@ impl Lab {
     }
 }
 
-// T10 T18 T33 T34 (ADR 0009, SPEC §10): an uncertain dispatch lease blocks
-// `arm_residency(Park)` as `Draining`; settling the lease unblocks arming; and
-// a coordinator restart turns active leases into retired uncertain leases that
+// T18 T33 T34 (ADR 0009 A1, SPEC §10): an uncertain dispatch lease blocks
+// `arm_residency(Park)` as `Draining`, closed dispatch refuses late grants
+// (`DispatchError::Closed`), settling the lease unblocks arming, and a
+// coordinator restart turns active leases into retired uncertain leases that
 // fence the old session and block dispatch reopening until quiescence settles them.
 #[test]
 fn uncertain_dispatch_lease_blocks_park_arm_and_counts_across_restart() {
@@ -1326,6 +1433,20 @@ fn uncertain_dispatch_lease_blocks_park_arm_and_counts_across_restart() {
         )
         .unwrap();
     assert!(!lab.dispatch_enabled(&fence.deployment_id));
+    // T18: late work is refused once park closes dispatch.
+    assert!(matches!(
+        lab.store.grant_dispatch(
+            &lab.session,
+            DispatchRequest {
+                deployment_id: &fence.deployment_id,
+                revision: fence.revision,
+                generation: fence.generation,
+                max_per_deployment: 2,
+                max_total: 4,
+            },
+        ),
+        Err(DispatchError::Closed)
+    ));
 
     // Park cannot arm while an uncertain lease remains charged.
     let observations = observed(1_150);
@@ -1440,6 +1561,8 @@ fn uncertain_dispatch_lease_blocks_park_arm_and_counts_across_restart() {
             .unwrap(),
         1
     );
+    // `abandon_retired_request_leases` checks freshness against the current
+    // session's ULID timestamp (wall clock), so `now` uses SystemTime::now().
     let now = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1496,7 +1619,7 @@ fn uncertain_dispatch_lease_blocks_park_arm_and_counts_across_restart() {
     let _ = init_step;
 }
 
-// T10 T20 (ADR 0009, ADR 0015): a recorded `EngineExit` closure dominates a
+// T18 T20 (ADR 0009 A1, ADR 0015): a recorded `EngineExit` closure dominates a
 // park's `reopens_dispatch` when the park is refused before effect; without
 // any closure, refusing a local park reopens dispatch.
 #[test]
@@ -1867,4 +1990,140 @@ fn armed_park_defers_reconcile_stop_while_planned_park_yields_and_restart_fences
         after_adopt.iter().any(|a| matches!(a, Reconciled::Stopped { deployment_id, reason: "revision", .. } if deployment_id == &armed_dep.deployment_id)),
         "new session should hand adopted uncertain park to revision stop: {after_adopt:?}"
     );
+}
+
+// T18 T20 T33 (ADR 0009 A1): an async readiness probe finishing after a park
+// (planned, armed, or uncertain) or an ordinary stop has been accepted must
+// NEVER reopen dispatch (or clear a host-session closure on remote). Regression
+// test for the TOCTOU gap exposed by the formal model in
+// `reverify_local_dispatch` and `reverify_remote_dispatch`.
+#[test]
+fn reverify_dispatch_refuses_to_reopen_during_planned_armed_or_uncertain_park_or_stop() {
+    let lab = Lab::new();
+    let fence = lab.deploy("reverify-park-race");
+    let init_step = lab.ready(&fence, 1_000, 800);
+    let binding: (String, String) = lab
+        .sql
+        .query_row(
+            "SELECT id, incarnation FROM runtime_bindings WHERE deployment_id=?1 AND state='live'",
+            [&fence.deployment_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let probe = |at: i64| RemoteReadinessEvidence {
+        binding_id: binding.0.clone(),
+        incarnation: binding.1.clone(),
+        identities: group(800),
+        observed_at_ms: at,
+        receipt: "fresh probe".into(),
+    };
+
+    // 1. Planned park: reverify must refuse and keep dispatch closed.
+    let park = lab
+        .store
+        .accept_park_command(
+            &lab.session,
+            "operator",
+            &fence.deployment_id,
+            fence.revision,
+            "park-race",
+            1_100,
+            61_100,
+        )
+        .unwrap();
+    assert!(!lab.dispatch_enabled(&fence.deployment_id));
+    assert!(matches!(
+        lab.store
+            .reverify_local_dispatch(&lab.session, &init_step, &probe(1_120), 1_120),
+        Err(LifecycleError::Conflict)
+    ));
+    assert!(!lab.dispatch_enabled(&fence.deployment_id));
+
+    // 2. Armed park: reverify must refuse, dispatch stays closed, and grant_dispatch fails.
+    let observations = observed(1_150);
+    let limits = lab.limits();
+    assert!(matches!(
+        lab.store
+            .arm_residency(
+                &lab.session,
+                &park.step_id,
+                lab.context(&observations, &limits, 1_150),
+            )
+            .unwrap(),
+        ResidencyArm::New(_)
+    ));
+    assert!(matches!(
+        lab.store
+            .reverify_local_dispatch(&lab.session, &init_step, &probe(1_160), 1_160),
+        Err(LifecycleError::Conflict)
+    ));
+    assert!(!lab.dispatch_enabled(&fence.deployment_id));
+    assert!(matches!(
+        lab.store.grant_dispatch(
+            &lab.session,
+            DispatchRequest {
+                deployment_id: &fence.deployment_id,
+                revision: fence.revision,
+                generation: fence.generation,
+                max_per_deployment: 2,
+                max_total: 4,
+            },
+        ),
+        Err(DispatchError::Closed)
+    ));
+
+    // 3. Uncertain park: reverify must still refuse and keep dispatch closed.
+    assert!(lab
+        .store
+        .mark_residency_uncertain(&lab.session, &park.step_id, "lost engine during park")
+        .unwrap());
+    assert!(matches!(
+        lab.store
+            .reverify_local_dispatch(&lab.session, &init_step, &probe(1_170), 1_170),
+        Err(LifecycleError::Conflict)
+    ));
+    assert!(!lab.dispatch_enabled(&fence.deployment_id));
+
+    // 4. Ordinary stop (which keeps desired_state='ready' and admission_enabled=1):
+    //    reverify must refuse while the stop run is open.
+    let stop_dep = lab.deploy("reverify-stop-race");
+    let stop_init = lab.ready(&stop_dep, 2_000, 900);
+    let stop_binding: (String, String) = lab
+        .sql
+        .query_row(
+            "SELECT id, incarnation FROM runtime_bindings WHERE deployment_id=?1 AND state='live'",
+            [&stop_dep.deployment_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    lab.store
+        .accept_ordinary_stop_command(
+            &lab.session,
+            "scheduler",
+            &stop_dep.deployment_id,
+            stop_dep.revision,
+            "ord-stop-1",
+            2_100,
+            62_100,
+        )
+        .unwrap();
+    assert!(!lab.dispatch_enabled(&stop_dep.deployment_id));
+    let stop_probe = RemoteReadinessEvidence {
+        binding_id: stop_binding.0,
+        incarnation: stop_binding.1,
+        identities: group(900),
+        observed_at_ms: 2_120,
+        receipt: "fresh probe".into(),
+    };
+    // 4. Ordinary stop: reverify must refuse (either Stale from generation/
+    //    admission fence or Conflict from the open stop run) and keep dispatch closed.
+    assert!(
+        matches!(
+            lab.store
+                .reverify_local_dispatch(&lab.session, &stop_init, &stop_probe, 2_120),
+            Err(LifecycleError::Conflict | LifecycleError::Stale)
+        ),
+        "ordinary stop must refuse reverify"
+    );
+    assert!(!lab.dispatch_enabled(&stop_dep.deployment_id));
 }

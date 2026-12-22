@@ -2,7 +2,7 @@
 \* Bounded formal model of Keystone's proof-carrying single-instance lifecycle,
 \* residency transitions (park / restore), coordinator session fencing,
 \* request-lease dispatch (including cancelling and uncertain leases),
-\* verified cleanup, and reconciliation (ADR 0009, ADR 0013, ADR 0015,
+\* verified cleanup, and reconciliation (ADR 0009 A1, ADR 0013, ADR 0015,
 \* SPEC §§6.1-6.5, §7.3, §10, §13.2).
 \*
 \* Authoritative Rust modules mirrored by this specification:
@@ -10,6 +10,8 @@
 \*   - crates/keystone-store/src/ordinary_lifecycle/park.rs
 \*   - crates/keystone-store/src/ordinary_lifecycle/reconcile.rs
 \*   - crates/keystone-store/src/ordinary_lifecycle/cleanup.rs
+\*   - crates/keystone-store/src/ordinary_lifecycle/local_recovery.rs
+\*   - crates/keystone-store/src/ordinary_lifecycle/recovery.rs
 \*   - crates/keystone-store/src/ordinary_lifecycle/retired_leases.rs
 \*   - crates/keystone-store/src/request_lease_cancellations.rs
 \*   - crates/keystone-store/src/switch_state.rs
@@ -45,35 +47,36 @@ VARIABLES
     stopSession,      \* 0..MaxEpoch (session owning open stop step; 0 if none)
     retiring,         \* BOOLEAN: deployment_instances.state = 'retiring'
     revDrift,         \* BOOLEAN: instance revision != declared revision
-    pendingStart,     \* BOOLEAN: pending_start_until_ms IS NOT NULL
     rowDeleted,       \* BOOLEAN: reconcile deleted the retired instance row
-    leases            \* [1..MaxLeases -> {"empty"} \cup LeaseRecord]
+    leases            \* [1..MaxLeases -> LeaseSlotValues]
 
 vars == <<
     epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
     suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
-    stopSession, retiring, revDrift, pendingStart, rowDeleted, leases
+    stopSession, retiring, revDrift, rowDeleted, leases
 >>
 
 ClosureReasons == {"switch", "host_session", "engine_exit"}
-LeaseDispositions == {
+ActiveLeaseDispositions == {
     "inflight",
     "cancelling_answered",
     "cancelling_unanswered",
     "uncertain"
 }
 LeaseSlots == 1..MaxLeases
+\* Record-typed sentinel so TLC never compares a record against a non-record string.
+NoLease == [gen |-> 0, sess |-> 0, disp |-> "none"]
 LeaseRecords == [
     gen: 1..MaxGen,
     sess: 1..MaxEpoch,
-    disp: LeaseDispositions
+    disp: ActiveLeaseDispositions
 ]
-LeaseSlotValues == {"empty"} \cup LeaseRecords
+LeaseSlotValues == {NoLease} \cup LeaseRecords
 
-ActiveLeaseSlots == {i \in LeaseSlots : leases[i] # "empty"}
+ActiveLeaseSlots == {i \in LeaseSlots : leases[i] # NoLease}
 ActiveLeaseCount == Cardinality(ActiveLeaseSlots)
 RetiredLeaseSlots == {
-    i \in LeaseSlots : leases[i] # "empty" /\ leases[i].sess < epoch
+    i \in LeaseSlots : leases[i] # NoLease /\ leases[i].sess < epoch
 }
 HasRetiredLeases == RetiredLeaseSlots # {}
 HasAnyLease == ActiveLeaseSlots # {}
@@ -84,11 +87,14 @@ HasActiveStep == resStep \in {"planned", "armed", "uncertain"}
 \* Lowest unused lease slot (canonical allocation avoids symmetric duplicates).
 FirstEmptySlot ==
     CHOOSE i \in LeaseSlots :
-        leases[i] = "empty" /\ \A j \in 1..(i - 1) : leases[j] # "empty"
+        leases[i] = NoLease /\ \A j \in 1..(i - 1) : leases[j] # NoLease
 
-\* Whether a park or restore may reopen dispatch_enabled (park.rs `reopen`,
-\* `complete(Restore)`): Ready, not suspended, no closure reasons, and no
-\* retired-session request leases awaiting quiescence (retired_leases.rs).
+\* Combined gate-reopen condition:
+\* - `park.rs` `reopen` / `complete(Restore)` check `~suspended` and `closures = {}`
+\*   (retired leases are already ruled out there because `reopens_dispatch` is
+\*   cleared on restart and `Park` arms/completes only with zero leases);
+\* - `reverify_local_dispatch` / `reverify_remote_dispatch` additionally enforce
+\*   `retired_leases::require_settled` (`~HasRetiredLeases`) and no open run.
 CanReopenDispatch(nextClosures) ==
     /\ ~suspended
     /\ nextClosures = {}
@@ -111,7 +117,6 @@ TypeOK ==
     /\ stopSession \in 0..MaxEpoch
     /\ retiring \in BOOLEAN
     /\ revDrift \in BOOLEAN
-    /\ pendingStart \in BOOLEAN
     /\ rowDeleted \in BOOLEAN
     /\ leases \in [LeaseSlots -> LeaseSlotValues]
 
@@ -132,9 +137,8 @@ Init ==
     /\ stopSession = 0
     /\ retiring = FALSE
     /\ revDrift = FALSE
-    /\ pendingStart = FALSE
     /\ rowDeleted = FALSE
-    /\ leases = [i \in LeaseSlots |-> "empty"]
+    /\ leases = [i \in LeaseSlots |-> NoLease]
 
 \* ---------------------------------------------------------------------------
 \* Coordinator session restart (dispatch.rs `begin_coordinator_session`)
@@ -151,13 +155,13 @@ BeginCoordinatorSession ==
     /\ stopStep' = IF stopStep = "armed" THEN "uncertain" ELSE stopStep
     /\ leases' = [
            i \in LeaseSlots |->
-               IF leases[i] = "empty" THEN "empty"
+               IF leases[i] = NoLease THEN NoLease
                ELSE [leases[i] EXCEPT !.disp = "uncertain"]
        ]
     /\ UNCHANGED <<
            gen, instState, binding, ownerPhase, suspended, resKind,
            resSession, reopensDispatch, stopSession, retiring, revDrift,
-           pendingStart, rowDeleted
+           rowDeleted
        >>
 
 \* ---------------------------------------------------------------------------
@@ -180,7 +184,6 @@ CompleteColdStart ==
     /\ dispatchOpen' = TRUE
     /\ closures' = {}
     /\ revDrift' = FALSE
-    /\ pendingStart' = FALSE
     /\ UNCHANGED <<
            epoch, suspended, resKind, resStep, resSession, reopensDispatch,
            stopStep, stopSession, retiring, rowDeleted, leases
@@ -190,13 +193,15 @@ CompleteColdStart ==
 \* Dispatch & request-lease transitions (dispatch.rs, request_lease_cancellations.rs,
 \* retired_leases.rs, switch_state.rs)
 \* ---------------------------------------------------------------------------
+\* `dispatch.rs` `grant_in` enforces `instState = "ready"`, `dispatchOpen`,
+\* `~suspended`, and `ActiveLeaseCount < MaxLeases`; closures and retired leases
+\* are kept out by invariant `InvNoDispatchWhenClosedOrNotReady` (which proves
+\* `dispatchOpen` is FALSE whenever closures or retired leases exist).
 GrantDispatch ==
     /\ ~rowDeleted
     /\ instState = "ready"
     /\ dispatchOpen
     /\ ~suspended
-    /\ closures = {}
-    /\ ~HasRetiredLeases
     /\ ActiveLeaseCount < MaxLeases
     /\ leases' = [
            leases EXCEPT ![FirstEmptySlot] = [
@@ -208,58 +213,60 @@ GrantDispatch ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted
+           stopSession, retiring, revDrift, rowDeleted
        >>
 
 \* Current session settles its own lease on completion evidence.
 FinishDispatch(i) ==
     /\ i \in LeaseSlots
-    /\ leases[i] # "empty"
+    /\ leases[i] # NoLease
     /\ leases[i].sess = epoch
-    /\ leases' = [leases EXCEPT ![i] = "empty"]
+    /\ leases' = [leases EXCEPT ![i] = NoLease]
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted
+           stopSession, retiring, revDrift, rowDeleted
        >>
 
-\* Current session marks its own in-flight lease uncertain; it stays counted.
+\* Current session marks any non-uncertain lease of its own session uncertain
+\* (`dispatch.rs` `settle_in` has no disposition guard, so inflight or
+\* cancelling leases can become uncertain; they remain counted).
 MarkDispatchUncertain(i) ==
     /\ i \in LeaseSlots
-    /\ leases[i] # "empty"
+    /\ leases[i] # NoLease
     /\ leases[i].sess = epoch
-    /\ leases[i].disp = "inflight"
+    /\ leases[i].disp # "uncertain"
     /\ leases' = [leases EXCEPT ![i].disp = "uncertain"]
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted
+           stopSession, retiring, revDrift, rowDeleted
        >>
 
 \* Client hang-up after the engine answered: settles on later quiescence.
 CancelDispatchAnswered(i) ==
     /\ i \in LeaseSlots
-    /\ leases[i] # "empty"
+    /\ leases[i] # NoLease
     /\ leases[i].sess = epoch
     /\ leases[i].disp = "inflight"
     /\ leases' = [leases EXCEPT ![i].disp = "cancelling_answered"]
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted
+           stopSession, retiring, revDrift, rowDeleted
        >>
 
 \* Client hang-up before the engine answered: settles only on verified exit.
 CancelDispatchUnanswered(i) ==
     /\ i \in LeaseSlots
-    /\ leases[i] # "empty"
+    /\ leases[i] # NoLease
     /\ leases[i].sess = epoch
     /\ leases[i].disp = "inflight"
     /\ leases' = [leases EXCEPT ![i].disp = "cancelling_unanswered"]
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted
+           stopSession, retiring, revDrift, rowDeleted
        >>
 
 \* Engine quiescence closes cancelling_answered leases of the current session
@@ -268,21 +275,21 @@ SettleAnsweredCancellationsOnQuiescence ==
     /\ instState = "ready"
     /\ binding = "live"
     /\ \E i \in LeaseSlots :
-           leases[i] # "empty"
+           leases[i] # NoLease
         /\ leases[i].sess = epoch
         /\ leases[i].disp = "cancelling_answered"
     /\ leases' = [
            i \in LeaseSlots |->
-               IF leases[i] # "empty"
+               IF leases[i] # NoLease
                   /\ leases[i].sess = epoch
                   /\ leases[i].disp = "cancelling_answered"
-               THEN "empty"
+               THEN NoLease
                ELSE leases[i]
        ]
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted
+           stopSession, retiring, revDrift, rowDeleted
        >>
 
 \* retired_leases.rs `abandon_retired_request_leases`: closes retired sessions'
@@ -294,16 +301,18 @@ AbandonRetiredLeasesOnQuiescence ==
     /\ \A i \in RetiredLeaseSlots : leases[i].gen = gen
     /\ leases' = [
            i \in LeaseSlots |->
-               IF i \in RetiredLeaseSlots THEN "empty" ELSE leases[i]
+               IF i \in RetiredLeaseSlots THEN NoLease ELSE leases[i]
        ]
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted
+           stopSession, retiring, revDrift, rowDeleted
        >>
 
-\* Fresh readiness supervision reopens a closed Ready gate once retired leases
-\* and closures are cleared and no park/stop is open.
+\* local_recovery.rs `reverify_local_dispatch` / recovery.rs
+\* `reverify_remote_dispatch`: fresh readiness reopens a closed Ready gate only
+\* when retired leases are settled, closures/suspension allow it, and no
+\* lifecycle run (park, restore, or stop) is open or uncertain.
 ReopenOnFreshReadiness ==
     /\ ~rowDeleted
     /\ instState = "ready"
@@ -315,7 +324,7 @@ ReopenOnFreshReadiness ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, closures, suspended,
            resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted, leases
+           stopSession, retiring, revDrift, rowDeleted, leases
        >>
 
 RecordClosure(r) ==
@@ -327,7 +336,7 @@ RecordClosure(r) ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, suspended, resKind,
            resStep, resSession, reopensDispatch, stopStep, stopSession,
-           retiring, revDrift, pendingStart, rowDeleted, leases
+           retiring, revDrift, rowDeleted, leases
        >>
 
 ClearClosure(r) ==
@@ -336,7 +345,7 @@ ClearClosure(r) ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, suspended,
            resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted, leases
+           stopSession, retiring, revDrift, rowDeleted, leases
        >>
 
 ToggleSuspended ==
@@ -344,7 +353,7 @@ ToggleSuspended ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted, leases
+           stopSession, retiring, revDrift, rowDeleted, leases
        >>
 
 \* ---------------------------------------------------------------------------
@@ -363,8 +372,7 @@ AcceptPark ==
     /\ dispatchOpen' = FALSE
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, closures, suspended,
-           stopStep, stopSession, retiring, revDrift, pendingStart,
-           rowDeleted, leases
+           stopStep, stopSession, retiring, revDrift, rowDeleted, leases
        >>
 
 \* Park arms only once every request lease on this instance is gone (SPEC §10).
@@ -381,7 +389,7 @@ ArmPark ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, dispatchOpen, closures, suspended,
            resKind, resSession, reopensDispatch, stopStep, stopSession,
-           retiring, revDrift, pendingStart, rowDeleted, leases
+           retiring, revDrift, rowDeleted, leases
        >>
 
 CompletePark ==
@@ -401,7 +409,7 @@ CompletePark ==
     /\ reopensDispatch' = FALSE
     /\ UNCHANGED <<
            epoch, gen, binding, closures, suspended, stopStep, stopSession,
-           retiring, revDrift, pendingStart, rowDeleted, leases
+           retiring, revDrift, rowDeleted, leases
        >>
 
 \* Planned park cancelled (deadline or parked_capacity refusal before arm).
@@ -419,12 +427,11 @@ CancelPlannedPark ==
            ELSE dispatchOpen
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, closures, suspended,
-           stopStep, stopSession, retiring, revDrift, pendingStart,
-           rowDeleted, leases
+           stopStep, stopSession, retiring, revDrift, rowDeleted, leases
        >>
 
 \* Armed park refused before any engine effect: restores Ready footprint;
-\* reopens dispatch only if reopensDispatch and no closure / suspension / retired lease.
+\* reopens dispatch only if reopensDispatch and no closure / suspension.
 RefuseArmedPark ==
     /\ resKind = "park"
     /\ resStep = "armed"
@@ -441,7 +448,7 @@ RefuseArmedPark ==
            ELSE dispatchOpen
     /\ UNCHANGED <<
            epoch, gen, instState, binding, closures, suspended, stopStep,
-           stopSession, retiring, revDrift, pendingStart, rowDeleted, leases
+           stopSession, retiring, revDrift, rowDeleted, leases
        >>
 
 MarkResidencyUncertain ==
@@ -452,7 +459,7 @@ MarkResidencyUncertain ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, closures, suspended,
            resKind, resSession, reopensDispatch, stopStep, stopSession,
-           retiring, revDrift, pendingStart, rowDeleted, leases
+           retiring, revDrift, rowDeleted, leases
        >>
 
 AcceptRestore ==
@@ -467,8 +474,8 @@ AcceptRestore ==
     /\ reopensDispatch' = FALSE
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
-           suspended, stopStep, stopSession, retiring, revDrift, pendingStart,
-           rowDeleted, leases
+           suspended, stopStep, stopSession, retiring, revDrift, rowDeleted,
+           leases
        >>
 
 ArmRestore ==
@@ -483,7 +490,7 @@ ArmRestore ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, dispatchOpen, closures, suspended,
            resKind, resSession, reopensDispatch, stopStep, stopSession,
-           retiring, revDrift, pendingStart, rowDeleted, leases
+           retiring, revDrift, rowDeleted, leases
        >>
 
 CompleteRestore ==
@@ -502,7 +509,7 @@ CompleteRestore ==
     /\ reopensDispatch' = FALSE
     /\ UNCHANGED <<
            epoch, gen, binding, closures, suspended, stopStep, stopSession,
-           retiring, revDrift, pendingStart, rowDeleted, leases
+           retiring, revDrift, rowDeleted, leases
        >>
 
 CancelPlannedRestore ==
@@ -515,8 +522,8 @@ CancelPlannedRestore ==
     /\ reopensDispatch' = FALSE
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
-           suspended, stopStep, stopSession, retiring, revDrift, pendingStart,
-           rowDeleted, leases
+           suspended, stopStep, stopSession, retiring, revDrift, rowDeleted,
+           leases
        >>
 
 RefuseArmedRestore ==
@@ -531,8 +538,7 @@ RefuseArmedRestore ==
     /\ reopensDispatch' = FALSE
     /\ UNCHANGED <<
            epoch, gen, instState, binding, dispatchOpen, closures, suspended,
-           stopStep, stopSession, retiring, revDrift, pendingStart,
-           rowDeleted, leases
+           stopStep, stopSession, retiring, revDrift, rowDeleted, leases
        >>
 
 \* park.rs `adopt_residency`: after coordinator restart, a planned residency of
@@ -552,8 +558,8 @@ AdoptResidencyAfterRestart ==
             /\ reopensDispatch' = FALSE
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
-           suspended, stopStep, stopSession, retiring, revDrift, pendingStart,
-           rowDeleted, leases
+           suspended, stopStep, stopSession, retiring, revDrift, rowDeleted,
+           leases
        >>
 
 \* ---------------------------------------------------------------------------
@@ -579,7 +585,7 @@ AcceptStop ==
        ELSE UNCHANGED <<resKind, resStep, resSession, reopensDispatch>>
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, closures, suspended,
-           retiring, revDrift, pendingStart, rowDeleted, leases
+           retiring, revDrift, rowDeleted, leases
        >>
 
 ArmStop ==
@@ -592,7 +598,7 @@ ArmStop ==
     /\ UNCHANGED <<
            epoch, gen, instState, ownerPhase, closures, suspended, resKind,
            resStep, resSession, reopensDispatch, stopSession, retiring,
-           revDrift, pendingStart, rowDeleted, leases
+           revDrift, rowDeleted, leases
        >>
 
 MarkStopUncertain ==
@@ -603,7 +609,7 @@ MarkStopUncertain ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, closures, suspended,
            resKind, resStep, resSession, reopensDispatch, stopSession,
-           retiring, revDrift, pendingStart, rowDeleted, leases
+           retiring, revDrift, rowDeleted, leases
        >>
 
 \* Fresh cleanup retry after an uncertain stop (or superseding a retired
@@ -618,16 +624,18 @@ ReissueStop ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, closures, suspended,
            resKind, resStep, resSession, reopensDispatch, retiring, revDrift,
-           pendingStart, rowDeleted, leases
+           rowDeleted, leases
        >>
 
 \* cleanup.rs `complete_ordinary_cleanup` + park.rs `settle_after_cleanup`:
 \* Only verified gone evidence releases the binding, owner reservation, leases
-\* on this fence, and any uncertain park/restore handed to the stop.
+\* on this fence (`unproven` refuses if a lease from another generation exists),
+\* and any uncertain park/restore handed to the stop.
 CompleteStopOnGoneEvidence ==
     /\ stopStep = "armed"
     /\ stopSession = epoch
     /\ binding = "uncertain"
+    /\ \A i \in ActiveLeaseSlots : leases[i].gen = gen
     /\ instState' = "stopped"
     /\ binding' = "released"
     /\ ownerPhase' = "none"
@@ -639,9 +647,9 @@ CompleteStopOnGoneEvidence ==
     /\ reopensDispatch' = FALSE
     /\ stopStep' = "none"
     /\ stopSession' = 0
-    /\ leases' = [i \in LeaseSlots |-> "empty"]
+    /\ leases' = [i \in LeaseSlots |-> NoLease]
     /\ UNCHANGED <<
-           epoch, gen, suspended, retiring, revDrift, pendingStart, rowDeleted
+           epoch, gen, suspended, retiring, revDrift, rowDeleted
        >>
 
 \* ---------------------------------------------------------------------------
@@ -654,7 +662,7 @@ DeclareCountDecrease ==
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
-           stopSession, revDrift, pendingStart, rowDeleted, leases
+           stopSession, revDrift, rowDeleted, leases
        >>
 
 DeclareRevisionDrift ==
@@ -663,7 +671,6 @@ DeclareRevisionDrift ==
     /\ binding # "released"
     /\ ~revDrift
     /\ revDrift' = TRUE
-    /\ pendingStart' = TRUE
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
@@ -673,7 +680,7 @@ DeclareRevisionDrift ==
 \* reconcile.rs `act`: while held, stops a retiring or revision-drifted
 \* instance unless a stop or activate run is already open. Note: an uncertain
 \* restore has action='activate' so reconcile leaves it to wake cleanup; a
-\* planned or uncertain park yields to stop; an armed park refuses takeover.
+\* planned or adopted uncertain park yields to stop; an armed park refuses takeover.
 ReconcileStopHeld ==
     /\ ~rowDeleted
     /\ binding # "released"
@@ -693,7 +700,7 @@ ReconcileStopHeld ==
        ELSE UNCHANGED <<resKind, resStep, resSession, reopensDispatch>>
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, closures, suspended,
-           retiring, revDrift, pendingStart, rowDeleted, leases
+           retiring, revDrift, rowDeleted, leases
        >>
 
 \* reconcile.rs `act`: removes a retiring row only once nothing is held and
@@ -706,7 +713,6 @@ ReconcileDeleteRetiredRow ==
     /\ ~HasActiveStep
     /\ ~HasAnyLease
     /\ rowDeleted' = TRUE
-    /\ pendingStart' = FALSE
     /\ UNCHANGED <<
            epoch, gen, instState, binding, ownerPhase, dispatchOpen, closures,
            suspended, resKind, resStep, resSession, reopensDispatch, stopStep,
@@ -752,7 +758,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 \* ---------------------------------------------------------------------------
-\* Named Safety Invariants (10 invariants matching Rust BFS checker)
+\* Named Safety Invariants (9 state invariants + ActionSafetySpec)
 \* ---------------------------------------------------------------------------
 
 \* 1. Dispatch gate is open only on Ready instances with live bindings, no
@@ -791,7 +797,7 @@ InvActiveSessionOwnsArmedSteps ==
     /\ (resStep = "armed" => resSession = epoch)
     /\ (stopStep = "armed" => stopSession = epoch)
     /\ \A i \in LeaseSlots :
-           leases[i] # "empty" /\ leases[i].disp # "uncertain"
+           leases[i] # NoLease /\ leases[i].disp # "uncertain"
                => leases[i].sess = epoch
 
 \* 5. A park never arms or completes while any request lease exists, and a
@@ -821,12 +827,11 @@ InvReconcileNeverDeletesHeld ==
         /\ ~HasActiveStep
         /\ ~dispatchOpen
 
-\* 8. Lease count bounds include uncertain and cancelling leases across all
-\*    generations and sessions.
+\* 8. Lease count bounds include uncertain and cancelling leases across sessions.
 InvLeaseBoundsIncludeUncertain ==
     ActiveLeaseCount <= MaxLeases
 
-\* 9. Residency step metadata is internally consistent.
+\* 9. Residency and stop step metadata are internally consistent.
 InvResidencyConsistency ==
     /\ (resStep = "none") <=> (resKind = "none")
     /\ (resStep = "none") <=> (resSession = 0)
