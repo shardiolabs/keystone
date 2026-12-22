@@ -1714,3 +1714,196 @@ fn start_precondition_parity_stopping_owned_running_with_pending_digest_and_unce
     );
     assert!(real_join.unwrap().joined());
 }
+
+// T14 T16 T30: beside a loaded live resident with realistic `available_bytes`,
+// missing paired resident samples return `unknown` (`admission_evidence_missing`,
+// `observations.<domain>.residents`) instead of a false definite refusal, while
+// paired resident samples admit with exact parity to `arm_step`.
+#[test]
+fn live_resident_requires_paired_residents_before_physical_refusal_and_admits_when_paired() {
+    use keystone_domain::resources::ProcessResident;
+
+    let (db, mut res_cfg, mut host) = fixture();
+    host["resource_policy"]["domains"]["unified"]["managed_limit"] = json!("110GiB");
+    host["resource_policy"]["domains"]["unified"]["free_reserve"] = json!("8GiB");
+    for phase in ["cold", "ready", "parking", "wake"] {
+        res_cfg["resources"][phase]["allocations"][0]["bytes"] = json!("60GiB");
+    }
+    res_cfg["resources"]["parked"]["allocations"][0]["bytes"] = json!("2GiB");
+
+    let mut cand_cfg = res_cfg.clone();
+    for phase in ["cold", "ready", "parking", "wake"] {
+        cand_cfg["resources"][phase]["allocations"][0]["bytes"] = json!("40GiB");
+    }
+
+    let eff = keystone_config::effective::resolve_effective(&res_cfg, &host).unwrap();
+    let host_name = eff.host.name.clone();
+    let initial_obs = obs("unified", 128 << 30, 120 << 30, 1_000);
+    db.store
+        .import_resource_policy(
+            &db.session,
+            &eff.host,
+            std::slice::from_ref(&initial_obs),
+            1_000,
+        )
+        .unwrap();
+
+    let resident = create_dep(&db, "k-res", res_cfg, "resident-60g", "/res", &host, 1_000);
+    let candidate = create_dep(
+        &db,
+        "k-cand",
+        cand_cfg,
+        "candidate-40g",
+        "/cand",
+        &host,
+        1_000,
+    );
+
+    // Bring resident Ready (worker PID 9501 on boot-1, start_ticks 1).
+    db.bring_ready(
+        &DeploymentFence {
+            deployment_id: resident.deployment_id.clone(),
+            revision: resident.revision,
+            generation: resident.generation,
+        },
+        &host_name,
+        std::slice::from_ref(&initial_obs),
+        1_000,
+        9500,
+    );
+
+    // Realistic post-load observation: 128 GiB total, ~68 GiB available because
+    // the 60 GiB resident is already allocated in RAM.
+    let loaded_obs = obs("unified", 128 << 30, 68 << 30, 1_400);
+
+    // 1. Without paired `ProcessResident` samples (`residents: []`), the query
+    //    MUST NOT emit a false definite refusal (`insufficient_memory` / `does_not_fit`);
+    //    it reports `unknown` with `observations.unified.residents`.
+    let unpaired = db
+        .store
+        .deployment_admission(
+            &candidate.deployment_id,
+            &input_with(&host_name, vec![loaded_obs.clone()], 1_500),
+        )
+        .unwrap();
+    assert_eq!(unpaired.verdict, AdmissionVerdict::Unknown, "{unpaired:?}");
+    assert_eq!(unpaired.admitted_now, None);
+    assert_eq!(
+        unpaired.reason.as_deref(),
+        Some("admission_evidence_missing")
+    );
+    assert!(
+        unpaired
+            .missing_fields
+            .iter()
+            .any(|f| f == "observations.unified.residents"),
+        "expected observations.unified.residents in {:?}",
+        unpaired.missing_fields
+    );
+    assert_eq!(
+        unpaired.instances[0].candidates[0].domains[0].physical_fits,
+        None
+    );
+
+    // 2. With paired `ProcessResident` samples for the resident's recorded PIDs,
+    //    the query credits the 60 GiB resident floor and reports `fits`!
+    let paired_residents = vec![
+        ProcessResident {
+            pid: 9500,
+            boot_id: "boot-1".into(),
+            start_ticks: 1,
+            bytes: 1_i64 << 30,
+            device_bytes: 0,
+            host_bytes: 1_i64 << 30,
+            per_device: Vec::new(),
+        },
+        ProcessResident {
+            pid: 9501,
+            boot_id: "boot-1".into(),
+            start_ticks: 1,
+            bytes: 59_i64 << 30,
+            device_bytes: 59_i64 << 30,
+            host_bytes: 0,
+            per_device: Vec::new(),
+        },
+    ];
+    let mut paired_obs_map = BTreeMap::new();
+    paired_obs_map.insert(
+        host_name.clone(),
+        CachedHostObservation {
+            samples: vec![loaded_obs.clone()],
+            residents: paired_residents.clone(),
+        },
+    );
+    let paired_input = AdmissionQueryInput {
+        now_ms: 1_500,
+        eligible_hosts: None,
+        ineligible_hosts: BTreeMap::new(),
+        observations: paired_obs_map,
+        protected: BTreeSet::new(),
+        activity: BTreeMap::new(),
+    };
+    let paired = db
+        .store
+        .deployment_admission(&candidate.deployment_id, &paired_input)
+        .unwrap();
+    assert_eq!(paired.verdict, AdmissionVerdict::Fits, "{paired:?}");
+    assert_eq!(paired.admitted_now, Some(true));
+    assert_eq!(
+        paired.instances[0].candidates[0].domains[0].physical_fits,
+        Some(true)
+    );
+
+    // 3. Conservative `Fits` even without `residents` when free memory is large
+    //    enough without crediting floors (116 - 40 - 60 = 16 >= 8 GiB reserve).
+    let roomy_obs = obs("unified", 128 << 30, 116 << 30, 1_400);
+    let conservative = db
+        .store
+        .deployment_admission(
+            &candidate.deployment_id,
+            &input_with(&host_name, vec![roomy_obs], 1_500),
+        )
+        .unwrap();
+    assert_eq!(
+        conservative.verdict,
+        AdmissionVerdict::Fits,
+        "{conservative:?}"
+    );
+
+    // 4. Real `accept_scoped_start_command` + `arm_step_with_residents` agrees and admits!
+    let started = db
+        .store
+        .accept_scoped_start_command(
+            &db.session,
+            "owner",
+            &candidate.deployment_id,
+            StartScope::All,
+            candidate.revision,
+            "start-cand-40g",
+            1_500,
+            101_500,
+            None,
+        )
+        .unwrap();
+    let policy = db.store.resource_policy(&host_name).unwrap().unwrap();
+    let limits = db.limits(&host_name);
+    let (_, armed_ctx) = db
+        .store
+        .arm_initialize_with_residents(
+            &db.session,
+            started.step_id(),
+            AdmissionContext::new(
+                std::slice::from_ref(&loaded_obs),
+                &limits,
+                1_500,
+                policy.controls.observation_ttl_ms,
+                policy.controls.max_parked as usize,
+            ),
+            &paired_residents,
+        )
+        .unwrap();
+    assert!(
+        armed_ctx.is_some(),
+        "arm_initialize_with_residents must admit beside paired 60 GiB resident"
+    );
+}

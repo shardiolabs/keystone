@@ -483,6 +483,14 @@ fn evaluate_one_deployment(
             Vec::new(),
         ));
     }
+    if super::check_managed_command_target(tx, deployment_id).is_err() {
+        return Ok(make_refusal(
+            AdmissionVerdict::DoesNotFit,
+            "unsupported",
+            "deployment does not have an accepted managed configuration".into(),
+            Vec::new(),
+        ));
+    }
     if suspended {
         return Ok(make_refusal(
             AdmissionVerdict::DoesNotFit,
@@ -878,16 +886,31 @@ fn evaluate_instance(
         .optional()?;
     let (_, last_host, observed_state, _lifecycle) = row.ok_or(AdmissionQueryError::NotFound)?;
 
-    // Check open lifecycle runs on this instance.
-    let open_run: Option<(String, String, i64)> = tx
+    // Check open `initialize` first (matching `placement::prepare` and T10,
+    // where a pending Stop before any process is recorded is superseded by
+    // joining the open `initialize`), then fall back to the newest open run.
+    let open_init: Option<(String, i64)> = tx
         .query_row(
-            "SELECT o.kind,r.state,r.revision FROM lifecycle_runs r JOIN operations o ON o.id=r.operation_id
-              WHERE r.deployment_id=?1 AND r.instance_index=?2 AND r.state IN ('queued','running','uncertain')
+            "SELECT r.state,r.revision FROM lifecycle_runs r JOIN operations o ON o.id=r.operation_id
+              WHERE r.deployment_id=?1 AND r.instance_index=?2 AND o.kind='initialize'
+                AND r.state IN ('queued','running','uncertain')
               ORDER BY r.rowid DESC LIMIT 1",
             params![deployment_id, instance],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
+    let open_run: Option<(String, String, i64)> = match open_init {
+        Some((state, run_rev)) => Some(("initialize".into(), state, run_rev)),
+        None => tx
+            .query_row(
+                "SELECT o.kind,r.state,r.revision FROM lifecycle_runs r JOIN operations o ON o.id=r.operation_id
+                  WHERE r.deployment_id=?1 AND r.instance_index=?2 AND r.state IN ('queued','running','uncertain')
+                  ORDER BY r.rowid DESC LIMIT 1",
+                params![deployment_id, instance],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?,
+    };
 
     if let Some((kind, state, run_rev)) = open_run {
         // Mirror `placement::prepare`: an in-flight `initialize` of the same
@@ -1026,27 +1049,11 @@ fn evaluate_instance(
     }
 
     // For a cold start (after join/already-running/retained checks, matching
-    // `placement::prepare` and `accept_start_in_transaction`), check unsettled
-    // group plans, checkpoint digests, and model sources.
-    if !is_wake {
-        let unsettled: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM group_plans WHERE deployment_id=?1 AND instance_index=?2 AND state!='settled')",
-            params![deployment_id, instance],
-            |r| r.get(0),
-        )?;
-        if unsettled {
-            return Ok(blocked_instance(
-                instance,
-                &observed_state,
-                "runtime_retained",
-                "instance has an unsettled group plan; cleanup must settle before relaunch",
-                InstanceStartOutcome::RuntimeRetained,
-            ));
-        }
-        let custom_gate = |verdict: AdmissionVerdict,
-                           reason: &str,
-                           detail: String,
-                           missing_fields: Vec<String>| {
+    // `placement::prepare`), check checkpoint digests BEFORE placement.
+    // Unsettled group plans and remote model sources are checked AFTER
+    // placement succeeds, matching `accept_start_in_transaction` precedence.
+    let custom_gate =
+        |verdict: AdmissionVerdict, reason: &str, detail: String, missing_fields: Vec<String>| {
             InstanceEval {
                 report: InstanceAdmissionReport {
                     instance_index: instance,
@@ -1071,6 +1078,7 @@ fn evaluate_instance(
                 },
             }
         };
+    if !is_wake {
         if let Err(err) = crate::checkpoint_digests::admit_start(tx, deployment_id, revision) {
             return Ok(match err {
                 LifecycleError::CheckpointDigestPending => custom_gate(
@@ -1095,28 +1103,6 @@ fn evaluate_instance(
                     AdmissionVerdict::DoesNotFit,
                     "checkpoint_unusable",
                     reason,
-                    Vec::new(),
-                ),
-                other => custom_gate(
-                    AdmissionVerdict::DoesNotFit,
-                    "lifecycle_conflict",
-                    other.to_string(),
-                    Vec::new(),
-                ),
-            });
-        }
-        if let Err(err) = crate::model_sources::admit_start(tx, deployment_id, revision) {
-            return Ok(match err {
-                LifecycleError::ModelSourcePending => custom_gate(
-                    AdmissionVerdict::Unknown,
-                    "model_source_pending",
-                    "declared remote model source is not yet verified on disk".into(),
-                    vec!["model_sources".into()],
-                ),
-                LifecycleError::ModelSourceFailed => custom_gate(
-                    AdmissionVerdict::DoesNotFit,
-                    "model_source_failed",
-                    "declared remote model source failed verification".into(),
                     Vec::new(),
                 ),
                 other => custom_gate(
@@ -1246,12 +1232,27 @@ fn evaluate_instance(
     }
 
     // Pass only fresh host observations to eviction-room planning (mirroring
-    // `switching::plan_in`, which receives fresh observations or `None`).
+    // `switching::plan_in`, which receives fresh paired observations or `None`).
+    // When a host has settled live/parked residents and no paired resident
+    // samples, omit it from `planning_obs` so eviction falls back to ledger
+    // room instead of double-counting un-evicted residents with zero floors.
+    let floor_eligible_owners = settled_floor_eligible_owners(tx)?;
     let mut planning_obs: switching::PlanningObservations = BTreeMap::new();
     for (h, o) in &input.observations {
         let Some(policy) = read_selected_policy(tx, h).ok().flatten() else {
             continue;
         };
+        let has_unpaired_live_resident = o.residents.is_empty()
+            && evict_hosts.iter().any(|c| {
+                c.host_id == *h
+                    && c.ledger
+                        .owners
+                        .keys()
+                        .any(|id| id != &owner && floor_eligible_owners.contains(id))
+            });
+        if has_unpaired_live_resident {
+            continue;
+        }
         let ttl = policy.controls.observation_ttl_ms;
         let fresh: Vec<MemoryObservation> = o
             .samples
@@ -1285,6 +1286,7 @@ fn evaluate_instance(
         let (cand_report, victim_owner_ids) = evaluate_candidate_host(
             tx,
             ledger_full,
+            &floor_eligible_owners,
             deployment_id,
             revision,
             instance,
@@ -1353,7 +1355,10 @@ fn evaluate_instance(
             .and_then(|h| owners.get(h))
             .cloned()
             .unwrap_or_default();
-        return Ok(finalize_group_instance(
+        return finalize_group_instance(
+            tx,
+            deployment_id,
+            revision,
             instance,
             is_wake,
             &observed_state,
@@ -1362,7 +1367,7 @@ fn evaluate_instance(
             &owners,
             &head_owner,
             candidate_reports,
-        ));
+        );
     }
 
     let placement_outcome = evaluate_placement(
@@ -1383,6 +1388,23 @@ fn evaluate_instance(
             placement,
             reclaims_parked,
         } => {
+            // Post-placement gates matching `accept_start_in_transaction` order:
+            // unsettled group plans, then remote model sources.
+            if !is_wake {
+                if let Some(eval) = check_post_placement_gates(
+                    tx,
+                    deployment_id,
+                    revision,
+                    instance,
+                    &observed_state,
+                    Some(placement.host_id.clone()),
+                    sticky_device.clone().or(placement.device.clone()),
+                    reclaims_parked,
+                    &candidate_reports,
+                )? {
+                    return Ok(eval);
+                }
+            }
             let chosen_report = candidate_reports
                 .iter()
                 .find(|c| c.host_id == placement.host_id);
@@ -1391,35 +1413,29 @@ fn evaluate_instance(
             let (verdict, reason, detail, missing_fields, start_outcome) = match chosen_report {
                 Some(r) if r.verdict == AdmissionVerdict::Fits => {
                     // Add hypothetical steady charge for subsequent instances of this deployment.
-                    if let Ok((raw, _)) = frozen_on_device(
+                    let (raw, _) = frozen_on_device(
                         tx,
                         deployment_id,
                         revision,
                         Some(&placement.host_id),
                         selected_device.as_deref(),
-                    ) {
-                        if let Ok(e) = decode_effective_snapshot(&raw) {
-                            if let Ok(steady) = super::startup::prospective_steady(
-                                tx,
-                                deployment_id,
-                                revision,
-                                instance,
-                                &placement.host_id,
-                                &e,
-                            ) {
-                                hypothetical_pending.push((
-                                    placement.host_id.clone(),
-                                    owner.clone(),
-                                    steady.clone(),
-                                ));
-                                evict_assumed_charges.push((
-                                    placement.host_id.clone(),
-                                    owner.clone(),
-                                    steady,
-                                ));
-                            }
-                        }
-                    }
+                    )?;
+                    let e = decode_effective_snapshot(&raw)
+                        .map_err(|_| AdmissionQueryError::CorruptData)?;
+                    let steady = super::startup::prospective_steady(
+                        tx,
+                        deployment_id,
+                        revision,
+                        instance,
+                        &placement.host_id,
+                        &e,
+                    )?;
+                    hypothetical_pending.push((
+                        placement.host_id.clone(),
+                        owner.clone(),
+                        steady.clone(),
+                    ));
+                    evict_assumed_charges.push((placement.host_id.clone(), owner.clone(), steady));
                     (
                         AdmissionVerdict::Fits,
                         None,
@@ -1537,26 +1553,24 @@ fn evaluate_instance(
                     for vo in victim_owners {
                         evict_assumed_released.insert(vo);
                     }
-                    if let Ok((raw, _)) = frozen_on_device(
+                    let (raw, _) = frozen_on_device(
                         tx,
                         deployment_id,
                         revision,
                         Some(&evict_host),
                         proj.device.as_deref(),
-                    ) {
-                        if let Ok(e) = decode_effective_snapshot(&raw) {
-                            if let Ok(steady) = super::startup::prospective_steady(
-                                tx,
-                                deployment_id,
-                                revision,
-                                instance,
-                                &evict_host,
-                                &e,
-                            ) {
-                                evict_assumed_charges.push((evict_host, owner, steady));
-                            }
-                        }
-                    }
+                    )?;
+                    let e = decode_effective_snapshot(&raw)
+                        .map_err(|_| AdmissionQueryError::CorruptData)?;
+                    let steady = super::startup::prospective_steady(
+                        tx,
+                        deployment_id,
+                        revision,
+                        instance,
+                        &evict_host,
+                        &e,
+                    )?;
+                    evict_assumed_charges.push((evict_host, owner, steady));
                     (AdmissionVerdict::NeedsRoom, proj)
                 } else {
                     let v = if code == "checkpoint_digest_pending" {
@@ -1597,7 +1611,101 @@ fn evaluate_instance(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn check_post_placement_gates(
+    tx: &Transaction<'_>,
+    deployment_id: &str,
+    revision: i64,
+    instance: u32,
+    observed_state: &str,
+    selected_host: Option<String>,
+    selected_device: Option<String>,
+    reclaims_parked: bool,
+    candidate_reports: &[CandidateAdmissionReport],
+) -> Result<Option<InstanceEval>, AdmissionQueryError> {
+    let unsettled: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM group_plans WHERE deployment_id=?1 AND instance_index=?2 AND state!='settled')",
+        params![deployment_id, instance],
+        |r| r.get(0),
+    )?;
+    if unsettled {
+        return Ok(Some(InstanceEval {
+            report: InstanceAdmissionReport {
+                instance_index: instance,
+                current_state: observed_state.to_owned(),
+                intended_transition: "cold_start",
+                verdict: AdmissionVerdict::DoesNotFit,
+                admitted_now: Some(false),
+                reason: Some("runtime_retained".into()),
+                detail: Some(
+                    "instance has an unsettled group plan; cleanup must settle before relaunch"
+                        .into(),
+                ),
+                missing_fields: Vec::new(),
+                selected_host,
+                selected_device,
+                reclaims_parked,
+                candidates: candidate_reports.to_vec(),
+                with_eviction: EvictionProjection::unavailable(
+                    "runtime_retained",
+                    Some("instance has an unsettled group plan".into()),
+                ),
+            },
+            start_outcome: InstanceOutcomeKind::Standard(InstanceStartOutcome::RuntimeRetained),
+        }));
+    }
+    if let Err(err) = crate::model_sources::admit_start(tx, deployment_id, revision) {
+        let (verdict, reason, detail, missing_fields) = match err {
+            LifecycleError::ModelSourcePending => (
+                AdmissionVerdict::Unknown,
+                "model_source_pending",
+                "declared remote model source is not yet verified on disk".to_owned(),
+                vec!["model_sources".to_owned()],
+            ),
+            LifecycleError::ModelSourceFailed => (
+                AdmissionVerdict::DoesNotFit,
+                "model_source_failed",
+                "declared remote model source failed verification".to_owned(),
+                Vec::new(),
+            ),
+            other => (
+                AdmissionVerdict::DoesNotFit,
+                "lifecycle_conflict",
+                other.to_string(),
+                Vec::new(),
+            ),
+        };
+        return Ok(Some(InstanceEval {
+            report: InstanceAdmissionReport {
+                instance_index: instance,
+                current_state: observed_state.to_owned(),
+                intended_transition: "cold_start",
+                verdict,
+                admitted_now: verdict.admitted_now(),
+                reason: Some(reason.to_owned()),
+                detail: Some(bound_bytes(&detail, 512)),
+                missing_fields: missing_fields.clone(),
+                selected_host,
+                selected_device,
+                reclaims_parked,
+                candidates: candidate_reports.to_vec(),
+                with_eviction: EvictionProjection::unavailable(reason, Some(detail.clone())),
+            },
+            start_outcome: InstanceOutcomeKind::Custom {
+                verdict,
+                reason: reason.to_owned(),
+                detail: Some(bound_bytes(&detail, 512)),
+                missing_fields,
+            },
+        }));
+    }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finalize_group_instance(
+    tx: &Transaction<'_>,
+    deployment_id: &str,
+    revision: i64,
     instance: u32,
     is_wake: bool,
     observed_state: &str,
@@ -1606,7 +1714,7 @@ fn finalize_group_instance(
     owners: &BTreeMap<String, String>,
     head_owner: &str,
     candidate_reports: Vec<CandidateAdmissionReport>,
-) -> InstanceEval {
+) -> Result<InstanceEval, AdmissionQueryError> {
     match evaluate_group_placement(
         members_no_reclaim,
         || Ok::<_, std::convert::Infallible>(members_with_reclaim.to_vec()),
@@ -1616,6 +1724,21 @@ fn finalize_group_instance(
     .unwrap()
     {
         GroupPlacementOutcome::Admitted { reclaims_parked } => {
+            if !is_wake {
+                if let Some(eval) = check_post_placement_gates(
+                    tx,
+                    deployment_id,
+                    revision,
+                    instance,
+                    observed_state,
+                    None,
+                    None,
+                    reclaims_parked,
+                    &candidate_reports,
+                )? {
+                    return Ok(eval);
+                }
+            }
             if let Some(unknown) = candidate_reports
                 .iter()
                 .find(|c| c.verdict == AdmissionVerdict::Unknown)
@@ -1624,7 +1747,7 @@ fn finalize_group_instance(
                     .reason
                     .clone()
                     .unwrap_or_else(|| ADMISSION_EVIDENCE_MISSING.into());
-                return InstanceEval {
+                return Ok(InstanceEval {
                     report: InstanceAdmissionReport {
                         instance_index: instance,
                         current_state: observed_state.to_owned(),
@@ -1649,7 +1772,7 @@ fn finalize_group_instance(
                         detail: unknown.detail.clone(),
                         missing_fields: unknown.missing_fields.clone(),
                     },
-                };
+                });
             }
             if let Some(refused) = candidate_reports
                 .iter()
@@ -1659,7 +1782,7 @@ fn finalize_group_instance(
                     .reason
                     .clone()
                     .unwrap_or_else(|| "insufficient_memory".into());
-                return InstanceEval {
+                return Ok(InstanceEval {
                     report: InstanceAdmissionReport {
                         instance_index: instance,
                         current_state: observed_state.to_owned(),
@@ -1684,9 +1807,9 @@ fn finalize_group_instance(
                         detail: refused.detail.clone(),
                         missing_fields: Vec::new(),
                     },
-                };
+                });
             }
-            InstanceEval {
+            Ok(InstanceEval {
                 report: InstanceAdmissionReport {
                     instance_index: instance,
                     current_state: observed_state.to_owned(),
@@ -1703,7 +1826,7 @@ fn finalize_group_instance(
                     with_eviction: EvictionProjection::no_eviction_needed(Some(true), None, None),
                 },
                 start_outcome: InstanceOutcomeKind::Standard(InstanceStartOutcome::Started),
-            }
+            })
         }
         GroupPlacementOutcome::Refused {
             code,
@@ -1763,7 +1886,7 @@ fn finalize_group_instance(
                     EvictionProjection::unavailable(code, Some(detail.clone())),
                 )
             };
-            InstanceEval {
+            Ok(InstanceEval {
                 report: InstanceAdmissionReport {
                     instance_index: instance,
                     current_state: observed_state.to_owned(),
@@ -1785,9 +1908,30 @@ fn finalize_group_instance(
                     beyond_limits,
                     is_gate,
                 }),
-            }
+            })
         }
     }
+}
+
+/// Settled live/parked owners that `resident_floors` credits when paired
+/// `ProcessResident` samples are available (mirroring `resident_floors.rs`).
+fn settled_floor_eligible_owners(
+    tx: &Transaction<'_>,
+) -> Result<BTreeSet<String>, AdmissionQueryError> {
+    let mut set = BTreeSet::new();
+    let mut stmt = tx.prepare(
+        "SELECT b.deployment_id,b.instance_index FROM runtime_bindings b
+           JOIN deployment_instances i ON i.deployment_id=b.deployment_id AND i.instance_index=b.instance_index
+          WHERE b.state='live' AND i.observed_state IN ('ready','parked')
+            AND NOT EXISTS(SELECT 1 FROM lifecycle_runs r WHERE r.deployment_id=i.deployment_id
+                   AND r.instance_index=i.instance_index AND r.state IN ('queued','running','uncertain'))",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?;
+    for row in rows {
+        let (dep, idx) = row?;
+        set.insert(instance_owner_id(&dep, idx));
+    }
+    Ok(set)
 }
 
 fn blocked_instance(
@@ -1821,6 +1965,7 @@ fn blocked_instance(
 fn evaluate_candidate_host(
     tx: &Transaction<'_>,
     ledger_full: &LedgerSnapshot,
+    floor_eligible_owners: &BTreeSet<String>,
     deployment_id: &str,
     revision: i64,
     instance: u32,
@@ -1964,7 +2109,7 @@ fn evaluate_candidate_host(
         ttl_ms,
     );
 
-    let domains: Vec<DomainAdmissionView> = domain_metrics
+    let mut domains: Vec<DomainAdmissionView> = domain_metrics
         .into_iter()
         .map(|m| {
             let est_domain = estimate.domains.iter().find(|d| d.domain == m.domain);
@@ -2064,7 +2209,34 @@ fn evaluate_candidate_host(
 
     // Evaluate physical admission on actual host ledger (with forecast removal
     // of reclaimable parked owners when SPEC §6.5 W5 reclamation applies).
-    let physical_outcome = match &policy {
+    // If no paired `ProcessResident` sample exists while other settled live/parked
+    // residents occupy a physically failing domain, do not emit a false definite
+    // `insufficient_memory` refusal (which would double-count their live memory
+    // against `available_bytes` because `resident_floors` returned empty); report
+    // `unknown` (`admission_evidence_missing`, `observations.<domain>.residents`).
+    // An `Admitted` outcome without resident floors remains strictly conservative
+    // and sound.
+    let domains_with_unpaired_live_residents: BTreeSet<String> = if residents.is_empty() {
+        phys_ledger
+            .owners
+            .iter()
+            .filter(|(id, fp)| {
+                id.as_str() != owner
+                    && floor_eligible_owners.contains(id.as_str())
+                    && matches!(fp.phase, ResourcePhase::Ready | ResourcePhase::Parked)
+            })
+            .flat_map(|(_, fp)| {
+                fp.allocations
+                    .iter()
+                    .filter(|a| a.bytes > 0)
+                    .map(|a| a.domain.clone())
+            })
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
+    let raw_physical_outcome = match &policy {
         Some(policy) => evaluate_physical_admission(
             &phys_ledger,
             owner,
@@ -2083,6 +2255,41 @@ fn evaluate_candidate_host(
             detail: "host has no published resource policy".into(),
             missing_fields: vec!["resource_policy".into()],
         },
+    };
+    let physical_outcome = match raw_physical_outcome {
+        PhysicalAdmissionOutcome::Refused {
+            code: "insufficient_memory",
+            ..
+        } if !domains_with_unpaired_live_residents.is_empty() => {
+            let failing_phys_domains: Vec<String> = domains
+                .iter()
+                .filter(|d| d.physical_fits == Some(false))
+                .map(|d| d.domain.clone())
+                .collect();
+            let definite_failure = failing_phys_domains
+                .iter()
+                .any(|d| !domains_with_unpaired_live_residents.contains(d));
+            if !failing_phys_domains.is_empty() && !definite_failure {
+                for dom in &mut domains {
+                    if dom.physical_fits == Some(false)
+                        && domains_with_unpaired_live_residents.contains(&dom.domain)
+                    {
+                        dom.physical_fits = None;
+                    }
+                }
+                PhysicalAdmissionOutcome::Unknown {
+                    code: ADMISSION_EVIDENCE_MISSING,
+                    detail: "physical admission cannot credit resident floors without paired resident samples".into(),
+                    missing_fields: failing_phys_domains
+                        .iter()
+                        .map(|d| format!("observations.{d}.residents"))
+                        .collect(),
+                }
+            } else {
+                raw_physical_outcome
+            }
+        }
+        other => other,
     };
     let physical_fits = match &physical_outcome {
         PhysicalAdmissionOutcome::Admitted => Some(true),

@@ -3,10 +3,12 @@
 //! - `GET /management/v1/deployments/{id}/admission`
 //! - `GET /management/v1/deployments/admission`
 //!
-//! Strictly no-effect: reads one coherent SQLite `Deferred` snapshot together
-//! with already-cached physical observations, host eligibility and router
-//! activity. Never triggers sampling, source pinning, hashing, drain/retirement
-//! expiry writes, reservations, journal writes, host RPCs or engine launches.
+//! Strictly no-effect: captures in-memory controller state before acquiring the
+//! `owned_state` lock, serializes read-only SQLite reads under that lock, and
+//! runs the admission evaluation itself inside one SQLite `Deferred` read
+//! transaction. Never triggers sampling, source pinning, hashing,
+//! drain/retirement expiry writes, reservations, journal writes, host RPCs, or
+//! engine launches.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -193,7 +195,9 @@ fn build_cached_input(
     let cache = owner.observations();
 
     // Pure SELECT of pending drains: never calls `expire_host_drain_intents`
-    // or `expire_profile_retirements` (zero SQLite writes or events).
+    // or `expire_profile_retirements` (zero SQLite writes or events). An
+    // abandoned drain intent past its deadline therefore reads as draining
+    // until the coordinator scheduler loop expires it.
     let (eligible_hosts, ineligible_hosts, session_views) = match raw_sessions {
         Some(raw) => {
             let pending = store.hosts_with_pending_drain().ok();
