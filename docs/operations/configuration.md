@@ -956,6 +956,7 @@ a run with `--set` or `KEYSTONE_SET__…` (next section), and restart the role.
 | Enrollment addresses | server: `enrollment.bootstrap_address`, `enrollment.control_address` |
 | Idle, heartbeat, switching and shutdown bounds (unset, an idle timer is off: no idle model is stopped or parked) | server: `lifecycle_defaults`, `control`, `switching.drain_timeout` (standalone: `server.lifecycle_defaults`, `server.switching`); every role: `shutdown.drain_timeout` |
 | Response timing header | server: `observability.timing_header` (standalone: `server.observability`) |
+| Video artifact staging and completion callbacks ([below](#video-artifacts-and-callbacks)) | server: `video_artifacts`, `video_callbacks` (standalone: `server.video_artifacts`, `server.video_callbacks`) |
 | Private ingress | host: `ingress` |
 | Memory domains, devices, limits, queues, labels, parked growth | host: `resource_policy` (standalone derives its own: its document accepts `auto` values there, the memory limits `memory.system.managed_limit`, `free_reserve`, `parked_limit` and `host_kv_limit`, `parked_growth_limit`, `endpoint_port_range`, and the `queue` bounds of a host) |
 | Runtime profiles | host: `runtime_profiles`; or `keystone engine add` (its own flags: `--name`, `--deep-park`, `--drift`, `--arg`, `--approve-option`, `--approve-path`, `--allow-remote-code`; they write `engines.yaml`, which a host and standalone read alike); or `keystone engine add --custom` with `--manifest` and `--yes`, which writes `custom-engines.yaml` ([Custom engines](#custom-engines)) |
@@ -1121,6 +1122,45 @@ with `KEYSTONE_SET__ENGINE_TELEMETRY=allow`
 refuses the start. It applies to launches from the next start; an engine
 already running keeps the environment it started with. See
 [data retention](data-retention.md#nothing-reported-off-the-host).
+
+### Video artifacts and callbacks
+
+Video models (`api: videos` custom engines) produce asynchronous jobs whose
+finished MP4 files are staged privately in the server's state directory until
+they expire or a caller deletes them. Outbound completion callbacks are off by
+default and require an explicit host allowlist before any request can supply a
+`callback_url`.
+
+A server document (standalone: under `server:`):
+
+```yaml
+video_artifacts:
+  ttl_seconds: 3600               # 60 to 604800 (7 days)
+  max_artifact_bytes: 512MiB      # integer bytes or size string; at most max_total_bytes
+  max_total_bytes: 10GiB          # total staged artifact quota across all jobs
+
+video_callbacks:
+  enabled: false                  # true | false (default false)
+  allowed_hosts: []               # bare hostnames or *.example.com suffix patterns
+  allow_http_loopback: false      # allow plain http:// callbacks to loopback only
+  timeout_seconds: 10             # 1 to 60
+  max_attempts: 3                 # 1 to 10
+  max_concurrent: 4               # 1 to 32
+  signing_secret_file: /etc/keystone/video-callback-secret   # optional absolute path
+```
+
+Every scalar field can also be set for one run with `--set` or
+`KEYSTONE_SET__…` (for example,
+`--set server.video_artifacts.ttl_seconds=1800` on standalone or
+`--set video_callbacks.enabled=true` on a server), and inspected with
+`keystone config show`.
+
+**Refused at start.** A `ttl_seconds` outside `60` to `604800`, a zero byte
+limit, `max_total_bytes` smaller than `max_artifact_bytes`, a `timeout_seconds`
+outside `1` to `60`, `max_attempts` outside `1` to `10`, `max_concurrent`
+outside `1` to `32`, a non-boolean `enabled` or `allow_http_loopback`, an
+`allowed_hosts` entry carrying a scheme, port, path or malformed wildcard, or a
+relative `signing_secret_file` path.
 
 ### Tracing
 

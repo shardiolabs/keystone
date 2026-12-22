@@ -570,6 +570,10 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
         // ADR 0028 §11 (decided 2026-10-06): the embedded server's group
         // request-stall timeout, as in a server document.
         ("groups", FieldSpec::Struct(SERVER_GROUPS)),
+        // ADR 0053 §§6–7: staged video artifact retention/quota and opt-in
+        // outbound completion callbacks.
+        ("video_artifacts", FieldSpec::Struct(VIDEO_ARTIFACTS)),
+        ("video_callbacks", FieldSpec::Struct(VIDEO_CALLBACKS)),
     ];
     /// SPEC §4.3 (owner decision P3): a role's shutdown drain bound, role-local
     /// in the server, host and standalone documents.
@@ -631,6 +635,22 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
     )];
     /// ADR 0028 §11 (decided 2026-10-06): the group request-stall timeout.
     const SERVER_GROUPS: &[(&str, FieldSpec)] = &[("stall_timeout", DURATION)];
+    /// ADR 0053 §6: private server-side video artifact staging bounds.
+    const VIDEO_ARTIFACTS: &[(&str, FieldSpec)] = &[
+        ("ttl_seconds", SCALAR),
+        ("max_artifact_bytes", BYTES),
+        ("max_total_bytes", BYTES),
+    ];
+    /// ADR 0053 §7: default-closed outbound video completion webhook policy.
+    const VIDEO_CALLBACKS: &[(&str, FieldSpec)] = &[
+        ("enabled", SCALAR),
+        ("allowed_hosts", FieldSpec::Seq(&SCALAR)),
+        ("allow_http_loopback", SCALAR),
+        ("timeout_seconds", SCALAR),
+        ("max_attempts", SCALAR),
+        ("max_concurrent", SCALAR),
+        ("signing_secret_file", SCALAR),
+    ];
     const STANDALONE_HOST: &[(&str, FieldSpec)] = &[
         ("name", SCALAR),
         ("state_dir", SCALAR),
@@ -706,6 +726,10 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 ("observability", FieldSpec::Struct(OBSERVABILITY)),
                 // ADR 0028 §11 (decided 2026-10-06): multi-node groups.
                 ("groups", FieldSpec::Struct(SERVER_GROUPS)),
+                // ADR 0053 §§6–7: staged video artifact retention/quota and
+                // opt-in outbound completion callbacks.
+                ("video_artifacts", FieldSpec::Struct(VIDEO_ARTIFACTS)),
+                ("video_callbacks", FieldSpec::Struct(VIDEO_CALLBACKS)),
             ],
         },
         ConfigKind::Host => &KindSchema {

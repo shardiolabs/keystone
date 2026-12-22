@@ -993,3 +993,142 @@ async fn playground_bodies_do_not_enter_the_actual_owned_store_or_journal() {
     }
     worker.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn browser_session_proxies_video_lifecycle_and_rejects_bad_ids() {
+    use axum::routing::get;
+    let fake_video_router = Router::new()
+        .route(
+            "/v1/videos",
+            axum::routing::post(|| async {
+                (
+                    StatusCode::ACCEPTED,
+                    axum::Json(json!({"id": "vid_01TEST", "status": "queued"})),
+                )
+            }),
+        )
+        .route(
+            "/v1/videos/{id}",
+            get(
+                |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({"id": id, "status": "completed", "progress": 100})),
+                    )
+                },
+            )
+            .delete(
+                |axum::extract::Path(id): axum::extract::Path<String>| async move {
+                    (
+                        StatusCode::OK,
+                        axum::Json(json!({"id": id, "status": "expired"})),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/v1/videos/{id}/content",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    [(axum::http::header::CONTENT_TYPE, "video/mp4")],
+                    b"ftypmp42-demo-bytes".as_slice(),
+                )
+            }),
+        );
+
+    let mgmt = management(fake_video_router);
+    let session = sign_in(&mgmt.router).await;
+
+    // 1. Submit POST /management/v1/playground/videos
+    let resp = from(&mgmt.router, "198.51.100.7:50000")
+        .oneshot(browser(
+            "/management/v1/playground/videos",
+            &session,
+            json!({"model": "vidu-mini", "prompt": "hello"}).to_string(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = bytes(resp).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let created: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(created["id"], "vid_01TEST");
+
+    // 2. Poll GET /management/v1/playground/videos/{id}
+    let resp = from(&mgmt.router, "198.51.100.7:50000")
+        .oneshot(
+            Request::get("/management/v1/playground/videos/vid_01TEST")
+                .header("host", HOST)
+                .header("x-keystone-ui", "1")
+                .header("cookie", &session.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = bytes(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    let polled: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(polled["status"], "completed");
+
+    // 3. Download GET /management/v1/playground/videos/{id}/content
+    let resp = from(&mgmt.router, "198.51.100.7:50000")
+        .oneshot(
+            Request::get("/management/v1/playground/videos/vid_01TEST/content")
+                .header("host", HOST)
+                .header("x-keystone-ui", "1")
+                .header("cookie", &session.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "video/mp4");
+    let (_, mp4) = bytes(resp).await;
+    assert_eq!(&mp4[..], b"ftypmp42-demo-bytes");
+
+    // 4. Delete DELETE /management/v1/playground/videos/{id}
+    let resp = from(&mgmt.router, "198.51.100.7:50000")
+        .oneshot(
+            Request::delete("/management/v1/playground/videos/vid_01TEST")
+                .header("host", HOST)
+                .header("origin", format!("http://{HOST}"))
+                .header("x-keystone-ui", "1")
+                .header("cookie", &session.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, body) = bytes(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    let deleted: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(deleted["status"], "expired");
+
+    // 5. Reject unsafe characters in video id
+    let resp = from(&mgmt.router, "198.51.100.7:50000")
+        .oneshot(
+            Request::get("/management/v1/playground/videos/bad..id")
+                .header("host", HOST)
+                .header("x-keystone-ui", "1")
+                .header("cookie", &session.cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 6. Unauthenticated request is refused
+    let resp = from(&mgmt.router, "198.51.100.7:50000")
+        .oneshot(
+            Request::get("/management/v1/playground/videos/vid_01TEST")
+                .header("host", HOST)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}

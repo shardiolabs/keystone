@@ -126,6 +126,26 @@ export async function send(path: string, options: RequestOptions = {}): Promise<
   return response;
 }
 
+export async function sendForm(
+  path: string,
+  body: FormData,
+  options: { signal?: AbortSignal; signInOn401?: boolean } = {},
+): Promise<Response> {
+  // Leave Content-Type unset so fetch supplies the multipart boundary.
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: uiHeaders({ Accept: 'application/json' }),
+    body,
+    credentials: 'same-origin',
+    cache: 'no-store',
+    signal: options.signal,
+  });
+  if (response.status === 401 && options.signInOn401 !== false) {
+    signedOut();
+  }
+  return response;
+}
+
 export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const response = await send(path, options);
   const raw = await response.text();

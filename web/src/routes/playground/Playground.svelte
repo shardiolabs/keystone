@@ -2,6 +2,7 @@
   import { snapshot } from '../../lib/state';
   import Chat from './Chat.svelte';
   import Decision from './Decision.svelte';
+  import Video from './Video.svelte';
   import './playground.css';
 
   // SPEC R29–R32 (ADR 0040 §12): the selected deployment determines the API.
@@ -19,7 +20,7 @@
       <span class="visually-hidden">Model</span>
       <select value={selected.id} onchange={(event) => (chosen = event.currentTarget.value)}>
         {#each deployments as deployment (deployment.id)}
-          <option value={deployment.id}>{deployment.name}{deployment.api === 'decisions' ? ' (decisions)' : ''}</option>
+          <option value={deployment.id}>{deployment.name}{deployment.api ? ` (${deployment.api})` : ''}</option>
         {/each}
       </select>
     </label>
@@ -36,6 +37,8 @@
     {#key selected.id}
       {#if selected.api === 'decisions'}
         <Decision deployment={selected} {heading} />
+      {:else if selected.api === 'videos'}
+        <Video deployment={selected} {heading} />
       {:else}
         <Chat deployment={selected} {heading} />
       {/if}

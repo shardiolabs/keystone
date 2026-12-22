@@ -167,6 +167,220 @@ impl Default for VideoCallbacksPolicy {
     }
 }
 
+impl VideoCallbacksPolicy {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=60).contains(&self.timeout_seconds) {
+            return Err(invalid(
+                "video_callbacks.timeout_seconds",
+                "must be between 1 and 60 seconds",
+            ));
+        }
+        if !(1..=10).contains(&self.max_attempts) {
+            return Err(invalid(
+                "video_callbacks.max_attempts",
+                "must be between 1 and 10",
+            ));
+        }
+        if !(1..=32).contains(&self.max_concurrent) {
+            return Err(invalid(
+                "video_callbacks.max_concurrent",
+                "must be between 1 and 32",
+            ));
+        }
+        for (idx, host) in self.allowed_hosts.iter().enumerate() {
+            let trimmed = host.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 253
+                || trimmed.contains("://")
+                || trimmed.contains('/')
+                || trimmed.contains(':')
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err(invalid(
+                    &format!("video_callbacks.allowed_hosts[{idx}]"),
+                    "must be a bare hostname or `*.suffix` pattern without scheme, port or path",
+                ));
+            }
+            if let Some(suffix) = trimmed.strip_prefix("*.") {
+                if suffix.is_empty() || suffix.contains('*') || suffix.starts_with('.') {
+                    return Err(invalid(
+                        &format!("video_callbacks.allowed_hosts[{idx}]"),
+                        "wildcard host pattern must be `*.example.com`",
+                    ));
+                }
+            } else if trimmed.contains('*') {
+                return Err(invalid(
+                    &format!("video_callbacks.allowed_hosts[{idx}]"),
+                    "wildcards are only supported as a leading `*.` prefix",
+                ));
+            }
+        }
+        if let Some(secret_file) = &self.signing_secret_file {
+            if !secret_file.starts_with('/')
+                || secret_file.len() > 4000
+                || secret_file.chars().any(char::is_control)
+                || secret_file[1..]
+                    .split('/')
+                    .any(|p| matches!(p, "" | "." | ".."))
+            {
+                return Err(invalid(
+                    "video_callbacks.signing_secret_file",
+                    "must be a normalized absolute path without control characters",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_u64_or_bytes(value: &Value, path: &str) -> Result<u64, ConfigError> {
+    if let Some(n) = value.as_u64() {
+        return Ok(n);
+    }
+    if let Some(text) = value.as_str() {
+        let parsed = crate::effective::parse_bytes(text)
+            .map_err(|_| invalid(path, "must be a positive byte count or size such as 512MiB"))?;
+        if parsed > 0 {
+            return Ok(parsed as u64);
+        }
+    }
+    Err(invalid(
+        path,
+        "must be a positive byte count or size such as 512MiB",
+    ))
+}
+
+fn parse_u64_field(value: &Value, path: &str) -> Result<u64, ConfigError> {
+    if let Some(n) = value.as_u64() {
+        return Ok(n);
+    }
+    if let Some(text) = value.as_str() {
+        if let Ok(n) = text.trim().parse::<u64>() {
+            return Ok(n);
+        }
+    }
+    Err(invalid(path, "must be a non-negative integer"))
+}
+
+/// ADR 0053 §6: parse and validate `video_artifacts` from a server document
+/// (or a standalone document's `server:` block). Omitted returns defaults.
+pub fn video_artifacts_policy(document: &Value) -> Result<VideoArtifactsPolicy, ConfigError> {
+    let mut policy = VideoArtifactsPolicy::default();
+    let Some(block) = document.get("video_artifacts") else {
+        return Ok(policy);
+    };
+    let Some(map) = block.as_object() else {
+        return Err(invalid("video_artifacts", "must be a mapping"));
+    };
+    for (key, value) in map {
+        match key.as_str() {
+            "ttl_seconds" => {
+                policy.ttl_seconds = parse_u64_field(value, "video_artifacts.ttl_seconds")?;
+            }
+            "max_artifact_bytes" => {
+                policy.max_artifact_bytes =
+                    parse_u64_or_bytes(value, "video_artifacts.max_artifact_bytes")?;
+            }
+            "max_total_bytes" => {
+                policy.max_total_bytes =
+                    parse_u64_or_bytes(value, "video_artifacts.max_total_bytes")?;
+            }
+            other => {
+                return Err(invalid(
+                    &format!("video_artifacts.{other}"),
+                    "unknown video_artifacts setting",
+                ));
+            }
+        }
+    }
+    policy.validate()?;
+    Ok(policy)
+}
+
+/// ADR 0053 §7: parse and validate `video_callbacks` from a server document
+/// (or a standalone document's `server:` block). Omitted returns default-closed policy.
+pub fn video_callbacks_policy(document: &Value) -> Result<VideoCallbacksPolicy, ConfigError> {
+    let mut policy = VideoCallbacksPolicy::default();
+    let Some(block) = document.get("video_callbacks") else {
+        return Ok(policy);
+    };
+    let Some(map) = block.as_object() else {
+        return Err(invalid("video_callbacks", "must be a mapping"));
+    };
+    for (key, value) in map {
+        match key.as_str() {
+            "enabled" => {
+                policy.enabled = value
+                    .as_bool()
+                    .ok_or_else(|| invalid("video_callbacks.enabled", "must be true or false"))?;
+            }
+            "allow_http_loopback" => {
+                policy.allow_http_loopback = value.as_bool().ok_or_else(|| {
+                    invalid(
+                        "video_callbacks.allow_http_loopback",
+                        "must be true or false",
+                    )
+                })?;
+            }
+            "timeout_seconds" => {
+                policy.timeout_seconds = parse_u64_field(value, "video_callbacks.timeout_seconds")?;
+            }
+            "max_attempts" => {
+                let raw = parse_u64_field(value, "video_callbacks.max_attempts")?;
+                policy.max_attempts = u32::try_from(raw).map_err(|_| {
+                    invalid("video_callbacks.max_attempts", "must be between 1 and 10")
+                })?;
+            }
+            "max_concurrent" => {
+                let raw = parse_u64_field(value, "video_callbacks.max_concurrent")?;
+                policy.max_concurrent = usize::try_from(raw).map_err(|_| {
+                    invalid("video_callbacks.max_concurrent", "must be between 1 and 32")
+                })?;
+            }
+            "allowed_hosts" => {
+                let Some(arr) = value.as_array() else {
+                    return Err(invalid(
+                        "video_callbacks.allowed_hosts",
+                        "must be a list of hostnames or `*.suffix` patterns",
+                    ));
+                };
+                let mut hosts = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let Some(text) = item.as_str() else {
+                        return Err(invalid(
+                            &format!("video_callbacks.allowed_hosts[{idx}]"),
+                            "must be a string",
+                        ));
+                    };
+                    hosts.push(text.trim().to_owned());
+                }
+                policy.allowed_hosts = hosts;
+            }
+            "signing_secret_file" => {
+                if value.is_null() {
+                    policy.signing_secret_file = None;
+                } else {
+                    let Some(text) = value.as_str() else {
+                        return Err(invalid(
+                            "video_callbacks.signing_secret_file",
+                            "must be an absolute file path",
+                        ));
+                    };
+                    policy.signing_secret_file = Some(text.to_owned());
+                }
+            }
+            other => {
+                return Err(invalid(
+                    &format!("video_callbacks.{other}"),
+                    "unknown video_callbacks setting",
+                ));
+            }
+        }
+    }
+    policy.validate()?;
+    Ok(policy)
+}
+
 /// Closed refusal codes for ADR 0053 §7 callback URL validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallbackRefusal {

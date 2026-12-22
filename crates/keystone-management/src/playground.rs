@@ -3,10 +3,10 @@
 use crate::ui_sessions::Principal;
 use axum::{
     body::Body,
-    extract::{Extension, Request, State},
+    extract::{Extension, Path, Request, State},
     http::{header, Method, StatusCode},
     response::Response,
-    routing::post,
+    routing::{get, post},
     Router,
 };
 use futures::StreamExt;
@@ -18,6 +18,15 @@ pub fn router(inference: Router) -> Router {
     Router::new()
         .route("/management/v1/playground/chat/completions", post(chat))
         .route("/management/v1/playground/systemone", post(decision))
+        .route("/management/v1/playground/videos", post(videos_create))
+        .route(
+            "/management/v1/playground/videos/{id}",
+            get(videos_get).delete(videos_delete),
+        )
+        .route(
+            "/management/v1/playground/videos/{id}/content",
+            get(videos_content),
+        )
         .with_state(inference)
 }
 
@@ -26,7 +35,14 @@ async fn chat(
     Extension(principal): Extension<Principal>,
     request: Request,
 ) -> Response {
-    forward(inference, principal, request, "/v1/chat/completions").await
+    forward(
+        inference,
+        principal,
+        request,
+        Method::POST,
+        "/v1/chat/completions",
+    )
+    .await
 }
 
 async fn decision(
@@ -34,22 +50,88 @@ async fn decision(
     Extension(principal): Extension<Principal>,
     request: Request,
 ) -> Response {
-    forward(inference, principal, request, "/v1/systemone").await
+    forward(inference, principal, request, Method::POST, "/v1/systemone").await
+}
+
+async fn videos_create(
+    State(inference): State<Router>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> Response {
+    forward(inference, principal, request, Method::POST, "/v1/videos").await
+}
+
+async fn videos_get(
+    State(inference): State<Router>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let Some(path) = video_path(&id, false) else {
+        return crate::error(StatusCode::NOT_FOUND, "video_not_found", false);
+    };
+    forward(inference, principal, request, Method::GET, &path).await
+}
+
+async fn videos_delete(
+    State(inference): State<Router>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let Some(path) = video_path(&id, false) else {
+        return crate::error(StatusCode::NOT_FOUND, "video_not_found", false);
+    };
+    forward(inference, principal, request, Method::DELETE, &path).await
+}
+
+async fn videos_content(
+    State(inference): State<Router>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    let Some(path) = video_path(&id, true) else {
+        return crate::error(StatusCode::NOT_FOUND, "video_not_found", false);
+    };
+    forward(inference, principal, request, Method::GET, &path).await
+}
+
+fn video_path(id: &str, content: bool) -> Option<String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(if content {
+        format!("/v1/videos/{id}/content")
+    } else {
+        format!("/v1/videos/{id}")
+    })
 }
 
 async fn forward(
     inference: Router,
     principal: Principal,
     request: Request,
-    path: &'static str,
+    method: Method,
+    path: &str,
 ) -> Response {
     let (parts, body) = request.into_parts();
     // ADR 0040 §12: construct a new request, not a clone of the browser's.
     // Let the router read and bound the body itself; do not buffer or log it.
     let mut forwarded = Request::new(body);
-    *forwarded.method_mut() = Method::POST;
+    *forwarded.method_mut() = method;
     *forwarded.uri_mut() = path.parse().unwrap();
-    for name in [header::CONTENT_TYPE.as_str(), "x-request-id"] {
+    for name in [
+        header::CONTENT_TYPE.as_str(),
+        header::CONTENT_LENGTH.as_str(),
+        header::RANGE.as_str(),
+        "x-request-id",
+    ] {
         for value in parts.headers.get_all(name) {
             forwarded.headers_mut().append(name, value.clone());
         }

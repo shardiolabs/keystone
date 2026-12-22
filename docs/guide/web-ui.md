@@ -80,8 +80,12 @@ allows.
   using each; detect and add engines, remove one from its menu, and add a
   [custom engine](engines.md#custom-engines) in a dialog, which you confirm by
   typing its name.
-- **Playground**: chat with a model, or send a decision request, and see the
-  timings. History stays in the browser.
+- **Playground**: chat with a model, send a decision request, or generate a
+  video with an `api: videos` custom-engine model (attaching the image, audio
+  or video files the engine declares, polling progress, playing or downloading
+  the finished MP4, and cancelling or deleting the job). Chat history stays in
+  the browser; generated videos stay in the server's temporary video storage
+  until they expire or you delete them.
 - **Activity**: the event log.
 - **Inference keys**: create a [named key](../operations/network-access.md#named-keys)
   for a client and copy its secret before leaving the page. The list shows

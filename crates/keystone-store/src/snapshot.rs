@@ -171,6 +171,11 @@ pub struct DeploymentSnapshot {
     /// for `chat` and for a revision that does not decode.
     #[serde(skip_serializing_if = "keystone_config::effective::DeploymentApi::is_chat")]
     pub api: keystone_config::effective::DeploymentApi,
+    /// ADR 0053 §2: declared input modalities for `api: videos` deployments in
+    /// canonical order (`text`, `image`, `audio`, `video`). Additive; absent
+    /// for non-video APIs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub video_inputs: Vec<keystone_config::videos::VideoInputKind>,
     /// ADR 0046: closed summaries from the same typed current frozen revision.
     /// Internal projection metadata, never the raw revision or a guessed API.
     #[serde(skip)]
@@ -212,6 +217,7 @@ type LaunchStatus = (
     Option<keystone_config::context_fit::ContextFit>,
     Option<keystone_config::parsers::Parsers>,
     keystone_config::effective::DeploymentApi,
+    Vec<keystone_config::videos::VideoInputKind>,
     Vec<String>,
     Option<(
         keystone_config::engine_policy::Engine,
@@ -233,9 +239,23 @@ fn context_status(
             .map(|error| error.detail)
             .into_iter()
             .collect();
-        return Ok((None, None, Default::default(), notes, None, None));
+        return Ok((
+            None,
+            None,
+            Default::default(),
+            Vec::new(),
+            notes,
+            None,
+            None,
+        ));
     };
     let summary = Some((effective.profile.engine, effective.api));
+    let video_inputs = effective
+        .profile
+        .custom
+        .as_ref()
+        .map(|custom| custom.manifest.video_inputs())
+        .unwrap_or_default();
     let parks = Some(if crate::ordinary_lifecycle::park::parks(&effective) {
         RevisionParks::Engine
     } else if effective.residency == keystone_config::effective::Residency::RestartOnly {
@@ -248,6 +268,7 @@ fn context_status(
             Some(keystone_config::context_fit::fit_on_remote_host(&effective)),
             keystone_config::parsers::parsers_on_remote_host(&effective),
             effective.api,
+            video_inputs,
             keystone_config::tensorfold_native::deployment_notes(&effective, false),
             summary,
             parks,
@@ -257,6 +278,7 @@ fn context_status(
             Some(keystone_config::context_fit::fit_for_effective(&effective)),
             keystone_config::parsers::parsers_for_effective(&effective),
             effective.api,
+            video_inputs,
             keystone_config::tensorfold_native::deployment_notes(&effective, true),
             summary,
             parks,
@@ -1096,6 +1118,7 @@ impl Store {
                 context: None,
                 parsers: None,
                 api: Default::default(),
+                video_inputs: Vec::new(),
                 revision_summary: None,
                 revision_parks: None,
                 topology: None,
@@ -1147,6 +1170,7 @@ impl Store {
                 entry.context,
                 entry.parsers,
                 entry.api,
+                entry.video_inputs,
                 entry.notes,
                 entry.revision_summary,
                 entry.revision_parks,

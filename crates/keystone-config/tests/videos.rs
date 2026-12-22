@@ -246,3 +246,111 @@ fn t79_callback_policy_ssrf_and_hmac_signing() {
     assert_eq!(sig1, sig2);
     assert_ne!(sig1, sig_diff);
 }
+
+#[test]
+fn server_and_standalone_role_config_parse_video_artifacts_and_callbacks() {
+    use keystone_config::remote_roles::ServerConfig;
+    use keystone_config::setting_overrides::{SettingOverrides, Source};
+    use keystone_config::videos::{video_artifacts_policy, video_callbacks_policy};
+    use keystone_config::ConfigKind;
+
+    let server_yaml = r#"
+schema_version: 1
+kind: server
+name: video-srv
+state_dir: /var/lib/keystone/server
+identity_dir: /var/lib/keystone/server/identity
+listeners:
+  management: { bind: "127.0.0.1:7443", authentication: token }
+  inference: { bind: "0.0.0.0:8443", authentication: api_key }
+  bootstrap: { bind: "127.0.0.1:7444", authentication: server_tls }
+  control: { bind: "127.0.0.1:7445", authentication: mutual_tls }
+enrollment:
+  bootstrap_address: "https://127.0.0.1:7444"
+  control_address: "https://127.0.0.1:7445"
+video_artifacts:
+  ttl_seconds: 900
+  max_artifact_bytes: 256MiB
+  max_total_bytes: 2GiB
+video_callbacks:
+  enabled: true
+  allowed_hosts: ["hooks.example.test", "*.callbacks.example.test"]
+  allow_http_loopback: false
+  timeout_seconds: 15
+  max_attempts: 4
+  max_concurrent: 6
+  signing_secret_file: /etc/keystone/video-webhook.secret
+"#;
+    let parsed = ServerConfig::parse(server_yaml).expect("server config with video policies");
+    assert_eq!(parsed.video_artifacts.ttl_seconds, 900);
+    assert_eq!(parsed.video_artifacts.max_artifact_bytes, 256 * 1024 * 1024);
+    assert_eq!(
+        parsed.video_artifacts.max_total_bytes,
+        2 * 1024 * 1024 * 1024
+    );
+    assert!(parsed.video_callbacks.enabled);
+    assert_eq!(
+        parsed.video_callbacks.allowed_hosts,
+        vec![
+            "hooks.example.test".to_owned(),
+            "*.callbacks.example.test".to_owned()
+        ]
+    );
+    assert_eq!(parsed.video_callbacks.timeout_seconds, 15);
+    assert_eq!(parsed.video_callbacks.max_attempts, 4);
+    assert_eq!(parsed.video_callbacks.max_concurrent, 6);
+    assert_eq!(
+        parsed.video_callbacks.signing_secret_file.as_deref(),
+        Some("/etc/keystone/video-webhook.secret")
+    );
+
+    // Standalone document + `--set` overrides for video policies.
+    let standalone_yaml = r#"
+schema_version: 1
+kind: standalone
+name: local-video
+server:
+  video_artifacts:
+    ttl_seconds: 600
+    max_artifact_bytes: 128MiB
+    max_total_bytes: 1GiB
+  video_callbacks:
+    enabled: false
+host:
+  connection: embedded
+"#;
+    let doc = keystone_config::parse_document(standalone_yaml).unwrap();
+    let sets = vec![
+        "server.video_artifacts.ttl_seconds=1200".to_string(),
+        "server.video_callbacks.enabled=true".to_string(),
+        "server.video_callbacks.allow_http_loopback=true".to_string(),
+    ];
+    let overrides = SettingOverrides::parse(ConfigKind::Standalone, &sets, &[]).unwrap();
+    let doc = overrides.apply_and_validate(doc).unwrap();
+    let artifacts = video_artifacts_policy(&doc["server"]).unwrap();
+    let callbacks = video_callbacks_policy(&doc["server"]).unwrap();
+    assert_eq!(artifacts.ttl_seconds, 1200);
+    assert_eq!(artifacts.max_artifact_bytes, 128 * 1024 * 1024);
+    assert!(callbacks.enabled);
+    assert!(callbacks.allow_http_loopback);
+    let _ = Source::Set;
+
+    // Invalid ranges and malformed host/path are rejected before startup.
+    let bad_ttl = serde_json::json!({ "video_artifacts": { "ttl_seconds": 10 } });
+    assert!(video_artifacts_policy(&bad_ttl).is_err());
+
+    let bad_quota = serde_json::json!({
+        "video_artifacts": { "max_artifact_bytes": "1GiB", "max_total_bytes": "512MiB" }
+    });
+    assert!(video_artifacts_policy(&bad_quota).is_err());
+
+    let bad_host = serde_json::json!({
+        "video_callbacks": { "enabled": true, "allowed_hosts": ["https://hooks.example.test"] }
+    });
+    assert!(video_callbacks_policy(&bad_host).is_err());
+
+    let bad_secret = serde_json::json!({
+        "video_callbacks": { "signing_secret_file": "relative/secret" }
+    });
+    assert!(video_callbacks_policy(&bad_secret).is_err());
+}

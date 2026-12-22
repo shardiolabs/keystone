@@ -1,5 +1,5 @@
 import { createParser } from 'eventsource-parser';
-import { ApiError, parseError, request, send } from './api';
+import { ApiError, parseError, request, send, sendForm } from './api';
 import { PLAYGROUND } from './endpoints';
 import type { ChatMessage, Timings } from './history';
 
@@ -248,4 +248,114 @@ export async function decide(model: string, state: string, question: DecisionQue
   });
   const answers = Object.fromEntries(Object.entries(answer?.answers ?? {}).map(([id, raw]) => [id, answerOf(raw)]));
   return { answers, total_ms: performance.now() - sentAt };
+}
+
+export type VideoJobStatus = 'queued' | 'in_progress' | 'completed' | 'failed' | 'cancelled' | 'expired';
+
+export interface VideoJobError {
+  code?: string;
+  message?: string;
+}
+
+export interface VideoJob {
+  id: string;
+  model: string;
+  status: VideoJobStatus;
+  progress: number;
+  created_at: number;
+  completed_at?: number | null;
+  expires_at?: number | null;
+  seconds?: number | null;
+  size?: string | null;
+  error?: VideoJobError | null;
+}
+
+export interface VideoSubmitInput {
+  model: string;
+  prompt?: string;
+  seconds?: number;
+  size?: string;
+  image?: File | null;
+  audio?: File | null;
+  video?: File | null;
+}
+
+export interface VideoContent {
+  blob: Blob;
+  contentType: string;
+}
+
+export function isVideoTerminal(status: VideoJobStatus): boolean {
+  return status === 'completed' || status === 'failed' || status === 'cancelled' || status === 'expired';
+}
+
+export async function submitVideo(input: VideoSubmitInput, signal?: AbortSignal): Promise<VideoJob> {
+  const prompt = input.prompt?.trim();
+  const size = input.size?.trim();
+  const hasMedia = input.image != null || input.audio != null || input.video != null;
+  if (hasMedia) {
+    const form = new FormData();
+    form.append('model', input.model);
+    if (prompt) {
+      form.append('prompt', prompt);
+    }
+    if (input.seconds !== undefined && Number.isFinite(input.seconds) && input.seconds > 0) {
+      form.append('seconds', String(input.seconds));
+    }
+    if (size) {
+      form.append('size', size);
+    }
+    if (input.image) {
+      form.append('image', input.image, input.image.name);
+    }
+    if (input.audio) {
+      form.append('audio', input.audio, input.audio.name);
+    }
+    if (input.video) {
+      form.append('video', input.video, input.video.name);
+    }
+    const response = await sendForm(PLAYGROUND.videos, form, { signal });
+    if (!response.ok) {
+      throw await refusal(response);
+    }
+    return (await response.json()) as VideoJob;
+  }
+
+  const body: Record<string, unknown> = { model: input.model };
+  if (prompt) {
+    body.prompt = prompt;
+  }
+  if (input.seconds !== undefined && Number.isFinite(input.seconds) && input.seconds > 0) {
+    body.seconds = input.seconds;
+  }
+  if (size) {
+    body.size = size;
+  }
+  return request<VideoJob>(PLAYGROUND.videos, { method: 'POST', body, signal });
+}
+
+export async function pollVideo(id: string, signal?: AbortSignal): Promise<VideoJob> {
+  return request<VideoJob>(PLAYGROUND.video(id), { method: 'GET', signal });
+}
+
+export async function deleteVideo(id: string, signal?: AbortSignal): Promise<{ id: string; deleted?: boolean; status?: string }> {
+  return request<{ id: string; deleted?: boolean; status?: string }>(PLAYGROUND.video(id), {
+    method: 'DELETE',
+    signal,
+  });
+}
+
+export async function fetchVideoBlob(id: string, signal?: AbortSignal): Promise<VideoContent> {
+  const response = await send(PLAYGROUND.videoContent(id), {
+    method: 'GET',
+    headers: { Accept: 'video/mp4, application/octet-stream' },
+    signal,
+  });
+  if (!response.ok) {
+    throw await refusal(response);
+  }
+  return {
+    blob: await response.blob(),
+    contentType: response.headers.get('content-type') ?? 'video/mp4',
+  };
 }

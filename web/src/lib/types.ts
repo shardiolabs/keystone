@@ -19,6 +19,8 @@ export type ObservedState =
 
 export type EngineName = 'vllm' | 'sglang' | 'tensorfold' | 'llamacpp' | 'custom';
 
+export type VideoInputKind = 'text' | 'image' | 'audio' | 'video';
+
 export interface DevelopmentControls {
   state: 'exposed' | 'not_exposed' | 'unknown';
   engine?: EngineName;
@@ -293,7 +295,8 @@ export interface DeploymentSnapshot {
   latest_operation?: LatestOperation;
   context?: ContextFit;
   parsers?: Parsers;
-  api?: 'decisions';
+  api?: 'decisions' | 'embeddings' | 'extractions' | 'videos';
+  video_inputs?: VideoInputKind[];
   topology?: unknown;
   // ADR 0040 §8: supported-action hints; absent for a kind the lifecycle
   // actions refuse whatever its state.

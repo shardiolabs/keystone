@@ -507,3 +507,183 @@ describe('playground transport lifecycle', () => {
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
 });
+
+describe('playground video', () => {
+  const VIDEOS = '/management/v1/playground/videos';
+
+  it('submits a video job, polls to completion, renders playback, and deletes the artifact', async () => {
+    const createObjectURL = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:video-test-1');
+    const revokeObjectURL = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    let polls = 0;
+    const server = role({
+      snapshots: [
+        snapshotWith([
+          deployment({
+            name: 'avatar-mini',
+            api: 'videos',
+            video_inputs: ['text', 'image', 'audio'],
+          }),
+        ]),
+      ],
+      route: (call) => {
+        if (call.url === VIDEOS && call.method === 'POST') {
+          return json(
+            {
+              id: 'vid_01TEST',
+              model: 'avatar-mini',
+              status: 'queued',
+              progress: 0,
+              created_at: 1793150000,
+            },
+            202,
+          );
+        }
+        if (call.url === `${VIDEOS}/vid_01TEST` && call.method === 'GET') {
+          polls += 1;
+          if (polls === 1) {
+            return json({
+              id: 'vid_01TEST',
+              model: 'avatar-mini',
+              status: 'in_progress',
+              progress: 50,
+              created_at: 1793150000,
+            });
+          }
+          return json({
+            id: 'vid_01TEST',
+            model: 'avatar-mini',
+            status: 'completed',
+            progress: 100,
+            created_at: 1793150000,
+            completed_at: 1793150005,
+          });
+        }
+        if (call.url === `${VIDEOS}/vid_01TEST/content` && call.method === 'GET') {
+          return new Response(new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]), {
+            status: 200,
+            headers: { 'content-type': 'video/mp4' },
+          });
+        }
+        if (call.url === `${VIDEOS}/vid_01TEST` && call.method === 'DELETE') {
+          return json({ id: 'vid_01TEST', deleted: true });
+        }
+        return undefined;
+      },
+    });
+
+    await open('/playground');
+    expect(document.body.textContent).toContain('Accepts: text, image, audio');
+    expect(document.querySelector('input[type="file"][accept="image/*"]')).not.toBeNull();
+    expect(document.querySelector('input[type="file"][accept="audio/*"]')).not.toBeNull();
+    expect(document.querySelector('input[type="file"][accept="video/*"]')).toBeNull();
+
+    const promptBox = document.querySelector<HTMLTextAreaElement>('#video-prompt')!;
+    promptBox.value = 'A presenter greeting the camera';
+    promptBox.dispatchEvent(new Event('input'));
+    flushSync();
+
+    button('Generate').click();
+    await tick();
+    const createCall = server.calls.find((c) => c.url === VIDEOS && c.method === 'POST')!;
+    expect(JSON.parse(createCall.body!)).toEqual({
+      model: 'avatar-mini',
+      prompt: 'A presenter greeting the camera',
+    });
+    expect(document.body.textContent).toContain('Queued');
+
+    await tick(2000);
+    expect(document.body.textContent).toContain('Generating');
+    expect(document.body.textContent).toContain('50%');
+
+    await tick(2000);
+    expect(document.body.textContent).toContain('Completed');
+    const player = document.querySelector<HTMLVideoElement>('video.video-player');
+    expect(player?.getAttribute('src')).toBe('blob:video-test-1');
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+
+    button('Delete video').click();
+    await tick();
+    expect(server.calls.some((c) => c.url === `${VIDEOS}/vid_01TEST` && c.method === 'DELETE')).toBe(true);
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:video-test-1');
+    expect(document.querySelector('video.video-player')).toBeNull();
+
+    createObjectURL.mockRestore();
+    revokeObjectURL.mockRestore();
+  });
+
+  it('sends multipart FormData when image or audio inputs are attached', async () => {
+    const server = role({
+      snapshots: [
+        snapshotWith([
+          deployment({
+            name: 'avatar-mini',
+            api: 'videos',
+            video_inputs: ['text', 'image', 'audio'],
+          }),
+        ]),
+      ],
+      route: (call) => {
+        if (call.url === VIDEOS && call.method === 'POST') {
+          return json(
+            {
+              id: 'vid_02MEDIA',
+              model: 'avatar-mini',
+              status: 'queued',
+              progress: 0,
+              created_at: 1793150000,
+            },
+            202,
+          );
+        }
+        if (call.url === `${VIDEOS}/vid_02MEDIA` && call.method === 'DELETE') {
+          return json({ id: 'vid_02MEDIA', status: 'cancelled' });
+        }
+        return undefined;
+      },
+    });
+
+    await open('/playground');
+    const imageInput = document.querySelector<HTMLInputElement>('input[type="file"][accept="image/*"]')!;
+    const imageFile = new File(['fake-png'], 'portrait.png', { type: 'image/png' });
+    Object.defineProperty(imageInput, 'files', { value: [imageFile], configurable: true });
+    imageInput.dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+
+    button('Generate').click();
+    await tick();
+
+    const createCall = server.calls.find((c) => c.url === VIDEOS && c.method === 'POST')!;
+    expect(createCall.formData).toBeInstanceOf(FormData);
+    expect(createCall.headers.get('content-type')).toBeNull();
+    expect(createCall.formData?.get('model')).toBe('avatar-mini');
+    expect((createCall.formData?.get('image') as File | null)?.name).toBe('portrait.png');
+
+    button('Cancel').click();
+    await tick();
+    expect(document.body.textContent).toContain('Cancelled');
+  });
+
+  it('offers Start after a deployment_stopped video refusal', async () => {
+    role({
+      snapshots: [
+        snapshotWith([
+          deployment({
+            name: 'avatar-mini',
+            api: 'videos',
+            video_inputs: ['text'],
+          }),
+        ]),
+      ],
+      route: (call) =>
+        call.url === VIDEOS
+          ? json({ code: 'deployment_stopped', message: 'model avatar-mini is stopped', retryable: false }, 409)
+          : undefined,
+    });
+
+    await open('/playground');
+    button('Generate').click();
+    await tick();
+    expect(document.body.textContent).toContain('The model is stopped.');
+    expect(button('Start')).toBeDefined();
+  });
+});
