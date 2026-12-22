@@ -465,13 +465,22 @@ impl RemoteEngine {
                 MemberAction::Restore {
                     owned_handle,
                     checkpoint_digest,
-                    // ADR 0049 §8: only `restart_only` respawning wakes
+                    // ADR 0049 §8 (I1): only `restart_only` respawning wakes
                     // (which have no retained engine process) can compile
                     // kernels; deep / host-backed wakes get no blanket build
-                    // allowance.
+                    // allowance. Use the wake's own remaining non-build window
+                    // (from `timeouts.wake`), not `timeouts.initialize`.
                     kernel_build_policy: (!recorded.iter().any(ProcessIdentity::is_engine)
                         && self.sessions.host_supports_kernel_build_phase(&b.host_id))
-                    .then(|| b.plan.kernel_build_policy.clone())
+                    .then(|| {
+                        let now_ms = keystone_protocol::now_unix_ms();
+                        let wake_budget_ms = c.deadline_ms.saturating_sub(now_ms).max(1);
+                        b.plan.kernel_build_policy.clone().map(|mut policy| {
+                            policy.non_build_budget_ms = wake_budget_ms;
+                            policy.pool_lease_id = c.token.operation_id.clone();
+                            policy
+                        })
+                    })
                     .flatten(),
                 }
             },
@@ -1733,9 +1742,10 @@ fn remote_launch(
             keystone_domain::launch::LaunchSettings::Vllm(settings)
                 if settings.device_request_floor_pct == Some(0)
         ),
-        // ADR 0049 §§3, 6: attach build-phase policy when the engine family
+        // ADR 0049 §§3, 5, 6: attach build-phase policy when the engine family
         // supports build-phase tracking and the target host negotiated
-        // `kernel_build_phase_v1` + `stop_during_initialize`.
+        // `kernel_build_phase_v1` + `stop_during_initialize`, including other
+        // owners' unresident commitments on this host for `MAX_JOBS` sizing.
         kernel_build_policy: (keystone_store::kernel_build::engine_supports_build_phase(
             work.effective().profile.engine,
             work.effective().profile.line,
@@ -1743,13 +1753,21 @@ fn remote_launch(
             .then(|| {
                 let host_kb = &work.effective().host.kernel_build;
                 let timeouts = &work.effective().timeouts;
+                let own_owner = keystone_store::instances::instance_owner_id(
+                    &work.fence().deployment_id,
+                    work.instance_index(),
+                );
+                let unresident_other = owner
+                    .store()
+                    .unresident_pool_committed_bytes(host, Some(&own_owner))
+                    .unwrap_or(0);
                 keystone_domain::kernel_build::KernelBuildPolicy {
                     non_build_budget_ms: timeouts.initialize_ms.max(1),
                     no_progress_limit_ms: timeouts.effective_kernel_build_no_progress_ms(host_kb),
                     build_safety_bound_ms: timeouts.effective_kernel_build_ms(host_kb),
                     pool_lease_id: work.operation_id().to_owned(),
                     group_local_rank_share: 1,
-                    unresident_pool_committed_bytes: 0,
+                    unresident_pool_committed_bytes: unresident_other,
                     explicit_settings: timeouts.has_explicit_kernel_build(),
                 }
             }),

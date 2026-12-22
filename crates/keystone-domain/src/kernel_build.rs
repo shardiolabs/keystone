@@ -458,12 +458,19 @@ pub struct KernelBuildTracker {
     /// Per-worker high-water CPU ticks (keyed by boot/pid/start_ticks) so
     /// exited workers retain accrued ticks and reused PIDs start fresh.
     worker_cpu_ticks: BTreeMap<WorkerKey, u64>,
+    /// ADR 0049 §6 (I3): after recovering from a durable checkpoint, the first
+    /// process poll seeds `worker_cpu_ticks` without crediting pre-recovery
+    /// lifetime ticks as fresh progress.
+    baseline_workers_pending: bool,
     total_compiler_cpu_ticks: u64,
     /// Latest cache counters.
     outputs_completed: Option<u64>,
     outputs_reused: Option<u64>,
     outputs_expected: Option<u64>,
     graph_identity: Option<String>,
+    /// ADR 0049 §2 (I5): per-graph high-water mark of completed outputs so
+    /// flipping between two `build.ninja` graphs never fabricates progress.
+    high_water_by_graph: BTreeMap<String, u64>,
     unit_kind: Option<BuildUnitKind>,
     cache_bytes: Option<u64>,
     cache_delta_bytes: Option<i64>,
@@ -500,11 +507,13 @@ impl KernelBuildTracker {
             last_output_boottime_ms: None,
             last_cpu_progress_boottime_ms: None,
             worker_cpu_ticks: BTreeMap::new(),
+            baseline_workers_pending: false,
             total_compiler_cpu_ticks: 0,
             outputs_completed: None,
             outputs_reused: None,
             outputs_expected: None,
             graph_identity: None,
+            high_water_by_graph: BTreeMap::new(),
             unit_kind: None,
             cache_bytes: None,
             cache_delta_bytes: None,
@@ -575,11 +584,13 @@ impl KernelBuildTracker {
             last_output_boottime_ms: None,
             last_cpu_progress_boottime_ms: None,
             worker_cpu_ticks: BTreeMap::new(),
+            baseline_workers_pending: true,
             total_compiler_cpu_ticks: 0,
             outputs_completed: None,
             outputs_reused: None,
             outputs_expected: None,
             graph_identity: None,
+            high_water_by_graph: BTreeMap::new(),
             unit_kind: None,
             cache_bytes: None,
             cache_delta_bytes: None,
@@ -697,23 +708,23 @@ impl KernelBuildTracker {
                                 .insert(worker.key.clone(), worker.cpu_ticks);
                         }
                         None => {
-                            // Baseline new worker identity without crediting pre-baseline ticks
-                            // if it already had ticks before first observation, EXCEPT any
-                            // ticks > 0 on a freshly spawned compiler worker after baseline
-                            // are credited starting from next tick; wait — if a short compiler
-                            // worker runs and exits between two 500ms polls, its own ticks > 0
-                            // in a newly observed worker IS real CPU work in this launch!
-                            // However, we still never carry a reused PID's counters because
-                            // WorkerKey includes start_ticks.
                             self.worker_cpu_ticks
                                 .insert(worker.key.clone(), worker.cpu_ticks);
-                            if self.phase == StartupPhase::BuildingKernels && worker.cpu_ticks > 0 {
+                            // ADR 0049 §6 (I3): on the first poll after
+                            // checkpoint recovery, seed surviving workers
+                            // without crediting their pre-recovery lifetime
+                            // ticks as new progress.
+                            if !self.baseline_workers_pending
+                                && self.phase == StartupPhase::BuildingKernels
+                                && worker.cpu_ticks > 0
+                            {
                                 delta_ticks = delta_ticks.saturating_add(worker.cpu_ticks);
                             }
                         }
                         _ => {}
                     }
                 }
+                self.baseline_workers_pending = false;
                 if delta_ticks > 0 {
                     self.total_compiler_cpu_ticks =
                         self.total_compiler_cpu_ticks.saturating_add(delta_ticks);
@@ -733,10 +744,12 @@ impl KernelBuildTracker {
                             self.non_build_elapsed_ms.saturating_sub(retroactive);
                         self.build_elapsed_ms = self.build_elapsed_ms.saturating_add(retroactive);
                         self.phase = StartupPhase::BuildingKernels;
-                        // ADR 0049 §3: establish baseline at first entry; a later
-                        // episode does not erase previous progress, and time outside
-                        // the build phase is not alleged build inactivity.
-                        self.last_progress_boottime_ms = Some(now_boottime_ms);
+                        // ADR 0049 §3 (I5): establish baseline on first build
+                        // entry only; re-entering after a brief readiness
+                        // probe never resets the stall clock without real
+                        // compiler CPU or output progress.
+                        self.last_progress_boottime_ms
+                            .get_or_insert(now_boottime_ms);
                     }
                 } else {
                     self.last_clear_boottime_ms = now_boottime_ms;
@@ -772,20 +785,28 @@ impl KernelBuildTracker {
                     self.observation_status = status;
                 }
             }
-            // ADR 0049 §2: graph changes replace scoped counters explicitly;
-            // cumulative elapsed/allowance clocks never reset.
+            // ADR 0049 §2 (I5): graph changes replace scoped counters
+            // explicitly; cumulative elapsed/allowance clocks never reset, and
+            // flipping between graphs only grants output progress when
+            // `outputs_completed` strictly exceeds that graph's prior
+            // high-water mark.
             let graph_changed = cache.graph_identity.is_some()
                 && self.graph_identity.is_some()
                 && cache.graph_identity != self.graph_identity;
             if graph_changed {
-                self.graph_identity = cache.graph_identity.clone();
+                let new_id = cache.graph_identity.clone().unwrap_or_default();
+                self.graph_identity = Some(new_id.clone());
                 self.outputs_completed = cache.outputs_completed;
                 self.outputs_reused = cache.outputs_reused;
                 self.outputs_expected = cache.outputs_expected;
                 self.unit_kind = cache.unit_kind;
-                if cache.outputs_completed.is_some_and(|c| c > 0) {
-                    made_output_progress = true;
-                    self.last_output_boottime_ms = Some(now_boottime_ms);
+                if let Some(new_completed) = cache.outputs_completed {
+                    let prev_hw = self.high_water_by_graph.get(&new_id).copied().unwrap_or(0);
+                    if new_completed > prev_hw {
+                        self.high_water_by_graph.insert(new_id, new_completed);
+                        made_output_progress = true;
+                        self.last_output_boottime_ms = Some(now_boottime_ms);
+                    }
                 }
             } else {
                 if cache.graph_identity.is_some() {
@@ -793,7 +814,14 @@ impl KernelBuildTracker {
                 }
                 if let Some(new_completed) = cache.outputs_completed {
                     let prev_completed = self.outputs_completed.unwrap_or(0);
-                    if new_completed > prev_completed {
+                    if let Some(id) = &self.graph_identity {
+                        let hw = self.high_water_by_graph.entry(id.clone()).or_insert(0);
+                        if new_completed > *hw {
+                            *hw = new_completed;
+                            made_output_progress = true;
+                            self.last_output_boottime_ms = Some(now_boottime_ms);
+                        }
+                    } else if new_completed > prev_completed {
                         made_output_progress = true;
                         self.last_output_boottime_ms = Some(now_boottime_ms);
                     }
@@ -1088,9 +1116,6 @@ impl StartupObservation {
 
     /// Effective observation status accounting for server-side staleness.
     pub fn effective_observation_status(&self, now_server_ms: i64) -> ObservationStatus {
-        if self.phase == StartupPhase::WaitingForBuildSlot {
-            return self.observation_status;
-        }
         if self.age_ms(now_server_ms) > OBSERVATION_STALE_AFTER_MS {
             ObservationStatus::Stale
         } else {
@@ -1555,6 +1580,153 @@ mod tests {
             KernelBuildTracker::recover_from_checkpoint(&cp, "boot-b", 5_000, None, None)
                 .unwrap_err(),
             RecoveryError::HostRebooted
+        );
+    }
+
+    // T55 (ADR 0049 §6, I3): the first poll after checkpoint recovery seeds
+    // worker CPU baselines without crediting pre-recovery lifetime ticks as
+    // fresh progress; subsequent tick growth DOES count as progress.
+    #[test]
+    fn recovery_first_poll_seeds_worker_ticks_without_inventing_progress() {
+        let mut t = KernelBuildTracker::new(policy(), "boot-a".into(), 10_000, Some(2), None);
+        t.observe(
+            15_000,
+            &ProcessPollSample::Observed {
+                workers: vec![worker(700, 1, 50)],
+                driver_present: false,
+                compiler_rss_bytes: 0,
+            },
+            None,
+        );
+        let cp = t.checkpoint(
+            "op-i3".into(),
+            "dep-1".into(),
+            0,
+            String::new(),
+            "bind-1".into(),
+            15_000,
+            1_000_000,
+        );
+        // Recover 500s later (last_progress_boottime_ms = 15_000, no_progress_limit = 600s).
+        let mut recovered = KernelBuildTracker::recover_from_checkpoint(
+            &cp,
+            "boot-a",
+            515_000,
+            Some(2),
+            Some(JobsSource::Automatic),
+        )
+        .unwrap();
+        // First poll reports a worker with huge lifetime ticks (999_999):
+        // must seed the baseline only and MUST NOT reset last_progress_boottime_ms.
+        recovered.observe(
+            520_000,
+            &ProcessPollSample::Observed {
+                workers: vec![worker(700, 1, 999_999)],
+                driver_present: false,
+                compiler_rss_bytes: 0,
+            },
+            None,
+        );
+        assert!(recovered.exhausted().is_none());
+        // At 616_000 (601s since last real progress at 15_000) with no further tick
+        // advance, tracker must stall rather than having credited the seeded ticks.
+        recovered.observe(
+            616_000,
+            &ProcessPollSample::Observed {
+                workers: vec![worker(700, 1, 999_999)],
+                driver_present: false,
+                compiler_rss_bytes: 0,
+            },
+            None,
+        );
+        assert!(
+            matches!(
+                recovered.exhausted(),
+                Some(BudgetExhausted::BuildStalled { .. })
+            ),
+            "seeded pre-recovery ticks must not suppress stall: {:?}",
+            recovered.exhausted()
+        );
+
+        // Contrast: if the second poll advances ticks beyond the seeded baseline,
+        // progress IS credited and the tracker stays alive past 616_000.
+        let mut recovered2 = KernelBuildTracker::recover_from_checkpoint(
+            &cp,
+            "boot-a",
+            515_000,
+            Some(2),
+            Some(JobsSource::Automatic),
+        )
+        .unwrap();
+        recovered2.observe(
+            520_000,
+            &ProcessPollSample::Observed {
+                workers: vec![worker(700, 1, 999_999)],
+                driver_present: false,
+                compiler_rss_bytes: 0,
+            },
+            None,
+        );
+        recovered2.observe(
+            525_000,
+            &ProcessPollSample::Observed {
+                workers: vec![worker(700, 1, 1_000_050)],
+                driver_present: false,
+                compiler_rss_bytes: 0,
+            },
+            None,
+        );
+        recovered2.observe(
+            620_000,
+            &ProcessPollSample::Observed {
+                workers: vec![worker(700, 1, 1_000_050)],
+                driver_present: false,
+                compiler_rss_bytes: 0,
+            },
+            None,
+        );
+        assert!(recovered2.exhausted().is_none());
+    }
+
+    // T55 (ADR 0049 §§2, 4, I5): flipping between two build.ninja graphs and
+    // calling enter_checking_readiness / re-entering BuildingKernels never
+    // resets the stall clock.
+    #[test]
+    fn graph_identity_flip_and_readiness_reentry_never_reset_stall_clock() {
+        let mut t = KernelBuildTracker::new(policy(), "boot-a".into(), 0, Some(2), None);
+        let frozen = ProcessPollSample::Observed {
+            workers: vec![worker(800, 1, 10)],
+            driver_present: true,
+            compiler_rss_bytes: 1 << 30,
+        };
+        let graph = |id: &str, done: u64| CachePollSample {
+            status: Some(ObservationStatus::Available),
+            outputs_completed: Some(done),
+            outputs_reused: Some(0),
+            outputs_expected: Some(4),
+            graph_identity: Some(id.to_owned()),
+            unit_kind: Some(BuildUnitKind::CompileTarget),
+            cache_bytes: Some(1024),
+            cache_delta_bytes: Some(0),
+            cache_reuse: CacheReuseStatus::Verified,
+        };
+        // Initial real progress on both graphs (high-water 1 on graph-a, 1 on graph-b).
+        t.observe(1_000, &frozen, Some(&graph("graph-a", 1)));
+        t.observe(2_000, &frozen, Some(&graph("graph-b", 1)));
+        // Repeatedly flip back and forth without advancing either graph's high-water,
+        // and bounce through enter_checking_readiness while worker stays frozen.
+        for step in 1..=12 {
+            let now = 2_000 + step * 55_000;
+            let id = if step % 2 == 0 { "graph-a" } else { "graph-b" };
+            if step == 6 {
+                t.enter_checking_readiness(now - 1_000);
+            }
+            t.observe(now, &frozen, Some(&graph(id, 1)));
+        }
+        assert!(
+            matches!(t.exhausted(), Some(BudgetExhausted::BuildStalled { .. })),
+            "graph flips and readiness re-entry must not reset stall clock: {:?}",
+            t.exhausted()
         );
     }
 }

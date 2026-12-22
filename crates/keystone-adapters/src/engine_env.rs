@@ -282,12 +282,30 @@ pub fn toolchain_environment(
     if let Some(home) = cuda_home {
         env.insert("CUDA_HOME".to_owned(), home.to_owned());
     }
-    // ADR 0028 §2.1: the resolved engine env (the runtime profile's `env`
-    // and the deployment's `engine_config.env`) wins over the computed cap.
+    // ADR 0028 §2.1 & ADR 0049 §5: the resolved engine env (the runtime
+    // profile's `env` and the deployment's `engine_config.env`) wins over the
+    // computed cap. When a build-phase policy is active, subtract other
+    // owners' unresident pool commitments and divide across local group ranks.
+    let (unresident_other_bytes, local_rank_share) = crate::kernel_builds::current_build_phase()
+        .map(|cfg| {
+            (
+                cfg.policy.unresident_pool_committed_bytes,
+                cfg.policy.group_local_rank_share.max(1),
+            )
+        })
+        .unwrap_or((0, 1));
     let (jobs, source) = match overrides.get("MAX_JOBS") {
         Some(value) => (value.clone(), "engine env".to_owned()),
         None => (
-            build_job_cap(available_bytes, committed_bytes, reserve_bytes, cpus).to_string(),
+            build_job_cap_with_context(
+                available_bytes,
+                committed_bytes,
+                unresident_other_bytes,
+                reserve_bytes,
+                cpus,
+                local_rank_share,
+            )
+            .to_string(),
             build_limit_source(available_bytes, committed_bytes, reserve_bytes, cpus),
         ),
     };

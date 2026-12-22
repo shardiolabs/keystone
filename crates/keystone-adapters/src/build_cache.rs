@@ -64,6 +64,11 @@ pub struct BuildCacheObserver {
     baseline_outputs: BTreeSet<PathBuf>,
     baseline_bytes: u64,
     baseline_reusable: bool,
+    /// ADR 0049 §2 (I6): true only when the initial baseline scan completed
+    /// cleanly (or no root existed yet). If the baseline hit entry/byte/time
+    /// caps, later full scans NEVER claim pre-existing files as completed
+    /// during this start.
+    baseline_complete: bool,
     max_entries: usize,
     max_metadata_bytes: usize,
     max_duration: Duration,
@@ -91,16 +96,28 @@ impl BuildCacheObserver {
             baseline_outputs: BTreeSet::new(),
             baseline_bytes: 0,
             baseline_reusable: false,
+            baseline_complete: true,
             max_entries,
             max_metadata_bytes,
             max_duration,
         };
         if !obs.roots.is_empty() {
-            let snap = obs.walk_all();
-            if snap.status == ObservationStatus::Available {
-                obs.baseline_outputs = snap.completed_files;
-                obs.baseline_bytes = snap.total_bytes;
-                obs.baseline_reusable = !obs.baseline_outputs.is_empty();
+            let any_existing = obs
+                .roots
+                .iter()
+                .any(|r| std::fs::symlink_metadata(r).is_ok());
+            if any_existing {
+                let snap = obs.walk_all();
+                if snap.status == ObservationStatus::Available {
+                    obs.baseline_outputs = snap.completed_files;
+                    obs.baseline_bytes = snap.total_bytes;
+                    obs.baseline_reusable = !obs.baseline_outputs.is_empty();
+                    obs.baseline_complete = true;
+                } else {
+                    // Baseline was partial/unreadable: do not misclassify
+                    // pre-existing outputs as newly built on later scans.
+                    obs.baseline_complete = false;
+                }
             }
         }
         obs
@@ -124,9 +141,10 @@ impl BuildCacheObserver {
                 ..Default::default()
             };
         }
-        // ADR 0049 §2: overflow/partial scan reports Partial and NEVER claims
-        // an expected total or newly completed progress from truncated walks.
-        if snap.status == ObservationStatus::Partial {
+        // ADR 0049 §2 (I6): overflow/partial scan or incomplete baseline
+        // reports Partial and NEVER claims an expected total or newly completed
+        // progress from truncated walks or unbaselined pre-existing files.
+        if snap.status == ObservationStatus::Partial || !self.baseline_complete {
             return CachePollSample {
                 status: Some(ObservationStatus::Partial),
                 outputs_completed: None,
@@ -159,15 +177,25 @@ impl BuildCacheObserver {
             CacheReuseStatus::Unverified
         };
 
-        // If a complete `build.ninja` graph is active, scope both completed
-        // and expected counts strictly to that frozen graph identity.
-        if let Some(graph) = snap.ninja_graph {
+        // If one or more complete `build.ninja` graphs are active, aggregate
+        // them deterministically in sorted path order (I5: prevents mtime flips
+        // across multi-extension Torch roots from fabricating progress) and
+        // count only verified non-symlinked targets inside the root.
+        if !snap.ninja_graphs.is_empty() {
+            let mut combined_hasher = Sha256::new();
+            let mut all_targets = BTreeSet::new();
+            for (path, graph) in &snap.ninja_graphs {
+                combined_hasher.update(path.as_os_str().as_encoded_bytes());
+                combined_hasher.update(b":");
+                combined_hasher.update(graph.identity.as_bytes());
+                combined_hasher.update(b"\n");
+                all_targets.extend(graph.targets.iter().cloned());
+            }
+            let combined_identity = hex::encode(combined_hasher.finalize());
             let mut completed_this_start = 0_u64;
             let mut reused = 0_u64;
-            for target in &graph.targets {
-                let is_done = snap.completed_files.contains(target)
-                    || std::fs::symlink_metadata(target)
-                        .is_ok_and(|m| m.file_type().is_file() && m.len() > 0);
+            for target in &all_targets {
+                let is_done = snap.completed_files.contains(target);
                 if is_done {
                     if self.baseline_outputs.contains(target) {
                         reused += 1;
@@ -180,8 +208,8 @@ impl BuildCacheObserver {
                 status: Some(ObservationStatus::Available),
                 outputs_completed: Some(completed_this_start),
                 outputs_reused: Some(reused),
-                outputs_expected: Some(graph.targets.len() as u64),
-                graph_identity: Some(graph.identity),
+                outputs_expected: Some(all_targets.len() as u64),
+                graph_identity: Some(combined_identity),
                 unit_kind: Some(BuildUnitKind::CompileTarget),
                 cache_bytes: Some(snap.total_bytes),
                 cache_delta_bytes: Some(cache_delta_bytes),
@@ -231,7 +259,7 @@ impl BuildCacheObserver {
             linked_extensions: BTreeSet::new(),
             cubins: BTreeSet::new(),
             objects: BTreeSet::new(),
-            ninja_graph: None,
+            ninja_graphs: BTreeMap::new(),
         };
         let mut entries_seen = 0_usize;
         let mut metadata_bytes = 0_usize;
@@ -307,14 +335,7 @@ impl BuildCacheObserver {
                         if let Some(graph) =
                             parse_build_ninja(&path, &mut metadata_bytes, self.max_metadata_bytes)
                         {
-                            // Prefer the most recently modified build.ninja graph.
-                            let replace = snap
-                                .ninja_graph
-                                .as_ref()
-                                .is_none_or(|prev| graph.mtime >= prev.mtime);
-                            if replace {
-                                snap.ninja_graph = Some(graph);
-                            }
+                            snap.ninja_graphs.insert(path, graph);
                         }
                         continue;
                     }
@@ -352,13 +373,12 @@ struct WalkSnapshot {
     linked_extensions: BTreeSet<PathBuf>,
     cubins: BTreeSet<PathBuf>,
     objects: BTreeSet<PathBuf>,
-    ninja_graph: Option<NinjaGraph>,
+    ninja_graphs: BTreeMap<PathBuf, NinjaGraph>,
 }
 
 struct NinjaGraph {
     identity: String,
     targets: BTreeSet<PathBuf>,
-    mtime: Option<std::time::SystemTime>,
 }
 
 fn is_writable_dir(path: &Path) -> bool {
@@ -379,8 +399,6 @@ fn parse_build_ninja(
     max_metadata_bytes: usize,
 ) -> Option<NinjaGraph> {
     let dir = ninja_path.parent()?;
-    let meta = std::fs::symlink_metadata(ninja_path).ok()?;
-    let mtime = meta.modified().ok();
     let file = std::fs::File::open(ninja_path).ok()?;
     let mut bytes = Vec::new();
     file.take((MAX_NINJA_BYTES + 1) as u64)
@@ -419,19 +437,48 @@ fn parse_build_ninja(
             if raw_target.contains('$') {
                 continue;
             }
-            // Only count recognizable compile/link build artifacts (skip `.so` if `.o` targets
-            // exist? No — a build.ninja statement's targets are its declared graph nodes;
-            // we skip `.d` depfiles).
-            if raw_target.ends_with(".d") || raw_target.ends_with(".lock") {
+            // Only count recognizable compile/link build artifacts tracked in
+            // the baseline (`completed_files` set: `.o`, `.so`, `.cubin`,
+            // `.fatbin`), so baseline and graph counts stay 1:1 comparable (I6).
+            if !(raw_target.ends_with(".o")
+                || raw_target.ends_with(".so")
+                || raw_target.ends_with(".cubin")
+                || raw_target.ends_with(".fatbin"))
+            {
                 continue;
             }
-            let target_path = if Path::new(raw_target).is_absolute() {
-                PathBuf::from(raw_target)
-            } else {
-                dir.join(raw_target)
-            };
-            // Ensure target stays inside the approved ninja directory.
-            if target_path.starts_with(dir) {
+            // Reject absolute paths, parent traversal (`..`), and intermediate
+            // symlinks so targets can never escape the approved ninja directory.
+            let rel = Path::new(raw_target);
+            let mut safe_rel = PathBuf::new();
+            let mut valid = true;
+            for comp in rel.components() {
+                match comp {
+                    std::path::Component::Normal(part) => safe_rel.push(part),
+                    std::path::Component::CurDir => {}
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid || safe_rel.as_os_str().is_empty() {
+                continue;
+            }
+            let target_path = dir.join(&safe_rel);
+            // Verify no intermediate component inside `dir` is a symlink.
+            let mut probe = dir.to_path_buf();
+            let mut has_symlink = false;
+            for part in safe_rel.components() {
+                probe.push(part);
+                if let Ok(m) = std::fs::symlink_metadata(&probe) {
+                    if m.file_type().is_symlink() {
+                        has_symlink = true;
+                        break;
+                    }
+                }
+            }
+            if !has_symlink {
                 targets.insert(target_path);
             }
         }
@@ -439,11 +486,7 @@ fn parse_build_ninja(
     if targets.is_empty() {
         return None;
     }
-    Some(NinjaGraph {
-        identity,
-        targets,
-        mtime,
-    })
+    Some(NinjaGraph { identity, targets })
 }
 
 #[cfg(test)]
@@ -514,5 +557,55 @@ mod tests {
         assert_eq!(partial.status, Some(ObservationStatus::Partial));
         assert_eq!(partial.outputs_expected, None);
         assert_eq!(partial.outputs_completed, None);
+    }
+
+    // T55 (ADR 0049 §2, I6): an incomplete initial baseline stays Partial and
+    // never misreports pre-existing files as completed on later smaller scans.
+    #[test]
+    fn partial_initial_baseline_never_reports_preexisting_files_as_completed() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            std::fs::write(dir.path().join(format!("pre{i}.o")), "OBJ").unwrap();
+        }
+        let observer = BuildCacheObserver::with_bounds(
+            vec![dir.path().to_path_buf()],
+            2,
+            CACHE_SCAN_MAX_METADATA_BYTES,
+            Duration::from_secs(2),
+        );
+        // Remove files so a subsequent scan fits within max_entries = 2.
+        for i in 1..5 {
+            let _ = std::fs::remove_file(dir.path().join(format!("pre{i}.o")));
+        }
+        let sample = observer.observe();
+        assert_eq!(sample.status, Some(ObservationStatus::Partial));
+        assert_eq!(sample.outputs_completed, None);
+        assert_eq!(sample.outputs_expected, None);
+    }
+
+    // T55 (ADR 0049 §2, I6): build.ninja targets outside the root (`..`),
+    // through symlinks, or without tracked artifact extensions are ignored.
+    #[test]
+    fn ninja_targets_reject_parent_escape_symlink_and_non_object_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("escaped.o"), "OUT").unwrap();
+        let ext = dir.path().join("ext");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::os::unix::fs::symlink(outside.path(), ext.join("sym")).unwrap();
+        std::fs::write(
+            ext.join("build.ninja"),
+            "rule compile\n  command = nvcc $in -o $out\n\
+             build ../escaped.o: compile a.cu\n\
+             build sym/escaped.o: compile b.cu\n\
+             build /tmp/abs.o: compile c.cu\n\
+             build readme.txt: compile d.cu\n\
+             build good.o: compile e.cu\n",
+        )
+        .unwrap();
+        let observer = BuildCacheObserver::new(vec![dir.path().to_path_buf()]);
+        let sample = observer.observe();
+        assert_eq!(sample.outputs_expected, Some(1));
+        assert_eq!(sample.outputs_completed, Some(0));
     }
 }

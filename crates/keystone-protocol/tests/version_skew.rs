@@ -1276,12 +1276,17 @@ fn installation_unsupported_reaches_only_a_server_that_takes_it() {
             !server_takes_refusal(&server, keystone_domain::hold::STARTUP_HELD_CODE),
             "{server:?}"
         );
+        assert!(
+            !server_takes_refusal(&server, "kernel_build_ceiling_exceeded"),
+            "{server:?}"
+        );
         for reason in POLICY_REFUSALS
             .iter()
             .filter(|reason| **reason != EDITABLE && **reason != FIXED_SHARE_MEMORY_TOTAL_CHANGED)
             .filter(|reason| !reason.starts_with("source_incomplete:"))
             .filter(|reason| !reason.starts_with("draft_incompatible:"))
             .filter(|reason| **reason != keystone_domain::hold::STARTUP_HELD_CODE)
+            .filter(|reason| **reason != "kernel_build_ceiling_exceeded")
         {
             assert!(server_takes_refusal(&server, reason), "{reason}");
         }

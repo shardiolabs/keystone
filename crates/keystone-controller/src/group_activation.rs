@@ -168,6 +168,7 @@ pub struct GroupCtx {
     pub hosts: Arc<dyn GroupHosts>,
     pub observations: Arc<dyn ServiceObservation>,
     pub clock: ServiceClock,
+    pub startup_observations: Arc<crate::startup_observations::StartupObservationCache>,
 }
 
 /// SPEC §6.3 / T10: stop only after every dispatched member can be named
@@ -1249,8 +1250,9 @@ fn launch_commands(
                     &effective.engine_config,
                     LaunchSettings::Vllm(settings) if settings.device_request_floor_pct == Some(0)
                 ),
-                // ADR 0049 §§3, 6: attach build-phase policy per member when
-                // supported by both the engine family and the member host.
+                // ADR 0049 §§3, 5, 6: attach build-phase policy per member when
+                // supported by both the engine family and the member host,
+                // carrying unresident commitments on that host and local rank share.
                 kernel_build_policy: (keystone_store::kernel_build::engine_supports_build_phase(
                     effective.profile.engine,
                     effective.profile.line,
@@ -1269,6 +1271,24 @@ fn launch_commands(
                         .filter(|other| other.resolution.host_id == member.resolution.host_id)
                         .count()
                         .max(1) as u32;
+                    let own_owner = member_owner_id(
+                        &work.fence().deployment_id,
+                        work.instance_index(),
+                        member.rank,
+                    );
+                    let unresident_other = ctx
+                        .owner
+                        .lock()
+                        .ok()
+                        .and_then(|o| {
+                            o.store()
+                                .unresident_pool_committed_bytes(
+                                    &member.resolution.host_id,
+                                    Some(&own_owner),
+                                )
+                                .ok()
+                        })
+                        .unwrap_or(0);
                     keystone_domain::kernel_build::KernelBuildPolicy {
                         non_build_budget_ms: timeouts.initialize_ms.max(1),
                         no_progress_limit_ms: timeouts
@@ -1276,7 +1296,7 @@ fn launch_commands(
                         build_safety_bound_ms: timeouts.effective_kernel_build_ms(host_kb),
                         pool_lease_id: work.operation_id().to_owned(),
                         group_local_rank_share: local_rank_share,
-                        unresident_pool_committed_bytes: 0,
+                        unresident_pool_committed_bytes: unresident_other,
                         explicit_settings: timeouts.has_explicit_kernel_build(),
                     }
                 }),
@@ -1378,6 +1398,42 @@ async fn launch_all(
     let left = Duration::from_millis(
         u64::try_from(work.deadline_ms() - keystone_protocol::now_unix_ms()).unwrap_or(0),
     );
+    let non_build_budget = initialize.min(left);
+    // ADR 0049 §§6, 8 (B3, I2): register RAII active-attempt guards for every
+    // member so host `HostStartupObservation` frames are accepted only for
+    // this exact group operation and auto-cleared on EVERY exit path, and
+    // pause the group's non-build wait while any member is freshly observed in
+    // `BuildingKernels` up to the group's finite build envelope.
+    let mut member_guards = Vec::with_capacity(launches.len());
+    let mut max_envelope_ms: i64 = 0;
+    let mut any_build_policy = false;
+    for (member, command) in members.iter().zip(launches) {
+        if let MemberAction::Launch {
+            member: ref plan, ..
+        } = command.action
+        {
+            if let Some(ref policy) = plan.kernel_build_policy {
+                any_build_policy = true;
+                max_envelope_ms = max_envelope_ms.max(policy.total_envelope_ms());
+            }
+            member_guards.push(ctx.startup_observations.register_active(
+                fence.deployment_id.clone(),
+                work.instance_index(),
+                command.identity.member.member_id.clone(),
+                crate::startup_observations::ActiveAttempt {
+                    operation_id: work.operation_id().to_owned(),
+                    generation: fence.generation,
+                    binding_id: plan.binding_id.clone(),
+                    expected_host: Some(member.resolution.host_id.clone()),
+                },
+            ));
+        }
+    }
+    let total_envelope = if any_build_policy {
+        Duration::from_millis(u64::try_from(max_envelope_ms).unwrap_or(0)).max(non_build_budget)
+    } else {
+        non_build_budget
+    };
     let judge = |rank: u32, reply: Result<pb::MemberExecutionResult, String>| {
         let result = match reply {
             Ok(result) => result,
@@ -1440,18 +1496,29 @@ async fn launch_all(
             (member.rank, dispatch(ctx, work, member.rank, command).await)
         })
         .collect();
-    // ADR 0028 §9, owner decision 5: head readiness within `timeouts.initialize`.
-    let failed = tokio::time::timeout(initialize.min(left), async {
-        let mut head = None;
-        while let Some((rank, reply)) = sends.next().await {
-            match judge(rank, reply) {
-                Ok(Some(found)) => head = Some(found),
-                Ok(None) => {}
-                Err(failed) => return Err(failed),
+    // ADR 0028 §9, owner decision 5 & ADR 0049 §8 (I2): head readiness within
+    // `timeouts.initialize`, pausing non-build time while any group member is
+    // freshly observed compiling kernels, bounded by `total_envelope`.
+    let failed = crate::coordinator::await_with_build_pause(
+        async {
+            let mut head = None;
+            while let Some((rank, reply)) = sends.next().await {
+                match judge(rank, reply) {
+                    Ok(Some(found)) => head = Some(found),
+                    Ok(None) => {}
+                    Err(failed) => return Err(failed),
+                }
             }
-        }
-        head.ok_or((0, MemberFailed, "the head did not answer".to_owned()))
-    })
+            head.ok_or((0, MemberFailed, "the head did not answer".to_owned()))
+        },
+        non_build_budget,
+        total_envelope,
+        any_build_policy.then_some((
+            ctx.startup_observations.clone(),
+            fence.deployment_id.clone(),
+            work.instance_index(),
+        )),
+    )
     .await
     .unwrap_or_else(|_| {
         Err((
@@ -1460,6 +1527,7 @@ async fn launch_all(
             "the head did not become ready within timeouts.initialize".to_owned(),
         ))
     });
+    drop(member_guards);
     let failed = match failed {
         Ok(head) => return Ok(head),
         Err(failed) => failed,

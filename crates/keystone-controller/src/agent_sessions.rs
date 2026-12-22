@@ -2542,7 +2542,7 @@ impl AgentSessions {
                                             received_ms,
                                         )
                                     {
-                                        self.startup_observations().record(obs);
+                                        self.startup_observations().record_from_host(&host, obs);
                                     }
                                     false
                                 }

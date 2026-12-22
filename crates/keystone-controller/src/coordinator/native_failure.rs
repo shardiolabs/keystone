@@ -82,6 +82,7 @@ pub(super) async fn settle_failed_group(
                 hosts,
                 observations: shared.observations.clone(),
                 clock: shared.clock.clone(),
+                startup_observations: shared.startup_observations.clone(),
             };
             let reason = recorded_reason(
                 &ctx,

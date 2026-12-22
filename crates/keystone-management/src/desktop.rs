@@ -907,6 +907,14 @@ fn project_with_startup(
                     })
                     .map(|h| label(h))
                     .collect();
+                let dep_op_startup = d.latest_operation.as_ref().and_then(|op| {
+                    let matching: Vec<_> = deployment_obs
+                        .iter()
+                        .filter(|obs| obs.operation_id == op.id)
+                        .cloned()
+                        .collect();
+                    aggregate_deployment_startup(&matching, now)
+                });
                 Deployment {
                     id: label(&d.id),
                     name: label(&d.name),
@@ -921,7 +929,7 @@ fn project_with_startup(
                         .into(),
                     hosts: hosts.into_iter().collect(),
                     state: label(&d.observed_state),
-                    operation: operation(d.latest_operation.as_ref(), deployment_startup.clone()),
+                    operation: operation(d.latest_operation.as_ref(), dep_op_startup),
                     last_problem: refusals
                         .get(&d.id, None)
                         .or_else(|| failure(d.latest_operation.as_ref(), None)),

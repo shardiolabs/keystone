@@ -1536,3 +1536,72 @@ fn retrying_a_settled_release_keeps_a_newer_generations_worker_lease() {
         "retrying settled generation 1 release deleted generation 3 worker lease"
     );
 }
+
+// T55 (ADR 0049 §§5, 6, I4): group settlement clears both `kernel_build_slots`
+// and `kernel_build_checkpoints` cleanly without SQL errors.
+#[test]
+fn group_settlement_clears_build_slots_and_checkpoints() {
+    let store = two_host_store(gib(100), gib(100));
+    let open = store.open();
+    let id = store.id("g");
+    store
+        .reserve_group(
+            &reservation("g", &[("host-a", gib(50)), ("host-b", gib(50))]),
+            plan_for("g"),
+            ctx(),
+        )
+        .unwrap();
+    assert_eq!(open.active_build_slots().unwrap().len(), 2);
+
+    // Seed a durable build checkpoint for this group's instance.
+    let cp = keystone_domain::kernel_build::KernelBuildCheckpoint {
+        operation_id: "op-group-i4".into(),
+        deployment_id: id.clone(),
+        instance_index: 0,
+        member_name: "host-a:0".into(),
+        binding_id: "bind-g".into(),
+        pool_lease_id: "bl-g".into(),
+        policy: keystone_domain::kernel_build::KernelBuildPolicy {
+            non_build_budget_ms: 120_000,
+            no_progress_limit_ms: 600_000,
+            build_safety_bound_ms: 28_800_000,
+            pool_lease_id: "bl-g".into(),
+            group_local_rank_share: 1,
+            unresident_pool_committed_bytes: 0,
+            explicit_settings: false,
+        },
+        boot_id: "boot-a".into(),
+        boottime_ms: 10_000,
+        build_elapsed_ms: 5_000,
+        non_build_elapsed_ms: 1_000,
+        last_progress_boottime_ms: 10_000,
+        last_phase: keystone_domain::kernel_build::StartupPhase::BuildingKernels,
+        terminal_cause: None,
+        updated_at_ms: NOW_MS,
+    };
+    open.upsert_kernel_build_checkpoint(&cp).unwrap();
+    assert!(open
+        .kernel_build_checkpoint("op-group-i4", 0, "host-a:0")
+        .unwrap()
+        .is_some());
+
+    // Settle both members on gone evidence; finish_if_settled must succeed and
+    // clear both slots and checkpoints.
+    assert!(matches!(
+        store
+            .settle_member("g", 0, 1, 0, gone("host-a", 0))
+            .unwrap(),
+        GroupSettlement::Partial { .. }
+    ));
+    assert_eq!(
+        store
+            .settle_member("g", 0, 1, 1, gone("host-b", 1))
+            .unwrap(),
+        GroupSettlement::Complete
+    );
+    assert!(open.active_build_slots().unwrap().is_empty());
+    assert!(open
+        .kernel_build_checkpoint("op-group-i4", 0, "host-a:0")
+        .unwrap()
+        .is_none());
+}

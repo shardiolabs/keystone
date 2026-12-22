@@ -882,7 +882,9 @@ fn cached_kernel_build_facts(
         .unwrap_or(&effective.host.name);
     let active_slot = crate::kernel_build::active_build_slot_on_host_tx(tx, selected_host)?;
     let (pool_busy, pool_blocker_operation_id) = match active_slot {
-        Some(slot) if requires_slot => (true, Some(slot.operation_id)),
+        Some(slot) if requires_slot && slot.deployment_id.as_deref() != Some(deployment_id) => {
+            (true, Some(slot.operation_id))
+        }
         _ => (false, None),
     };
     let explicit_jobs = effective

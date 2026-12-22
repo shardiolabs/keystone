@@ -242,15 +242,26 @@ pub(super) async fn initialize(
             }
         }
         let exceeded = match &builds {
-            Some(b) => b.check_budget_or_deadline(
-                stop_at,
-                now_ms()?,
-                if warm && stop_at < deadline {
-                    "the ordinary startup bound passed with the engine alive"
-                } else {
-                    "readiness deadline reached with the engine alive (the first start builds CUDA kernels)"
-                },
-            ),
+            Some(b) => b
+                .check_budget_or_deadline(
+                    stop_at,
+                    now_ms()?,
+                    if warm && stop_at < deadline {
+                        "the ordinary startup bound passed with the engine alive"
+                    } else {
+                        "readiness deadline reached with the engine alive (the first start builds CUDA kernels)"
+                    },
+                )
+                .or_else(|| {
+                    // Preserve the shorter warm bound when no kernel build is
+                    // currently observed (ADR 0049 / ADR 0023).
+                    (warm && stop_at < deadline && !b.is_building_kernels() && now_ms().ok()? >= stop_at)
+                        .then(|| {
+                            b.deadline_error(
+                                "the ordinary startup bound passed with the engine alive",
+                            )
+                        })
+                }),
             None if now_ms()? >= stop_at => {
                 // ADR 0039 §9: a 503 that lasts to the start bound fails the
                 // launch with its body.

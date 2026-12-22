@@ -587,31 +587,14 @@ impl NativeHostExecution {
                 {
                     return Err(LaunchVerdict::Refused("unauthorized"));
                 }
-                // ADR 0049 §3: host ceilings on kernel-build timeouts are
-                // checked again at launch, like other host policy.
+                // ADR 0049 §3 (I7): host ceilings on kernel-build timeouts are
+                // checked fail-closed at launch, like other host policy.
                 if let Some(kb_policy) = &plan.kernel_build_policy {
-                    if let Some(set) = self.profiles.for_fingerprint(&plan.host_policy_fingerprint)
-                    {
-                        if let Ok(host_doc) = keystone_config::remote_resources::local_host_document(
-                            &set.config.document,
-                        ) {
-                            if let Ok(host_policy) =
-                                keystone_config::effective::normalize_host_policy(&host_doc)
-                            {
-                                if kb_policy.build_safety_bound_ms
-                                    > host_policy.kernel_build.max_duration_ms
-                                    || kb_policy.no_progress_limit_ms
-                                        > host_policy.kernel_build.max_no_progress_ms
-                                {
-                                    return Err(LaunchVerdict::Refused("unauthorized"));
-                                }
-                            }
-                        }
-                    }
+                    self.check_kernel_build_ceilings(&plan.host_policy_fingerprint, kb_policy)?;
                 }
                 self.admit_launch_full(command, plan, GpuReading::Now)?
             }
-            MemberAction::Park { owned_handle } | MemberAction::Restore { owned_handle, .. } => {
+            MemberAction::Park { owned_handle } => {
                 let owner = self
                     .journal
                     .retained_command(owned_handle)
@@ -635,6 +618,40 @@ impl NativeHostExecution {
                     return Err(LaunchVerdict::Refused(reason));
                 }
             }
+            MemberAction::Restore {
+                owned_handle,
+                kernel_build_policy,
+                ..
+            } => {
+                let owner = self
+                    .journal
+                    .retained_command(owned_handle)
+                    .map_err(|_| LaunchVerdict::Refused("unauthorized"))?;
+                let Some(plan) = owner
+                    .action
+                    .launch_plan()
+                    .filter(|_| crate::journal::parks_in_place(&owner))
+                else {
+                    return Err(LaunchVerdict::Refused("unauthorized"));
+                };
+                // ADR 0049 §§3, 8 (I1, I7): a respawning wake carrying a
+                // kernel-build policy must satisfy this host's build ceilings
+                // fail-closed before any effect.
+                if let Some(kb_policy) = kernel_build_policy {
+                    self.check_kernel_build_ceilings(&plan.host_policy_fingerprint, kb_policy)?;
+                }
+                let effective = self
+                    .resolve_retained(&owner)
+                    .map_err(|_| LaunchVerdict::Refused("unauthorized"))?;
+                // ADR 0033 §7: a restart-park stops the engine; nothing of
+                // a sleep is driven, so no parking capability is needed.
+                if let Some(reason) = (!self.restart_parks(&owner, &effective))
+                    .then(|| self.park_capability(&effective, &plan.profile_name))
+                    .flatten()
+                {
+                    return Err(LaunchVerdict::Refused(reason));
+                }
+            }
             _ => return Ok(()),
         }
         let mut admitted = self
@@ -646,6 +663,31 @@ impl NativeHostExecution {
             return Ok(());
         }
         admitted.insert(command.canonical_digest(), std::time::Instant::now());
+        Ok(())
+    }
+
+    /// ADR 0049 §3 (I7): fail-closed host ceiling verification for a launch or
+    /// respawning wake carrying `KernelBuildPolicy`. Any unreadable host
+    /// document or policy fails closed; ceiling violations return the named
+    /// `kernel_build_ceiling_exceeded` policy refusal.
+    pub(super) fn check_kernel_build_ceilings(
+        &self,
+        host_policy_fingerprint: &str,
+        kb_policy: &keystone_domain::kernel_build::KernelBuildPolicy,
+    ) -> Result<(), LaunchVerdict> {
+        let set = self
+            .profiles
+            .for_fingerprint(host_policy_fingerprint)
+            .ok_or(LaunchVerdict::Refused("unauthorized"))?;
+        let host_doc = keystone_config::remote_resources::local_host_document(&set.config.document)
+            .map_err(|_| LaunchVerdict::Refused("unauthorized"))?;
+        let host_policy = keystone_config::effective::normalize_host_policy(&host_doc)
+            .map_err(|_| LaunchVerdict::Refused("unauthorized"))?;
+        if kb_policy.build_safety_bound_ms > host_policy.kernel_build.max_duration_ms
+            || kb_policy.no_progress_limit_ms > host_policy.kernel_build.max_no_progress_ms
+        {
+            return Err(LaunchVerdict::Refused("kernel_build_ceiling_exceeded"));
+        }
         Ok(())
     }
 
@@ -2407,7 +2449,14 @@ impl NativeHostExecution {
         // (naming would always fail it `tp_rank_unobserved`).
         if keystone_domain::local_tp::names_ranks(effective.profile.engine.name()) {
             let sampler = self.residency.clone();
-            let until = command.identity.deadline_ms - PROBE_MARGIN_MS;
+            let base_until = command.identity.deadline_ms - PROBE_MARGIN_MS;
+            // ADR 0049: after a long kernel build, give rank naming a bounded
+            // post-readiness sampling window instead of collapsing to 1 sample.
+            let until = if plan.kernel_build_policy.is_some() {
+                base_until.max(keystone_protocol::now_unix_ms() + 10_000)
+            } else {
+                base_until
+            };
             let named =
                 local_tp::await_ranks(&observation.identities, &plan.devices, until, || {
                     let sampler = sampler.clone();
@@ -9736,6 +9785,86 @@ mod tests {
             notified.load(std::sync::atomic::Ordering::SeqCst),
             "Terminate must notify hold listeners"
         );
+    }
+
+    // T55 (ADR 0049 §3, I7): host agent refuses LaunchSingle and Restore whose
+    // KernelBuildPolicy exceeds the host's configured ceilings with the closed
+    // `kernel_build_ceiling_exceeded` refusal and fails closed on unknown
+    // host policy fingerprints.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn kernel_build_policy_ceilings_refuse_excess_on_launch_and_restore() {
+        let root = directory();
+        let identity_dir = directory();
+        let (executor, deployment, policy) = checkpoint_fixture(root.path(), identity_dir.path());
+        let session = executor.journal.connect().unwrap();
+        executor.connected(session).unwrap();
+        executor.server_ready(&keystone_protocol::capabilities::server_capabilities());
+
+        let excessive_duration = keystone_domain::kernel_build::KernelBuildPolicy {
+            non_build_budget_ms: 120_000,
+            no_progress_limit_ms: 600_000,
+            // Default host max_duration is 24h; request 48h.
+            build_safety_bound_ms: 48 * 3_600_000,
+            pool_lease_id: "bl-1".into(),
+            group_local_rank_share: 1,
+            unresident_pool_committed_bytes: 0,
+            explicit_settings: true,
+        };
+        let (mut launch_cmd, mut plan) = launch_with(&deployment, &policy, "");
+        plan.kernel_build_policy = Some(excessive_duration.clone());
+        launch_cmd.action = MemberAction::LaunchSingle(plan);
+        launch_cmd.identity.payload_digest = launch_cmd.canonical_digest();
+        let r = executor
+            .execute(session, launch_cmd)
+            .await
+            .expect("ceiling refusal must complete without ending session");
+        assert_eq!(r.state, "completed");
+        assert_eq!(r.refused, "kernel_build_ceiling_exceeded");
+        assert!(!r.claim_retained);
+
+        // Unknown / unreadable host policy fingerprint fails closed (`unauthorized`).
+        let valid_policy = keystone_domain::kernel_build::KernelBuildPolicy {
+            build_safety_bound_ms: 28_800_000,
+            ..excessive_duration.clone()
+        };
+        assert!(matches!(
+            executor.check_kernel_build_ceilings("sha256:unknown-fingerprint", &valid_policy),
+            Err(LaunchVerdict::Refused("unauthorized"))
+        ));
+
+        // Seed a retained LaunchSingle in the journal and send a Restore whose
+        // `no_progress_limit_ms` exceeds the host's default 1h ceiling.
+        let (mut retained_cmd, _) = launch_with(&deployment, &policy, "");
+        retained_cmd.identity.command_id = "cmd-kb-retained".into();
+        retained_cmd.identity.payload_digest = retained_cmd.canonical_digest();
+        let now = keystone_protocol::now_unix_ms();
+        assert!(matches!(
+            executor
+                .journal
+                .accept(session, &retained_cmd, now, &Admit)
+                .unwrap(),
+            crate::journal::Acceptance::Fresh(_)
+        ));
+        let mut restore_cmd = MemberCommand {
+            identity: checkpoint_identity("cmd-kb-restore", "ready"),
+            action: MemberAction::Restore {
+                owned_handle: retained_cmd.identity.command_id.clone(),
+                checkpoint_digest: String::new(),
+                kernel_build_policy: Some(keystone_domain::kernel_build::KernelBuildPolicy {
+                    no_progress_limit_ms: 2 * 3_600_000, // exceeds default 1h host ceiling
+                    build_safety_bound_ms: 28_800_000,
+                    ..excessive_duration
+                }),
+            },
+        };
+        restore_cmd.identity.payload_digest = restore_cmd.canonical_digest();
+        let rr = executor
+            .execute(session, restore_cmd)
+            .await
+            .expect("restore ceiling refusal must complete without ending session");
+        assert_eq!(rr.state, "completed");
+        assert_eq!(rr.refused, "kernel_build_ceiling_exceeded");
+        assert_eq!(rr.residency.unwrap().state, "unchanged");
     }
 }
 

@@ -280,6 +280,9 @@ pub fn server_takes_refusal(server: &[String], reason: &str) -> bool {
     if reason == keystone_domain::hold::STARTUP_HELD_CODE {
         return server.iter().any(|name| name == HELD_START_V1);
     }
+    if reason == "kernel_build_ceiling_exceeded" {
+        return server.iter().any(|name| name == KERNEL_BUILD_PHASE_V1);
+    }
     if reason.starts_with("source_incomplete:") {
         return server.iter().any(|name| name == SOURCE_INCOMPLETE);
     }
@@ -515,6 +518,15 @@ pub fn required(command: &pb::ExecuteMember) -> Vec<&'static str> {
     needs.sort_by_key(|need| CATALOGUE.iter().position(|(name, _)| name == need));
     // ADR 0033: a grant and `lmcache: required` both name `lmcache`.
     needs.dedup();
+    // ADR 0049 §6: when a command requires `kernel_build_phase_v1` (alongside
+    // `stop_during_initialize`), report `kernel_build_phase_v1` first so a host
+    // missing both is refused `host_capability_missing:kernel_build_phase_v1`.
+    if let Some(pos) = needs.iter().position(|&c| c == KERNEL_BUILD_PHASE_V1) {
+        if pos > 0 {
+            let cap = needs.remove(pos);
+            needs.insert(0, cap);
+        }
+    }
     needs
 }
 

@@ -501,6 +501,15 @@ impl NativeHostExecution {
                 "startup_held: host is started held and refused an effectful command from a server without held_start_v1; run `keystone resume` locally on this host or upgrade the server",
             );
             "unauthorized".to_owned()
+        } else if reason == "kernel_build_ceiling_exceeded" && !self.server_takes_refusal(&reason) {
+            // ADR 0049 / ADR 0017: an older server without `kernel_build_phase_v1`
+            // cannot decode `kernel_build_ceiling_exceeded`; downgrade to
+            // `unauthorized` and log the host ceiling violation.
+            keystone_domain::role_log::notice(
+                keystone_domain::role_log::Level::Warning,
+                "kernel_build_ceiling_exceeded: launch kernel-build policy exceeded this host's ceilings; upgrade the server to report this reason; server_capability_missing:kernel_build_phase_v1",
+            );
+            "unauthorized".to_owned()
         } else {
             reason
         };
@@ -669,14 +678,35 @@ impl NativeHostExecution {
             // SPEC §§3.1, 7.3: the journal refused alone or beside the
             // launches it still claims; the reason is recomputed the same way.
             MemberAction::LaunchSingle(plan) | MemberAction::Launch { member: plan, .. } => Some(
-                match lmcache_ports_free(command)
-                    .and_then(|()| self.admit_launch_here(command, plan))
-                {
+                match lmcache_ports_free(command).and_then(|()| {
+                    if let Some(kb_policy) = &plan.kernel_build_policy {
+                        self.check_kernel_build_ceilings(&plan.host_policy_fingerprint, kb_policy)?;
+                    }
+                    self.admit_launch_here(command, plan)
+                }) {
                     Err(LaunchVerdict::Refused(reason)) => reason,
                     _ => "unauthorized",
                 },
             ),
             MemberAction::Park { owned_handle } | MemberAction::Restore { owned_handle, .. } => {
+                if let MemberAction::Restore {
+                    kernel_build_policy: Some(kb_policy),
+                    ..
+                } = &command.action
+                {
+                    if let Some(plan) = self
+                        .journal
+                        .retained_command(owned_handle)
+                        .ok()
+                        .and_then(|owner| owner.action.launch_plan().cloned())
+                    {
+                        if let Err(LaunchVerdict::Refused(reason)) = self
+                            .check_kernel_build_ceilings(&plan.host_policy_fingerprint, kb_policy)
+                        {
+                            return Some(reason);
+                        }
+                    }
+                }
                 // ADR 0012: only a parking tier (`deep`, or `host_backed`
                 // where it resolved, discrete GPU design §5) parks. A
                 // `restart_only` one (any engine, SPEC §6.2) is refused by its

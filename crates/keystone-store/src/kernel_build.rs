@@ -6,9 +6,10 @@
 //!   `(host_id, pool_key)` order before arming or eviction and retained through
 //!   uncertain cleanup until verified completion or gone proof.
 //! - Persists bounded timing checkpoints (`kernel_build_checkpoints`) every 30s
-//!   and on phase transitions so role restarts recover remaining non-build,
-//!   inactivity, and cumulative build safety budgets via `CLOCK_BOOTTIME`
-//!   without ever resetting the 8h safety bound.
+//!   and on phase transitions so persisted `CLOCK_BOOTTIME` timing evidence can
+//!   be validated on recovery without ever resetting the 8h safety bound.
+//!   Full agent-side re-attachment to a surviving compiler across a host daemon
+//!   restart remains follow-up work; corrupt or rebooted checkpoints fail closed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -177,7 +178,13 @@ pub fn engine_supports_build_phase(engine: Engine, line: TensorfoldLine) -> bool
 
 fn read_slot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BuildSlotLease> {
     let kind_str: String = row.get(3)?;
-    let owner_kind = BuildSlotOwnerKind::parse(&kind_str).unwrap_or(BuildSlotOwnerKind::Start);
+    let owner_kind = BuildSlotOwnerKind::parse(&kind_str).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            format!("unknown kernel_build_slots owner_kind: {kind_str}").into(),
+        )
+    })?;
     let instance: Option<i64> = row.get(6)?;
     Ok(BuildSlotLease {
         host_id: row.get(0)?,
@@ -441,6 +448,32 @@ impl crate::Store {
     pub fn active_build_slots(&self) -> Result<Vec<BuildSlotLease>, StoreError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
         Ok(active_build_slots_tx(&tx)?)
+    }
+
+    /// Read-only check for an active build slot on `(host_id, pool_key)`.
+    pub fn active_build_slot_for_pool(
+        &self,
+        host_id: &str,
+        pool_key: &str,
+    ) -> Result<Option<BuildSlotLease>, StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        Ok(active_build_slot_for_pool_tx(&tx, host_id, pool_key)?)
+    }
+
+    /// ADR 0049 §5: read-only sum of unresident commitments on `host_id`
+    /// excluding `exclude_owner_id`, for compiler `MAX_JOBS` sizing.
+    pub fn unresident_pool_committed_bytes(
+        &self,
+        host_id: &str,
+        exclude_owner_id: Option<&str>,
+    ) -> Result<u64, StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let Some(policy) = crate::resource_policy::read_selected_policy(&tx, host_id)
+            .map_err(|_| StoreError::Conflict)?
+        else {
+            return Ok(0);
+        };
+        unresident_pool_committed_bytes_tx(&tx, host_id, &policy.controls.domains, exclude_owner_id)
     }
 
     /// Persist or update a 30s / phase-change kernel-build timing checkpoint.

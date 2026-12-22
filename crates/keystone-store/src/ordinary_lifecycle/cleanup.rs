@@ -1610,12 +1610,16 @@ pub(crate) fn complete(
         "DELETE FROM lifecycle_claims WHERE operation_id=?1",
         [&p.receipt.operation_id],
     )?)?;
-    // ADR 0049 §§4, 5: verified cleanup releases any build-slot lease held by
-    // this deployment instance (e.g. after Stop or uncertain build cleanup).
+    // ADR 0049 §§4, 5: verified cleanup releases any build-slot lease and
+    // timing checkpoints held by this deployment instance.
     crate::kernel_build::release_build_slots_for_instance_tx(
         tx,
         &original.deployment_id,
         original.instance_index,
+    )?;
+    tx.execute(
+        "DELETE FROM kernel_build_checkpoints WHERE deployment_id=?1 AND instance_index=?2",
+        params![&original.deployment_id, i64::from(original.instance_index)],
     )?;
     let epoch = resource_ledger::advance_completion_epoch(tx)?;
     tx.execute(

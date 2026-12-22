@@ -642,6 +642,12 @@ impl Switcher {
         for host in hosts.iter().collect::<BTreeSet<_>>() {
             turns.push(self.turn(host).lock_owned().await);
         }
+        // ADR 0049 §5 (B2): never select or evict residents while another
+        // active build or engine installation holds the target host's physical
+        // build-pool slot.
+        if let Some(reason) = self.commands.build_slot_busy_for_target(target, &hosts) {
+            return Err(NoRoom::Fault(LifecycleFault::Unavailable(reason)));
+        }
         let head = hosts[0].clone();
         // Final review I4: planned again with each host's fresh observation,
         // so a park its memory cannot take now is planned as a stop.

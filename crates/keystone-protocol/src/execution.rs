@@ -1904,6 +1904,8 @@ pub const POLICY_REFUSALS: &[&str] = &[
     // before any side effect (sent only toward servers advertising
     // `held_start_v1`; downgraded to `unauthorized` otherwise).
     keystone_domain::hold::STARTUP_HELD_CODE,
+    // ADR 0049 §3 (I7): host policy ceilings on kernel-build timeouts exceeded.
+    "kernel_build_ceiling_exceeded",
 ];
 
 /// Whether `reason` is one of the closed [`POLICY_REFUSALS`].

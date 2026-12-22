@@ -193,32 +193,44 @@ impl BuildWatch {
         cache_roots: Vec<std::path::PathBuf>,
     ) -> Self {
         let now_boot = read_boottime_ms();
-        let tracker = match config.recovered_checkpoint.as_ref() {
-            Some(cp) => KernelBuildTracker::recover_from_checkpoint(
+        let (tracker, recovery_failed) = match config.recovered_checkpoint.as_ref() {
+            Some(cp) => match KernelBuildTracker::recover_from_checkpoint(
                 cp,
                 &api.boot_id,
                 now_boot,
                 jobs,
                 jobs_source,
-            )
-            .unwrap_or_else(|_| {
+            ) {
+                Ok(t) => (t, None),
+                // ADR 0049 §6 (I3): a host reboot or corrupt checkpoint NEVER
+                // grants a fresh 8-hour allowance; fail closed immediately so
+                // the operation stays uncertain/failed and charged for cleanup.
+                Err(_) => (
+                    KernelBuildTracker::new(
+                        config.policy.clone(),
+                        api.boot_id.clone(),
+                        now_boot,
+                        jobs,
+                        jobs_source,
+                    ),
+                    Some(BudgetExhausted::BuildSafetyBound {
+                        build_elapsed_ms: cp.build_elapsed_ms.max(cp.policy.build_safety_bound_ms),
+                        bound_ms: cp.policy.build_safety_bound_ms,
+                    }),
+                ),
+            },
+            None => (
                 KernelBuildTracker::new(
                     config.policy.clone(),
                     api.boot_id.clone(),
                     now_boot,
                     jobs,
                     jobs_source,
-                )
-            }),
-            None => KernelBuildTracker::new(
-                config.policy.clone(),
-                api.boot_id.clone(),
-                now_boot,
-                jobs,
-                jobs_source,
+                ),
+                None,
             ),
         };
-        let initial_exhausted = tracker.exhausted().cloned();
+        let initial_exhausted = recovery_failed.or_else(|| tracker.exhausted().cloned());
         let (exhausted_tx, exhausted_rx) = watch::channel(initial_exhausted);
         let spans = Arc::new(Mutex::new(Spans {
             last_clear_ms: now_ms(),
@@ -251,23 +263,35 @@ impl BuildWatch {
         let watched_api = Arc::new(api);
         let api_for_task = watched_api.clone();
         let task = tokio::spawn(async move {
+            let cache_timeout = Duration::from_millis(
+                keystone_domain::kernel_build::CACHE_SCAN_MAX_DURATION_MS + 500,
+            );
             let cache_observer = if cache_roots.is_empty() {
                 None
             } else {
                 let roots = cache_roots;
-                tokio::task::spawn_blocking(move || BuildCacheObserver::new(roots))
-                    .await
-                    .ok()
+                tokio::time::timeout(
+                    cache_timeout,
+                    tokio::task::spawn_blocking(move || BuildCacheObserver::new(roots)),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
             };
             let mut last_cache_scan_ms = read_boottime_ms().saturating_sub(CACHE_SCAN_INTERVAL_MS);
             loop {
                 tokio::time::sleep(poll).await;
                 let poll_tools = tools.clone();
                 let poll_api = api_for_task.clone();
-                let proc_sample = tokio::task::spawn_blocking(move || {
-                    poll_tools.observe_compiler_group(&poll_api)
-                })
+                let proc_sample = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    tokio::task::spawn_blocking(move || {
+                        poll_tools.observe_compiler_group(&poll_api)
+                    }),
+                )
                 .await
+                .ok()
+                .and_then(Result::ok)
                 .unwrap_or(ProcessPollSample::Unknown);
                 let now_boot = read_boottime_ms();
                 let wall = now_ms();
@@ -289,12 +313,25 @@ impl BuildWatch {
                             .ok()
                             .is_some_and(|s| s.tracker.phase() == StartupPhase::BuildingKernels))
                     && now_boot.saturating_sub(last_cache_scan_ms) >= CACHE_SCAN_INTERVAL_MS;
+                // ADR 0049 §2 (I9): bound the cache scan so a hung filesystem
+                // can never stall budget enforcement.
                 let cache_sample = if need_cache {
                     last_cache_scan_ms = now_boot;
                     if let Some(obs) = cache_observer.clone() {
-                        tokio::task::spawn_blocking(move || obs.observe())
-                            .await
-                            .ok()
+                        match tokio::time::timeout(
+                            cache_timeout,
+                            tokio::task::spawn_blocking(move || obs.observe()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(sample)) => Some(sample),
+                            _ => Some(keystone_domain::kernel_build::CachePollSample {
+                                status: Some(
+                                    keystone_domain::kernel_build::ObservationStatus::Partial,
+                                ),
+                                ..Default::default()
+                            }),
+                        }
                     } else {
                         None
                     }
@@ -354,10 +391,10 @@ impl BuildWatch {
                     }
                 }
                 if let (Some(sink), Some(obs)) = (sink_obs, emit_obs) {
-                    sink(obs);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(obs)));
                 }
                 if let (Some(sink), Some(cp)) = (sink_cp, emit_cp) {
-                    sink(cp);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sink(cp)));
                 }
             }
         });
@@ -484,6 +521,16 @@ impl BuildWatch {
 
     /// Check whether the startup attempt has exhausted its budget (phase-aware
     /// dual-clock budgets, or legacy `now_wall_ms >= legacy_stop_at`).
+    /// True when the phase-aware watcher is currently in `BuildingKernels`.
+    pub fn is_building_kernels(&self) -> bool {
+        self.phase.as_ref().is_some_and(|p| {
+            p.lock()
+                .ok()
+                .is_some_and(|s| s.tracker.phase() == StartupPhase::BuildingKernels)
+        })
+    }
+
+    /// Check whether startup has exceeded its budget.
     pub fn check_budget_or_deadline(
         &self,
         legacy_stop_at: i64,
@@ -491,6 +538,14 @@ impl BuildWatch {
         otherwise: &str,
     ) -> Option<RuntimeError> {
         if let Some(phase) = &self.phase {
+            if let Some(rx) = &self.exhausted_rx {
+                if let Some(ex) = rx.borrow().clone() {
+                    return Some(self.exhausted_error(&ex, otherwise));
+                }
+            }
+            if self.task.is_finished() {
+                return Some(self.deadline_error(otherwise));
+            }
             let exhausted = phase
                 .lock()
                 .ok()
@@ -533,6 +588,8 @@ impl BuildWatch {
                 .unwrap_or_else(|| Duration::from_secs(600));
             let probe = make_probe(max_probe_budget);
             tokio::pin!(probe);
+            let backstop = tokio::time::sleep(max_probe_budget);
+            tokio::pin!(backstop);
             loop {
                 if let Some(exhausted) = rx.borrow().clone() {
                     return Err(self.exhausted_error(&exhausted, otherwise));
@@ -540,6 +597,7 @@ impl BuildWatch {
                 tokio::select! {
                     biased;
                     answer = &mut probe => return Ok(answer),
+                    _ = &mut backstop => return Err(self.deadline_error(otherwise)),
                     changed = rx.changed() => {
                         if changed.is_err() {
                             return Err(self.deadline_error(otherwise));
@@ -875,6 +933,74 @@ mod tests {
         assert!(recorded
             .iter()
             .any(|o| o.phase == StartupPhase::BuildingKernels && o.jobs == Some(5)));
+        let _ = watch.finish();
+    }
+
+    // T55 (ADR 0049 §6, I3): a checkpoint from a different boot fails closed
+    // immediately instead of granting a fresh 8h build allowance.
+    #[tokio::test]
+    async fn rebooted_checkpoint_fails_closed_immediately() {
+        let api = ProcessIdentity {
+            role: "api".into(),
+            pid: 42,
+            boot_id: "boot-current".into(),
+            start_ticks: 1,
+        };
+        let policy = KernelBuildPolicy {
+            non_build_budget_ms: 60_000,
+            no_progress_limit_ms: 600_000,
+            build_safety_bound_ms: 28_800_000,
+            pool_lease_id: "bl-1".into(),
+            group_local_rank_share: 1,
+            unresident_pool_committed_bytes: 0,
+            explicit_settings: false,
+        };
+        let stale_cp = KernelBuildCheckpoint {
+            operation_id: "op-reboot".into(),
+            deployment_id: "dep-1".into(),
+            instance_index: 0,
+            member_name: String::new(),
+            binding_id: "bind-1".into(),
+            pool_lease_id: "bl-1".into(),
+            policy: policy.clone(),
+            boot_id: "boot-previous-before-reboot".into(),
+            boottime_ms: 50_000,
+            build_elapsed_ms: 10_000,
+            non_build_elapsed_ms: 5_000,
+            last_progress_boottime_ms: 50_000,
+            last_phase: StartupPhase::BuildingKernels,
+            terminal_cause: None,
+            updated_at_ms: 1_000_000,
+        };
+        let config = BuildPhaseConfig {
+            operation_id: "op-reboot".into(),
+            deployment_id: "dep-1".into(),
+            instance_index: 0,
+            member_name: String::new(),
+            generation: 1,
+            binding_id: "bind-1".into(),
+            policy,
+            recovered_checkpoint: Some(stale_cp),
+            on_observation: None,
+            on_checkpoint: None,
+            explicit_max_jobs: false,
+        };
+        let watch = BuildWatch::start_with_policy(
+            Duration::from_millis(20),
+            Arc::new(AdvancingCompiler(0.into())),
+            api,
+            config,
+            Some(2),
+            Some(JobsSource::Automatic),
+            vec![],
+        );
+        let err = watch
+            .check_budget_or_deadline(i64::MAX, now_ms(), "ordinary")
+            .expect("rebooted checkpoint must fail closed immediately");
+        assert!(
+            keystone_domain::diagnostics::is_kernel_build_timeout(&err.to_string()),
+            "expected kernel_build_timeout fail-closed error, got {err}"
+        );
         let _ = watch.finish();
     }
 }

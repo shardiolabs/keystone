@@ -1984,3 +1984,394 @@ fn pending_model_source_on_full_host_makes_eviction_unavailable_matching_start_e
         Some("model_source_pending")
     );
 }
+
+// T55 (ADR 0049 §5, B1): a blocked `restart_only` wake whose
+// `reserve_increase_in_transaction` fails MUST NOT leak a `kernel_build_slots`
+// row while staying `planned`.
+#[test]
+fn blocked_restart_only_wake_never_leaks_build_slot() {
+    use keystone_store::ordinary_lifecycle::park::{ResidencyArm, WakeScope};
+
+    let (db, mut config, mut host) = fixture();
+    host["runtime_profiles"]["local"]["build_fingerprint"] = json!("0.32.0");
+    host["runtime_profiles"]["local"]["lmcache"] =
+        json!({"version": "0.5.6", "digest": format!("sha256:{}", "0".repeat(64))});
+    host["resource_policy"]["domains"]["unified"]["host_kv_limit"] = json!("8GiB");
+    host["resource_policy"]["domains"]["unified"]["parked_limit"] = json!("32GiB");
+    config["residency"] = json!("restart_only");
+    config["lmcache"] = json!("required");
+    let eff = keystone_config::effective::resolve_effective(&config, &host).unwrap();
+    let host_name = eff.host.name.clone();
+    let sample = obs("unified", 64 << 30, 56 << 30, 1_000);
+    db.store
+        .import_resource_policy(&db.session, &eff.host, std::slice::from_ref(&sample), 1_000)
+        .unwrap();
+    let dep = create_dep(&db, "k-ro-b1", config, "alpha-ro", "/a", &host, 1_000);
+    let policy = db.store.resource_policy(&host_name).unwrap().unwrap();
+    let limits = db.limits(&host_name);
+    let lmcache_id = ProcessIdentity {
+        role: "lmcache".into(),
+        pid: 7102,
+        boot_id: "boot-1".into(),
+        start_ticks: 1,
+    };
+    let start_ids = vec![
+        ProcessIdentity {
+            role: "api".into(),
+            pid: 7100,
+            boot_id: "boot-1".into(),
+            start_ticks: 1,
+        },
+        ProcessIdentity {
+            role: "worker-0".into(),
+            pid: 7101,
+            boot_id: "boot-1".into(),
+            start_ticks: 1,
+        },
+        lmcache_id.clone(),
+    ];
+    let accepted = db
+        .store
+        .accept_start(
+            &db.session,
+            &DeploymentFence {
+                deployment_id: dep.deployment_id.clone(),
+                revision: dep.revision,
+                generation: dep.generation,
+            },
+            1_000,
+            101_000,
+        )
+        .unwrap();
+    db.store
+        .arm_step(
+            &db.session,
+            &accepted.step_id,
+            AdmissionContext::new(
+                std::slice::from_ref(&sample),
+                &limits,
+                1_000,
+                policy.controls.observation_ttl_ms,
+                policy.controls.max_parked as usize,
+            ),
+        )
+        .unwrap();
+    let execution = db
+        .store
+        .initialize_execution(&db.session, &accepted.step_id)
+        .unwrap();
+    db.store
+        .record_owned_launch(
+            &db.session,
+            &accepted.step_id,
+            &OwnedLaunchReceipt {
+                binding_id: execution.binding_id.clone(),
+                incarnation: execution.incarnation.clone(),
+                identities: start_ids.clone(),
+                observed_at_ms: 1_000,
+                receipt: "fake ready".into(),
+            },
+            1_000,
+        )
+        .unwrap();
+    db.store
+        .complete_step(
+            &db.session,
+            &accepted.step_id,
+            &CompletionEvidence {
+                token: execution.token,
+                identities: start_ids,
+                observed_at_ms: 1_000,
+                control_receipt: Some("fake ready".into()),
+                milestones: vec![
+                    Milestone::AllocationsRestored,
+                    Milestone::WeightsUsable,
+                    Milestone::CacheValid,
+                    Milestone::ModelUsable,
+                ],
+            },
+            1_000,
+            policy.controls.observation_ttl_ms,
+        )
+        .unwrap();
+    // Mark the launch's LMCache server active so the restart_only deployment
+    // can park by stopping its engine and wake by respawning it.
+    db.conn()
+        .execute(
+            "UPDATE launch_lmcache SET state='on', restart_park=1, reported_at_ms=1000",
+            [],
+        )
+        .unwrap();
+
+    // Park the restart_only+LMCache instance so we can issue a Restore (wake).
+    let park = db
+        .store
+        .accept_park_command(
+            &db.session,
+            "owner",
+            &dep.deployment_id,
+            dep.revision,
+            "park-ro-b1",
+            1_100,
+            101_100,
+        )
+        .unwrap();
+    let park_obs = obs("unified", 64 << 30, 56 << 30, 1_100);
+    let park_arm = db
+        .store
+        .arm_residency(
+            &db.session,
+            &park.step_id,
+            AdmissionContext::new(
+                std::slice::from_ref(&park_obs),
+                &limits,
+                1_100,
+                policy.controls.observation_ttl_ms,
+                policy.controls.max_parked as usize,
+            ),
+        )
+        .unwrap();
+    let ResidencyArm::New(ctx) = park_arm else {
+        panic!("expected New park arm, got {park_arm:?}");
+    };
+    let park_step_id = ctx.token.step_id.clone();
+    db.store
+        .complete_residency(
+            &db.session,
+            &park_step_id,
+            &EffectObservation {
+                token: ctx.token,
+                binding_id: ctx.binding_id,
+                incarnation: ctx.incarnation,
+                identities: vec![lmcache_id],
+                observed_at_ms: 1_200,
+                receipt: "stopped for restart_only park".into(),
+                facts: vec![Milestone::MemoryReleased],
+                kernel_builds: Vec::new(),
+                extraction_probe: None,
+                cache_salt_supported: false,
+            },
+            1_200,
+        )
+        .unwrap();
+    assert!(db.store.active_build_slots().unwrap().is_empty());
+
+    // Queue a wake and arm it with an observation whose free memory is too low
+    // (or stale), causing `arm_residency` to return `ResidencyArm::Blocked`.
+    let wake = db
+        .store
+        .accept_restore_command(
+            &db.session,
+            "owner",
+            &dep.deployment_id,
+            WakeScope::All,
+            dep.revision,
+            "wake-ro-b1",
+            1_300,
+            101_300,
+        )
+        .unwrap()
+        .expect("wake accepted");
+    let stale_obs = obs("unified", 64 << 30, 56 << 30, 1); // stale at now = 100_000
+    let arm = db
+        .store
+        .arm_residency(
+            &db.session,
+            &wake.step_id,
+            AdmissionContext::new(
+                std::slice::from_ref(&stale_obs),
+                &limits,
+                100_000,
+                policy.controls.observation_ttl_ms,
+                policy.controls.max_parked as usize,
+            ),
+        )
+        .unwrap();
+    assert!(
+        matches!(arm, ResidencyArm::Blocked(_)),
+        "expected Blocked wake arm, got {arm:?}"
+    );
+    assert!(
+        db.store.active_build_slots().unwrap().is_empty(),
+        "blocked restart_only wake must NEVER leak a kernel_build_slots row"
+    );
+}
+
+// T55 (ADR 0049 §5, B2): when the host's build-pool slot is already held,
+// `reclaim_for_start` refuses with `kernel_build_pool_busy` BEFORE scheduling
+// any stop on parked victims.
+#[test]
+fn start_blocked_by_build_slot_does_not_reclaim_parked_victims() {
+    use keystone_store::{
+        kernel_build::{BuildSlotOwnerKind, BuildSlotRequest},
+        ordinary_lifecycle::park::{ResidencyArm, ResidencyKind},
+    };
+
+    let (db, mut config, host) = fixture();
+    // Each needs 31 GiB cold/wake, 2 GiB parked on a 32 GiB managed host, so
+    // B (31 GiB cold) cannot fit beside parked A (2 GiB) without reclaiming A.
+    for phase in ["cold", "ready", "parking", "wake"] {
+        config["resources"][phase]["allocations"][0]["bytes"] = json!("31GiB");
+    }
+    config["resources"]["parked"]["allocations"][0]["bytes"] = json!("2GiB");
+    let eff = keystone_config::effective::resolve_effective(&config, &host).unwrap();
+    let host_name = eff.host.name.clone();
+    let sample = obs("unified", 64 << 30, 56 << 30, 1_000);
+    db.store
+        .import_resource_policy(&db.session, &eff.host, std::slice::from_ref(&sample), 1_000)
+        .unwrap();
+
+    let a = create_dep(
+        &db,
+        "k-b2-a",
+        config.clone(),
+        "alpha-b2",
+        "/a",
+        &host,
+        1_000,
+    );
+    let b = create_dep(&db, "k-b2-b", config, "beta-b2", "/b", &host, 1_000);
+    db.bring_ready(
+        &DeploymentFence {
+            deployment_id: a.deployment_id.clone(),
+            revision: a.revision,
+            generation: a.generation,
+        },
+        &host_name,
+        std::slice::from_ref(&sample),
+        1_000,
+        7200,
+    );
+    let policy = db.store.resource_policy(&host_name).unwrap().unwrap();
+    let limits = db.limits(&host_name);
+
+    // Park A (20 GiB parked); B needs 36 GiB startup_peak so on a 48 GiB limit
+    // B would normally reclaim A.
+    let park = db
+        .store
+        .accept_park_command(
+            &db.session,
+            "owner",
+            &a.deployment_id,
+            a.revision,
+            "park-b2-a",
+            1_100,
+            101_100,
+        )
+        .unwrap();
+    let park_obs = obs("unified", 64 << 30, 56 << 30, 1_100);
+    let park_arm = db
+        .store
+        .arm_residency(
+            &db.session,
+            &park.step_id,
+            AdmissionContext::new(
+                std::slice::from_ref(&park_obs),
+                &limits,
+                1_100,
+                policy.controls.observation_ttl_ms,
+                policy.controls.max_parked as usize,
+            ),
+        )
+        .unwrap();
+    let ResidencyArm::New(ctx) = park_arm else {
+        panic!("expected New park arm, got {park_arm:?}");
+    };
+    let park_step_id = ctx.token.step_id.clone();
+    db.store
+        .complete_residency(
+            &db.session,
+            &park_step_id,
+            &EffectObservation {
+                token: ctx.token,
+                binding_id: ctx.binding_id,
+                incarnation: ctx.incarnation,
+                identities: vec![
+                    ProcessIdentity {
+                        role: "api".into(),
+                        pid: 7200,
+                        boot_id: "boot-1".into(),
+                        start_ticks: 1,
+                    },
+                    ProcessIdentity {
+                        role: "worker-0".into(),
+                        pid: 7201,
+                        boot_id: "boot-1".into(),
+                        start_ticks: 1,
+                    },
+                ],
+                observed_at_ms: 1_200,
+                receipt: "parked".into(),
+                facts: ResidencyKind::Park.facts().to_vec(),
+                kernel_builds: Vec::new(),
+                extraction_probe: None,
+                cache_salt_supported: false,
+            },
+            1_200,
+        )
+        .unwrap();
+
+    // Another engine install holds the host's compiler build slot.
+    db.store
+        .acquire_build_slots(&[BuildSlotRequest {
+            host_id: host_name.clone(),
+            pool_key: "unified".into(),
+            owner_kind: BuildSlotOwnerKind::EngineInstall,
+            operation_id: "install-holder".into(),
+            deployment_id: None,
+            instance_index: None,
+            acquired_at_ms: 1_250,
+        }])
+        .unwrap();
+
+    // Queue B and run `reclaim_for_start`: it must defer on the busy build slot
+    // WITHOUT scheduling any stop on parked victim A.
+    let start_b = db
+        .store
+        .accept_start(
+            &db.session,
+            &DeploymentFence {
+                deployment_id: b.deployment_id.clone(),
+                revision: b.revision,
+                generation: b.generation,
+            },
+            1_300,
+            101_300,
+        )
+        .unwrap();
+    let b_obs = obs("unified", 64 << 30, 36 << 30, 1_300);
+    let reason = db
+        .store
+        .reclaim_for_start(
+            &db.session,
+            &start_b.step_id,
+            AdmissionContext::new(
+                std::slice::from_ref(&b_obs),
+                &limits,
+                1_300,
+                policy.controls.observation_ttl_ms,
+                policy.controls.max_parked as usize,
+            ),
+        )
+        .unwrap();
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("kernel_build_pool_busy:")),
+        "expected kernel_build_pool_busy deferral, got {reason:?}"
+    );
+    // Confirm A was NOT queued for a stop and remains Parked.
+    let snap = db.store.snapshot().unwrap();
+    let dep_a = snap
+        .deployments
+        .iter()
+        .find(|d| d.id == a.deployment_id)
+        .unwrap();
+    assert_eq!(dep_a.instances[0].observed_state, "parked");
+    assert!(
+        !snap.operations.iter().any(|op| op.deployment_id.as_deref()
+            == Some(a.deployment_id.as_str())
+            && op.action == "stop"),
+        "parked victim A must NOT be stopped while B's build slot is busy"
+    );
+}

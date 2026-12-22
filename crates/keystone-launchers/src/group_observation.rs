@@ -256,6 +256,16 @@ pub fn observe_compiler_group(
     if boot != api.boot_id {
         return Err(GroupObservationError::ApiIdentity);
     }
+    // ADR 0049 §2: re-verify the owned leader's own `/proc/<pid>/stat`
+    // identity before trusting any PGID member, so a dead/reused leader PID
+    // never matches unrelated processes.
+    let leader_raw = read_bounded(&format!("/proc/{}/stat", api.pid), MAX_STAT_BYTES)
+        .map_err(|_| GroupObservationError::ApiIdentity)?;
+    let leader_fact =
+        parse_stat(api.pid, &leader_raw, &boot).map_err(|_| GroupObservationError::ApiIdentity)?;
+    if leader_fact.start_ticks != api.start_ticks || leader_fact.process_group != api.pid {
+        return Err(GroupObservationError::ApiIdentity);
+    }
     let pids = list_pids()?;
     let page_size = unsafe { nix::libc::sysconf(nix::libc::_SC_PAGESIZE) }.max(4096) as u64;
     let mut workers = Vec::new();

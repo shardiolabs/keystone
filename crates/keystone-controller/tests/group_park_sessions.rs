@@ -720,6 +720,7 @@ impl World {
             hosts,
             observations: self.sessions.clone(),
             clock: Arc::new(|| Ok(keystone_protocol::now_unix_ms())),
+            startup_observations: Arc::default(),
         }
     }
 
