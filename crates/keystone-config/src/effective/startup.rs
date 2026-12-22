@@ -346,6 +346,267 @@ pub fn startup_measure(effective: &EffectiveDeployment) -> Option<StartupMeasure
     }
 }
 
+/// ADR 0048 §5: version of the raw pre-measurement startup estimate formula.
+pub const STARTUP_ESTIMATE_RULE_VERSION: u32 = 1;
+
+/// ADR 0048 §5: where the checkpoint weight byte count used by a startup
+/// estimate came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupWeightsSource {
+    /// Embedded in the frozen revision's memory settings (declared or sized at
+    /// deploy time).
+    RevisionMemory,
+    /// Recorded checkpoint digest metadata stored after deploy.
+    RecordedDigest,
+    /// Bounded stat-walk size recorded while full checkpoint digest is pending.
+    PendingSizeWalk,
+    /// Checkpoint weight size is not locally known.
+    Unknown,
+}
+
+/// ADR 0048 §5: one memory domain's raw pre-measurement, pre-substitution
+/// startup loading estimate and steady charge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StartupDomainEstimate {
+    pub domain: String,
+    pub memory: super::DomainMemory,
+    pub steady_bytes: i64,
+    /// Raw pre-measurement, pre-substitution loading peak, or `None` when
+    /// checkpoint weight size is unknown and required by the rule.
+    pub estimated_startup_bytes: Option<i64>,
+    pub rule: &'static str,
+    pub input_provenance: StartupProvenance,
+}
+
+/// ADR 0048 §5: raw pre-measurement, pre-substitution startup estimate across
+/// every memory domain of an effective deployment, independent of local
+/// measurements and whole-host substitution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StartupEstimate {
+    pub rule_version: u32,
+    pub rule: &'static str,
+    pub weights_bytes: Option<i64>,
+    pub weights_source: StartupWeightsSource,
+    pub domains: Vec<StartupDomainEstimate>,
+}
+
+/// ADR 0014 A8/A21/A22 & ADR 0048 §5: the single shared unified-pool loading
+/// peak placeholder formula (including the engine device-overhead placeholder).
+pub fn pool_placeholder_bytes(
+    effective: &EffectiveDeployment,
+    weights: Option<i64>,
+) -> Option<i64> {
+    let memory = effective.engine_config.memory();
+    let eager = match &effective.engine_config {
+        keystone_domain::launch::LaunchSettings::Vllm(settings)
+            if settings.renders_eager_loader() =>
+        {
+            Some(match memory.startup_eager_cap_bytes {
+                Some(cap) => super::EagerStartup::Capped(cap),
+                None => super::EagerStartup::Uncapped,
+            })
+        }
+        _ => None,
+    };
+    super::default_startup_bytes(
+        memory.request_bytes,
+        weights,
+        memory.margin_bytes,
+        memory.startup_graphs_bytes,
+        eager,
+    )?
+    .checked_add(super::ENGINE_DEVICE_OVERHEAD_PLACEHOLDER_BYTES)
+}
+
+/// ADR 0048 §5: compute the raw pre-measurement, pre-substitution per-domain
+/// loading peak estimate for `effective`. `known_weights` supplies weight bytes
+/// recorded by the store after revision freeze (recorded digest or pending size
+/// walk) when the frozen revision itself did not carry weight bytes. Never
+/// downloads, scans, or invents missing sizes.
+pub fn startup_estimate(
+    effective: &EffectiveDeployment,
+    known_weights: Option<(i64, StartupWeightsSource)>,
+) -> StartupEstimate {
+    let memory = effective.engine_config.memory();
+    let (weights_bytes, weights_source) = match memory.checkpoint_weights_bytes() {
+        Some(bytes) => (Some(bytes), StartupWeightsSource::RevisionMemory),
+        None => match known_weights {
+            Some((bytes, source)) => (Some(bytes), source),
+            None => (None, StartupWeightsSource::Unknown),
+        },
+    };
+    let budget = startup_budget(effective);
+    let measure = startup_measure(effective);
+    let is_vllm_eager = matches!(
+        &effective.engine_config,
+        keystone_domain::launch::LaunchSettings::Vllm(s) if s.renders_eager_loader()
+    );
+    let overall_rule = match budget.provenance {
+        StartupProvenance::Resources => "declared_resources",
+        StartupProvenance::Declared => "declared_memory_startup",
+        StartupProvenance::Request => "request_fallback",
+        StartupProvenance::Default if is_vllm_eager => "vllm_eager_loader",
+        StartupProvenance::Default => "default_formula",
+        StartupProvenance::Measured | StartupProvenance::WholeHost => "default_formula",
+    };
+
+    let mut domains = Vec::with_capacity(effective.resources.cold.allocations.len());
+    for alloc in &effective.resources.cold.allocations {
+        let domain_memory = effective
+            .host
+            .domains
+            .get(&alloc.domain)
+            .map(|d| d.memory)
+            .unwrap_or(super::DomainMemory::Unified);
+        let steady_bytes: i64 = effective
+            .resources
+            .ready
+            .allocations
+            .iter()
+            .filter(|a| a.domain == alloc.domain)
+            .fold(0_i64, |sum, a| sum.saturating_add(a.bytes));
+
+        let (estimated_startup_bytes, rule, input_provenance) = match budget.provenance {
+            StartupProvenance::Resources => (
+                Some(alloc.bytes),
+                "declared_resources",
+                StartupProvenance::Resources,
+            ),
+            StartupProvenance::Declared => match &measure {
+                Some(StartupMeasure::Domains { host, .. }) if alloc.domain == *host => {
+                    host_domain_estimate(effective, steady_bytes, weights_bytes, is_vllm_eager)
+                }
+                _ => (
+                    Some(alloc.bytes),
+                    "declared_memory_startup",
+                    StartupProvenance::Declared,
+                ),
+            },
+            StartupProvenance::Request => match &measure {
+                Some(StartupMeasure::Domains { host, .. }) if alloc.domain == *host => {
+                    host_domain_estimate(effective, steady_bytes, weights_bytes, is_vllm_eager)
+                }
+                _ => (
+                    Some(alloc.bytes),
+                    "request_fallback",
+                    StartupProvenance::Request,
+                ),
+            },
+            _ => match &measure {
+                Some(StartupMeasure::Domains { host, .. }) if alloc.domain == *host => {
+                    host_domain_estimate(effective, steady_bytes, weights_bytes, is_vllm_eager)
+                }
+                Some(StartupMeasure::Pool { domain }) if alloc.domain == *domain => {
+                    if memory.weights_bytes.is_some() {
+                        (
+                            Some(alloc.bytes),
+                            if is_vllm_eager {
+                                "vllm_eager_pool_estimate"
+                            } else {
+                                "default_pool_estimate"
+                            },
+                            StartupProvenance::Default,
+                        )
+                    } else if let Some((w, _)) = known_weights {
+                        let computed = pool_placeholder_bytes(effective, Some(w))
+                            .map(|est| est.max(alloc.bytes))
+                            .unwrap_or(alloc.bytes);
+                        (
+                            Some(computed),
+                            if is_vllm_eager {
+                                "vllm_eager_pool_estimate"
+                            } else {
+                                "default_pool_estimate"
+                            },
+                            StartupProvenance::Default,
+                        )
+                    } else {
+                        (None, "weights_unknown", StartupProvenance::Default)
+                    }
+                }
+                _ => (
+                    Some(alloc.bytes),
+                    if is_vllm_eager {
+                        "vllm_eager_device_estimate"
+                    } else {
+                        "default_device_estimate"
+                    },
+                    budget.provenance,
+                ),
+            },
+        };
+
+        domains.push(StartupDomainEstimate {
+            domain: alloc.domain.clone(),
+            memory: domain_memory,
+            steady_bytes,
+            estimated_startup_bytes,
+            rule,
+            input_provenance,
+        });
+    }
+
+    StartupEstimate {
+        rule_version: STARTUP_ESTIMATE_RULE_VERSION,
+        rule: overall_rule,
+        weights_bytes,
+        weights_source,
+        domains,
+    }
+}
+
+fn host_domain_estimate(
+    effective: &EffectiveDeployment,
+    steady_bytes: i64,
+    weights_bytes: Option<i64>,
+    is_vllm_eager: bool,
+) -> (Option<i64>, &'static str, StartupProvenance) {
+    use keystone_domain::launch::LaunchSettings;
+    let streaming = match &effective.engine_config {
+        LaunchSettings::Llamacpp(_) => !effective
+            .profile
+            .args
+            .iter()
+            .chain(effective.engine_config.extra_args())
+            .any(|arg| crate::engine_policy::normalize_option_name(arg) == "--no-mmap"),
+        LaunchSettings::Tensorfold(_) | LaunchSettings::Custom(_) => {
+            return (
+                Some(steady_bytes),
+                "declared_resources",
+                StartupProvenance::Resources,
+            );
+        }
+        LaunchSettings::Vllm(_) | LaunchSettings::Sglang(_) => false,
+    };
+    if streaming {
+        return (
+            Some(steady_bytes),
+            "streaming_steady",
+            StartupProvenance::Default,
+        );
+    }
+    match host_estimate(
+        &effective.engine_config,
+        &effective.profile.args,
+        effective.local_tensor_parallel(),
+        steady_bytes,
+        weights_bytes,
+    ) {
+        Ok(Some(bytes)) => (
+            Some(bytes),
+            if is_vllm_eager {
+                "vllm_eager_host_estimate"
+            } else {
+                "default_host_estimate"
+            },
+            StartupProvenance::Default,
+        ),
+        Ok(None) => (None, "weights_unknown", StartupProvenance::Default),
+        Err(_) => (None, "estimate_overflow", StartupProvenance::Default),
+    }
+}
+
 /// Owner decision 2026-09-23: the checks a declared `memory.startup` must pass
 /// without a host (`validate config` with no `--host`): a positive quantity,
 /// not below a declared request, and not beside a declared `resources:` block.

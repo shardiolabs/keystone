@@ -191,6 +191,19 @@ const HINTS: &[(&str, &str)] = &[
         "device_unobserved",
         "the GPU could not be read, so nothing is admitted on it; check that nvidia-smi runs and lists the GPU on that host",
     ),
+    // ADR 0048 §3: closed query codes for read-only admission evidence gaps.
+    (
+        "admission_evidence_missing",
+        "no physical memory observation is cached for a required domain on this host; wait for an observation or verify the host is connected and reporting",
+    ),
+    (
+        "admission_evidence_stale",
+        "the cached physical memory observation is older than the host's observation TTL; wait for a fresh reading before relying on physical headroom",
+    ),
+    (
+        "admission_snapshot_changed",
+        "cached observations and resident process readings did not match one coherent snapshot; run the check again",
+    ),
     (
         "no_host_fits",
         "no allowed host has room without eviction; start it with --evict, or free capacity on an allowed host",

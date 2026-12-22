@@ -587,6 +587,11 @@ fn startup_view(effective: &keystone_config::effective::EffectiveDeployment) -> 
     if let Some(over) = keystone_config::effective::startup_over_limit(effective) {
         view["over_limit"] = json!(over);
     }
+    // ADR 0048 §5: expose raw pre-measurement estimate in offline validation
+    // using the same estimator as live admission and status.
+    view["estimate"] = json!(keystone_config::effective::startup_estimate(
+        effective, None
+    ));
     view
 }
 

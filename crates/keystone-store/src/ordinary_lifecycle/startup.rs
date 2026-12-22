@@ -40,7 +40,8 @@
 //! startup phase whatever the peaks (`sglang_startup_contended`).
 use super::*;
 use keystone_config::effective::{
-    startup_budget, startup_measure, StartupMeasure, StartupOverLimit, StartupProvenance,
+    pool_placeholder_bytes, startup_budget, startup_estimate, startup_measure, StartupEstimate,
+    StartupMeasure, StartupOverLimit, StartupProvenance, StartupWeightsSource,
 };
 use keystone_scheduler::placement::{fits, HostRefusal};
 use std::collections::{BTreeMap, BTreeSet};
@@ -329,6 +330,112 @@ pub(super) fn frozen_startup(
     })
 }
 
+/// ADR 0048 §3/§5: why no reusable local startup measurement matched this
+/// effective deployment on its host.
+pub(crate) struct MeasurementLookup {
+    pub evidence_version: u32,
+    pub evidence_identity: Option<String>,
+    pub matched_domains: Vec<String>,
+    pub nonmatch_reason: Option<&'static str>,
+}
+
+/// Inspect reusable local startup measurement identity and match state for
+/// `e` without modifying anything.
+pub(crate) fn measurement_lookup(
+    tx: &rusqlite::Connection,
+    deployment_id: &str,
+    revision: i64,
+    e: &EffectiveDeployment,
+) -> Result<MeasurementLookup, LifecycleError> {
+    let replaceable = startup_measure(e).is_some();
+    if !replaceable {
+        return Ok(MeasurementLookup {
+            evidence_version: EVIDENCE_VERSION,
+            evidence_identity: None,
+            matched_domains: Vec::new(),
+            nonmatch_reason: Some("declared_budget"),
+        });
+    }
+    if e.model.draft.is_some() || e.drafter_location().is_some() {
+        return Ok(MeasurementLookup {
+            evidence_version: EVIDENCE_VERSION,
+            evidence_identity: None,
+            matched_domains: Vec::new(),
+            nonmatch_reason: Some("drafter_not_reusable"),
+        });
+    }
+    let digest: Option<String> = tx
+        .query_row(
+            "SELECT digest FROM checkpoint_digests
+         WHERE deployment_id=?1 AND revision=?2 AND state='recorded'",
+            params![deployment_id, revision],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(digest) = digest else {
+        return Ok(MeasurementLookup {
+            evidence_version: EVIDENCE_VERSION,
+            evidence_identity: None,
+            matched_domains: Vec::new(),
+            nonmatch_reason: Some("checkpoint_digest_unrecorded"),
+        });
+    };
+    let Some(key) = evidence_key(e, &digest) else {
+        return Ok(MeasurementLookup {
+            evidence_version: EVIDENCE_VERSION,
+            evidence_identity: None,
+            matched_domains: Vec::new(),
+            nonmatch_reason: Some("incomplete_measurement_identity"),
+        });
+    };
+    let peaks = measured_peaks(tx, deployment_id, revision, e)?;
+    let matched_domains: Vec<String> = peaks.keys().cloned().collect();
+    let nonmatch_reason = if matched_domains.is_empty() {
+        Some("no_matching_measurement")
+    } else {
+        None
+    };
+    Ok(MeasurementLookup {
+        evidence_version: EVIDENCE_VERSION,
+        evidence_identity: Some(key),
+        matched_domains,
+        nonmatch_reason,
+    })
+}
+
+/// ADR 0019 amendment 2026-11-30 / T54 & ADR 0048 §5: known weight bytes with
+/// provenance (`recorded_digest` vs `pending_size_walk`).
+pub(crate) fn known_weights_with_source(
+    tx: &rusqlite::Connection,
+    deployment_id: &str,
+    revision: i64,
+) -> rusqlite::Result<Option<(i64, StartupWeightsSource)>> {
+    let recorded: Option<i64> = tx
+        .query_row(
+            "SELECT weights_bytes FROM checkpoint_digests
+              WHERE deployment_id=?1 AND revision=?2 AND state='recorded'",
+            params![deployment_id, revision],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(bytes) = recorded {
+        return Ok(Some((bytes, StartupWeightsSource::RecordedDigest)));
+    }
+    let pending: Option<i64> = tx
+        .query_row(
+            "SELECT z.weights_bytes FROM checkpoint_sizes z JOIN checkpoint_digests c
+               ON c.deployment_id=z.deployment_id AND c.revision=z.revision
+              WHERE z.deployment_id=?1 AND z.revision=?2 AND c.state='pending'",
+            params![deployment_id, revision],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    Ok(pending.map(|bytes| (bytes, StartupWeightsSource::PendingSizeWalk)))
+}
+
 // ADR 0019 amendment 2026-11-30 / T54: a pending digest already has a
 // bounded stat-walk size. Both memory shapes use it before the first load.
 fn known_weights(
@@ -336,18 +443,7 @@ fn known_weights(
     deployment_id: &str,
     revision: i64,
 ) -> rusqlite::Result<Option<i64>> {
-    tx.query_row(
-        "SELECT COALESCE(
-            (SELECT weights_bytes FROM checkpoint_digests
-              WHERE deployment_id=?1 AND revision=?2 AND state='recorded'),
-            (SELECT z.weights_bytes FROM checkpoint_sizes z JOIN checkpoint_digests c
-               ON c.deployment_id=z.deployment_id AND c.revision=z.revision
-              WHERE z.deployment_id=?1 AND z.revision=?2 AND c.state='pending'))",
-        params![deployment_id, revision],
-        |r| r.get(0),
-    )
-    .optional()
-    .map(Option::flatten)
+    Ok(known_weights_with_source(tx, deployment_id, revision)?.map(|(bytes, _)| bytes))
 }
 
 fn host_placeholder(
@@ -398,35 +494,7 @@ fn weighed_placeholder(
         return Ok(None);
     }
     let weights = known_weights(tx, deployment_id, revision)?;
-    // The derived cold phase carries the engine's CUDA context and graphs
-    // beside the startup peak (re-review parity rule), so the recomputed
-    // estimate does too.
-    let eager = match &e.engine_config {
-        keystone_domain::launch::LaunchSettings::Vllm(settings)
-            if settings.renders_eager_loader() =>
-        {
-            Some(match memory.startup_eager_cap_bytes {
-                Some(cap) => keystone_config::effective::EagerStartup::Capped(cap),
-                None => keystone_config::effective::EagerStartup::Uncapped,
-            })
-        }
-        _ => None,
-    };
-    let Some(estimate) = weights
-        .and_then(|weights| {
-            keystone_config::effective::default_startup_bytes(
-                memory.request_bytes,
-                Some(weights),
-                memory.margin_bytes,
-                memory.startup_graphs_bytes,
-                eager,
-            )
-        })
-        .and_then(|estimate| {
-            estimate
-                .checked_add(keystone_config::effective::ENGINE_DEVICE_OVERHEAD_PLACEHOLDER_BYTES)
-        })
-    else {
+    let Some(estimate) = weights.and_then(|w| pool_placeholder_bytes(e, Some(w))) else {
         return Ok(None);
     };
     Ok((estimate > total(&e.resources.cold)).then_some(estimate))
@@ -858,6 +926,10 @@ pub struct StartupStatus {
     /// it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub over_limit: Option<StartupOverLimit>,
+    /// ADR 0048 §5: raw pre-measurement, pre-substitution per-domain startup
+    /// loading estimate and input provenance, independent of `measured[]`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<StartupEstimate>,
 }
 
 /// #219 (ADR 0019 §3): the first card of `footprint` charged above the
@@ -962,12 +1034,17 @@ pub(crate) fn status(
         })?
         .collect::<Result<_, _>>()?;
     let split = split(&e, &footprint, &measured_domains, provenance, estimated);
+    let estimate = Some(startup_estimate(
+        &e,
+        known_weights_with_source(tx, deployment_id, revision)?,
+    ));
     Ok(Some(StartupStatus {
         bytes: total_domain(&footprint),
         provenance: overall(provenance, &split),
         split,
         measured,
         over_limit: over_limit(tx, &e, &footprint),
+        estimate,
     }))
 }
 

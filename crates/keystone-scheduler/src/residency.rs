@@ -173,6 +173,104 @@ pub fn validate_admission_context(
     Ok(())
 }
 
+/// Shared per-domain physical admission arithmetic used by both
+/// [`admit_phase`] and [`crate::start_admission::domain_admission_metrics`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DomainPhysicalCheck {
+    pub own: i64,
+    pub remaining: i64,
+    pub total: i64,
+    pub kv: i64,
+    pub parked: i64,
+    pub ceiling: i64,
+    pub required_free: i64,
+    pub left: i64,
+    pub physical_shortfall: i64,
+}
+
+pub(crate) fn compute_domain_physical_check(
+    snapshot: &LedgerSnapshot,
+    owner: &str,
+    next: &PhaseFootprint,
+    limit: &MemoryLimit,
+    observation: &MemoryObservation,
+    resident_floors: &[ResidentFloor],
+) -> Result<DomainPhysicalCheck, ResourceError> {
+    let (candidate, candidate_kv) = amount(next, &limit.domain);
+    let floor = |id: &str| {
+        resident_floors
+            .iter()
+            .find(|f| f.owner == id && f.domain == limit.domain)
+            .map(|f| f.bytes)
+            .unwrap_or(0)
+    };
+    validate_resident_total(observation, resident_floors)?;
+    let own = candidate
+        .checked_sub(floor(owner))
+        .ok_or(ResourceError::Invalid)?
+        .max(0);
+    let mut remaining = own;
+    let mut total = candidate;
+    let mut kv = candidate_kv;
+    let mut parked = if next.phase == ResourcePhase::Parked {
+        candidate
+    } else {
+        0
+    };
+    for (id, f) in snapshot
+        .owners
+        .iter()
+        .filter(|(id, _)| id.as_str() != owner)
+    {
+        let (bytes, host_kv) = amount(f, &limit.domain);
+        remaining = add(
+            remaining,
+            bytes
+                .checked_sub(floor(id))
+                .ok_or(ResourceError::Invalid)?
+                .max(0),
+        )?;
+        total = add(total, bytes)?;
+        kv = add(kv, host_kv)?;
+        if f.phase == ResourcePhase::Parked {
+            parked = add(parked, bytes)?;
+        }
+    }
+    let ceiling = observation
+        .capacity_bytes
+        .checked_sub(limit.free_reserve_bytes)
+        .ok_or(ResourceError::Invalid)?;
+    let held = resident_floors
+        .iter()
+        .filter(|f| f.domain == limit.domain)
+        .try_fold(0, |sum, f| add(sum, f.bytes))?;
+    let required_free = limit.required_free(
+        observation.capacity_bytes,
+        observation.available_bytes,
+        held,
+    );
+    let left = observation
+        .available_bytes
+        .checked_sub(remaining)
+        .ok_or(ResourceError::Invalid)?;
+    let physical_shortfall = if own > 0 {
+        required_free.saturating_sub(left).max(0)
+    } else {
+        0
+    };
+    Ok(DomainPhysicalCheck {
+        own,
+        remaining,
+        total,
+        kv,
+        parked,
+        ceiling,
+        required_free,
+        left,
+        physical_shortfall,
+    })
+}
+
 pub fn admit_phase(
     snapshot: &LedgerSnapshot,
     owner: &str,
@@ -218,50 +316,13 @@ pub fn admit_phase(
             .iter()
             .find(|o| o.domain == l.domain)
             .ok_or(ResourceError::UnknownDomain)?;
-        let (candidate, candidate_kv) = amount(next, &l.domain);
-        let floor = |id: &str| {
-            resident_floors
-                .iter()
-                .find(|f| f.owner == id && f.domain == l.domain)
-                .map(|f| f.bytes)
-                .unwrap_or(0)
-        };
-        validate_resident_total(o, resident_floors)?;
-        let own = candidate
-            .checked_sub(floor(owner))
-            .ok_or(ResourceError::Invalid)?
-            .max(0);
-        let mut remaining = own;
-        let mut total = candidate;
-        let mut kv = candidate_kv;
-        let mut parked = if next.phase == ResourcePhase::Parked {
-            candidate
-        } else {
-            0
-        };
-        for (id, f) in others.clone() {
-            let (bytes, host_kv) = amount(f, &l.domain);
-            remaining = add(
-                remaining,
-                bytes
-                    .checked_sub(floor(id))
-                    .ok_or(ResourceError::Invalid)?
-                    .max(0),
-            )?;
-            total = add(total, bytes)?;
-            kv = add(kv, host_kv)?;
-            if f.phase == ResourcePhase::Parked {
-                parked = add(parked, bytes)?;
-            }
-        }
-        let ceiling = o
-            .capacity_bytes
-            .checked_sub(l.free_reserve_bytes)
-            .ok_or(ResourceError::Invalid)?;
-        if total > l.managed_bytes || total > ceiling {
+        let check = compute_domain_physical_check(snapshot, owner, next, l, o, resident_floors)?;
+        if check.total > l.managed_bytes || check.total > check.ceiling {
             return Err(ResourceError::Insufficient);
         }
-        if l.host_kv_bytes.is_some_and(|x| kv > x) || l.parked_bytes.is_some_and(|x| parked > x) {
+        if l.host_kv_bytes.is_some_and(|x| check.kv > x)
+            || l.parked_bytes.is_some_and(|x| check.parked > x)
+        {
             return Err(ResourceError::CategoryLimit);
         }
         // Found live on a 16 GB discrete GPU: a candidate that adds nothing
@@ -270,16 +331,7 @@ pub fn admit_phase(
         // restore the reserve; it only held the wake until its deadline.
         // ADR 0019 §2: on a device domain the reserve absorbs memory nothing
         // accounts for; only the rest of it must stay free.
-        let held = resident_floors
-            .iter()
-            .filter(|f| f.domain == l.domain)
-            .try_fold(0, |sum, f| add(sum, f.bytes))?;
-        let required = l.required_free(o.capacity_bytes, o.available_bytes, held);
-        let left = o
-            .available_bytes
-            .checked_sub(remaining)
-            .ok_or(ResourceError::Invalid)?;
-        if own > 0 && left < required {
+        if check.own > 0 && check.left < check.required_free {
             // SPEC §7.2 (found live 2026-10-09): the refusal carries its
             // figures; the rule itself is unchanged.
             return Err(ResourceError::InsufficientAvailable(Box::new(
@@ -288,10 +340,10 @@ pub fn admit_phase(
                     domain: l.domain.clone(),
                     device: l.reserve_absorbs_unmanaged,
                     available_bytes: o.available_bytes,
-                    charge_bytes: own,
-                    pending_bytes: remaining.saturating_sub(own),
-                    free_reserve_bytes: required,
-                    short_bytes: required.saturating_sub(left),
+                    charge_bytes: check.own,
+                    pending_bytes: check.remaining.saturating_sub(check.own),
+                    free_reserve_bytes: check.required_free,
+                    short_bytes: check.physical_shortfall,
                 },
             )));
         }

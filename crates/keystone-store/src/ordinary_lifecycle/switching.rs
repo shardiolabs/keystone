@@ -25,10 +25,8 @@ use crate::events::{append_event, EventMetadata, SwitchPhase};
 use crate::instances::instance_owner_id;
 use keystone_config::instances::Placement;
 use keystone_domain::resources::gib;
-use keystone_scheduler::device_choice::choose_device_with_eviction_within;
-use keystone_scheduler::placement::{
-    candidate_fits, fits, host_kv_short, HostKvRemedy, HostRefusal,
-};
+use keystone_scheduler::placement::{candidate_fits, host_kv_short, HostKvRemedy, HostRefusal};
+use keystone_scheduler::start_admission::{evaluate_host_eviction, HostEvictionOutcome};
 use keystone_scheduler::switching::{
     choose_victims_within, observed_room, order_victims, Release, Victim, VictimCandidate,
 };
@@ -871,7 +869,7 @@ fn end_victim_closure(
 /// per-launch claims. Empty on a host fencing per instance or the embedded one.
 /// ADR 0028 §5, §11: a group occupies each host where a member is not yet
 /// settled, listed under its member owner there.
-fn host_occupants(
+pub(super) fn host_occupants(
     tx: &Transaction<'_>,
     host: &str,
     target: &str,
@@ -953,7 +951,7 @@ fn group_members(
 
 /// Every ledger owner releasing `victim` frees: a group victim's member on
 /// each host it occupies (it is released as one unit), otherwise its own.
-fn victim_owners(
+pub(super) fn victim_owners(
     tx: &Transaction<'_>,
     victim: &SwitchVictim,
 ) -> Result<Vec<String>, LifecycleError> {
@@ -973,25 +971,25 @@ fn victim_owners(
 /// The READY instances one host offers as switch victims (ADR 0013 §8 rules
 /// 3–4), each under the owner its charge on this host is held by.
 #[derive(Default)]
-struct Offered {
+pub(super) struct Offered {
     /// In preference order.
-    candidates: Vec<VictimCandidate>,
+    pub(super) candidates: Vec<VictimCandidate>,
     /// Each offered owner's (deployment, instance, generation, whether its
     /// deployment serves elsewhere).
-    by_owner: BTreeMap<String, (String, u32, i64, bool)>,
+    pub(super) by_owner: BTreeMap<String, (String, u32, i64, bool)>,
     /// Whether each offered victim may park at all: a victim of a solo first
     /// start stops (a parked residual would still occupy the host it
     /// empties), and SPEC §9.2: a victim with an uncertain request stops; its
     /// release would refuse the park anyway.
-    parkable: BTreeMap<String, bool>,
+    pub(super) parkable: BTreeMap<String, bool>,
     /// Victims whose switch park this generation was refused for memory.
-    full: BTreeSet<String>,
+    pub(super) full: BTreeSet<String>,
     /// ADR 0028 §11: members charged on this host of a READY group whose
     /// members are not all proven launched; never released for room.
-    uncertain: BTreeSet<String>,
+    pub(super) uncertain: BTreeSet<String>,
 }
 
-fn offer_victims(
+pub(super) fn offer_victims(
     tx: &Transaction<'_>,
     c: &keystone_scheduler::placement::HostCandidate,
     target: &str,
@@ -1126,7 +1124,7 @@ type Floors<'a> = (
 /// Final review I4 (found live, DG1): the host's fresh observation and the
 /// resident floors admission credits beside it, when the switch observed the
 /// host; `None` plans from the ledger alone.
-fn planning_floors<'a>(
+pub(super) fn planning_floors<'a>(
     tx: &Transaction<'_>,
     c: &keystone_scheduler::placement::HostCandidate,
     owner: &str,
@@ -1342,191 +1340,82 @@ fn plan_in(
     // Owner decision 2026-09-25: each host's reason, for the operator.
     let mut notes: Vec<String> = Vec::new();
     for c in &hosts {
-        if !c.eligible {
-            refusals.push("host_ineligible");
-            notes.push(format!("host {} is not eligible for placement", c.host_id));
-            continue;
-        }
-        if !wake && spec.max_per_host.is_some_and(|max| c.instances_here >= max) {
-            refusals.push("max_per_host");
-            notes.push(format!(
-                "host {} already runs max_per_host instances",
-                c.host_id
-            ));
-            continue;
-        }
-        // Owner decision 2026-09-23 (solo first start): a whole-host start
-        // fits only where no other owner holds a charge.
-        let alone = !c.whole_host || c.ledger.owners.keys().all(|other| *other == owner);
-        // ADR 0019: on a multi-GPU host, on any of its GPUs.
-        if candidate_fits(c, &owner).is_ok() && !c.occupied && alone {
-            // Rule 2: it fits without eviction; placement takes it, on the
-            // host placement's own order chooses.
-            let last_host: Option<String> = tx
-                .query_row(
-                    "SELECT host_id FROM deployment_instances WHERE deployment_id=?1 AND instance_index=?2",
-                    params![target, instance],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            let (chosen, device) = keystone_scheduler::placement::place(
-                &hosts,
-                &owner,
-                placement::strategy(&spec),
-                if wake { None } else { spec.max_per_host },
-                last_host.as_deref(),
-            )
-            .map(|p| (p.host_id, p.device))
-            .unwrap_or_else(|_| {
-                (
-                    c.host_id.clone(),
-                    candidate_fits(c, &owner)
-                        .ok()
-                        .and_then(|(_, device)| device),
-                )
-            });
-            return Ok(Planned::Fits {
-                host: Some(chosen),
-                device: parked_device.or(device),
-            });
-        }
         let Offered {
             candidates: offered,
             by_owner,
             parkable,
             full,
             ..
-        } = offer_victims(tx, c, target, protected, activity)?;
-        // W10 gap (e): a host that cannot take another launch while it runs
-        // these (a single-claim agent, or a per-launch one running another
-        // instance of the target) is freed only by releasing every one of
-        // them. Any that is not an eligible READY victim keeps it occupied.
-        let occupants = if c.occupied {
+        } = if c.eligible && (wake || spec.max_per_host.is_none_or(|max| c.instances_here < max)) {
+            offer_victims(tx, c, target, protected, activity)?
+        } else {
+            Offered::default()
+        };
+        let occupants = if c.eligible && c.occupied {
             host_occupants(tx, &c.host_id, target, instance)?
         } else {
             Vec::new()
         };
-        if occupants.iter().any(|o| !by_owner.contains_key(o)) {
-            refusals.push("host_occupied");
-            notes.push(format!(
-                "host {} runs a launch that cannot be released for it",
-                c.host_id
-            ));
-            continue;
-        }
-        let mut freed = c.ledger.clone();
-        for occupant in &occupants {
-            freed.owners.remove(occupant);
-        }
-        let rest: Vec<VictimCandidate> = offered
-            .iter()
-            .filter(|v| !occupants.contains(&v.owner))
-            .cloned()
-            .collect();
-        let mut device = None;
-        // Final review I4 (found live, DG1): park or stop is decided by the
-        // ledger and by the host's fresh observation, the rule the arm
-        // applies (resident floors credited as admission credits them), so a
-        // copy host memory cannot take now is planned as a stop up front.
-        let floors = planning_floors(tx, c, &owner, observed)?;
+        let offered_owners: BTreeSet<String> = by_owner.keys().cloned().collect();
+        let floors = if c.eligible {
+            planning_floors(tx, c, &owner, observed)?
+        } else {
+            None
+        };
         let room = |state: &keystone_domain::resources::LedgerSnapshot| match &floors {
             Some((observations, floors)) => {
                 observed_room(&c.ledger, &c.limits, observations, floors, state)
             }
             None => true,
         };
-        // W10 gap (e): an occupant is released at its tier as before; the
-        // park it is accepted as is admitted against the ledger on its own.
-        let occupant_releases = || {
-            occupants
-                .iter()
-                .map(|o| Victim {
-                    owner: o.clone(),
-                    release: if parkable.get(o).copied().unwrap_or(false) {
-                        Release::Park
-                    } else {
-                        Release::Stop
-                    },
-                })
-                .collect::<Vec<_>>()
-        };
-        let decided = if c.whole_host {
-            // Owner decision 2026-09-23, SPEC §10: a solo first start needs
-            // the host empty, so the plan releases every other charge on it up
-            // front (reclaimable parked instances are already left out of the
-            // ledger and are reclaimed by the start itself). Any charge that
-            // is not an eligible READY victim keeps the host from emptying.
-            let others: Vec<String> = freed
-                .owners
-                .keys()
-                .filter(|other| **other != owner)
-                .cloned()
-                .collect();
-            let mut empty = freed.clone();
-            empty.owners.retain(|other, _| *other == owner);
-            if others.iter().all(|other| by_owner.contains_key(other))
-                && fits(&empty, &owner, &c.footprint, &c.limits, c.max_parked).is_ok()
-            {
-                // Every victim of a solo first start stops.
-                Ok(occupants
-                    .iter()
-                    .cloned()
-                    .chain(
-                        rest.iter()
-                            .filter(|v| others.contains(&v.owner))
-                            .map(|v| v.owner.clone()),
+        match evaluate_host_eviction(
+            c,
+            &owner,
+            wake,
+            spec.max_per_host,
+            false,
+            &offered,
+            &offered_owners,
+            &parkable,
+            &occupants,
+            &room,
+        ) {
+            HostEvictionOutcome::FitsWithoutEviction => {
+                // Rule 2: it fits without eviction; placement takes it, on the
+                // host placement's own order chooses.
+                let last_host: Option<String> = tx
+                    .query_row(
+                        "SELECT host_id FROM deployment_instances WHERE deployment_id=?1 AND instance_index=?2",
+                        params![target, instance],
+                        |r| r.get(0),
                     )
-                    .map(|owner| Victim {
-                        owner,
-                        release: Release::Stop,
-                    })
-                    .collect::<Vec<_>>())
-            } else {
-                Err(keystone_scheduler::placement::HostRefusal::RequiresEmptyHost)
+                    .optional()?
+                    .flatten();
+                let (chosen, device) = keystone_scheduler::placement::place(
+                    &hosts,
+                    &owner,
+                    placement::strategy(&spec),
+                    if wake { None } else { spec.max_per_host },
+                    last_host.as_deref(),
+                )
+                .map(|p| (p.host_id, p.device))
+                .unwrap_or_else(|_| {
+                    (
+                        c.host_id.clone(),
+                        candidate_fits(c, &owner)
+                            .ok()
+                            .and_then(|(_, device)| device),
+                    )
+                });
+                return Ok(Planned::Fits {
+                    host: Some(chosen),
+                    device: parked_device.or(device),
+                });
             }
-        } else if !c.device_options.is_empty() {
-            // ADR 0019 (discrete GPU design §7): eviction is per GPU; only
-            // instances charged on a GPU's own domain can make room there.
-            choose_device_with_eviction_within(
-                &freed,
-                &owner,
-                &c.device_options,
-                &c.limits,
-                c.max_parked,
-                &rest,
-                &room,
-            )
-            .map(|(on, more)| {
-                device = Some(on);
-                occupant_releases()
-                    .into_iter()
-                    .chain(more)
-                    .collect::<Vec<_>>()
-            })
-        } else {
-            choose_victims_within(
-                &freed,
-                &owner,
-                &c.footprint,
-                &c.limits,
-                c.max_parked,
-                &rest,
-                &room,
-            )
-            .map(|more| {
-                occupant_releases()
-                    .into_iter()
-                    .chain(more)
-                    .collect::<Vec<_>>()
-            })
-        };
-        match decided {
-            Ok(chosen) if chosen.is_empty() => {
-                refusals.push("host_occupied");
-                notes.push(format!("host {} cannot take another launch", c.host_id));
-            }
-            Ok(chosen) => {
+            HostEvictionOutcome::Evict {
+                device,
+                victims: chosen,
+            } => {
                 let victims: Vec<SwitchVictim> = chosen
                     .iter()
                     .map(|victim| switch_victim(victim, &by_owner, &parkable, &full))
@@ -1535,7 +1424,7 @@ fn plan_in(
                     host: c.host_id.clone(),
                     instances_here: c.instances_here,
                     victims: chosen.into_iter().map(|v| v.owner).collect(),
-                    device: device.clone(),
+                    device,
                 };
                 // Rule 3: the host needing the least eviction; ties by fewer
                 // last-READY victims, then the placement order (spread), then
@@ -1556,7 +1445,41 @@ fn plan_in(
                     best = Some((candidate, victims));
                 }
             }
-            Err(refusal) => {
+            HostEvictionOutcome::Refused(HostRefusal::Ineligible) => {
+                refusals.push("host_ineligible");
+                notes.push(format!("host {} is not eligible for placement", c.host_id));
+            }
+            HostEvictionOutcome::Refused(HostRefusal::MaxPerHost) => {
+                refusals.push("max_per_host");
+                notes.push(format!(
+                    "host {} already runs max_per_host instances",
+                    c.host_id
+                ));
+            }
+            HostEvictionOutcome::Refused(HostRefusal::Occupied) => {
+                refusals.push("host_occupied");
+                notes.push(if occupants.iter().any(|o| !by_owner.contains_key(o)) {
+                    format!(
+                        "host {} runs a launch that cannot be released for it",
+                        c.host_id
+                    )
+                } else {
+                    format!("host {} cannot take another launch", c.host_id)
+                });
+            }
+            HostEvictionOutcome::Refused(HostRefusal::Gate(code)) => {
+                refusals.push(code);
+                notes.push(
+                    c.gate_detail
+                        .clone()
+                        .unwrap_or_else(|| format!("host {}: {code}", c.host_id)),
+                );
+            }
+            HostEvictionOutcome::Refused(refusal) => {
+                let mut freed = c.ledger.clone();
+                for occupant in &occupants {
+                    freed.owners.remove(occupant);
+                }
                 refusals.push(refusal.code());
                 notes.push(shortfall(
                     &c.host_id,
@@ -1564,7 +1487,7 @@ fn plan_in(
                     &owner,
                     &c.footprint,
                     &c.limits,
-                    &by_owner.keys().cloned().collect(),
+                    &offered_owners,
                     refusal.code(),
                     c.host_kv_remedy,
                 ));

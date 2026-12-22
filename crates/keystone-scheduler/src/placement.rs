@@ -352,6 +352,33 @@ pub fn fits(
     Ok(headroom)
 }
 
+/// ADR 0048 §2: evaluate one candidate host's placement verdict (gate,
+/// eligibility, `max_per_host`, `occupied`, `whole_host`, and ledger fit).
+/// Shared by [`place`] and the read-only admission query so per-host refusal
+/// precedence never diverges.
+pub fn evaluate_candidate_ledger(
+    candidate: &HostCandidate,
+    owner: &str,
+    max_per_host: Option<u32>,
+) -> Result<(i64, Option<String>), HostRefusal> {
+    // A gate is a fact about the deployment on this host, so it is named
+    // even when the host is also ineligible now.
+    if let Some(code) = candidate.gate {
+        Err(HostRefusal::Gate(code))
+    } else if !candidate.eligible {
+        Err(HostRefusal::Ineligible)
+    } else if max_per_host.is_some_and(|max| candidate.instances_here >= max) {
+        Err(HostRefusal::MaxPerHost)
+    } else if candidate.occupied {
+        Err(HostRefusal::Occupied)
+    } else if candidate.whole_host && candidate.ledger.owners.keys().any(|other| other != owner) {
+        // Owner decision 2026-09-23: no other engine charge on the host.
+        Err(HostRefusal::RequiresEmptyHost)
+    } else {
+        candidate_fits(candidate, owner)
+    }
+}
+
 /// ADR 0013 §4: place one instance. `preferred` is the host a stopped
 /// instance last ran on: it is chosen when it is eligible, under
 /// `max_per_host` and fits, and otherwise ordinary ordering applies. Ties
@@ -366,24 +393,7 @@ pub fn place(
     let mut fitting = Vec::new();
     let mut refusals = Vec::new();
     for candidate in candidates {
-        // A gate is a fact about the deployment on this host, so it is named
-        // even when the host is also ineligible now.
-        let verdict = if let Some(code) = candidate.gate {
-            Err(HostRefusal::Gate(code))
-        } else if !candidate.eligible {
-            Err(HostRefusal::Ineligible)
-        } else if max_per_host.is_some_and(|max| candidate.instances_here >= max) {
-            Err(HostRefusal::MaxPerHost)
-        } else if candidate.occupied {
-            Err(HostRefusal::Occupied)
-        } else if candidate.whole_host && candidate.ledger.owners.keys().any(|other| other != owner)
-        {
-            // Owner decision 2026-09-23: no other engine charge on the host.
-            Err(HostRefusal::RequiresEmptyHost)
-        } else {
-            candidate_fits(candidate, owner)
-        };
-        match verdict {
+        match evaluate_candidate_ledger(candidate, owner, max_per_host) {
             Ok((headroom, device)) => fitting.push((candidate, headroom, device)),
             Err(refusal) => refusals.push((candidate.host_id.clone(), refusal)),
         }

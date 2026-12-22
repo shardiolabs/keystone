@@ -1,4 +1,6 @@
 //! Ordinary Fake cold initialization from a frozen managed configuration.
+// ADR 0048: read-only start-admission query sharing one pure evaluator.
+pub mod admission_query;
 pub mod cleanup;
 // SPEC §13.2 (W13): an owned engine process that exited without a Terminate.
 pub mod engine_exit;

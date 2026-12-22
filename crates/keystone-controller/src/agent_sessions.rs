@@ -52,6 +52,20 @@ async fn send_reply(
         ))),
     }
 }
+/// ADR 0048 §2: pure in-memory snapshot of one connected host session,
+/// captured without acquiring the coordinator/store lock or triggering drain
+/// or retirement expiry writes.
+#[derive(Clone)]
+pub struct RawHostSession {
+    pub host_id: String,
+    pub view: HostSessionView,
+    pub draining: bool,
+    pub drain_only: bool,
+    pub unresponsive: bool,
+    pub placeable: bool,
+    pub device_domains_missing: bool,
+}
+
 #[derive(Clone, serde::Serialize)]
 pub struct HostSessionView {
     pub host_id: String,
@@ -1323,6 +1337,106 @@ impl AgentSessions {
     fn view(&self, host: &str) -> Option<HostSessionView> {
         self.sessions.lock().ok()?.get(host).map(|s| s.view.clone())
     }
+    /// ADR 0048 §2: in-memory snapshot of all live host sessions without
+    /// acquiring the coordinator/store lock or triggering drain/retirement
+    /// expiry writes. Call before acquiring `OwnedCoordinatorState` lock.
+    pub fn raw_session_snapshot(&self) -> Vec<RawHostSession> {
+        self.sessions
+            .lock()
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .map(|(host_id, s)| RawHostSession {
+                        host_id: host_id.clone(),
+                        view: s.view.clone(),
+                        draining: s.draining,
+                        drain_only: s.drain_only,
+                        unresponsive: s.unresponsive,
+                        placeable: s.placeable,
+                        device_domains_missing: s.device_domains_missing,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    /// ADR 0048 §2: pure eligibility and diagnostic computation from an
+    /// in-memory session snapshot and read-only pending drain set. Shared by
+    /// `eligible_hosts`, `ineligible_hosts`, and read-only admission queries.
+    pub fn evaluate_eligibility(
+        raw: &[RawHostSession],
+        pending_drains: Option<&std::collections::BTreeSet<String>>,
+    ) -> (
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeMap<String, String>,
+    ) {
+        let server = keystone_protocol::version::BINARY_VERSION;
+        let eligible = match pending_drains {
+            None => std::collections::BTreeSet::new(),
+            Some(pending) => raw
+                .iter()
+                .filter(|s| {
+                    s.view.online
+                        && s.view.reconciled
+                        && s.view.eligible
+                        && !s.draining
+                        && !s.unresponsive
+                        && s.placeable
+                        && !s.device_domains_missing
+                        && !pending.contains(&s.host_id)
+                })
+                .map(|s| s.host_id.clone())
+                .collect(),
+        };
+        let ineligible = raw
+            .iter()
+            .filter_map(|s| {
+                let version = if s.view.binary_version.is_empty() {
+                    "unreported".to_owned()
+                } else {
+                    s.view.binary_version.clone()
+                };
+                let reason = if s.drain_only {
+                    format!(
+                        "is drain-only ({}): host version {version}, server version {server}; {}",
+                        s.view.compatibility,
+                        if s.view.compatibility_reason.is_empty() {
+                            "upgrade the host"
+                        } else {
+                            s.view.compatibility_reason.as_str()
+                        }
+                    )
+                } else if !s.view.online {
+                    "is offline".to_owned()
+                } else if s.draining {
+                    "is draining (it announced a graceful shutdown)".to_owned()
+                } else if pending_drains.is_none() {
+                    "is not a candidate while the drain state cannot be read".to_owned()
+                } else if pending_drains.is_some_and(|p| p.contains(&s.host_id)) {
+                    "is being drained (a drain's stop has not settled)".to_owned()
+                } else if s.unresponsive {
+                    "is unresponsive (its heartbeats are silent)".to_owned()
+                } else if !s.view.reconciled {
+                    "is still reconciling its control session".to_owned()
+                } else if !s.placeable {
+                    format!(
+                        "lacks a placement capability (host version {version}, server version {server}): {}",
+                        s.view.capabilities_missing.join(", ")
+                    )
+                } else if s.device_domains_missing {
+                    format!(
+                        "declares a device memory domain but lacks its capability (host version {version}, server version {server}): {}",
+                        capabilities::missing(capabilities::DEVICE_MEMORY_DOMAINS)
+                    )
+                } else if !s.view.eligible {
+                    "is not prepared: no approved configuration carries a runtime profile whose build it reported".to_owned()
+                } else {
+                    return None;
+                };
+                Some((s.host_id.clone(), format!("host {} {reason}", s.host_id)))
+            })
+            .collect();
+        (eligible, ineligible)
+    }
     /// U5 supplies validated commands from the existing coordinator; transport cannot mint grants.
     pub fn dispatch(&self, host: &str, command: pb::ExecuteMember) -> Result<(), Box<Status>> {
         self.dispatch_to(host, command).map(|_| ())
@@ -2505,30 +2619,9 @@ impl crate::coordinator::ServiceObservation for AgentSessions {
     /// read fails closed: no host is a candidate.
     fn eligible_hosts(&self) -> Option<std::collections::BTreeSet<String>> {
         // Read before the session lock: the store lock is never taken inside it.
-        let Some(pending) = self.authority.hosts_with_pending_drain() else {
-            return Some(Default::default());
-        };
-        Some(
-            self.sessions
-                .lock()
-                .map(|sessions| {
-                    sessions
-                        .iter()
-                        .filter(|(host, s)| {
-                            s.view.online
-                                && s.view.reconciled
-                                && s.view.eligible
-                                && !s.draining
-                                && !s.unresponsive
-                                && s.placeable
-                                && !s.device_domains_missing
-                                && !pending.contains(*host)
-                        })
-                        .map(|(host, _)| host.clone())
-                        .collect()
-                })
-                .unwrap_or_default(),
-        )
+        let pending = self.authority.hosts_with_pending_drain();
+        let raw = self.raw_session_snapshot();
+        Some(Self::evaluate_eligibility(&raw, pending.as_ref()).0)
     }
     /// Owner decision 2026-09-25: why each host with a session is not a
     /// placement candidate, so a refused start names the cause instead of
@@ -2536,60 +2629,8 @@ impl crate::coordinator::ServiceObservation for AgentSessions {
     /// first; the version skew reason carries both versions (ADR 0017).
     fn ineligible_hosts(&self) -> std::collections::BTreeMap<String, String> {
         let pending = self.authority.hosts_with_pending_drain();
-        let server = keystone_protocol::version::BINARY_VERSION;
-        self.sessions
-            .lock()
-            .map(|sessions| {
-                sessions
-                    .iter()
-                    .filter_map(|(host, s)| {
-                        let version = if s.view.binary_version.is_empty() {
-                            "unreported".to_owned()
-                        } else {
-                            s.view.binary_version.clone()
-                        };
-                        let reason = if s.drain_only {
-                            format!(
-                                "is drain-only ({}): host version {version}, server version {server}; {}",
-                                s.view.compatibility,
-                                if s.view.compatibility_reason.is_empty() {
-                                    "upgrade the host"
-                                } else {
-                                    s.view.compatibility_reason.as_str()
-                                }
-                            )
-                        } else if !s.view.online {
-                            "is offline".to_owned()
-                        } else if s.draining {
-                            "is draining (it announced a graceful shutdown)".to_owned()
-                        } else if pending.is_none() {
-                            "is not a candidate while the drain state cannot be read".to_owned()
-                        } else if pending.as_ref().is_some_and(|p| p.contains(host)) {
-                            "is being drained (a drain's stop has not settled)".to_owned()
-                        } else if s.unresponsive {
-                            "is unresponsive (its heartbeats are silent)".to_owned()
-                        } else if !s.view.reconciled {
-                            "is still reconciling its control session".to_owned()
-                        } else if !s.placeable {
-                            format!(
-                                "lacks a placement capability (host version {version}, server version {server}): {}",
-                                s.view.capabilities_missing.join(", ")
-                            )
-                        } else if s.device_domains_missing {
-                            format!(
-                                "declares a device memory domain but lacks its capability (host version {version}, server version {server}): {}",
-                                capabilities::missing(capabilities::DEVICE_MEMORY_DOMAINS)
-                            )
-                        } else if !s.view.eligible {
-                            "is not prepared: no approved configuration carries a runtime profile whose build it reported".to_owned()
-                        } else {
-                            return None;
-                        };
-                        Some((host.clone(), format!("host {host} {reason}")))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        let raw = self.raw_session_snapshot();
+        Self::evaluate_eligibility(&raw, pending.as_ref()).1
     }
     /// Owner decision 4: hosts with a live, reconciled session, to which a
     /// cleanup Terminate can be delivered now.

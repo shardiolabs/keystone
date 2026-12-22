@@ -241,6 +241,12 @@ impl Switcher {
             .collect()
     }
 
+    /// ADR 0048 §2: read-only snapshot of deployments currently protected from
+    /// eviction (serving a waiting group).
+    pub fn protected_deployments(&self) -> BTreeSet<String> {
+        self.protected()
+    }
+
     fn turn(&self, host: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.hosts
             .lock()

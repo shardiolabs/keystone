@@ -21,7 +21,11 @@ use crate::resource_ledger::{read_snapshot, scoped_to_domain_hosts};
 use keystone_config::instances::{Placement, PlacementStrategy};
 use keystone_domain::resources::MemoryLimit;
 use keystone_scheduler::device_choice::DeviceOption;
-use keystone_scheduler::placement::{fits_group, place, HostCandidate, HostKvRemedy, Strategy};
+use keystone_scheduler::placement::{place, HostCandidate, HostKvRemedy, Strategy};
+use keystone_scheduler::start_admission::{
+    aggregate_start_outcomes, evaluate_group_placement, evaluate_placement, AggregateStartOutcome,
+    GroupPlacementOutcome, InstanceStartOutcome, PlacementOutcome,
+};
 use std::collections::BTreeSet;
 
 /// Which hosts are eligible now (W12: a live reconciled session, approved
@@ -46,27 +50,6 @@ pub(crate) enum Prepared {
     /// refused every host), and (#241) whether every refusing host refused
     /// with the need above a managed limit, so no eviction can place it.
     Unplaceable(&'static str, String, String, bool),
-}
-
-/// [`Prepared::Unplaceable`] for a refusal first judged `code`, as `refused`
-/// (judged again with parked capacity reclaimable) explains it.
-fn unplaced(
-    code: &'static str,
-    refused: &keystone_scheduler::placement::Unplaceable,
-    hosts: &[HostCandidate],
-    owner: &str,
-) -> Prepared {
-    let reason = if refused.code() == code {
-        refused.reason(hosts, owner)
-    } else {
-        code.to_owned()
-    };
-    Prepared::Unplaceable(
-        code,
-        refused.detail(hosts, owner),
-        reason,
-        refused.beyond_limits(hosts),
-    )
 }
 
 pub(super) fn strategy(placement: &Placement) -> Strategy {
@@ -246,7 +229,7 @@ pub(super) fn candidates(
     Ok(candidates)
 }
 
-fn memory_limits(policy: &ResourcePolicySnapshot) -> Vec<MemoryLimit> {
+pub(super) fn memory_limits(policy: &ResourcePolicySnapshot) -> Vec<MemoryLimit> {
     policy
         .controls
         .domains
@@ -634,7 +617,7 @@ fn device_option(
     })
 }
 
-fn selected_footprint<'a>(
+pub(super) fn selected_footprint<'a>(
     candidate: &'a HostCandidate,
     device: Option<&str>,
 ) -> Result<&'a PhaseFootprint, LifecycleError> {
@@ -674,7 +657,7 @@ pub(crate) const ALREADY_RUNNING: &str =
            SELECT 1 FROM group_members m WHERE m.deployment_id=g.deployment_id
              AND m.instance_index=g.instance_index AND m.generation=g.generation AND m.state!='launched')))";
 
-fn already_running(
+pub(super) fn already_running(
     tx: &Transaction<'_>,
     deployment: &str,
     instance: u32,
@@ -783,32 +766,23 @@ pub(crate) fn prepare(
         .map_err(|_| LifecycleError::CorruptStoredData)?
         .unwrap_or_default();
     let owner = instance_owner_id(deployment_id, instance);
-    let hosts = candidates(tx, deployment_id, current, instance, eligible, false)?;
-    let chosen = match place(
-        &hosts,
+    let hosts_no_reclaim = candidates(tx, deployment_id, current, instance, eligible, false)?;
+    let chosen = match evaluate_placement(
+        &hosts_no_reclaim,
+        || candidates(tx, deployment_id, current, instance, eligible, true),
         &owner,
         strategy(&spec),
         spec.max_per_host,
         last_host.as_deref(),
-    ) {
-        Ok(chosen) => chosen,
-        // SPEC §6.5 (W5): only when nothing fits without it is parked
-        // capacity counted as reclaimable.
-        Err(unplaceable) => {
-            let hosts = candidates(tx, deployment_id, current, instance, eligible, true)?;
-            match place(
-                &hosts,
-                &owner,
-                strategy(&spec),
-                spec.max_per_host,
-                last_host.as_deref(),
-            ) {
-                Ok(chosen) => chosen,
-                Err(reclaimed) => {
-                    return Ok(unplaced(unplaceable.code(), &reclaimed, &hosts, &owner))
-                }
-            }
-        }
+    )? {
+        PlacementOutcome::Admitted { placement, .. } => placement,
+        PlacementOutcome::Refused {
+            code,
+            detail,
+            reason,
+            beyond_limits,
+            ..
+        } => return Ok(Prepared::Unplaceable(code, detail, reason, beyond_limits)),
     };
     // ADR 0019: on a multi-GPU host, the revision as resolved on the GPU
     // placement chose; the instance records it with its host.
@@ -1030,18 +1004,20 @@ fn prepare_group(
         }
         Ok(hosts)
     };
-    if let Err(unplaceable) = fits_group(&members(false)?, &owners) {
-        // SPEC §6.5 (W5): only when nothing fits without it is parked
-        // capacity counted as reclaimable.
-        let reclaimed = members(true)?;
-        if let Err(still) = fits_group(&reclaimed, &owners) {
-            let head = hosts
-                .first()
-                .and_then(|h| owners.get(h))
-                .cloned()
-                .unwrap_or_default();
-            return Ok(unplaced(unplaceable.code(), &still, &reclaimed, &head));
-        }
+    let head = hosts
+        .first()
+        .and_then(|h| owners.get(h))
+        .cloned()
+        .unwrap_or_default();
+    if let GroupPlacementOutcome::Refused {
+        code,
+        detail,
+        reason,
+        beyond_limits,
+        ..
+    } = evaluate_group_placement(&members(false)?, || members(true), &owners, &head)?
+    {
+        return Ok(Prepared::Unplaceable(code, detail, reason, beyond_limits));
     }
     let generation = match generation {
         Some(generation) => generation,
@@ -1100,7 +1076,7 @@ pub enum StartScope {
 }
 
 /// The active instance indices of a deployment, lowest first.
-fn active(
+pub(super) fn active(
     tx: &Transaction<'_>,
     deployment_id: &str,
     stoppable: bool,
@@ -1153,25 +1129,8 @@ impl crate::Store {
             return Err(LifecycleError::Disabled);
         }
         let mut first: Option<Start> = None;
-        let mut all_running = true;
-        let mut refusal: Option<LifecycleError> = None;
-        let mut blocked = false;
-        // SPEC §14: why the first instance that fit nowhere was refused.
-        let mut detail: Option<String> = None;
-        // Owner decision 2026-09-23: whether every instance that fit nowhere
-        // was refused only because its solo first start needs an empty host.
-        let mut needs_empty_host = true;
-        // Owner decision 2026-09-25: whether every instance that fit nowhere
-        // was refused only because no allowed host is eligible now. That is
-        // reported as `HostIneligible`, never masked as a capacity block.
-        let mut only_ineligible = true;
-        // ADR 0033 §§9, 10, 13: the gate code every instance that fit nowhere
-        // was refused with, when they all were; reported as that code, never
-        // masked as a capacity block or a generic ineligible host.
-        let mut gated: Option<Option<&'static str>> = None;
-        // SPEC §14 (#241): whether every instance that fit nowhere was
-        // refused with its need above a managed limit on every host.
-        let mut beyond_limits = true;
+        let mut outcomes: Vec<InstanceStartOutcome> = Vec::with_capacity(targets.len());
+        let mut other_refusals: Vec<LifecycleError> = Vec::new();
         for instance in targets {
             // Q5: on demand, one instance is brought up; the rest only fill in
             // where they fit, so a failure to fit is not queued for them.
@@ -1191,16 +1150,18 @@ impl crate::Store {
             let mut undo = false;
             match prepared {
                 Prepared::Joined(fence) => {
-                    all_running = false;
                     match Self::accept_start_in_transaction(
                         tx, s, &fence, now, deadline, true, None,
                     ) {
                         Ok(start) => {
                             first.get_or_insert(start);
+                            outcomes.push(InstanceStartOutcome::Started);
                         }
                         Err(error) => {
                             undo = true;
-                            refusal.get_or_insert(error);
+                            let idx = other_refusals.len();
+                            other_refusals.push(error);
+                            outcomes.push(InstanceStartOutcome::OtherRefusal(idx));
                         }
                     }
                 }
@@ -1208,12 +1169,12 @@ impl crate::Store {
                     if scope != StartScope::OnDemand
                         && !already_running(tx, deployment_id, instance)?
                     {
-                        all_running = false;
-                        refusal.get_or_insert(LifecycleError::RuntimeRetained);
+                        outcomes.push(InstanceStartOutcome::RuntimeRetained);
+                    } else {
+                        outcomes.push(InstanceStartOutcome::AlreadyRunning);
                     }
                 }
                 Prepared::Placed(fence, changed) => {
-                    all_running = false;
                     match Self::accept_start_in_transaction(
                         tx, s, &fence, now, deadline, true, None,
                     )
@@ -1225,6 +1186,7 @@ impl crate::Store {
                     }) {
                         Ok(start) => {
                             first.get_or_insert(start);
+                            outcomes.push(InstanceStartOutcome::Started);
                         }
                         Err(error) if filling => {
                             undo = true;
@@ -1232,25 +1194,22 @@ impl crate::Store {
                         }
                         Err(error) => {
                             undo = true;
-                            refusal.get_or_insert(error);
+                            let idx = other_refusals.len();
+                            other_refusals.push(error);
+                            outcomes.push(InstanceStartOutcome::OtherRefusal(idx));
                         }
                     }
                 }
                 Prepared::Unplaceable(code, why, reason, beyond) => {
-                    all_running = false;
-                    blocked = true;
-                    detail.get_or_insert(why);
-                    needs_empty_host &= code == "startup_requires_empty_host";
-                    only_ineligible &= code == "host_ineligible";
-                    beyond_limits &= beyond;
-                    let gate = (keystone_config::lmcache::PLACEMENT_REFUSALS.contains(&code)
+                    let is_gate = keystone_config::lmcache::PLACEMENT_REFUSALS.contains(&code)
                         || keystone_config::tensorfold_native::PLACEMENT_REFUSALS.contains(&code)
-                        || PLACEMENT_REFUSALS.contains(&code))
-                    .then_some(code);
-                    gated = match gated {
-                        None => Some(gate),
-                        Some(seen) => Some(seen.filter(|_| seen == gate)),
-                    };
+                        || PLACEMENT_REFUSALS.contains(&code);
+                    outcomes.push(InstanceStartOutcome::Unplaceable {
+                        code,
+                        detail: why,
+                        beyond_limits: beyond,
+                        is_gate,
+                    });
                     let until = (scope != StartScope::OnDemand).then_some(deadline);
                     if !filling {
                         defer(tx, deployment_id, instance, &reason, until)?;
@@ -1262,36 +1221,33 @@ impl crate::Store {
             } else {
                 tx.execute_batch("RELEASE scoped_start_instance")?;
             }
-            if scope == StartScope::OnDemand && first.is_none() && refusal.is_some() {
-                // An instance whose start is refused for its own reason does
-                // not stop another from being chosen.
-                refusal = None;
-            }
         }
-        let gate = gated.flatten();
-        match first {
-            Some(start) => Ok(start),
-            None if all_running && scope != StartScope::OnDemand => {
-                Err(LifecycleError::AlreadyRunning)
-            }
-            None if blocked && refusal.is_none() && needs_empty_host => {
+        match (
+            first,
+            aggregate_start_outcomes(&outcomes, scope == StartScope::OnDemand),
+        ) {
+            (Some(start), _) => Ok(start),
+            (None, AggregateStartOutcome::AlreadyRunning) => Err(LifecycleError::AlreadyRunning),
+            (None, AggregateStartOutcome::StartupRequiresEmptyHost) => {
                 Err(LifecycleError::StartupRequiresEmptyHost)
             }
-            None if blocked && refusal.is_none() && only_ineligible => {
-                Err(LifecycleError::HostIneligible)
-            }
-            None if blocked && refusal.is_none() && gate.is_some() => {
+            (None, AggregateStartOutcome::HostIneligible) => Err(LifecycleError::HostIneligible),
+            (None, AggregateStartOutcome::PlacementGate { code, detail }) => {
                 Err(LifecycleError::PlacementRefused(format!(
-                    "{}: no allowed host can run the deployment as declared ({})",
-                    gate.unwrap_or_default(),
-                    detail.unwrap_or_default()
+                    "{code}: no allowed host can run the deployment as declared ({detail})"
                 )))
             }
-            None if blocked && refusal.is_none() && beyond_limits => Err(
-                LifecycleError::CapacityBeyondLimit(detail.unwrap_or_default()),
-            ),
-            None if blocked && refusal.is_none() => Err(LifecycleError::CapacityBlocked(detail)),
-            None => Err(refusal.unwrap_or(LifecycleError::CapacityBlocked(detail))),
+            (None, AggregateStartOutcome::CapacityBeyondLimit { detail }) => {
+                Err(LifecycleError::CapacityBeyondLimit(detail))
+            }
+            (None, AggregateStartOutcome::CapacityBlocked { detail }) => {
+                Err(LifecycleError::CapacityBlocked(detail))
+            }
+            (None, AggregateStartOutcome::RuntimeRetained) => Err(LifecycleError::RuntimeRetained),
+            (None, AggregateStartOutcome::OtherRefusal(idx)) => {
+                Err(other_refusals.swap_remove(idx))
+            }
+            (None, AggregateStartOutcome::Started) => Err(LifecycleError::CapacityBlocked(None)),
         }
     }
 }

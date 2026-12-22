@@ -150,6 +150,12 @@ pub enum Command {
     Doctor {
         host: String,
     },
+    /// ADR 0048: read-only advance start admission query for one accepted deployment.
+    CheckDeployment {
+        deployment: String,
+    },
+    /// ADR 0048: read-only independent start admission query for every deployment.
+    CheckDeployments,
     Deploy {
         file: Option<PathBuf>,
         activate: bool,
@@ -381,6 +387,8 @@ impl Command {
                 }
             }
             Command::Doctor { host } => format!("doctor host {host}"),
+            Command::CheckDeployment { deployment } => format!("check deployment {deployment}"),
+            Command::CheckDeployments => "check deployments".to_string(),
             Command::Deploy { .. } => "deploy model".to_string(),
             Command::Status { deployment, watch } => {
                 let tail = if *watch { " --watch" } else { "" };
@@ -571,6 +579,11 @@ enum CliCommand {
         resource: HostWord,
         /// A host, by name or id.
         host: String,
+    },
+    /// Check whether accepted deployments can start now, without changing anything.
+    Check {
+        #[command(subcommand)]
+        resource: CheckArgs,
     },
     /// Create a deployment from a YAML file, or update one.
     Deploy {
@@ -1535,6 +1548,17 @@ enum OpenTarget {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+enum CheckArgs {
+    /// Check start admission for one accepted deployment against the current snapshot.
+    Deployment {
+        /// A deployment, by name or id.
+        deployment: String,
+    },
+    /// Check start admission for every deployment independently (not a joint plan).
+    Deployments,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum HostWord {
     Host,
@@ -1655,6 +1679,10 @@ impl From<CliCommand> for Command {
                 },
             },
             CliCommand::Doctor { host, .. } => Command::Doctor { host },
+            CliCommand::Check { resource } => match resource {
+                CheckArgs::Deployment { deployment } => Command::CheckDeployment { deployment },
+                CheckArgs::Deployments => Command::CheckDeployments,
+            },
             CliCommand::Deploy { resource } => match resource {
                 DeployArgs::Model {
                     file,

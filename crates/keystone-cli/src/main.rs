@@ -532,7 +532,16 @@ fn main() -> ExitCode {
                 warn_development_controls(&value, format);
                 // ADR 0014 §7: an asynchronous deploy says what starts it.
                 notice_on_stderr(&value, format);
-                ExitCode::SUCCESS
+                let code = match &invocation.command {
+                    Command::CheckDeployment { .. } => {
+                        keystone_cli::admission_view::exit_code_for_deployment(&value)
+                    }
+                    Command::CheckDeployments => {
+                        keystone_cli::admission_view::exit_code_for_all(&value)
+                    }
+                    _ => output::ExitCode::SUCCESS,
+                };
+                ExitCode::from(code.0 as u8)
             }
             Err(err) => {
                 output::print_error(&err, format);

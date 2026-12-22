@@ -147,6 +147,16 @@ impl CoordinatorCommands {
             .max()
     }
 
+    /// ADR 0048 §2: read-only snapshot of the router's recent activity map
+    /// for victim ordering parity without mutating anything.
+    pub fn activity_snapshot(&self) -> std::collections::BTreeMap<(String, i64), i64> {
+        self.shared
+            .activity
+            .lock()
+            .map(|activity| activity.iter().map(|(k, v)| (k.clone(), *v)).collect())
+            .unwrap_or_default()
+    }
+
     /// SPEC §10 step 3: close one victim's dispatch gate.
     pub fn close_for_switch(
         &self,
