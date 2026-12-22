@@ -1487,6 +1487,33 @@ async fn launch_all(
         if rank == 0 && !result.model_usable {
             return Err((0, MemberFailed, "the head did not prove readiness".into()));
         }
+        // ADR 0051 §§2, 5, 6: when `engine_isolation: files` is required on
+        // this member, require a verified `Files` confinement receipt from the
+        // host before treating the member launch as valid.
+        let member_iso_files = members
+            .iter()
+            .find(|m| m.rank == rank)
+            .is_some_and(|m| m.resolution.effective.engine_isolation.is_files());
+        if member_iso_files {
+            let valid_receipt = result
+                .isolation_receipt
+                .as_ref()
+                .and_then(keystone_protocol::execution::isolation_receipt_from_wire)
+                .is_some_and(|r| {
+                    r.mode == keystone_domain::engine_isolation::EngineIsolationMode::Files
+                        && r.validate().is_ok()
+                });
+            if !valid_receipt {
+                return Err((
+                    rank,
+                    MemberFailed,
+                    keystone_domain::engine_isolation::refusal_message(
+                        keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
+                        Some("group member completed without a verified confinement receipt"),
+                    ),
+                ));
+            }
+        }
         Ok((rank == 0).then_some((result, identities)))
     };
     let mut sends: futures::stream::FuturesUnordered<_> = members
@@ -1615,8 +1642,43 @@ async fn ready(
     // SPEC §13.2 (G2): readiness belongs to the head's current session.
     ctx.hosts
         .head_ready(work.binding_id(), &plan.head().member.host_id);
+    // ADR 0051 §§2, 5, 6: persist the group launch's verified isolation receipt
+    // (or explicit `off` receipt) before Ready so status never stays
+    // `not_recorded` for a confined group.
+    let head_iso_receipt = if members
+        .first()
+        .is_some_and(|m| m.resolution.effective.engine_isolation.is_files())
+    {
+        match head_reply
+            .isolation_receipt
+            .as_ref()
+            .and_then(keystone_protocol::execution::isolation_receipt_from_wire)
+            .filter(|r| {
+                r.mode == keystone_domain::engine_isolation::EngineIsolationMode::Files
+                    && r.validate().is_ok()
+            }) {
+            Some(r) => r,
+            None => {
+                return failed(keystone_domain::engine_isolation::refusal_message(
+                    keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
+                    Some("group head completed without a verified confinement receipt"),
+                ));
+            }
+        }
+    } else {
+        keystone_domain::engine_isolation::IsolationReceipt {
+            mode: keystone_domain::engine_isolation::EngineIsolationMode::Off,
+            landlock_abi: None,
+            handled_access_fs: None,
+            policy_digest: None,
+        }
+    };
+    let binding_id_for_iso = work.binding_id().to_owned();
     let completed = locked(ctx, |o| {
         let now = (ctx.clock)().map_err(|e| e.to_string())?;
+        o.store()
+            .record_launch_isolation_receipt(&binding_id_for_iso, &head_iso_receipt, now)
+            .map_err(|e| e.to_string())?;
         o.store()
             .record_owned_launch(o.session(), &step, &receipt, now)
             .map_err(|e| e.to_string())?;

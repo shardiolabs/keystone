@@ -829,7 +829,11 @@ Landlock ABI 3+ filesystem confinement for engine processes.
 - **Required semantics:** if Landlock ABI 3+, `PR_SET_NO_NEW_PRIVS`, the shim, a
   selected GPU node, the pinned model source or a helper (such as LMCache) cannot
   satisfy `files`, the launch is refused with a closed ADR 0051 code and
-  `"The engine was not started."` — never silently retried with `off`.
+  `"The engine was not started."` — never silently retried with `off`. When
+  LMCache is registered and eligible under `lmcache: auto` (or `lmcache: required`),
+  `engine_isolation: files` refuses the launch with
+  `engine_isolation_sidecar_unsupported` rather than leaving the sidecar
+  unconfined; set `lmcache: off` explicitly or use `engine_isolation: off`.
 - **Shared kernel cache (ADR 0051 §4):** engine compiler and JIT caches remain
   writable and shared so builds are reused across starts. Status and the web UI
   always label confined launches `"Files confined; network allowed; kernel cache shared"`.

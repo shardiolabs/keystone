@@ -271,8 +271,9 @@ A deployment on one machine can show these codes the same way:
   - `engine_isolation_ipc_unsupported`: shared-memory or host IPC paths cannot be
     excluded for this recipe; use a recipe with a qualified private path or `off`.
   - `engine_isolation_sidecar_unsupported`: a helper or retained server (such as
-    LMCache) cannot go through the isolation shim; disable that feature (`lmcache: off`)
-    or use `engine_isolation: off`.
+    LMCache, whether via `lmcache: required` or `lmcache: auto` on an
+    LMCache-eligible profile) cannot go through the isolation shim; disable that
+    feature explicitly (`lmcache: off`) or use `engine_isolation: off`.
   - `engine_isolation_setup_failed`: confinement setup or its receipt failed before
     `exec`; correct the named setup step and retry (no unconfined retry is made).
 - `source_incomplete:config`, `source_incomplete:tokenizer`,

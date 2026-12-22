@@ -227,6 +227,14 @@ pub fn run_shim(engine_argv: &[String]) -> ! {
     std::env::set_var("HOME", &policy.private_home);
     std::env::set_var("XDG_CONFIG_HOME", &policy.private_config);
     std::env::set_var("TMPDIR", &policy.private_tmp);
+    // ADR 0051 §4: keep shared kernel/compiler caches active despite private
+    // HOME by binding any allowlisted cache variables the adapter left to
+    // default under HOME.
+    for (var, path) in &policy.shared_cache_env {
+        if std::env::var_os(var).is_none() {
+            std::env::set_var(var, path);
+        }
+    }
 
     // 6. Apply PR_SET_NO_NEW_PRIVS + Landlock ABI 3+ confinement.
     let receipt = match crate::isolation::apply_landlock(&policy) {

@@ -382,6 +382,19 @@ pub struct IsolationPathRule {
     pub access: IsolationRuleAccess,
 }
 
+/// Closed allowlist of shared kernel/compiler cache environment variables that
+/// the isolation shim may bind so engines continue to reuse shared host caches
+/// despite private per-launch `HOME` (ADR 0051 §4, owner decision 2).
+pub const ALLOWED_SHARED_CACHE_ENV_VARS: &[&str] = &[
+    "VLLM_CACHE_ROOT",
+    "SGLANG_CACHE_DIR",
+    "TORCH_EXTENSIONS_DIR",
+    "TRITON_CACHE_DIR",
+    "FLASHINFER_WORKSPACE_DIR",
+    "CUDA_CACHE_PATH",
+    "XDG_CACHE_HOME",
+];
+
 /// Bounded sealed policy payload passed over a sealed memfd to the
 /// single-threaded isolation shim (ADR 0051 §§2, 3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -392,6 +405,12 @@ pub struct IsolationPolicy {
     pub private_home: String,
     pub private_config: String,
     pub private_tmp: String,
+    /// Shared kernel/compiler cache environment variables (closed allowlist
+    /// [`ALLOWED_SHARED_CACHE_ENV_VARS`]) pointing at approved `ReadWrite`
+    /// cache roots so engines do not rebuild kernels into the ephemeral private
+    /// `HOME` (ADR 0051 §4).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub shared_cache_env: std::collections::BTreeMap<String, String>,
     /// Explicit additional open FDs (sealed credentials, declared observation
     /// channels) kept across the shim's descriptor sweep besides `{0, 1, 2}`.
     #[serde(default)]
@@ -427,6 +446,7 @@ impl IsolationPolicy {
             private_home: &'a str,
             private_config: &'a str,
             private_tmp: &'a str,
+            shared_cache_env: &'a std::collections::BTreeMap<String, String>,
             keep_fds: &'a [i32],
             rules: &'a [IsolationPathRule],
         }
@@ -437,6 +457,7 @@ impl IsolationPolicy {
             private_home: &self.private_home,
             private_config: &self.private_config,
             private_tmp: &self.private_tmp,
+            shared_cache_env: &self.shared_cache_env,
             keep_fds: &self.keep_fds,
             rules: &self.rules,
         };
@@ -508,6 +529,31 @@ impl IsolationPolicy {
                 return Err((
                     ENGINE_ISOLATION_IPC_UNSUPPORTED,
                     "granting all of /dev/shm is forbidden under files isolation".into(),
+                ));
+            }
+        }
+        for (var, val) in &self.shared_cache_env {
+            if !ALLOWED_SHARED_CACHE_ENV_VARS.contains(&var.as_str()) {
+                return Err((
+                    ENGINE_ISOLATION_POLICY_INVALID,
+                    format!("shared_cache_env variable `{var}` is not allowlisted"),
+                ));
+            }
+            if !is_clean_absolute_path(val) {
+                return Err((
+                    ENGINE_ISOLATION_POLICY_INVALID,
+                    format!("shared_cache_env `{var}` must be a clean absolute path"),
+                ));
+            }
+            let covered = self.rules.iter().any(|r| {
+                r.access == IsolationRuleAccess::ReadWrite && Path::new(val).starts_with(&r.path)
+            });
+            if !covered {
+                return Err((
+                    ENGINE_ISOLATION_POLICY_INVALID,
+                    format!(
+                        "shared_cache_env `{var}` path is not covered by a read-write cache rule"
+                    ),
                 ));
             }
         }

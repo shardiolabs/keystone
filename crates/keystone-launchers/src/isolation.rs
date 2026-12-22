@@ -113,13 +113,16 @@ impl IsolationLaunchSpec {
 }
 
 /// Resolve the single-threaded isolation shim command for this process:
-/// 1. `KEYSTONE_ISOLATION_SHIM` override (primarily for tests);
-/// 2. Current `keystone` binary invoked with `["__isolation-shim"]` (shipped
+/// 1. Current `keystone` binary invoked with `["__isolation-shim"]` (shipped
 ///    and fingerprinted together with `bin/keystone`, intercepted on line 1 of
 ///    `main()` before Tokio/threads start);
-/// 3. Sibling `keystone-isolation-shim` binary beside the current executable
-///    (or parent directory for `target/debug/deps/<test>`).
+/// 2. Sibling `keystone-isolation-shim` binary in the exact same directory as
+///    the current executable (never searching parent directories in production).
+///
+/// In unit tests (`cfg(test)`), `KEYSTONE_ISOLATION_SHIM` and parent-directory
+/// lookup for `target/debug/deps/<test>` remain available.
 pub fn resolve_default_shim() -> Result<(PathBuf, Vec<String>), IsolationError> {
+    #[cfg(test)]
     if let Some(override_path) = std::env::var_os("KEYSTONE_ISOLATION_SHIM") {
         let p = PathBuf::from(override_path);
         if p.is_file() {
@@ -139,20 +142,17 @@ pub fn resolve_default_shim() -> Result<(PathBuf, Vec<String>), IsolationError> 
     if exe.file_name().and_then(|n| n.to_str()) == Some("keystone") {
         return Ok((exe, vec![crate::isolation_shim::SHIM_SUBCOMMAND.to_owned()]));
     }
-    for dir in [exe.parent(), exe.parent().and_then(Path::parent)]
-        .into_iter()
-        .flatten()
-    {
+    if let Some(dir) = exe.parent() {
         let sibling = dir.join("keystone-isolation-shim");
         if sibling.is_file() {
             return Ok((sibling, Vec::new()));
         }
-        let sibling_ks = dir.join("keystone");
-        if sibling_ks.is_file() {
-            return Ok((
-                sibling_ks,
-                vec![crate::isolation_shim::SHIM_SUBCOMMAND.to_owned()],
-            ));
+    }
+    #[cfg(test)]
+    if let Some(dir) = exe.parent().and_then(Path::parent) {
+        let sibling = dir.join("keystone-isolation-shim");
+        if sibling.is_file() {
+            return Ok((sibling, Vec::new()));
         }
     }
     Err(IsolationError::new(
@@ -271,7 +271,10 @@ fn access_mask_for_rule(rule: &IsolationPathRule, is_dir: bool) -> u64 {
         IsolationRuleAccess::ReadExecute => {
             ACCESS_FS_READ_FILE | ACCESS_FS_READ_DIR | ACCESS_FS_EXECUTE
         }
-        IsolationRuleAccess::ReadWrite => LANDLOCK_HANDLED_ACCESS_FS_ABI3,
+        // ADR 0051 §3: writable directories (private HOME/TMP, caches, logs)
+        // never grant `EXECUTE` (dlopen/mmap of compiled `.so` caches does not
+        // require `LANDLOCK_ACCESS_FS_EXECUTE`, which only gates `execve`).
+        IsolationRuleAccess::ReadWrite => LANDLOCK_HANDLED_ACCESS_FS_ABI3 & !ACCESS_FS_EXECUTE,
         IsolationRuleAccess::Device => ACCESS_FS_READ_FILE | ACCESS_FS_WRITE_FILE,
     };
     if is_dir {
@@ -279,6 +282,65 @@ fn access_mask_for_rule(rule: &IsolationPathRule, is_dir: bool) -> u64 {
     } else {
         raw & FILE_ALLOWED_MASK
     }
+}
+
+fn add_path_rule(ruleset_fd: RawFd, rule: &IsolationPathRule) -> Result<(), IsolationError> {
+    let c_path = CString::new(Path::new(&rule.path).as_os_str().as_bytes()).map_err(|_| {
+        IsolationError::new(
+            ENGINE_ISOLATION_POLICY_INVALID,
+            format!("rule path contains NUL byte: {}", rule.path),
+        )
+    })?;
+    let path_fd =
+        unsafe { nix::libc::open(c_path.as_ptr(), nix::libc::O_PATH | nix::libc::O_CLOEXEC) };
+    if path_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(IsolationError::new(
+            ENGINE_ISOLATION_POLICY_INVALID,
+            format!("declared isolation path unavailable ({}): {err}", rule.path),
+        ));
+    }
+    let path_owned = unsafe { OwnedFd::from_raw_fd(path_fd) };
+    let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { nix::libc::fstat(path_owned.as_raw_fd(), &mut st) } != 0 {
+        return Err(IsolationError::new(
+            ENGINE_ISOLATION_POLICY_INVALID,
+            format!(
+                "fstat failed for {}: {}",
+                rule.path,
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    let is_dir = (st.st_mode & nix::libc::S_IFMT) == nix::libc::S_IFDIR;
+    let allowed_access = access_mask_for_rule(rule, is_dir);
+    if allowed_access == 0 {
+        return Ok(());
+    }
+    let rule_attr = LandlockPathBeneathAttr {
+        allowed_access,
+        parent_fd: path_owned.as_raw_fd(),
+    };
+    let add_ret = unsafe {
+        nix::libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &rule_attr as *const LandlockPathBeneathAttr,
+            0u32,
+        )
+    };
+    if add_ret != 0 {
+        return Err(IsolationError::new(
+            ENGINE_ISOLATION_SETUP_FAILED,
+            format!(
+                "landlock_add_rule failed for {}: {}",
+                rule.path,
+                std::io::Error::last_os_error()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Apply `PR_SET_NO_NEW_PRIVS` and Linux Landlock ABI 3+ filesystem
@@ -323,61 +385,22 @@ pub fn apply_landlock(policy: &IsolationPolicy) -> Result<IsolationReceipt, Isol
     let ruleset = unsafe { OwnedFd::from_raw_fd(ruleset_fd as RawFd) };
 
     for rule in &policy.rules {
-        let c_path = CString::new(Path::new(&rule.path).as_os_str().as_bytes()).map_err(|_| {
-            IsolationError::new(
-                ENGINE_ISOLATION_POLICY_INVALID,
-                format!("rule path contains NUL byte: {}", rule.path),
-            )
-        })?;
-        let path_fd =
-            unsafe { nix::libc::open(c_path.as_ptr(), nix::libc::O_PATH | nix::libc::O_CLOEXEC) };
-        if path_fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(IsolationError::new(
-                ENGINE_ISOLATION_POLICY_INVALID,
-                format!("declared isolation path unavailable ({}): {err}", rule.path),
-            ));
-        }
-        let path_owned = unsafe { OwnedFd::from_raw_fd(path_fd) };
-        let mut st: nix::libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { nix::libc::fstat(path_owned.as_raw_fd(), &mut st) } != 0 {
-            return Err(IsolationError::new(
-                ENGINE_ISOLATION_POLICY_INVALID,
-                format!(
-                    "fstat failed for {}: {}",
-                    rule.path,
-                    std::io::Error::last_os_error()
-                ),
-            ));
-        }
-        let is_dir = (st.st_mode & nix::libc::S_IFMT) == nix::libc::S_IFDIR;
-        let allowed_access = access_mask_for_rule(rule, is_dir);
-        if allowed_access == 0 {
-            continue;
-        }
-        let rule_attr = LandlockPathBeneathAttr {
-            allowed_access,
-            parent_fd: path_owned.as_raw_fd(),
-        };
-        let add_ret = unsafe {
-            nix::libc::syscall(
-                SYS_LANDLOCK_ADD_RULE,
-                ruleset.as_raw_fd(),
-                LANDLOCK_RULE_PATH_BENEATH,
-                &rule_attr as *const LandlockPathBeneathAttr,
-                0u32,
-            )
-        };
-        if add_ret != 0 {
-            return Err(IsolationError::new(
-                ENGINE_ISOLATION_SETUP_FAILED,
-                format!(
-                    "landlock_add_rule failed for {}: {}",
-                    rule.path,
-                    std::io::Error::last_os_error()
-                ),
-            ));
-        }
+        add_path_rule(ruleset.as_raw_fd(), rule)?;
+    }
+
+    // ADR 0051 §3: grant this process's own `/proc/<engine_pid>` read-only
+    // inside the shim (NEVER canonicalized in the parent role, which would
+    // expose `/proc/<role_pid>` and vary `policy_digest` by role PID). Because
+    // the shim calls `execv` in place, `getpid()` is the engine leader's PID.
+    // Note: forked worker descendants have distinct PIDs and remain unable to
+    // read their own `/proc/self` while all of `/proc` is excluded (residual
+    // Landlock limit documented in ADR 0051 §3).
+    let self_proc = IsolationPathRule {
+        path: format!("/proc/{}", unsafe { nix::libc::getpid() }),
+        access: IsolationRuleAccess::ReadOnly,
+    };
+    if Path::new(&self_proc.path).exists() {
+        add_path_rule(ruleset.as_raw_fd(), &self_proc)?;
     }
 
     let restrict_ret =
@@ -420,6 +443,7 @@ mod tests {
             private_home: p.clone(),
             private_config: p.clone(),
             private_tmp: p.clone(),
+            shared_cache_env: Default::default(),
             keep_fds: vec![],
             rules: vec![IsolationPathRule {
                 path: p,

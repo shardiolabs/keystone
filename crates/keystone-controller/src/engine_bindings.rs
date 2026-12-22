@@ -539,6 +539,10 @@ impl EngineBindings for ProfileBindings {
     ) -> Option<std::sync::Arc<keystone_agent::checkpoint::CheckpointVerifier>> {
         Some(self.checkpoints.clone())
     }
+
+    fn runtime_dir(&self) -> Option<&std::path::Path> {
+        Some(self.runtime_dir.as_path())
+    }
     fn spec(&self, work: &InitializeWork) -> Result<AdapterSpec, CoordinatorError> {
         // T22 / SPEC §3.2: compare the actual placed devices, not the canonical
         // revision row. Missing publication keeps the existing native refusal.

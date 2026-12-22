@@ -57,7 +57,6 @@ fn system_exec_rules() -> Vec<IsolationPathRule> {
         "/etc/ld.so.cache",
         "/etc/ld.so.conf",
         "/etc/ld.so.conf.d",
-        "/proc/self",
     ] {
         if Path::new(dir).exists() {
             rules.push(IsolationPathRule {
@@ -121,10 +120,28 @@ fn files_isolation_confines_real_process_in_place_and_records_verified_receipt()
         panic!("/usr/bin/python3 required for live Landlock probe");
     };
 
+    // Hub-layout symlink: `model/hub-link.bin` -> `../blobs/own-blob.bin`,
+    // beside `../blobs/sibling-blob.bin` (which MUST stay denied!).
+    let blobs_dir = root.path().join("blobs");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    let own_blob = blobs_dir.join("own-blob.bin");
+    let sibling_blob = blobs_dir.join("sibling-blob.bin");
+    std::fs::write(&own_blob, "HUB_BLOB_OK").unwrap();
+    std::fs::write(&sibling_blob, "OTHER_MODEL_BLOB").unwrap();
+    let hub_link = model_dir.join("hub-link.bin");
+    std::os::unix::fs::symlink("../../blobs/own-blob.bin", &hub_link).unwrap();
+
     let mut rules = system_exec_rules();
-    // Read-only model weights (must NOT be writable or truncatable).
+    // Read-only model weights + exact canonical symlink target (NOT whole blobs dir).
     rules.push(IsolationPathRule {
         path: model_dir.to_string_lossy().into_owned(),
+        access: IsolationRuleAccess::ReadOnly,
+    });
+    rules.push(IsolationPathRule {
+        path: std::fs::canonicalize(&own_blob)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
         access: IsolationRuleAccess::ReadOnly,
     });
     // Private writable dirs + shared kernel cache (ADR 0051 §4).
@@ -135,6 +152,10 @@ fn files_isolation_confines_real_process_in_place_and_records_verified_receipt()
         });
     }
 
+    let cache_canon = std::fs::canonicalize(&cache_dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     let policy = IsolationPolicy {
         version: 1,
         target_program: python.into(),
@@ -142,6 +163,7 @@ fn files_isolation_confines_real_process_in_place_and_records_verified_receipt()
         private_home: priv_home.to_string_lossy().into_owned(),
         private_config: priv_cfg.to_string_lossy().into_owned(),
         private_tmp: priv_tmp.to_string_lossy().into_owned(),
+        shared_cache_env: BTreeMap::from([("VLLM_CACHE_ROOT".into(), cache_canon.clone())]),
         keep_fds: vec![],
         rules,
         policy_digest: String::new(),
@@ -156,7 +178,7 @@ fn files_isolation_confines_real_process_in_place_and_records_verified_receipt()
 
     // Python probe running INSIDE the confined process: verifies every ADR 0051 §7 invariant.
     let script = format!(
-        r#"
+        r##"
 import errno, os, sys
 lines = []
 lines.append(f"PID={{os.getpid()}} PGID={{os.getpgrp()}}")
@@ -202,24 +224,62 @@ try:
 except PermissionError:
     lines.append("TRUNCATE_MODEL=DENIED")
 
-# 6. Write to private HOME and shared kernel cache MUST succeed.
+# 6. Write to private HOME and shared kernel cache MUST succeed, and
+#    `VLLM_CACHE_ROOT` MUST point at the shared cache outside private HOME.
 open(os.path.join({priv_home:?}, "ok.txt"), "w").write("HOME_OK")
-open(os.path.join({cache:?}, "kernel.cubin"), "w").write("CACHE_OK")
+assert os.environ.get("VLLM_CACHE_ROOT") == {cache_canon:?}, os.environ.get("VLLM_CACHE_ROOT")
+open(os.path.join(os.environ["VLLM_CACHE_ROOT"], "kernel.cubin"), "w").write("CACHE_OK")
 lines.append("WRITE_PRIVATE_AND_CACHE=OK")
 
+# 7. Hub-layout symlink to own blob succeeds; sibling blob is denied.
+assert open({hub_link:?}).read() == "HUB_BLOB_OK"
+lines.append("READ_HUB_BLOB=OK")
+try:
+    open({sibling_blob:?}).read()
+    lines.append("READ_SIBLING_BLOB=LEAKED")
+except PermissionError:
+    lines.append("READ_SIBLING_BLOB=DENIED")
+
+# 8. Role process /proc/<role_pid>/cmdline MUST be denied (shim only grants /proc/<engine_pid>).
+try:
+    open(f"/proc/{{{role_pid}}}/cmdline").read()
+    lines.append("READ_ROLE_PROC=LEAKED")
+except PermissionError:
+    lines.append("READ_ROLE_PROC=DENIED")
+
+# 9. Executing a dropped binary in ReadWrite private_home MUST fail with PermissionError.
+drop_bin = os.path.join({priv_home:?}, "dropped.sh")
+open(drop_bin, "w").write("#!/bin/sh\necho PWN\n")
+os.chmod(drop_bin, 0o700)
+try:
+    os.execv(drop_bin, [drop_bin])
+    lines.append("EXEC_WRITABLE=LEAKED")
+except PermissionError:
+    lines.append("EXEC_WRITABLE=DENIED")
+
 open({report:?}, "w").write("\n".join(lines) + "\n")
-"#,
+"##,
         allowed = allowed_file.to_string_lossy(),
         sibling = sibling_file.to_string_lossy(),
         secret = secret_file.to_string_lossy(),
         priv_home = priv_home.to_string_lossy(),
-        cache = cache_dir.to_string_lossy(),
+        cache_canon = cache_canon,
+        hub_link = hub_link.to_string_lossy(),
+        sibling_blob = sibling_blob.to_string_lossy(),
+        role_pid = std::process::id(),
         report = report_path.to_string_lossy(),
     );
 
+    let log_file = root.path().join("probe.log");
     let cmd = RenderedCommand {
         argv: vec![python.into(), "-c".into(), script],
-        env: BTreeMap::from([("PATH".into(), "/usr/bin:/bin".into())]),
+        env: BTreeMap::from([
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            (
+                "KEYSTONE_ENGINE_LOG".into(),
+                log_file.to_string_lossy().into_owned(),
+            ),
+        ]),
     };
     let identity = tools.spawn_durable("inc-iso-1", &cmd).unwrap();
 
@@ -243,7 +303,10 @@ open({report:?}, "w").write("\n".join(lines) + "\n")
     while !report_path.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
     }
-    let report = std::fs::read_to_string(&report_path).expect("confined child wrote report");
+    let report = std::fs::read_to_string(&report_path).unwrap_or_else(|e| {
+        let log = std::fs::read_to_string(&log_file).unwrap_or_default();
+        panic!("confined child did not write report ({e}); probe log:\n{log}")
+    });
     assert!(
         report.contains(&format!("PID={} PGID={}", identity.pid, identity.pid)),
         "engine must execute in place with same PID and PGID: {report}"
@@ -259,6 +322,10 @@ open({report:?}, "w").write("\n".join(lines) + "\n")
     assert!(report.contains("WRITE_MODEL=DENIED"), "{report}");
     assert!(report.contains("TRUNCATE_MODEL=DENIED"), "{report}");
     assert!(report.contains("WRITE_PRIVATE_AND_CACHE=OK"), "{report}");
+    assert!(report.contains("READ_HUB_BLOB=OK"), "{report}");
+    assert!(report.contains("READ_SIBLING_BLOB=DENIED"), "{report}");
+    assert!(report.contains("READ_ROLE_PROC=DENIED"), "{report}");
+    assert!(report.contains("EXEC_WRITABLE=DENIED"), "{report}");
     // Verify weights file remained intact (zero truncation).
     assert_eq!(
         std::fs::read_to_string(&allowed_file).unwrap(),
@@ -300,6 +367,7 @@ fn isolation_refuses_lmcache_sidecar_and_missing_declared_path_before_engine_run
         private_home: priv_dir.to_string_lossy().into_owned(),
         private_config: priv_dir.to_string_lossy().into_owned(),
         private_tmp: priv_dir.to_string_lossy().into_owned(),
+        shared_cache_env: Default::default(),
         keep_fds: vec![],
         rules,
         policy_digest: String::new(),

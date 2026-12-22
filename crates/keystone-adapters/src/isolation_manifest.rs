@@ -2,19 +2,29 @@
 //! manifest for one launch under `engine_isolation: files`.
 //!
 //! The allowlist is built strictly from resolved launch paths:
-//! - Engine installation / executable (native engines never receive an unrelated
-//!   Python environment; Python engines receive their venv + interpreter/stdlib).
+//! - Engine executable (via [`resolved_target_program`], matching adapter `argv[0]`,
+//!   e.g. `<venv>/bin/python3` for vLLM) and installation prefix (including `#!`
+//!   shebang and `pyvenv.cfg` interpreter prefixes for uv/pyenv/conda; native
+//!   engines never receive an unrelated Python environment).
 //! - Read-only checked Keystone runtime entries (never role state or credentials).
 //! - This deployment's pinned model source (and draft model if configured),
-//!   read-only; never the parent model store or sibling models.
-//! - Selected `/dev/nvidia<idx>` + control/UVM device nodes (never all of `/dev`).
-//! - Narrow `/proc` and `/sys` read-only views (never all of `/proc` or `/sys`).
+//!   read-only, including exact canonical symlink targets for HuggingFace Hub
+//!   `snapshots/<rev>/* -> ../../blobs/<sha>` layouts without granting sibling
+//!   models' blobs.
+//! - Selected `/dev/nvidia<minor>` resolved by `physical_gpu_uuid` from
+//!   `/proc/driver/nvidia/gpus/*/information` (not by ordinal when identity is
+//!   declared), plus `/dev/nvidiactl` and `/dev/nvidia-uvm`.
+//! - Narrow `/proc` and `/sys` read-only views (never `/proc/<role_pid>` or all
+//!   of `/proc` or `/sys`; the shim adds its own `/proc/<engine_pid>` after fork).
 //! - Private 0700 per-launch `HOME`, `XDG_CONFIG_HOME`, `TMPDIR`, own log file,
-//!   and the resolved shared kernel/compiler cache roots (ADR 0051 §4).
-//! - Custom engine typed `isolation_paths` (validated against role-state escape).
+//!   and explicit shared kernel/compiler cache roots bound via `shared_cache_env`
+//!   so engines keep reusing shared caches despite private `HOME` (ADR 0051 §4).
+//! - Custom engine typed `isolation_paths` (refused if overlapping role state).
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::BufRead;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use keystone_config::custom::IsolationPathAccess;
 use keystone_config::effective::EffectiveDeployment;
@@ -27,25 +37,97 @@ use keystone_domain::engine_isolation::{
     ENGINE_ISOLATION_SOURCE_INCOMPLETE,
 };
 
+const MAX_MODEL_WALK_ENTRIES: usize = 8192;
+const MAX_MODEL_WALK_DEPTH: usize = 16;
+
+/// Resolve the exact `argv[0]` program path that the adapter for `effective`
+/// executes (ADR 0051 §2).
+///
+/// vLLM renders `argv[0]` via [`crate::vllm::args::interpreter_for`] (turning
+/// `<venv>/bin/vllm` into `<venv>/bin/python3`), whereas SGLang, TensorFold,
+/// llama.cpp and custom engines execute `effective.profile.executable` directly.
+pub fn resolved_target_program(
+    effective: &EffectiveDeployment,
+) -> Result<PathBuf, (&'static str, String)> {
+    let raw = &effective.profile.executable;
+    if effective.profile.engine == Engine::Vllm {
+        crate::vllm::args::interpreter_for(raw)
+            .map(PathBuf::from)
+            .map_err(|e| {
+                (
+                    ENGINE_ISOLATION_POLICY_INVALID,
+                    format!("cannot resolve vLLM Python interpreter for `{raw}`: {e}"),
+                )
+            })
+    } else {
+        Ok(PathBuf::from(raw))
+    }
+}
+
+/// Sensitive subdirectories and credential/state files under a Keystone role's
+/// state directory that no isolation rule (including custom `isolation_paths`
+/// or engine install roots) may ever overlap (ADR 0051 §§1, 3, 6).
+pub fn role_state_forbidden_roots(state_dir: &Path) -> Vec<PathBuf> {
+    let mut forbidden = Vec::new();
+    for sub in [
+        "identity",
+        "identities",
+        "journal",
+        "credentials",
+        "secrets",
+        "keys",
+    ] {
+        // Record unconditionally even if not yet created, so pre-launch checks
+        // still forbid paths targeting them.
+        forbidden.push(state_dir.join(sub));
+    }
+    if let Ok(entries) = std::fs::read_dir(state_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.ends_with(".sqlite3")
+                    || name.ends_with(".sqlite3-wal")
+                    || name.ends_with(".sqlite3-shm")
+                    || name.ends_with(".db")
+                    || name.ends_with(".key")
+                    || name.ends_with(".pem")
+                    || name.contains("credential")
+                    || name.contains("secret")
+                {
+                    forbidden.push(path);
+                }
+            }
+        }
+    }
+    forbidden
+}
+
 /// Inputs needed to build a qualified `engine_isolation: files` manifest for
 /// one launch or `restart_only` wake.
 pub struct IsolationManifestInputs<'a> {
     pub effective: &'a EffectiveDeployment,
-    /// Resolved executable path that will be `execv`'d by the shim.
+    /// Resolved executable path that will be `execv`'d by the shim
+    /// (from [`resolved_target_program`]).
     pub target_program: &'a Path,
     /// Read-only Keystone runtime script tree (if any).
     pub runtime_dir: Option<&'a Path>,
     /// Private per-launch root directory where `home/`, `config/`, `tmp/` are
-    /// created with mode `0700`.
+    /// created with mode `0700` (must sit under the role's private state tree,
+    /// never `/tmp`).
     pub private_root: &'a Path,
-    /// Role state directory (must NEVER be granted by any rule, including
-    /// custom engine `isolation_paths`).
+    /// Sensitive role state/credential roots (must NEVER be overlapped by any
+    /// rule, including custom engine `isolation_paths`, install roots, or logs).
     pub forbidden_role_roots: &'a [PathBuf],
     /// File-backed log path owned by this launch (if any).
     pub log_path: Option<&'a Path>,
-    /// Resolved shared kernel/compiler cache roots (ADR 0051 §4).
+    /// Extra resolved shared kernel/compiler cache roots (e.g. `engine_cache`,
+    /// `rendezvous`) in addition to the engine's default shared cache plan.
     pub cache_roots: &'a [PathBuf],
-    /// Whether selected `/dev/nvidia<idx>` and `/dev/nvidiactl` MUST exist on
+    /// Explicit shared cache environment variables (`VLLM_CACHE_ROOT`,
+    /// `TRITON_CACHE_DIR`, `TORCH_EXTENSIONS_DIR`, etc.) to bind inside the
+    /// shim so engines reuse shared host caches despite private `HOME`.
+    pub shared_cache_env: &'a BTreeMap<String, String>,
+    /// Whether selected GPU device nodes and `/dev/nvidiactl` MUST exist on
     /// this host (`true` for real GPU hosts; `false` for CPU/fake harnesses).
     pub require_gpu_devices: bool,
     /// Whether an LMCache helper/sidecar would be started for this launch
@@ -56,80 +138,148 @@ pub struct IsolationManifestInputs<'a> {
     pub dry_run: bool,
 }
 
-/// ADR 0051 §4: resolve the shared kernel and compiler cache roots the engine
-/// uses today (never the whole `$HOME`), returning only paths that are safe to
-/// allowlist.
-pub fn default_kernel_cache_roots(engine: Engine, line: TensorfoldLine) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+/// Resolved shared kernel/compiler cache roots and corresponding environment
+/// bindings for ADR 0051 §4 (owner decision 2: kernel cache stays shared even
+/// when the shim sets a private per-launch `HOME`).
+#[derive(Debug, Clone, Default)]
+pub struct SharedCachePlan {
+    pub roots: Vec<PathBuf>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// ADR 0051 §4: resolve the shared kernel and compiler cache directories and
+/// matching environment bindings for `effective` (never granting all of `$HOME`).
+///
+/// Precedence per cache variable:
+/// 1. Explicit override in `effective.engine_env.vars`;
+/// 2. Role's current process environment variable (if set and clean absolute);
+/// 3. Standard shared cache directory under `$XDG_CACHE_HOME` / `$HOME/.cache`
+///    (and `$HOME/.triton` for Triton).
+pub fn default_kernel_cache_plan(effective: &EffectiveDeployment) -> SharedCachePlan {
+    let mut plan = SharedCachePlan::default();
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
     let xdg_cache = std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|h| PathBuf::from(h).join(".cache"))
-        });
+        .or_else(|| home.as_ref().map(|h| h.join(".cache")));
 
-    let push_env = |roots: &mut Vec<PathBuf>, var: &str| {
+    let resolve_var = |var: &str, default_path: Option<PathBuf>| -> Option<PathBuf> {
+        if let Some((val, _)) = effective.engine_env.vars.get(var) {
+            let p = PathBuf::from(val);
+            if p.is_absolute() && !is_broad_or_home_root(&p, home.as_deref()) {
+                return Some(p);
+            }
+        }
         if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
             let p = PathBuf::from(val);
-            if p.is_absolute() && !roots.contains(&p) {
-                roots.push(p);
+            if p.is_absolute() && !is_broad_or_home_root(&p, home.as_deref()) {
+                return Some(p);
             }
         }
+        default_path.filter(|p| p.is_absolute() && !is_broad_or_home_root(p, home.as_deref()))
     };
-    let push_cache = |roots: &mut Vec<PathBuf>, sub: &str| {
-        if let Some(base) = &xdg_cache {
-            let p = base.join(sub);
-            if p.is_absolute() && !roots.contains(&p) {
-                roots.push(p);
+
+    let mut bind = |var: &str, default_path: Option<PathBuf>| {
+        if let Some(p) = resolve_var(var, default_path) {
+            if !plan.roots.contains(&p) {
+                plan.roots.push(p.clone());
             }
+            plan.env
+                .insert(var.to_owned(), p.to_string_lossy().into_owned());
         }
     };
 
-    match (engine, line) {
+    let cache_sub = |sub: &str| xdg_cache.as_ref().map(|c| c.join(sub));
+    let triton_default = home.as_ref().map(|h| h.join(".triton"));
+    let torch_ext_default = cache_sub("torch_extensions");
+    let nv_default = cache_sub("nv");
+
+    match (effective.profile.engine, effective.profile.line) {
         (Engine::Vllm, _) => {
-            push_env(&mut roots, "VLLM_CACHE_ROOT");
-            push_env(&mut roots, "TORCH_EXTENSIONS_DIR");
-            push_env(&mut roots, "TRITON_CACHE_DIR");
-            push_env(&mut roots, "FLASHINFER_WORKSPACE_DIR");
-            push_env(&mut roots, "CUDA_CACHE_PATH");
-            for sub in ["vllm", "torch", "triton", "flashinfer", "nv"] {
-                push_cache(&mut roots, sub);
+            bind("VLLM_CACHE_ROOT", cache_sub("vllm"));
+            bind("TORCH_EXTENSIONS_DIR", torch_ext_default);
+            bind("TRITON_CACHE_DIR", triton_default);
+            bind("FLASHINFER_WORKSPACE_DIR", cache_sub("flashinfer"));
+            bind("CUDA_CACHE_PATH", nv_default);
+            if let Some(torch_cache) = cache_sub("torch") {
+                if !plan.roots.contains(&torch_cache) {
+                    plan.roots.push(torch_cache);
+                }
             }
         }
         (Engine::Sglang, _) => {
-            push_env(&mut roots, "SGLANG_CACHE_DIR");
-            push_env(&mut roots, "TORCH_EXTENSIONS_DIR");
-            push_env(&mut roots, "TRITON_CACHE_DIR");
-            push_env(&mut roots, "FLASHINFER_WORKSPACE_DIR");
-            push_env(&mut roots, "CUDA_CACHE_PATH");
-            for sub in ["sglang", "torch", "triton", "flashinfer", "nv"] {
-                push_cache(&mut roots, sub);
+            bind("SGLANG_CACHE_DIR", cache_sub("sglang"));
+            bind("TORCH_EXTENSIONS_DIR", torch_ext_default);
+            bind("TRITON_CACHE_DIR", triton_default);
+            bind("FLASHINFER_WORKSPACE_DIR", cache_sub("flashinfer"));
+            bind("CUDA_CACHE_PATH", nv_default);
+            if let Some(torch_cache) = cache_sub("torch") {
+                if !plan.roots.contains(&torch_cache) {
+                    plan.roots.push(torch_cache);
+                }
             }
         }
         (Engine::Tensorfold, TensorfoldLine::Python) => {
-            push_env(&mut roots, "TORCH_EXTENSIONS_DIR");
-            push_env(&mut roots, "TRITON_CACHE_DIR");
-            push_env(&mut roots, "CUDA_CACHE_PATH");
-            for sub in ["torch", "triton", "nv"] {
-                push_cache(&mut roots, sub);
+            bind("TORCH_EXTENSIONS_DIR", torch_ext_default);
+            bind("TRITON_CACHE_DIR", triton_default);
+            bind("CUDA_CACHE_PATH", nv_default);
+            if let Some(torch_cache) = cache_sub("torch") {
+                if !plan.roots.contains(&torch_cache) {
+                    plan.roots.push(torch_cache);
+                }
             }
         }
         (Engine::Tensorfold, TensorfoldLine::Native) | (Engine::Llamacpp, _) => {
-            push_env(&mut roots, "CUDA_CACHE_PATH");
-            push_cache(&mut roots, "nv");
+            bind("CUDA_CACHE_PATH", nv_default);
         }
         (Engine::Custom, _) => {
-            push_env(&mut roots, "TORCH_EXTENSIONS_DIR");
-            push_env(&mut roots, "TRITON_CACHE_DIR");
-            push_env(&mut roots, "CUDA_CACHE_PATH");
-            for sub in ["torch", "triton", "nv"] {
-                push_cache(&mut roots, sub);
-            }
+            bind("TORCH_EXTENSIONS_DIR", torch_ext_default);
+            bind("TRITON_CACHE_DIR", triton_default);
+            bind("CUDA_CACHE_PATH", nv_default);
         }
     }
-    roots
+
+    plan
+}
+
+fn is_broad_or_home_root(path: &Path, home: Option<&Path>) -> bool {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if let Some(s) = canon.to_str() {
+        if matches!(
+            s,
+            "/" | "/usr"
+                | "/usr/local"
+                | "/home"
+                | "/root"
+                | "/dev"
+                | "/dev/shm"
+                | "/proc"
+                | "/sys"
+                | "/etc"
+                | "/var"
+                | "/tmp"
+        ) {
+            return true;
+        }
+    }
+    // Reject `/home/<user>` directly so an executable in `~/bin/foo` never
+    // grants the entire user home directory.
+    let comps: Vec<Component<'_>> = canon.components().collect();
+    if comps.len() == 3
+        && comps[0] == Component::RootDir
+        && matches!(comps[1], Component::Normal(c) if c == "home")
+    {
+        return true;
+    }
+    if let Some(h) = home {
+        let h_canon = std::fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
+        if canon == h_canon {
+            return true;
+        }
+    }
+    false
 }
 
 fn push_existing(rules: &mut Vec<IsolationPathRule>, path: &Path, access: IsolationRuleAccess) {
@@ -141,8 +291,8 @@ fn push_existing(rules: &mut Vec<IsolationPathRule>, path: &Path, access: Isolat
                 access,
             });
         }
-        // Also allow the symlink target's original path when it differs from
-        // canonical (e.g. `/lib64` -> `/usr/lib64` or venv `bin/python`).
+        // Also allow the symlink's own path when it differs from canonical
+        // (e.g. `/lib64` -> `/usr/lib64` or venv `bin/python3`).
         if canonical != path {
             if let Some(s) = path.to_str() {
                 rules.push(IsolationPathRule {
@@ -189,12 +339,234 @@ fn overlaps_forbidden(candidate: &Path, forbidden: &[PathBuf]) -> bool {
     false
 }
 
+/// Extract `#!<interpreter>` from a console script if present.
+fn read_shebang_interpreter(path: &Path) -> Option<PathBuf> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).ok()?;
+    if n < 3 || !line.starts_with("#!") {
+        return None;
+    }
+    let rest = line[2..].trim();
+    let mut parts = rest.split_whitespace();
+    let first = parts.next()?;
+    let interp = if first == "/usr/bin/env" || first == "/bin/env" {
+        let next = parts.find(|tok| !tok.starts_with('-'))?;
+        let p = Path::new(next);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            return None;
+        }
+    } else {
+        PathBuf::from(first)
+    };
+    interp.is_absolute().then_some(interp)
+}
+
+/// Read `home = <dir>` from a Python virtual environment's `pyvenv.cfg`.
+fn read_pyvenv_home(venv_root: &Path) -> Option<PathBuf> {
+    let cfg = venv_root.join("pyvenv.cfg");
+    let text = std::fs::read_to_string(cfg).ok()?;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case("home") {
+            let p = PathBuf::from(v.trim());
+            if p.is_absolute() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn prefix_of_bin(path: &Path) -> Option<&Path> {
+    let parent = path.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some("bin") {
+        Some(parent.parent().unwrap_or(parent))
+    } else {
+        Some(parent)
+    }
+}
+
+fn grant_executable_prefix(
+    rules: &mut Vec<IsolationPathRule>,
+    prefix: &Path,
+    home: Option<&Path>,
+    forbidden: &[PathBuf],
+    label: &str,
+) -> Result<(), (&'static str, String)> {
+    if is_broad_or_home_root(prefix, home) {
+        return Ok(());
+    }
+    if overlaps_forbidden(prefix, forbidden) {
+        return Err((
+            ENGINE_ISOLATION_POLICY_INVALID,
+            format!(
+                "{label} overlaps forbidden role state: {}",
+                prefix.display()
+            ),
+        ));
+    }
+    push_existing(rules, prefix, IsolationRuleAccess::ReadExecute);
+    Ok(())
+}
+
+/// Grant a pinned model or draft directory/file read-only, including exact
+/// canonical targets of any symlinks inside it (for HuggingFace Hub
+/// `snapshots/<rev>/* -> ../../blobs/<sha>` layouts without exposing sibling
+/// models' blobs).
+fn grant_model_tree_readonly(
+    rules: &mut Vec<IsolationPathRule>,
+    root: &Path,
+    home: Option<&Path>,
+    forbidden: &[PathBuf],
+    label: &str,
+) -> Result<(), (&'static str, String)> {
+    if !root.exists() {
+        return Err((
+            ENGINE_ISOLATION_SOURCE_INCOMPLETE,
+            format!("{label} is missing: {}", root.display()),
+        ));
+    }
+    if overlaps_forbidden(root, forbidden) {
+        return Err((
+            ENGINE_ISOLATION_POLICY_INVALID,
+            format!("{label} overlaps forbidden role state"),
+        ));
+    }
+    if is_broad_or_home_root(root, home) {
+        return Err((
+            ENGINE_ISOLATION_POLICY_INVALID,
+            format!("{label} points at a broad root path"),
+        ));
+    }
+    push_existing(rules, root, IsolationRuleAccess::ReadOnly);
+
+    if !root.is_dir() {
+        return Ok(());
+    }
+    let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    let mut extra_targets = BTreeSet::new();
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > MAX_MODEL_WALK_DEPTH {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_MODEL_WALK_ENTRIES {
+                break;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let Ok(target) = std::fs::canonicalize(&path) else {
+                    return Err((
+                        ENGINE_ISOLATION_SOURCE_INCOMPLETE,
+                        format!(
+                            "{label} contains dangling symlink: {}",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("?")
+                        ),
+                    ));
+                };
+                if overlaps_forbidden(&target, forbidden) {
+                    return Err((
+                        ENGINE_ISOLATION_POLICY_INVALID,
+                        format!("{label} symlink target overlaps forbidden role state"),
+                    ));
+                }
+                if is_broad_or_home_root(&target, home) {
+                    return Err((
+                        ENGINE_ISOLATION_POLICY_INVALID,
+                        format!("{label} symlink target points at a broad root path"),
+                    ));
+                }
+                if !target.starts_with(&canon_root) {
+                    extra_targets.insert(target);
+                }
+            } else if meta.is_dir() {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    for target in extra_targets {
+        if let Some(s) = target.to_str() {
+            rules.push(IsolationPathRule {
+                path: s.to_owned(),
+                access: IsolationRuleAccess::ReadOnly,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct NvidiaProcGpu {
+    uuid: String,
+    minor: u32,
+    bus_location: Option<String>,
+}
+
+/// Read `/proc/driver/nvidia/gpus/*/information` to map physical GPU UUIDs to
+/// their real kernel `/dev/nvidia<minor>` device minor and PCI bus location
+/// (ADR 0051 §3: resolved by device identity, not ordinal).
+fn read_nvidia_proc_gpus(proc_root: &Path) -> Vec<NvidiaProcGpu> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let info_path = entry.path().join("information");
+        let Ok(text) = std::fs::read_to_string(&info_path) else {
+            continue;
+        };
+        let mut uuid = None;
+        let mut minor = None;
+        let mut bus = None;
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let k = k.trim();
+            let v = v.trim();
+            if k.eq_ignore_ascii_case("GPU UUID") {
+                uuid = Some(v.to_owned());
+            } else if k.eq_ignore_ascii_case("Device Minor") {
+                minor = v.parse::<u32>().ok();
+            } else if k.eq_ignore_ascii_case("Bus Location") {
+                bus = Some(v.to_owned());
+            }
+        }
+        if let (Some(uuid), Some(minor)) = (uuid, minor) {
+            out.push(NvidiaProcGpu {
+                uuid,
+                minor,
+                bus_location: bus,
+            });
+        }
+    }
+    out
+}
+
 /// Build and validate a sealed-ready [`IsolationPolicy`] for one launch under
 /// `engine_isolation: files` (ADR 0051 §§3, 4, 6).
 pub fn build_isolation_policy(
     inputs: &IsolationManifestInputs<'_>,
 ) -> Result<IsolationPolicy, (&'static str, String)> {
     let eff = inputs.effective;
+    let host_home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
 
     // ADR 0051 §§2, 3, 5: LMCache sidecar requires shared `/dev/shm/cuda.shm.*`
     // and cannot run confined under `files` without widening `/dev/shm`.
@@ -202,6 +574,13 @@ pub fn build_isolation_policy(
         return Err((
             ENGINE_ISOLATION_SIDECAR_UNSUPPORTED,
             "the LMCache helper cannot run through the isolation shim; disable lmcache (`lmcache: off`) or use `engine_isolation: off`".into(),
+        ));
+    }
+
+    if overlaps_forbidden(inputs.private_root, inputs.forbidden_role_roots) {
+        return Err((
+            ENGINE_ISOLATION_POLICY_INVALID,
+            "private isolation root overlaps forbidden role state".into(),
         ));
     }
 
@@ -228,7 +607,7 @@ pub fn build_isolation_policy(
         });
     }
 
-    // 2. Engine executable and installation root.
+    // 2. Engine executable, installation root, shebang & Python interpreter prefixes.
     if !inputs.target_program.exists() {
         return Err((
             ENGINE_ISOLATION_POLICY_INVALID,
@@ -238,80 +617,129 @@ pub fn build_isolation_policy(
             ),
         ));
     }
-    let canonical_target = std::fs::canonicalize(inputs.target_program)
-        .unwrap_or_else(|_| inputs.target_program.to_path_buf());
+    if overlaps_forbidden(inputs.target_program, inputs.forbidden_role_roots) {
+        return Err((
+            ENGINE_ISOLATION_POLICY_INVALID,
+            "engine executable overlaps forbidden role state".into(),
+        ));
+    }
     push_existing(
         &mut rules,
         inputs.target_program,
         IsolationRuleAccess::ReadExecute,
     );
+    let declared_exe = Path::new(&eff.profile.executable);
+    if declared_exe != inputs.target_program && declared_exe.exists() {
+        if overlaps_forbidden(declared_exe, inputs.forbidden_role_roots) {
+            return Err((
+                ENGINE_ISOLATION_POLICY_INVALID,
+                "declared profile executable overlaps forbidden role state".into(),
+            ));
+        }
+        push_existing(&mut rules, declared_exe, IsolationRuleAccess::ReadExecute);
+    }
+
     let is_python_engine = matches!(
         (eff.profile.engine, eff.profile.line),
         (Engine::Vllm | Engine::Sglang, _) | (Engine::Tensorfold, TensorfoldLine::Python)
     );
     // Grant the engine's installation tree (venv root for Python engines, or
     // binary prefix dir for native engines — never an unrelated Python tree for
-    // native engines per ADR 0051 §3).
-    if let Some(bin_dir) = inputs.target_program.parent() {
-        let install_root = if bin_dir.file_name().and_then(|n| n.to_str()) == Some("bin") {
-            bin_dir.parent().unwrap_or(bin_dir)
-        } else {
-            bin_dir
-        };
-        if !matches!(
-            install_root.to_str(),
-            Some("/" | "/usr" | "/usr/local" | "/home" | "/root")
-        ) && !overlaps_forbidden(install_root, inputs.forbidden_role_roots)
-        {
-            push_existing(&mut rules, install_root, IsolationRuleAccess::ReadExecute);
+    // native engines per ADR 0051 §3, and never `$HOME` or `/`).
+    if let Some(install_root) = prefix_of_bin(inputs.target_program) {
+        grant_executable_prefix(
+            &mut rules,
+            install_root,
+            host_home.as_deref(),
+            inputs.forbidden_role_roots,
+            "engine installation root",
+        )?;
+        // Follow `pyvenv.cfg` (`home = ...`) for uv/pyenv/conda virtualenvs.
+        if is_python_engine || eff.profile.engine == Engine::Custom {
+            if let Some(py_home) = read_pyvenv_home(install_root) {
+                if let Some(py_prefix) = prefix_of_bin(&py_home.join("python3")) {
+                    grant_executable_prefix(
+                        &mut rules,
+                        py_prefix,
+                        host_home.as_deref(),
+                        inputs.forbidden_role_roots,
+                        "virtualenv Python prefix",
+                    )?;
+                }
+            }
         }
     }
-    if is_python_engine {
-        // Follow real Python interpreter prefix (e.g. /usr/lib/python3.12 or pyenv/uv python).
-        if let Some(py_bin) = canonical_target.parent() {
-            let py_root = if py_bin.file_name().and_then(|n| n.to_str()) == Some("bin") {
-                py_bin.parent().unwrap_or(py_bin)
-            } else {
-                py_bin
-            };
-            if !matches!(
-                py_root.to_str(),
-                Some("/" | "/usr" | "/usr/local" | "/home" | "/root")
-            ) && !overlaps_forbidden(py_root, inputs.forbidden_role_roots)
-            {
-                push_existing(&mut rules, py_root, IsolationRuleAccess::ReadExecute);
+    // Follow canonical target (e.g. symlinked `bin/python3` -> uv/pyenv Python)
+    // and `#!` shebang interpreter for console-script targets (TensorFold Python,
+    // custom Python scripts, etc.).
+    let canonical_target = std::fs::canonicalize(inputs.target_program)
+        .unwrap_or_else(|_| inputs.target_program.to_path_buf());
+    if is_python_engine || eff.profile.engine == Engine::Custom {
+        if let Some(py_root) = prefix_of_bin(&canonical_target) {
+            grant_executable_prefix(
+                &mut rules,
+                py_root,
+                host_home.as_deref(),
+                inputs.forbidden_role_roots,
+                "Python interpreter prefix",
+            )?;
+        }
+        for script in [inputs.target_program, declared_exe] {
+            if let Some(shebang) = read_shebang_interpreter(script) {
+                if shebang.exists() {
+                    if overlaps_forbidden(&shebang, inputs.forbidden_role_roots) {
+                        return Err((
+                            ENGINE_ISOLATION_POLICY_INVALID,
+                            "script shebang interpreter overlaps forbidden role state".into(),
+                        ));
+                    }
+                    push_existing(&mut rules, &shebang, IsolationRuleAccess::ReadExecute);
+                    let canon_interp =
+                        std::fs::canonicalize(&shebang).unwrap_or_else(|_| shebang.clone());
+                    for candidate in [&shebang, &canon_interp] {
+                        if let Some(prefix) = prefix_of_bin(candidate) {
+                            grant_executable_prefix(
+                                &mut rules,
+                                prefix,
+                                host_home.as_deref(),
+                                inputs.forbidden_role_roots,
+                                "script interpreter prefix",
+                            )?;
+                        }
+                    }
+                }
             }
         }
     }
 
     // 3. Read-only Keystone runtime tree (never role state).
     if let Some(rt) = inputs.runtime_dir {
-        if rt.exists() && !overlaps_forbidden(rt, inputs.forbidden_role_roots) {
+        if rt.exists() {
+            if overlaps_forbidden(rt, inputs.forbidden_role_roots) {
+                return Err((
+                    ENGINE_ISOLATION_POLICY_INVALID,
+                    "Keystone runtime directory overlaps forbidden role state".into(),
+                ));
+            }
             push_existing(&mut rules, rt, IsolationRuleAccess::ReadExecute);
         }
     }
 
-    // 4. This deployment's pinned model source (and draft model if declared), read-only.
+    // 4. This deployment's pinned model source (and draft model if declared),
+    //    read-only, including Hub snapshot symlink targets.
     let Some(model_raw) = eff.model.resolved_path.as_deref() else {
         return Err((
             ENGINE_ISOLATION_SOURCE_INCOMPLETE,
             "pinned model source has no resolved local path".into(),
         ));
     };
-    let model_path = Path::new(model_raw);
-    if !model_path.exists() {
-        return Err((
-            ENGINE_ISOLATION_SOURCE_INCOMPLETE,
-            format!("pinned model source is missing: {}", model_path.display()),
-        ));
-    }
-    if overlaps_forbidden(model_path, inputs.forbidden_role_roots) {
-        return Err((
-            ENGINE_ISOLATION_POLICY_INVALID,
-            "model path overlaps forbidden role state directory".into(),
-        ));
-    }
-    push_existing(&mut rules, model_path, IsolationRuleAccess::ReadOnly);
+    grant_model_tree_readonly(
+        &mut rules,
+        Path::new(model_raw),
+        host_home.as_deref(),
+        inputs.forbidden_role_roots,
+        "pinned model source",
+    )?;
     if let Some(draft) = &eff.model.draft {
         let Some(draft_raw) = draft.resolved_path.as_deref() else {
             return Err((
@@ -319,20 +747,17 @@ pub fn build_isolation_policy(
                 "pinned draft model source has no resolved local path".into(),
             ));
         };
-        let draft_path = Path::new(draft_raw);
-        if !draft_path.exists() {
-            return Err((
-                ENGINE_ISOLATION_SOURCE_INCOMPLETE,
-                format!(
-                    "pinned draft model source is missing: {}",
-                    draft_path.display()
-                ),
-            ));
-        }
-        push_existing(&mut rules, draft_path, IsolationRuleAccess::ReadOnly);
+        grant_model_tree_readonly(
+            &mut rules,
+            Path::new(draft_raw),
+            host_home.as_deref(),
+            inputs.forbidden_role_roots,
+            "pinned draft model source",
+        )?;
     }
 
-    // 5. Dynamic loader, system libraries, CUDA/NVIDIA libraries, and TLS certs.
+    // 5. Dynamic loader, system libraries, CUDA/NVIDIA libraries, TLS certs,
+    //    and non-secret UID/GID lookup tables (`/etc/passwd`, `/etc/group`).
     for dir in [
         "/bin",
         "/usr/bin",
@@ -348,7 +773,13 @@ pub fn build_isolation_policy(
     }
     if let Some(cuda) = eff.profile.cuda_home.as_deref() {
         let cuda_path = Path::new(cuda);
-        if cuda_path.exists() && !overlaps_forbidden(cuda_path, inputs.forbidden_role_roots) {
+        if cuda_path.exists() {
+            if overlaps_forbidden(cuda_path, inputs.forbidden_role_roots) {
+                return Err((
+                    ENGINE_ISOLATION_POLICY_INVALID,
+                    "cuda_home overlaps forbidden role state".into(),
+                ));
+            }
             push_existing(&mut rules, cuda_path, IsolationRuleAccess::ReadExecute);
         }
     }
@@ -362,74 +793,113 @@ pub fn build_isolation_policy(
         "/etc/hosts",
         "/etc/nsswitch.conf",
         "/etc/localtime",
+        "/etc/passwd",
+        "/etc/group",
     ] {
         push_existing(&mut rules, Path::new(ro), IsolationRuleAccess::ReadOnly);
     }
 
-    // 6. Narrow system views (read-only; never all of /proc or /sys).
+    // 6. Narrow system views (read-only; never all of /proc or /sys, and NEVER
+    //    `/proc/self` from the parent — the shim grants its own `/proc/<pid>`).
     for ro in [
         "/proc/driver/nvidia",
         "/proc/cpuinfo",
         "/proc/meminfo",
         "/proc/stat",
-        "/proc/self",
         "/sys/devices/system/cpu",
         "/sys/devices/system/node",
-        "/sys/bus/pci/devices",
         "/sys/class/drm",
     ] {
         push_existing(&mut rules, Path::new(ro), IsolationRuleAccess::ReadOnly);
     }
 
-    // 7. Standard safe pseudo-devices + selected GPU devices ONLY (ADR 0051 §3).
+    // 7. Standard safe pseudo-devices + selected GPU devices resolved by
+    //    physical identity (`physical_gpu_uuid` -> `/proc/driver/nvidia/gpus/*/information`
+    //    `Device Minor`), never blindly by ordinal when UUID is declared (ADR 0051 §3).
     for dev in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
         push_existing(&mut rules, Path::new(dev), IsolationRuleAccess::Device);
     }
-    let mut gpu_indices = Vec::new();
-    for claim in &eff.selected_devices {
-        if let Some(num) = claim
-            .id
-            .strip_prefix("gpu")
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            gpu_indices.push(num);
-        }
-    }
-    if !gpu_indices.is_empty() {
-        for idx in &gpu_indices {
-            let node = PathBuf::from(format!("/dev/nvidia{idx}"));
-            if node.exists() {
-                push_existing(&mut rules, &node, IsolationRuleAccess::Device);
+    if !eff.selected_devices.is_empty() {
+        let proc_gpus = read_nvidia_proc_gpus(Path::new("/proc/driver/nvidia/gpus"));
+        let mut selected_minors = Vec::new();
+        let mut selected_pci_bdfs = Vec::new();
+        for claim in &eff.selected_devices {
+            let uuid = eff
+                .host
+                .devices
+                .get(&claim.id)
+                .and_then(|d| d.physical_gpu_uuid.as_deref());
+            if let Some(uuid) = uuid {
+                if let Some(found) = proc_gpus.iter().find(|g| g.uuid.eq_ignore_ascii_case(uuid)) {
+                    selected_minors.push(found.minor);
+                    if let Some(bus) = &found.bus_location {
+                        selected_pci_bdfs.push(bus.clone());
+                    }
+                } else if inputs.require_gpu_devices {
+                    return Err((
+                        ENGINE_ISOLATION_GPU_UNAVAILABLE,
+                        format!(
+                            "selected GPU `{}` (UUID {uuid}) not found in /proc/driver/nvidia/gpus",
+                            claim.id
+                        ),
+                    ));
+                }
+            } else if let Some(num) = claim
+                .id
+                .strip_prefix("gpu")
+                .and_then(|s| s.parse::<u32>().ok())
+            {
+                selected_minors.push(num);
+                if let Some(found) = proc_gpus.iter().find(|g| g.minor == num) {
+                    if let Some(bus) = &found.bus_location {
+                        selected_pci_bdfs.push(bus.clone());
+                    }
+                }
             } else if inputs.require_gpu_devices {
                 return Err((
                     ENGINE_ISOLATION_GPU_UNAVAILABLE,
-                    format!("selected GPU device node {} is unavailable", node.display()),
+                    format!(
+                        "selected device `{}` has no physical GPU identity or NVIDIA minor mapping",
+                        claim.id
+                    ),
                 ));
             }
         }
-        let ctl = Path::new("/dev/nvidiactl");
-        if ctl.exists() {
-            push_existing(&mut rules, ctl, IsolationRuleAccess::Device);
-        } else if inputs.require_gpu_devices {
-            return Err((
-                ENGINE_ISOLATION_GPU_UNAVAILABLE,
-                "NVIDIA control device /dev/nvidiactl is unavailable".into(),
-            ));
-        }
-        for optional_dev in [
-            "/dev/nvidia-uvm",
-            "/dev/nvidia-uvm-tools",
-            "/dev/nvidia-modeset",
-        ] {
-            push_existing(
-                &mut rules,
-                Path::new(optional_dev),
-                IsolationRuleAccess::Device,
-            );
-        }
-        let caps_dir = Path::new("/dev/nvidia-caps");
-        if caps_dir.exists() {
-            push_existing(&mut rules, caps_dir, IsolationRuleAccess::ReadOnly);
+        if !selected_minors.is_empty() {
+            for minor in &selected_minors {
+                let node = PathBuf::from(format!("/dev/nvidia{minor}"));
+                if node.exists() {
+                    push_existing(&mut rules, &node, IsolationRuleAccess::Device);
+                } else if inputs.require_gpu_devices {
+                    return Err((
+                        ENGINE_ISOLATION_GPU_UNAVAILABLE,
+                        format!("selected GPU device node {} is unavailable", node.display()),
+                    ));
+                }
+            }
+            let ctl = Path::new("/dev/nvidiactl");
+            if ctl.exists() {
+                push_existing(&mut rules, ctl, IsolationRuleAccess::Device);
+            } else if inputs.require_gpu_devices {
+                return Err((
+                    ENGINE_ISOLATION_GPU_UNAVAILABLE,
+                    "NVIDIA control device /dev/nvidiactl is unavailable".into(),
+                ));
+            }
+            // Only the needed UVM compute node (not `-modeset`, `-uvm-tools`,
+            // or all of `/dev/nvidia-caps`).
+            let uvm = Path::new("/dev/nvidia-uvm");
+            if uvm.exists() {
+                push_existing(&mut rules, uvm, IsolationRuleAccess::Device);
+            }
+            // Canonical PCI sysfs directories for the selected GPUs (since
+            // `/sys/bus/pci/devices/<bdf>` is a symlink to `/sys/devices/pci*`).
+            for bdf in &selected_pci_bdfs {
+                let sys_link = PathBuf::from("/sys/bus/pci/devices").join(bdf.to_lowercase());
+                if sys_link.exists() {
+                    push_existing(&mut rules, &sys_link, IsolationRuleAccess::ReadOnly);
+                }
+            }
         }
     }
 
@@ -482,12 +952,20 @@ pub fn build_isolation_policy(
 
     // 9. Deployment's own file-backed log path (if any).
     if let Some(log) = inputs.log_path {
-        if log.exists() && !overlaps_forbidden(log, inputs.forbidden_role_roots) {
+        if overlaps_forbidden(log, inputs.forbidden_role_roots) {
+            return Err((
+                ENGINE_ISOLATION_POLICY_INVALID,
+                "engine log path overlaps forbidden role state".into(),
+            ));
+        }
+        if log.exists() {
             push_existing(&mut rules, log, IsolationRuleAccess::ReadWrite);
         }
     }
 
-    // 10. Resolved shared kernel and compiler caches (ADR 0051 §4).
+    // 10. Resolved shared kernel and compiler caches + explicit env bindings
+    //     so engines keep reusing shared host caches despite private HOME (ADR 0051 §4).
+    let mut active_cache_dirs: Vec<PathBuf> = Vec::new();
     for cache in inputs.cache_roots {
         if overlaps_forbidden(cache, inputs.forbidden_role_roots) {
             return Err((
@@ -509,7 +987,26 @@ pub fn build_isolation_policy(
                 )
             })?;
         }
+        let canon = std::fs::canonicalize(cache).unwrap_or_else(|_| cache.clone());
         push_existing(&mut rules, cache, IsolationRuleAccess::ReadWrite);
+        active_cache_dirs.push(canon);
+    }
+    let mut shared_cache_env = BTreeMap::new();
+    for (var, raw_val) in inputs.shared_cache_env {
+        let p = Path::new(raw_val);
+        if overlaps_forbidden(p, inputs.forbidden_role_roots) {
+            return Err((
+                ENGINE_ISOLATION_POLICY_INVALID,
+                format!("shared cache env `{var}` overlaps forbidden role state"),
+            ));
+        }
+        if !p.exists() && inputs.dry_run {
+            continue;
+        }
+        let canon = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if active_cache_dirs.iter().any(|root| canon.starts_with(root)) {
+            shared_cache_env.insert(var.clone(), canon.to_string_lossy().into_owned());
+        }
     }
 
     let mut policy = IsolationPolicy {
@@ -519,6 +1016,7 @@ pub fn build_isolation_policy(
         private_home: private_home.to_string_lossy().into_owned(),
         private_config: private_config.to_string_lossy().into_owned(),
         private_tmp: private_tmp.to_string_lossy().into_owned(),
+        shared_cache_env,
         keep_fds: Vec::new(),
         rules,
         policy_digest: String::new(),
@@ -532,27 +1030,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manifest_builder_grants_model_and_caches_and_refuses_lmcache_required() {
+    fn manifest_builder_grants_model_hub_symlinks_caches_and_refuses_lmcache() {
         let dir = tempfile::tempdir().unwrap();
-        let model_dir = dir.path().join("model");
-        let cache_dir = dir.path().join("cache");
+        let hub_root = dir.path().join("hub");
+        let blobs = hub_root.join("blobs");
+        let snap = hub_root.join("snapshots").join("rev1");
+        let sibling_blob = blobs.join("sibling-other-model.bin");
+        let own_blob = blobs.join("own-model.bin");
+        let cache_dir = dir.path().join("cache_vllm");
         let priv_dir = dir.path().join("private");
         let state_dir = dir.path().join("role_state");
-        for d in [&model_dir, &cache_dir, &priv_dir, &state_dir] {
+        for d in [&blobs, &snap, &cache_dir, &priv_dir, &state_dir] {
             std::fs::create_dir_all(d).unwrap();
         }
+        std::fs::write(&own_blob, b"weights").unwrap();
+        std::fs::write(&sibling_blob, b"other").unwrap();
+        std::os::unix::fs::symlink("../../blobs/own-model.bin", snap.join("model.safetensors"))
+            .unwrap();
+
         let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../keystone-config/tests/fixtures/effective-vllm-golden.json"
         ))
         .unwrap();
-        fixture["input"]["deployment"]["model"]["path"] =
-            serde_json::json!(model_dir.to_string_lossy());
+        fixture["input"]["deployment"]["model"]["path"] = serde_json::json!(snap.to_string_lossy());
         fixture["input"]["deployment"]["engine_isolation"] = serde_json::json!("files");
         let eff = keystone_config::effective::resolve_effective(
             &fixture["input"]["deployment"],
             &fixture["input"]["host"],
         )
         .unwrap();
+
+        // Blocker 1 check: vLLM target_program resolves to `python3` beside `vllm`.
+        let vllm_target = resolved_target_program(&eff).unwrap();
+        assert_eq!(
+            vllm_target.file_name().and_then(|n| n.to_str()),
+            Some("python3"),
+            "vLLM target_program must match vllm::args::interpreter_for: {vllm_target:?}"
+        );
+
+        let cache_env = BTreeMap::from([(
+            "VLLM_CACHE_ROOT".to_owned(),
+            cache_dir.to_string_lossy().into_owned(),
+        )]);
         let policy = build_isolation_policy(&IsolationManifestInputs {
             effective: &eff,
             target_program: Path::new("/bin/true"),
@@ -561,35 +1080,55 @@ mod tests {
             forbidden_role_roots: std::slice::from_ref(&state_dir),
             log_path: None,
             cache_roots: std::slice::from_ref(&cache_dir),
+            shared_cache_env: &cache_env,
             require_gpu_devices: false,
             lmcache_active: false,
             dry_run: false,
         })
         .unwrap();
         assert!(policy.policy_digest.starts_with("sha256:"));
-        let model_canon = std::fs::canonicalize(&model_dir)
+        // Hub symlink target granted read-only, sibling blob NOT granted.
+        let own_canon = std::fs::canonicalize(&own_blob)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let sib_canon = std::fs::canonicalize(&sibling_blob)
             .unwrap()
             .to_string_lossy()
             .into_owned();
         assert!(policy
             .rules
             .iter()
-            .any(|r| r.path == model_canon && r.access == IsolationRuleAccess::ReadOnly));
-        assert!(!policy.rules.iter().any(|r| r.path.contains("role_state")));
+            .any(|r| r.path == own_canon && r.access == IsolationRuleAccess::ReadOnly));
+        assert!(!policy.rules.iter().any(|r| r.path == sib_canon));
+        // `/proc/<role_pid>` is NEVER included in policy rules.
+        let role_proc = format!("/proc/{}", std::process::id());
+        assert!(!policy.rules.iter().any(|r| r.path == role_proc));
+        // Shared cache env is bound to canonical cache dir.
+        let cache_canon = std::fs::canonicalize(&cache_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            policy
+                .shared_cache_env
+                .get("VLLM_CACHE_ROOT")
+                .map(String::as_str),
+            Some(cache_canon.as_str())
+        );
 
-        // `lmcache: required` under `files` is refused cleanly with sidecar_unsupported.
-        let mut lmc = eff.clone();
-        lmc.lmcache = LmcacheMode::Required;
+        // `lmcache: required` or `lmcache_active: true` under `files` is refused.
         let err = build_isolation_policy(&IsolationManifestInputs {
-            effective: &lmc,
+            effective: &eff,
             target_program: Path::new("/bin/true"),
             runtime_dir: None,
             private_root: &priv_dir,
-            forbidden_role_roots: &[state_dir],
+            forbidden_role_roots: std::slice::from_ref(&state_dir),
             log_path: None,
-            cache_roots: &[cache_dir],
+            cache_roots: std::slice::from_ref(&cache_dir),
+            shared_cache_env: &cache_env,
             require_gpu_devices: false,
-            lmcache_active: false,
+            lmcache_active: true,
             dry_run: false,
         })
         .unwrap_err();

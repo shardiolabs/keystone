@@ -2227,8 +2227,11 @@ impl NativeHostExecution {
             .map_err(|_| SessionError)?
             .map_err(|_| SessionError)?;
         let (policy, isolation_spec) = self
-            .spawn_policy_for(&effective, &command.identity.command_id)
-            .map_err(|_| SessionError)?;
+            .spawn_policy_for(&effective, &plan.incarnation)
+            .map_err(|err| LaunchError {
+                engine: Some(err.code.into()),
+                build_terminal_cause: None,
+            })?;
         let tools = self
             .journal
             .launch_tools(
@@ -2397,9 +2400,16 @@ impl NativeHostExecution {
                 });
             }
         };
+        if let Some(spec) = isolation_spec {
+            let receipt = spec.recorded_receipt().ok_or(SessionError)?;
+            self.journal
+                .record_isolation_receipt(session, &command.identity.command_id, &receipt)
+                .map_err(|_| SessionError)?;
+        }
         if !serves {
             // ADR 0028 §9: a worker's readiness is the head's; its spawned
-            // and recorded processes are its whole answer.
+            // and recorded processes (and isolation receipt when `files`) are
+            // its whole answer.
             return Ok(());
         }
         // ADR 0039 §14: a native TensorFold launch checks its listeners once
@@ -2416,12 +2426,6 @@ impl NativeHostExecution {
         self.journal
             .record_launch_ready(session, &id.command_id, &observation)
             .map_err(|_| SessionError)?;
-        if let Some(spec) = isolation_spec {
-            let receipt = spec.recorded_receipt().ok_or(SessionError)?;
-            self.journal
-                .record_isolation_receipt(session, &id.command_id, &receipt)
-                .map_err(|_| SessionError)?;
-        }
         Ok(self.publish_ready(session, &id.command_id, &id.command_id, &scope)?)
     }
 
@@ -3329,6 +3333,16 @@ impl NativeHostExecution {
                     if let Some(dirs) = &self.lmcache_dirs {
                         dirs.retire(&scope.incarnation);
                     }
+                    // ADR 0051 §2: remove the launch's private isolation home/tmp
+                    // directory only after every recorded process is proved gone.
+                    if !scope.incarnation.is_empty()
+                        && !scope.incarnation.contains('/')
+                        && !scope.incarnation.contains("..")
+                    {
+                        let _ = std::fs::remove_dir_all(
+                            self.log_dir.join("isolation").join(&scope.incarnation),
+                        );
+                    }
                 }
             }
         }
@@ -3401,37 +3415,31 @@ fn spawn_policy(effective: &EffectiveDeployment) -> keystone_launchers::SpawnPol
 }
 
 impl NativeHostExecution {
-    fn isolation_cache_roots(&self, effective: &EffectiveDeployment) -> Vec<PathBuf> {
-        let mut roots = keystone_adapters::isolation_manifest::default_kernel_cache_roots(
-            effective.profile.engine,
-            effective.profile.line,
-        );
+    fn isolation_cache_plan(
+        &self,
+        effective: &EffectiveDeployment,
+    ) -> keystone_adapters::isolation_manifest::SharedCachePlan {
+        let mut plan = keystone_adapters::isolation_manifest::default_kernel_cache_plan(effective);
         if let Some(cache) = &self.engine_cache {
             let dir = cache.dir().to_path_buf();
-            if !roots.contains(&dir) {
-                roots.push(dir);
+            if !plan.roots.contains(&dir) {
+                plan.roots.push(dir);
             }
         }
         if let Some(rdv) = &self.rendezvous {
             let dir = rdv.dir().to_path_buf();
-            if !roots.contains(&dir) {
-                roots.push(dir);
+            if !plan.roots.contains(&dir) {
+                plan.roots.push(dir);
             }
         }
-        roots
+        plan
     }
 
     fn isolation_forbidden_roots(&self) -> Vec<PathBuf> {
-        let mut forbidden = Vec::new();
-        if let Some(state_root) = self.log_dir.parent() {
-            for sub in ["journal", "identities", "credentials", "secrets", "keys"] {
-                let p = state_root.join(sub);
-                if p.exists() {
-                    forbidden.push(p);
-                }
-            }
-        }
-        forbidden
+        self.log_dir
+            .parent()
+            .map(keystone_adapters::isolation_manifest::role_state_forbidden_roots)
+            .unwrap_or_default()
     }
 
     /// ADR 0051 §§3, 5: live, non-cached pre-exec check for
@@ -3449,22 +3457,26 @@ impl NativeHostExecution {
         let (shim_program, shim_prefix_args) =
             keystone_launchers::isolation::resolve_default_shim()
                 .map_err(|e| LaunchVerdict::Refused(e.code))?;
+        let target_program =
+            keystone_adapters::isolation_manifest::resolved_target_program(effective)
+                .map_err(|(code, _)| LaunchVerdict::Refused(code))?;
         let private_root = self
             .log_dir
             .join("isolation")
             .join(format!("check-{}", effective.name));
         let forbidden = self.isolation_forbidden_roots();
-        let caches = self.isolation_cache_roots(effective);
+        let cache_plan = self.isolation_cache_plan(effective);
         let lmcache_active = self.lmcache_plan(effective, false).is_on();
         let policy = keystone_adapters::isolation_manifest::build_isolation_policy(
             &keystone_adapters::isolation_manifest::IsolationManifestInputs {
                 effective,
-                target_program: std::path::Path::new(&effective.profile.executable),
+                target_program: &target_program,
                 runtime_dir: Some(self.runtime_dir.as_path()),
                 private_root: &private_root,
                 forbidden_role_roots: &forbidden,
                 log_path: None,
-                cache_roots: &caches,
+                cache_roots: &cache_plan.roots,
+                shared_cache_env: &cache_plan.env,
                 require_gpu_devices: effective
                     .selected_devices
                     .iter()
@@ -3482,7 +3494,7 @@ impl NativeHostExecution {
     fn spawn_policy_for(
         &self,
         effective: &EffectiveDeployment,
-        command_id: &str,
+        incarnation: &str,
     ) -> Result<
         (
             keystone_launchers::SpawnPolicy,
@@ -3497,19 +3509,23 @@ impl NativeHostExecution {
         keystone_launchers::isolation::probe_landlock_abi()?;
         let (shim_program, shim_prefix_args) =
             keystone_launchers::isolation::resolve_default_shim()?;
-        let private_root = self.log_dir.join("isolation").join(command_id);
+        let target_program =
+            keystone_adapters::isolation_manifest::resolved_target_program(effective)
+                .map_err(|(code, detail)| keystone_launchers::IsolationError::new(code, detail))?;
+        let private_root = self.log_dir.join("isolation").join(incarnation);
         let forbidden = self.isolation_forbidden_roots();
-        let caches = self.isolation_cache_roots(effective);
+        let cache_plan = self.isolation_cache_plan(effective);
         let lmcache_active = self.lmcache_plan(effective, false).is_on();
         let iso_policy = keystone_adapters::isolation_manifest::build_isolation_policy(
             &keystone_adapters::isolation_manifest::IsolationManifestInputs {
                 effective,
-                target_program: std::path::Path::new(&effective.profile.executable),
+                target_program: &target_program,
                 runtime_dir: Some(self.runtime_dir.as_path()),
                 private_root: &private_root,
                 forbidden_role_roots: &forbidden,
                 log_path: None,
-                cache_roots: &caches,
+                cache_roots: &cache_plan.roots,
+                shared_cache_env: &cache_plan.env,
                 require_gpu_devices: effective
                     .selected_devices
                     .iter()

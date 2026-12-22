@@ -1618,6 +1618,12 @@ pub trait EngineBindings: Send + Sync {
         None
     }
 
+    /// ADR 0051 §3: read-only Keystone runtime tree for standalone isolation
+    /// manifests, when the bindings drive real local engines.
+    fn runtime_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
+
     /// SPEC §8.2 / T21: called once the launch `incarnation`'s recorded
     /// processes are proved gone, so per-launch host state (its rendezvous
     /// directory) can be removed on verified evidence only.
@@ -1702,11 +1708,13 @@ fn terminate_then_prove_gone(
     clock: ServiceClock,
     grace: Duration,
     bindings: Arc<dyn EngineBindings>,
+    isolation_root: Option<std::path::PathBuf>,
 ) -> Arc<dyn Fn(CleanupExecutionContext) -> CleanupFuture + Send + Sync> {
     Arc::new(move |context| {
         let tools = tools.clone();
         let clock = clock.clone();
         let bindings = bindings.clone();
+        let isolation_root = isolation_root.clone();
         Box::pin(async move {
             let identities = context.identities.clone();
             tokio::task::spawn_blocking(move || tools.terminate_owned(&identities, grace))
@@ -1717,6 +1725,16 @@ fn terminate_then_prove_gone(
             // SPEC §8.2 / T21: only after every recorded process is proved
             // gone is the launch's per-launch host state removed.
             bindings.launch_gone(&context.incarnation);
+            // ADR 0051 §2: remove the launch's private isolation home/tmp tree
+            // only after every recorded process is proved gone.
+            if let Some(root) = isolation_root {
+                if !context.incarnation.is_empty()
+                    && !context.incarnation.contains('/')
+                    && !context.incarnation.contains("..")
+                {
+                    let _ = std::fs::remove_dir_all(root.join(&context.incarnation));
+                }
+            }
             Ok(evidence)
         })
     })
@@ -1966,31 +1984,52 @@ impl OwnedCoordinator {
                 // on standalone, probe Landlock live and build the sealed
                 // manifest fail-closed before launching; never fall back to
                 // an unconfined start.
+                let state_dir = {
+                    let owner = factory_owner.lock().map_err(|error| {
+                        drop(error);
+                        CoordinatorError::Service("ownership mutex poisoned".into())
+                    })?;
+                    owner.state_dir().to_path_buf()
+                };
+                let isolation_root = state_dir.join("isolation");
                 let isolation_spec = if work.effective().engine_isolation.is_files() {
                     keystone_launchers::isolation::probe_landlock_abi()
                         .map_err(|e| CoordinatorError::Service(e.message()))?;
                     let (shim_program, shim_prefix_args) =
                         keystone_launchers::isolation::resolve_default_shim()
                             .map_err(|e| CoordinatorError::Service(e.message()))?;
-                    let private_root = std::env::temp_dir()
-                        .join("keystone-isolation")
-                        .join(work.binding_id());
-                    let caches = keystone_adapters::isolation_manifest::default_kernel_cache_roots(
-                        work.effective().profile.engine,
-                        work.effective().profile.line,
-                    );
+                    let target_program =
+                        keystone_adapters::isolation_manifest::resolved_target_program(
+                            work.effective(),
+                        )
+                        .map_err(|(code, detail)| {
+                            CoordinatorError::Service(
+                                keystone_domain::engine_isolation::refusal_message(
+                                    code,
+                                    Some(&detail),
+                                ),
+                            )
+                        })?;
+                    let private_root = isolation_root.join(work.incarnation());
+                    let forbidden =
+                        keystone_adapters::isolation_manifest::role_state_forbidden_roots(
+                            &state_dir,
+                        );
+                    let cache_plan =
+                        keystone_adapters::isolation_manifest::default_kernel_cache_plan(
+                            work.effective(),
+                        );
                     let lmcache_active = work.lmcache().is_some_and(|plan| plan.grant().is_some());
                     let policy = keystone_adapters::isolation_manifest::build_isolation_policy(
                         &keystone_adapters::isolation_manifest::IsolationManifestInputs {
                             effective: work.effective(),
-                            target_program: std::path::Path::new(
-                                &work.effective().profile.executable,
-                            ),
-                            runtime_dir: None,
+                            target_program: &target_program,
+                            runtime_dir: bindings.runtime_dir(),
                             private_root: &private_root,
-                            forbidden_role_roots: &[],
+                            forbidden_role_roots: &forbidden,
                             log_path: None,
-                            cache_roots: &caches,
+                            cache_roots: &cache_plan.roots,
+                            shared_cache_env: &cache_plan.env,
                             require_gpu_devices: work
                                 .effective()
                                 .selected_devices
@@ -2074,6 +2113,7 @@ impl OwnedCoordinator {
                         cleanup_clock.clone(),
                         grace,
                         bindings.clone(),
+                        Some(isolation_root),
                     ),
                     tools: Some(tools),
                     settle: None,
@@ -3768,56 +3808,57 @@ async fn drive(
                         })
                 })
                 .await?;
-        } else if driver.settle.is_some() || driver.tools.is_some() {
-            // Remote host or local process driver must already have persisted a
-            // verified `Files` receipt; only pure in-process FakeEngine tests
-            // (neither `settle` nor `tools`) have no process boundary.
-            let existing = shared
-                .with_owner(move |owner| {
-                    owner
-                        .store()
-                        .launch_isolation_receipt(&binding)
-                        .map_err(|e| {
-                            CoordinatorError::Service(format!(
-                                "isolation receipt lookup failed: {e}"
-                            ))
-                        })
-                })
-                .await?;
-            let valid_files = existing.is_some_and(|r| {
-                r.mode == keystone_domain::engine_isolation::EngineIsolationMode::Files
-                    && r.validate().is_ok()
-            });
-            if !valid_files {
-                return Err(service(keystone_domain::engine_isolation::refusal_message(
-                    keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
-                    Some("launch completed without a verified confinement receipt"),
-                )));
+        } else {
+            // In production builds, EVERY `files` launch (standalone or remote)
+            // MUST have a persisted verified `Files` receipt before Ready — no
+            // open branch. Only pure in-process `#[cfg(test)]` FakeEngine
+            // harnesses with neither `settle` nor `tools` lack a process shim.
+            #[cfg(test)]
+            let allow_fake_without_receipt = driver.settle.is_none() && driver.tools.is_none();
+            #[cfg(not(test))]
+            let allow_fake_without_receipt = false;
+            if !allow_fake_without_receipt {
+                let existing = shared
+                    .with_owner(move |owner| {
+                        owner
+                            .store()
+                            .launch_isolation_receipt(&binding)
+                            .map_err(|e| {
+                                CoordinatorError::Service(format!(
+                                    "isolation receipt lookup failed: {e}"
+                                ))
+                            })
+                    })
+                    .await?;
+                let valid_files = existing.is_some_and(|r| {
+                    r.mode == keystone_domain::engine_isolation::EngineIsolationMode::Files
+                        && r.validate().is_ok()
+                });
+                if !valid_files {
+                    return Err(service(keystone_domain::engine_isolation::refusal_message(
+                        keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
+                        Some("launch completed without a verified confinement receipt"),
+                    )));
+                }
             }
         }
     } else {
         let binding = work.binding_id().to_owned();
         let now_ms = (shared.clock)().unwrap_or(0);
+        // Always overwrite so a stale `Files` row on a binding can never
+        // survive an explicit `off` launch.
         let _ = shared
             .with_owner(move |owner| {
-                if owner
-                    .store()
-                    .launch_isolation_receipt(&binding)
-                    .ok()
-                    .flatten()
-                    .is_none()
-                {
-                    let _ = owner.store().record_launch_isolation_receipt(
-                        &binding,
-                        &keystone_domain::engine_isolation::IsolationReceipt {
-                            mode: keystone_domain::engine_isolation::EngineIsolationMode::Off,
-                            landlock_abi: None,
-                            handled_access_fs: None,
-                            policy_digest: None,
-                        },
-                        now_ms,
-                    );
-                }
+                let _ = owner.store().record_launch_isolation_receipt(
+                    &binding,
+                    &keystone_domain::engine_isolation::IsolationReceipt {
+                        mode: keystone_domain::engine_isolation::EngineIsolationMode::Off,
+                        landlock_abi: None,
+                        handled_access_fs: None,
+                        policy_digest: None,
+                    },
+                    now_ms,
+                );
                 Ok(())
             })
             .await;

@@ -546,6 +546,11 @@ impl NativeHostExecution {
                 checkpoint_digest, ..
             } => {
                 let before = super::residency::mem_available();
+                // ADR 0051 §§2, 6: never respawn unconfined under
+                // `engine_isolation: files` (LMCache restart-park is unsupported).
+                if effective.engine_isolation.is_files() {
+                    return finish(ResidencyOutcome::Unchanged, before, milestones, None, false);
+                }
                 // ADR 0014 §7: the engine loads its weights from disk again.
                 if !self
                     .checkpoint_unchanged(owner, plan, checkpoint_digest)

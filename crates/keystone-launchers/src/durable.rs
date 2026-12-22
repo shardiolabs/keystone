@@ -669,9 +669,8 @@ fn read_shim_receipt(
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
-            return Err(DurableSpawnError::Spawn(refusal_message(
-                ENGINE_ISOLATION_SETUP_FAILED,
-                Some("timed out waiting for isolation shim receipt"),
+            return Err(DurableSpawnError::Spawn(format!(
+                "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (timed out waiting for isolation shim receipt)"
             )));
         }
         let mut pfd = nix::libc::pollfd {
@@ -688,9 +687,8 @@ fn read_shim_receipt(
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(DurableSpawnError::Spawn(refusal_message(
-                ENGINE_ISOLATION_SETUP_FAILED,
-                Some(&format!("poll on shim status pipe failed: {err}")),
+            return Err(DurableSpawnError::Spawn(format!(
+                "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (poll on shim status pipe failed: {err})"
             )));
         }
         if ready == 0 {
@@ -702,9 +700,8 @@ fn read_shim_receipt(
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return Err(DurableSpawnError::Spawn(refusal_message(
-                ENGINE_ISOLATION_SETUP_FAILED,
-                Some(&format!("read from shim status pipe failed: {err}")),
+            return Err(DurableSpawnError::Spawn(format!(
+                "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (read from shim status pipe failed: {err})"
             )));
         }
         if n == 0 {
@@ -712,16 +709,14 @@ fn read_shim_receipt(
         }
         buf.extend_from_slice(&chunk[..n as usize]);
         if buf.len() > 8192 {
-            return Err(DurableSpawnError::Spawn(refusal_message(
-                ENGINE_ISOLATION_SETUP_FAILED,
-                Some("shim status payload exceeded 8 KiB bound"),
+            return Err(DurableSpawnError::Spawn(format!(
+                "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (shim status payload exceeded 8 KiB bound)"
             )));
         }
     }
     let text = String::from_utf8(buf).map_err(|_| {
-        DurableSpawnError::Spawn(refusal_message(
-            ENGINE_ISOLATION_SETUP_FAILED,
-            Some("shim status output was not UTF-8"),
+        DurableSpawnError::Spawn(format!(
+            "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (shim status output was not UTF-8)"
         ))
     })?;
     let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();

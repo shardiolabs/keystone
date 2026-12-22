@@ -178,6 +178,16 @@ pub(super) fn factory(
             }
         }
         let lmcache = spec_lmcache(&spec);
+        // ADR 0051 §§2, 6: an adopted launch never respawns unconfined under
+        // `engine_isolation: files` (restart-park with LMCache is unsupported).
+        if work.effective().engine_isolation.is_files() && lmcache.is_some() {
+            return Err(CoordinatorError::Service(
+                keystone_domain::engine_isolation::refusal_message(
+                    keystone_domain::engine_isolation::ENGINE_ISOLATION_SIDECAR_UNSUPPORTED,
+                    Some("adopted restart-park wake cannot run unconfined under engine_isolation: files"),
+                ),
+            ));
+        }
         // ADR 0033 §§7, 10: an adopted restart-parked launch's wake starts its
         // engine again on the running server, recorded under the restore step
         // and spawned under the launch's retention.
@@ -221,6 +231,13 @@ pub(super) fn factory(
                 clock.clone(),
                 grace,
                 bindings.clone(),
+                Some(
+                    owner
+                        .lock()
+                        .map_err(|_| CoordinatorError::Service("ownership mutex poisoned".into()))?
+                        .state_dir()
+                        .join("isolation"),
+                ),
             ),
             tools: Some(tools),
             settle: None,
