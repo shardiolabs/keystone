@@ -2293,8 +2293,15 @@ fn arm(
     let restart_only_wake = p.kind == ResidencyKind::Restore
         && !identities.iter().any(|id| id.is_engine())
         && crate::kernel_build::engine_requires_build_slot(e.profile.engine, e.profile.line);
-    let wake_pool_key = restart_only_wake
-        .then(|| crate::kernel_build::pool_key_for_domains(&e.host.name, &e.host.domains));
+    let wake_pool_key = if restart_only_wake {
+        Some(crate::kernel_build::live_pool_key_tx(
+            tx,
+            &e.host.name,
+            &e.host.domains,
+        )?)
+    } else {
+        None
+    };
     if let Some(ref pool_key) = wake_pool_key {
         if let Some(holder) =
             crate::kernel_build::active_build_slot_for_pool_tx(tx, &e.host.name, pool_key)?
@@ -2932,7 +2939,8 @@ impl crate::Store {
         // and another build or engine installation holds that pool, return
         // `kernel_build_pool_busy` BEFORE reclaiming any parked instances.
         if crate::kernel_build::engine_requires_build_slot(e.profile.engine, e.profile.line) {
-            let pool_key = crate::kernel_build::pool_key_for_domains(&e.host.name, &e.host.domains);
+            let pool_key =
+                crate::kernel_build::live_pool_key_tx(&tx, &e.host.name, &e.host.domains)?;
             if let Some(holder) =
                 crate::kernel_build::active_build_slot_for_pool_tx(&tx, &e.host.name, &pool_key)?
             {

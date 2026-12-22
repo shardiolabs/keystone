@@ -450,6 +450,11 @@ pub struct KernelBuildTracker {
     build_elapsed_ms: i64,
     /// When continuous clear polls began while in `BuildingKernels`.
     settle_clear_since_ms: Option<i64>,
+    /// Cumulative monotonic time spent in `BuildingKernels` since the last real
+    /// build progress (ADR 0049 §3, N2). Time outside `BuildingKernels` never
+    /// counts as alleged build inactivity, while flapping `enter_checking_readiness`
+    /// without a clean settle never resets this counter.
+    build_inactivity_ms: i64,
     /// Last monotonic `CLOCK_BOOTTIME` when real progress occurred (initialized
     /// on first entry into `BuildingKernels`).
     last_progress_boottime_ms: Option<i64>,
@@ -503,6 +508,7 @@ impl KernelBuildTracker {
             non_build_elapsed_ms: 0,
             build_elapsed_ms: 0,
             settle_clear_since_ms: None,
+            build_inactivity_ms: 0,
             last_progress_boottime_ms: None,
             last_output_boottime_ms: None,
             last_cpu_progress_boottime_ms: None,
@@ -570,6 +576,15 @@ impl KernelBuildTracker {
         };
         let last_progress = (checkpoint.last_progress_boottime_ms > 0)
             .then_some(checkpoint.last_progress_boottime_ms);
+        let prior_inactivity = checkpoint
+            .boottime_ms
+            .saturating_sub(checkpoint.last_progress_boottime_ms)
+            .max(0);
+        let build_inactivity_ms = if checkpoint.last_phase == StartupPhase::BuildingKernels {
+            prior_inactivity.saturating_add(downtime)
+        } else {
+            prior_inactivity
+        };
         let mut tracker = Self {
             policy: checkpoint.policy.clone(),
             boot_id: current_boot_id.to_owned(),
@@ -580,6 +595,7 @@ impl KernelBuildTracker {
             non_build_elapsed_ms,
             build_elapsed_ms,
             settle_clear_since_ms: None,
+            build_inactivity_ms,
             last_progress_boottime_ms: last_progress,
             last_output_boottime_ms: None,
             last_cpu_progress_boottime_ms: None,
@@ -743,11 +759,14 @@ impl KernelBuildTracker {
                         self.non_build_elapsed_ms =
                             self.non_build_elapsed_ms.saturating_sub(retroactive);
                         self.build_elapsed_ms = self.build_elapsed_ms.saturating_add(retroactive);
+                        self.build_inactivity_ms =
+                            self.build_inactivity_ms.saturating_add(retroactive);
                         self.phase = StartupPhase::BuildingKernels;
-                        // ADR 0049 §3 (I5): establish baseline on first build
-                        // entry only; re-entering after a brief readiness
-                        // probe never resets the stall clock without real
-                        // compiler CPU or output progress.
+                        // ADR 0049 §3 (I5, N2): `build_inactivity_ms` tracks
+                        // build-phase time only — time outside `BuildingKernels`
+                        // is never alleged build inactivity, while re-entering
+                        // after an unsettled readiness bounce keeps accrued
+                        // inactivity intact.
                         self.last_progress_boottime_ms
                             .get_or_insert(now_boottime_ms);
                     }
@@ -758,6 +777,9 @@ impl KernelBuildTracker {
                         if now_boottime_ms.saturating_sub(since) >= BUILD_SETTLE_INTERVAL_MS {
                             self.phase = self.non_build_phase;
                             self.settle_clear_since_ms = None;
+                            // Cleanly completed build episode: reset inactivity
+                            // for any subsequent build episode (ADR 0049 §3, N2).
+                            self.build_inactivity_ms = 0;
                         }
                     }
                 }
@@ -839,6 +861,7 @@ impl KernelBuildTracker {
         }
 
         if made_cpu_progress || made_output_progress {
+            self.build_inactivity_ms = 0;
             self.last_progress_boottime_ms = Some(now_boottime_ms);
         }
 
@@ -852,8 +875,10 @@ impl KernelBuildTracker {
         match self.phase {
             StartupPhase::BuildingKernels => {
                 // ADR 0049 §3: non-build clock is paused during BuildingKernels
-                // (including the 30 s settle interval).
+                // (including the 30 s settle interval). Only build-phase time
+                // accumulates toward `build_inactivity_ms`.
                 self.build_elapsed_ms = self.build_elapsed_ms.saturating_add(delta);
+                self.build_inactivity_ms = self.build_inactivity_ms.saturating_add(delta);
             }
             StartupPhase::Initializing
             | StartupPhase::CheckingReadiness
@@ -875,22 +900,20 @@ impl KernelBuildTracker {
             return;
         }
         if self.phase == StartupPhase::BuildingKernels {
-            if let Some(last_progress) = self.last_progress_boottime_ms {
-                let inactivity = now_boottime_ms.saturating_sub(last_progress).max(0);
-                if inactivity >= self.policy.no_progress_limit_ms {
-                    self.exhausted = Some(BudgetExhausted::BuildStalled {
-                        inactivity_ms: inactivity,
-                        limit_ms: self.policy.no_progress_limit_ms,
-                        observation_unreadable: self.observation_status
-                            == ObservationStatus::Unavailable,
-                        last_output_age_ms: self
-                            .last_output_boottime_ms
-                            .map(|t| now_boottime_ms.saturating_sub(t).max(0)),
-                        last_cpu_progress_age_ms: self
-                            .last_cpu_progress_boottime_ms
-                            .map(|t| now_boottime_ms.saturating_sub(t).max(0)),
-                    });
-                }
+            let inactivity = self.build_inactivity_ms.max(0);
+            if inactivity >= self.policy.no_progress_limit_ms {
+                self.exhausted = Some(BudgetExhausted::BuildStalled {
+                    inactivity_ms: inactivity,
+                    limit_ms: self.policy.no_progress_limit_ms,
+                    observation_unreadable: self.observation_status
+                        == ObservationStatus::Unavailable,
+                    last_output_age_ms: self
+                        .last_output_boottime_ms
+                        .map(|t| now_boottime_ms.saturating_sub(t).max(0)),
+                    last_cpu_progress_age_ms: self
+                        .last_cpu_progress_boottime_ms
+                        .map(|t| now_boottime_ms.saturating_sub(t).max(0)),
+                });
             }
         } else if self.non_build_elapsed_ms >= self.policy.non_build_budget_ms {
             self.exhausted = Some(BudgetExhausted::NonBuildTimeout {
@@ -924,7 +947,9 @@ impl KernelBuildTracker {
             boottime_ms: now_boottime_ms,
             build_elapsed_ms: self.build_elapsed_ms,
             non_build_elapsed_ms: self.non_build_elapsed_ms,
-            last_progress_boottime_ms: self.last_progress_boottime_ms.unwrap_or(now_boottime_ms),
+            last_progress_boottime_ms: now_boottime_ms
+                .saturating_sub(self.build_inactivity_ms)
+                .max(0),
             last_phase: self.phase,
             terminal_cause: self
                 .exhausted
@@ -968,7 +993,11 @@ impl KernelBuildTracker {
             build_safety_bound_ms: self.policy.build_safety_bound_ms,
             last_output_age_ms: age(self.last_output_boottime_ms),
             last_cpu_progress_age_ms: age(self.last_cpu_progress_boottime_ms),
-            last_progress_age_ms: age(self.last_progress_boottime_ms),
+            last_progress_age_ms: if self.phase == StartupPhase::BuildingKernels {
+                Some(self.build_inactivity_ms.max(0))
+            } else {
+                age(self.last_progress_boottime_ms)
+            },
             outputs_completed: self.outputs_completed,
             outputs_reused: self.outputs_reused,
             outputs_expected: self.outputs_expected,
@@ -1726,6 +1755,65 @@ mod tests {
         assert!(
             matches!(t.exhausted(), Some(BudgetExhausted::BuildStalled { .. })),
             "graph flips and readiness re-entry must not reset stall clock: {:?}",
+            t.exhausted()
+        );
+    }
+
+    // T55 (ADR 0049 §3, N2): time spent outside `BuildingKernels` (for example
+    // a 15-minute weight load between a first JIT episode and a canary build)
+    // is NEVER alleged build inactivity and never kills a healthy second build
+    // episode on entry.
+    #[test]
+    fn healthy_second_build_episode_after_long_non_build_gap_does_not_stall() {
+        let mut p = policy();
+        p.non_build_budget_ms = 1_800_000; // 30m initialize budget
+        p.no_progress_limit_ms = 600_000; // 10m no-progress limit
+        let mut t = KernelBuildTracker::new(p, "boot-a".into(), 0, Some(2), None);
+        // Episode 1: enters build at t=1s, makes CPU progress at t=2s, clears at t=3s, settles at t=33s.
+        t.observe(
+            1_000,
+            &ProcessPollSample::Observed {
+                workers: vec![worker(901, 1, 10)],
+                driver_present: true,
+                compiler_rss_bytes: 1 << 30,
+            },
+            None,
+        );
+        t.observe(
+            2_000,
+            &ProcessPollSample::Observed {
+                workers: vec![worker(901, 1, 40)],
+                driver_present: true,
+                compiler_rss_bytes: 1 << 30,
+            },
+            None,
+        );
+        let clear = ProcessPollSample::Observed {
+            workers: vec![],
+            driver_present: false,
+            compiler_rss_bytes: 0,
+        };
+        t.observe(3_000, &clear, None);
+        assert!(t.observe(33_000, &clear, None));
+        assert_eq!(t.phase(), StartupPhase::Initializing);
+        // 15 minutes outside BuildingKernels (> 10m no_progress_limit_ms).
+        t.observe(933_000, &clear, None);
+        assert!(t.exhausted().is_none());
+        // Episode 2: new compiler worker appears at t=933.5s -> must enter
+        // BuildingKernels cleanly and NOT stall on entry.
+        assert!(t.observe(
+            933_500,
+            &ProcessPollSample::Observed {
+                workers: vec![worker(902, 2, 5)],
+                driver_present: true,
+                compiler_rss_bytes: 1 << 30,
+            },
+            None,
+        ));
+        assert_eq!(t.phase(), StartupPhase::BuildingKernels);
+        assert!(
+            t.exhausted().is_none(),
+            "healthy second build episode must not stall from prior non-build gap: {:?}",
             t.exhausted()
         );
     }

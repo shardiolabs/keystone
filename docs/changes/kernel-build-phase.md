@@ -25,11 +25,13 @@ decisions 2026-12-04; [SPEC](../SPEC.md) §§6, 8.1.1, 10, 17, 20 T55):
   victim reclaim or on blocked wakes) for single starts, `restart_only`
   respawning wakes, multi-host groups and engine installations, retained
   through readiness and uncertain cleanup. Concurrent starts wait as
-  `waiting_for_build_slot` (`kernel_build_pool_busy`). Checkpoints persist
-  monotonically, validate `boot_id` and `CLOCK_BOOTTIME` fail-closed on
-  recovery, and seed worker CPU baselines without inventing progress; full
-  agent-side daemon-restart tracker re-attachment to a surviving engine launch
-  remains a follow-up (documented in `keystone-store/src/kernel_build.rs`).
+  `waiting_for_build_slot` (`kernel_build_pool_busy`). Cold starts persist
+  checkpoints monotonically (guarded on `boottime_ms`), validate `boot_id` and
+  `CLOCK_BOOTTIME` fail-closed on recovery, and seed worker CPU baselines
+  without inventing progress; `restart_only` wakes do not checkpoint
+  separately, and full agent-side daemon-restart tracker re-attachment to a
+  surviving engine launch remains a follow-up (documented in
+  `keystone-store/src/kernel_build.rs`).
 - **Negotiated remote contract (`kernel_build_phase_v1`):** added
   `kernel_build_phase_v1` (requiring `stop_during_initialize`),
   `ExecuteMember.kernel_build_policy`, `AgentToServer.startup_observation`,
@@ -48,10 +50,10 @@ decisions 2026-12-04; [SPEC](../SPEC.md) §§6, 8.1.1, 10, 17, 20 T55):
   CLI `status deployment` / `start deployment --wait`, and the web UI.
 
 Verification: all 9 fast CI steps (`scripts/ci-local.sh`: `fmt`, `name`,
-`clippy`, `unit` 2,657 passed / 0 failed / 5 ignored, `runtime`, `shellcheck`,
+`clippy`, `unit` 2,659 passed / 0 failed / 5 ignored, `runtime`, `shellcheck`,
 `installer`, `changes`, `web` 352 passed across 17 suites + `svelte-check` +
 `eslint` + `vite build`) and both deep suites passed with zero failures
-(`core`: 2,581 distinct passed / 0 failed / 0 ignored; `workspace`: 3,153
+(`core`: 2,582 distinct passed / 0 failed / 0 ignored; `workspace`: 3,154
 distinct passed / 0 failed / 5 ignored; distinct totals exclude nested
 child-process test summaries). CPU, SQLite and Fake-engine tests are not
 qualification; live hardware qualification across vLLM, SGLang and Python

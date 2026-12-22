@@ -475,9 +475,21 @@ impl RemoteEngine {
                     .then(|| {
                         let now_ms = keystone_protocol::now_unix_ms();
                         let wake_budget_ms = c.deadline_ms.saturating_sub(now_ms).max(1);
+                        let own_owner = keystone_store::instances::instance_owner_id(
+                            &c.token.deployment_id,
+                            b.instance_index,
+                        );
+                        let fresh_unresident = self.owner.lock().ok().and_then(|o| {
+                            o.store()
+                                .unresident_pool_committed_bytes(&b.host_id, Some(&own_owner))
+                                .ok()
+                        });
                         b.plan.kernel_build_policy.clone().map(|mut policy| {
                             policy.non_build_budget_ms = wake_budget_ms;
                             policy.pool_lease_id = c.token.operation_id.clone();
+                            if let Some(unres) = fresh_unresident {
+                                policy.unresident_pool_committed_bytes = unres;
+                            }
                             policy
                         })
                     })

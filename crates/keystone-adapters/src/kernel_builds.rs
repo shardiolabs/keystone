@@ -263,6 +263,14 @@ impl BuildWatch {
         let watched_api = Arc::new(api);
         let api_for_task = watched_api.clone();
         let task = tokio::spawn(async move {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            struct ClearOnDrop(Arc<AtomicBool>);
+            impl Drop for ClearOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+
             let cache_timeout = Duration::from_millis(
                 keystone_domain::kernel_build::CACHE_SCAN_MAX_DURATION_MS + 500,
             );
@@ -278,21 +286,32 @@ impl BuildWatch {
                 .ok()
                 .and_then(Result::ok)
             };
+            let proc_in_flight = Arc::new(AtomicBool::new(false));
+            let cache_in_flight = Arc::new(AtomicBool::new(false));
             let mut last_cache_scan_ms = read_boottime_ms().saturating_sub(CACHE_SCAN_INTERVAL_MS);
             loop {
                 tokio::time::sleep(poll).await;
-                let poll_tools = tools.clone();
-                let poll_api = api_for_task.clone();
-                let proc_sample = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    tokio::task::spawn_blocking(move || {
-                        poll_tools.observe_compiler_group(&poll_api)
-                    }),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(ProcessPollSample::Unknown);
+                let proc_sample = if proc_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    let poll_tools = tools.clone();
+                    let poll_api = api_for_task.clone();
+                    let flag = proc_in_flight.clone();
+                    tokio::time::timeout(
+                        Duration::from_secs(2),
+                        tokio::task::spawn_blocking(move || {
+                            let _guard = ClearOnDrop(flag);
+                            poll_tools.observe_compiler_group(&poll_api)
+                        }),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(ProcessPollSample::Unknown)
+                } else {
+                    ProcessPollSample::Unknown
+                };
                 let now_boot = read_boottime_ms();
                 let wall = now_ms();
                 let building_now = matches!(
@@ -313,24 +332,41 @@ impl BuildWatch {
                             .ok()
                             .is_some_and(|s| s.tracker.phase() == StartupPhase::BuildingKernels))
                     && now_boot.saturating_sub(last_cache_scan_ms) >= CACHE_SCAN_INTERVAL_MS;
-                // ADR 0049 §2 (I9): bound the cache scan so a hung filesystem
-                // can never stall budget enforcement.
+                // ADR 0049 §2 (I9): bound the cache scan and allow at most one
+                // blocking scan in flight so a hung filesystem cannot stall
+                // budget enforcement or accumulate blocked threads.
                 let cache_sample = if need_cache {
                     last_cache_scan_ms = now_boot;
                     if let Some(obs) = cache_observer.clone() {
-                        match tokio::time::timeout(
-                            cache_timeout,
-                            tokio::task::spawn_blocking(move || obs.observe()),
-                        )
-                        .await
+                        if cache_in_flight
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
                         {
-                            Ok(Ok(sample)) => Some(sample),
-                            _ => Some(keystone_domain::kernel_build::CachePollSample {
+                            let flag = cache_in_flight.clone();
+                            match tokio::time::timeout(
+                                cache_timeout,
+                                tokio::task::spawn_blocking(move || {
+                                    let _guard = ClearOnDrop(flag);
+                                    obs.observe()
+                                }),
+                            )
+                            .await
+                            {
+                                Ok(Ok(sample)) => Some(sample),
+                                _ => Some(keystone_domain::kernel_build::CachePollSample {
+                                    status: Some(
+                                        keystone_domain::kernel_build::ObservationStatus::Partial,
+                                    ),
+                                    ..Default::default()
+                                }),
+                            }
+                        } else {
+                            Some(keystone_domain::kernel_build::CachePollSample {
                                 status: Some(
                                     keystone_domain::kernel_build::ObservationStatus::Partial,
                                 ),
                                 ..Default::default()
-                            }),
+                            })
                         }
                     } else {
                         None

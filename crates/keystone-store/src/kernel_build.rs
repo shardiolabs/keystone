@@ -310,6 +310,20 @@ pub fn release_build_slots_for_instance_tx(
     )
 }
 
+/// Resolve the host's live physical compiler-memory pool key from the stored
+/// resource policy inside an open transaction, falling back to `fallback` when
+/// no policy row exists yet (ADR 0049 §5).
+pub(crate) fn live_pool_key_tx(
+    tx: &Transaction<'_>,
+    host_id: &str,
+    fallback: &BTreeMap<String, DomainPolicy>,
+) -> Result<String, rusqlite::Error> {
+    if let Ok(Some(policy)) = crate::resource_policy::read_selected_policy(tx, host_id) {
+        return Ok(pool_key_for_domains(host_id, &policy.controls.domains));
+    }
+    Ok(pool_key_for_domains(host_id, fallback))
+}
+
 /// Active build slot on `(host_id, pool_key)`, if any.
 pub fn active_build_slot_for_pool_tx(
     tx: &Transaction<'_>,
@@ -501,7 +515,9 @@ impl crate::Store {
                last_progress_boottime_ms=excluded.last_progress_boottime_ms, \
                last_phase=excluded.last_phase, \
                terminal_cause=excluded.terminal_cause, \
-               updated_at_ms=excluded.updated_at_ms",
+               updated_at_ms=excluded.updated_at_ms \
+             WHERE excluded.boottime_ms >= kernel_build_checkpoints.boottime_ms \
+                OR excluded.boot_id != kernel_build_checkpoints.boot_id",
             params![
                 cp.operation_id,
                 cp.deployment_id,
@@ -735,6 +751,16 @@ mod tests {
             updated_at_ms: 1_700_000_000_000,
         };
         store.upsert_kernel_build_checkpoint(&cp).unwrap();
+        assert_eq!(
+            store.kernel_build_checkpoint("op-1", 0, "").unwrap(),
+            Some(cp.clone())
+        );
+        // Out-of-order older `boottime_ms` write on the same boot must not
+        // overwrite the newer checkpoint.
+        let mut stale = cp.clone();
+        stale.boottime_ms = 40_000;
+        stale.build_elapsed_ms = 5_000;
+        store.upsert_kernel_build_checkpoint(&stale).unwrap();
         assert_eq!(
             store.kernel_build_checkpoint("op-1", 0, "").unwrap(),
             Some(cp)

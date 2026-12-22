@@ -492,4 +492,41 @@ mod tests {
             sample("op-1", 2, 2, StartupPhase::BuildingKernels, now + 100)
         ));
     }
+
+    // T55 (ADR 0049 §6, N1): single-instance remote launch/wake registers
+    // under `member_id = "head"` matching `RemoteLaunchBinding`; host frames
+    // stamped with `member_name = "head"` must be accepted by
+    // `record_from_host`, drive `is_instance_building_kernels` + `for_instance`,
+    // and clear on guard drop.
+    #[test]
+    fn remote_single_host_head_frame_drives_build_pause_and_clears_on_drop() {
+        let cache = StartupObservationCache::new();
+        let guard = cache.register_active(
+            "dep-1".into(),
+            0,
+            "head".into(),
+            ActiveAttempt {
+                operation_id: "op-remote-1".into(),
+                generation: 2,
+                binding_id: "bind-remote-1".into(),
+                expected_host: Some("host-a".into()),
+            },
+        );
+        let mut frame = sample("op-remote-1", 2, 1, StartupPhase::BuildingKernels, 20_000);
+        frame.member_name = "head".into();
+        frame.binding_id = "bind-remote-1".into();
+        assert!(
+            cache.record_from_host("host-a", frame),
+            "enrolled host frame with member_name=\"head\" must be accepted"
+        );
+        assert!(cache.is_instance_building_kernels("dep-1", 0, 25_000));
+        assert!(cache.is_building_kernels_at("dep-1", 25_000));
+        assert_eq!(
+            cache.for_instance("dep-1", 0).unwrap().phase,
+            StartupPhase::BuildingKernels
+        );
+        drop(guard);
+        assert!(!cache.is_instance_building_kernels("dep-1", 0, 25_000));
+        assert!(cache.for_instance("dep-1", 0).is_none());
+    }
 }

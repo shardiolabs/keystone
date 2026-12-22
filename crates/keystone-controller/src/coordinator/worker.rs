@@ -513,40 +513,70 @@ impl CoordinatorCommands {
     /// ADR 0049 §5 (B2): read-only check whether the target deployment requires
     /// a physical build-pool slot that is currently held on any of `hosts` by
     /// another operation. Used before victim eviction in `--evict` / switching.
+    /// ADR 0049 §5 (B2): read-only check whether any target host's physical
+    /// build-pool slot is currently held by another operation for a deployment
+    /// whose engine requires a build slot. Fails closed on lock/store errors
+    /// so eviction never runs blindly when slot state cannot be read.
     pub(crate) fn build_slot_busy_for_target(
         &self,
         target: &str,
         hosts: &[String],
-    ) -> Option<String> {
-        let owner = self.shared.owner.lock().ok()?;
+    ) -> Result<Option<String>, String> {
+        let owner =
+            self.shared.owner.lock().map_err(|_| {
+                "controller state unavailable while checking build slots".to_owned()
+            })?;
         let store = owner.store();
-        let snap = store.snapshot().ok()?;
-        let dep = snap
+        let snap = store
+            .snapshot()
+            .map_err(|e| format!("store snapshot failed while checking build slots: {e}"))?;
+        let Some(dep) = snap
             .deployments
             .iter()
-            .find(|d| d.id == target || d.name == target)?;
-        let (engine, _) = dep.revision_summary?;
-        // Conservative check: Python/custom engines (or any TensorFold whose line
-        // is unknown here) check the active build-slot table before eviction.
-        if matches!(engine, keystone_config::engine_policy::Engine::Llamacpp) {
-            return None;
+            .find(|d| d.id == target || d.name == target)
+        else {
+            return Ok(None);
+        };
+        let requires_slot = match dep
+            .revision
+            .parse::<i64>()
+            .ok()
+            .map(|rev| store.effective_deployment(&dep.id, rev))
+        {
+            Some(Ok(Some(eff))) => keystone_store::kernel_build::engine_requires_build_slot(
+                eff.profile.engine,
+                eff.profile.line,
+            ),
+            Some(Ok(None)) | None => dep.revision_summary.is_some_and(|(engine, _)| {
+                !matches!(engine, keystone_config::engine_policy::Engine::Llamacpp)
+            }),
+            Some(Err(e)) => {
+                return Err(format!(
+                    "failed to read effective deployment while checking build slots: {e}"
+                ))
+            }
+        };
+        if !requires_slot {
+            return Ok(None);
         }
-        let slots = store.active_build_slots().ok()?;
+        let slots = store
+            .active_build_slots()
+            .map_err(|e| format!("failed to read active build slots: {e}"))?;
         for host in hosts {
             if let Some(slot) = slots
                 .iter()
                 .find(|s| s.host_id == *host && s.deployment_id.as_deref() != Some(dep.id.as_str()))
             {
-                return Some(format!(
+                return Ok(Some(format!(
                     "kernel_build_pool_busy: build pool {} on host {} is held by {} {}",
                     slot.pool_key,
                     slot.host_id,
                     slot.owner_kind.as_str(),
                     slot.operation_id
-                ));
+                )));
             }
         }
-        None
+        Ok(None)
     }
 
     /// ADR 0028 §11 (decided 2026-10-06): the request-stall probes running
@@ -3120,13 +3150,19 @@ async fn drive(
         work.effective().profile.line,
     ) {
         let check_host = work.effective().host.name.clone();
-        let check_pool = keystone_store::kernel_build::pool_key_for_domains(
-            &check_host,
-            &work.effective().host.domains,
-        );
+        let fallback_domains = work.effective().host.domains.clone();
         let op_id = work.operation_id().to_owned();
         let busy_slot = shared
             .with_owner(move |owner| {
+                let live_domains = owner
+                    .store()
+                    .resource_policy(&check_host)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.controls.domains);
+                let domains = live_domains.as_ref().unwrap_or(&fallback_domains);
+                let check_pool =
+                    keystone_store::kernel_build::pool_key_for_domains(&check_host, domains);
                 owner
                     .store()
                     .active_build_slot_for_pool(&check_host, &check_pool)
@@ -3363,13 +3399,21 @@ async fn drive(
             explicit_max_jobs: work.effective().engine_env.vars.contains_key("MAX_JOBS"),
         }
     });
-    // ADR 0049 §6 (B3): register an RAII active-attempt guard so remote host
-    // frames are accepted ONLY for this host/operation/generation/binding and
-    // automatically cleared on EVERY exit path (completion, error, stop, panic).
+    // ADR 0049 §6 (B3, N1): register an RAII active-attempt guard under the
+    // exact member identity used on the wire (`"head"` for remote single-host
+    // bindings matching `RemoteLaunchBinding::member_id`, empty for standalone)
+    // so remote host frames are accepted ONLY for this
+    // host/operation/generation/binding and automatically cleared on EVERY exit
+    // path (completion, error, stop, panic).
+    let active_member_name = if driver.settle.is_some() {
+        "head".to_owned()
+    } else {
+        String::new()
+    };
     let _active_obs_guard = shared.startup_observations.register_active(
         work.fence().deployment_id.clone(),
         work.instance_index(),
-        String::new(),
+        active_member_name,
         crate::startup_observations::ActiveAttempt {
             operation_id: work.operation_id().to_owned(),
             generation: work.fence().generation,
@@ -4745,11 +4789,16 @@ async fn execute_residency(
     } else {
         None
     };
+    let wake_member_name = if driver.settle.is_some() {
+        "head".to_owned()
+    } else {
+        String::new()
+    };
     let _wake_obs_guard = wake_build_cfg.as_ref().map(|_| {
         shared.startup_observations.register_active(
             work.deployment_id.clone(),
             work.instance,
-            String::new(),
+            wake_member_name,
             crate::startup_observations::ActiveAttempt {
                 operation_id: context.token.operation_id.clone(),
                 generation: context.token.generation,
