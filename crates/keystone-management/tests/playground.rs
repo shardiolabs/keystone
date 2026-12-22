@@ -1120,7 +1120,49 @@ async fn browser_session_proxies_video_lifecycle_and_rejects_bad_ids() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-    // 6. Unauthenticated request is refused
+    // 6. Multipart upload on /management/v1/playground/videos succeeds with UI header + Origin,
+    // while multipart on other management routes stays refused (`origin_refused`).
+    let boundary = "----keystoneTestBoundary";
+    let multipart_body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nvidu-mini\r\n--{boundary}--\r\n"
+    );
+    let resp = from(&mgmt.router, "198.51.100.7:50000")
+        .oneshot(
+            Request::post("/management/v1/playground/videos")
+                .header("host", HOST)
+                .header("origin", format!("http://{HOST}"))
+                .header("x-keystone-ui", "1")
+                .header("cookie", &session.cookie)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+
+    let resp = from(&mgmt.router, "198.51.100.7:50000")
+        .oneshot(
+            Request::post("/management/v1/playground/chat/completions")
+                .header("host", HOST)
+                .header("origin", format!("http://{HOST}"))
+                .header("x-keystone-ui", "1")
+                .header("cookie", &session.cookie)
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(multipart_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 7. Unauthenticated request is refused
     let resp = from(&mgmt.router, "198.51.100.7:50000")
         .oneshot(
             Request::get("/management/v1/playground/videos/vid_01TEST")
