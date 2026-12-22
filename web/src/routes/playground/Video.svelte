@@ -244,6 +244,21 @@
       Accepts: {inputs.join(', ')}. Generated videos stay in temporary server storage until they expire or you delete them.
     </p>
 
+    {#if acceptsText}
+      <label for="video-prompt">
+        Prompt
+        <textarea
+          id="video-prompt"
+          bind:value={prompt}
+          use:autoGrow={prompt}
+          onkeydown={submitOnEnter}
+          rows="3"
+          placeholder="Describe the video to generate"
+          disabled={active}
+        ></textarea>
+      </label>
+    {/if}
+
     <div class="video-row">
       <label>
         Duration (seconds, optional)
@@ -275,6 +290,12 @@
         <input type="file" accept="video/*" disabled={active} onchange={(event) => (videoFile = pickFile(event))} />
       </label>
     {/if}
+
+    <div class="video-actions">
+      <button type="submit" class="primary" disabled={active}>
+        {active ? 'Generating…' : 'Generate'}
+      </button>
+    </div>
   </form>
 
   {#if error}
@@ -325,23 +346,4 @@
       </div>
     {/if}
   </div>
-</div>
-
-<div class="playground-composer decision-composer">
-  {#if acceptsText}
-    <label class="visually-hidden" for="video-prompt">Prompt</label>
-    <textarea
-      id="video-prompt"
-      form="video-request"
-      bind:value={prompt}
-      use:autoGrow={prompt}
-      onkeydown={submitOnEnter}
-      rows="1"
-      placeholder="Describe the video to generate"
-      disabled={active}
-    ></textarea>
-  {/if}
-  <button form="video-request" type="submit" class="primary" disabled={active}>
-    {active ? 'Generating…' : 'Generate'}
-  </button>
 </div>

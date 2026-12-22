@@ -14,7 +14,7 @@ use tower::ServiceExt;
 
 const INDEX: &[u8] = b"<!doctype html><title>Fixed Keystone UI</title>";
 const SCRIPT: &[u8] = b"console.log('fixed bundle');";
-const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 struct Fixed;
 impl Assets for Fixed {
