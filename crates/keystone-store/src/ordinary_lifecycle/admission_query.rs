@@ -1,0 +1,2419 @@
+//! ADR 0048: read-only start-admission query sharing one pure evaluator with
+//! real Start (`placement` + `switching` + `keystone_scheduler::start_admission`).
+//!
+//! Opens one SQLite `Deferred` read transaction, combines durable ledger,
+//! policy, deployment and measurement state with already-collected controller
+//! observations/eligibility, and invokes the shared pure evaluator. Performs
+//! zero mutations, zero reservations, zero journal writes, zero host probes,
+//! zero downloads or hashing.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use keystone_config::effective::{
+    decode_effective_snapshot, startup_budget, startup_estimate, DomainMemory, StartupEstimate,
+    StartupProvenance,
+};
+use keystone_config::instances::Placement;
+use keystone_domain::diagnostics::bound_bytes;
+use keystone_domain::resources::{
+    LedgerSnapshot, MemoryObservation, PhaseFootprint, ProcessResident, ResourcePhase,
+};
+use keystone_scheduler::placement::{
+    candidate_fits, fits, HostCandidate, HostRefusal, Unplaceable,
+};
+use keystone_scheduler::residency::AdmissionContext;
+use keystone_scheduler::start_admission::{
+    aggregate_start_outcomes, domain_admission_metrics, evaluate_group_placement,
+    evaluate_host_eviction, evaluate_physical_admission, evaluate_placement, AggregateStartOutcome,
+    GroupPlacementOutcome, HostEvictionOutcome, InstanceStartOutcome, PhysicalAdmissionOutcome,
+    PlacementOutcome, ADMISSION_EVIDENCE_MISSING,
+};
+use keystone_scheduler::switching::{observed_room, Release, Victim};
+use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use serde::Serialize;
+
+use super::placement::{self, already_running, selected_footprint};
+use super::startup::{frozen_plan_startup, known_weights_with_source, measurement_lookup};
+use super::switching::{self, host_occupants, offer_victims, planning_floors, Offered};
+use super::*;
+use crate::instances::instance_owner_id;
+use crate::resource_ledger::{read_snapshot, scoped_to_domain_hosts};
+use crate::resource_policy::read_selected_policy;
+
+/// Errors that represent transport/state-read failures or missing deployments
+/// rather than an evaluated admission verdict.
+#[derive(Debug, thiserror::Error)]
+pub enum AdmissionQueryError {
+    #[error("deployment not found")]
+    NotFound,
+    #[error("corrupt stored data")]
+    CorruptData,
+    #[error("database read failed")]
+    Sql(#[from] rusqlite::Error),
+}
+
+impl From<LifecycleError> for AdmissionQueryError {
+    fn from(error: LifecycleError) -> Self {
+        match error {
+            LifecycleError::NotFound => Self::NotFound,
+            LifecycleError::Sql(err) => Self::Sql(err),
+            _ => Self::CorruptData,
+        }
+    }
+}
+
+/// Already-collected controller observations for one host (never sampled on
+/// demand by the query).
+#[derive(Debug, Clone, Default)]
+pub struct CachedHostObservation {
+    pub samples: Vec<MemoryObservation>,
+    pub residents: Vec<ProcessResident>,
+}
+
+/// Immutable in-memory facts supplied by the controller for a single coherent
+/// read-only admission query.
+#[derive(Debug, Clone, Default)]
+pub struct AdmissionQueryInput {
+    pub now_ms: i64,
+    /// Hosts eligible for placement (`None` = standalone embedded host; every
+    /// resolving host is eligible).
+    pub eligible_hosts: Option<BTreeSet<String>>,
+    /// Diagnostic reason for each ineligible host session.
+    pub ineligible_hosts: BTreeMap<String, String>,
+    /// Already-collected physical observations and paired resident samples by
+    /// host ID.
+    pub observations: BTreeMap<String, CachedHostObservation>,
+    /// Deployments currently protected from eviction (e.g. serving a waiting
+    /// group).
+    pub protected: BTreeSet<String>,
+    /// Last request activity timestamp per `(deployment_id, generation)` for
+    /// victim ordering parity with real switching.
+    pub activity: BTreeMap<(String, i64), i64>,
+}
+
+impl AdmissionQueryInput {
+    fn last_activity(&self, deployment: &str, generation: i64) -> Option<i64> {
+        [generation, -1]
+            .iter()
+            .filter_map(|g| self.activity.get(&(deployment.to_owned(), *g)).copied())
+            .max()
+    }
+}
+
+/// Existing check-service fit vocabulary preserved by ADR 0048 §3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionVerdict {
+    Fits,
+    NeedsRoom,
+    DoesNotFit,
+    Unknown,
+}
+
+impl AdmissionVerdict {
+    pub fn admitted_now(self) -> Option<bool> {
+        match self {
+            Self::Fits => Some(true),
+            Self::NeedsRoom | Self::DoesNotFit => Some(false),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// All-deployments read-only admission report (`GET /management/v1/deployments/admission`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AllDeploymentsAdmissionReport {
+    pub api_version: &'static str,
+    pub snapshot_id: String,
+    pub cursor: String,
+    pub ledger_epoch: String,
+    pub session_epoch: String,
+    pub collected_at_ms: i64,
+    /// ADR 0048 §4: always `true`; each row is an independent Start against
+    /// this snapshot, never a joint resident-set plan.
+    pub independent_only: bool,
+    pub deployments: Vec<DeploymentAdmissionReport>,
+}
+
+/// Single-deployment read-only admission report (`GET /management/v1/deployments/{id}/admission`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeploymentAdmissionReport {
+    pub api_version: &'static str,
+    pub snapshot_id: String,
+    pub cursor: String,
+    pub ledger_epoch: String,
+    pub session_epoch: String,
+    pub collected_at_ms: i64,
+    pub deployment_id: String,
+    pub deployment_name: String,
+    pub revision: i64,
+    pub intended_transition: &'static str,
+    pub target_instances: Vec<u32>,
+    pub verdict: AdmissionVerdict,
+    pub admitted_now: Option<bool>,
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_fields: Vec<String>,
+    pub instances: Vec<InstanceAdmissionReport>,
+    pub with_eviction: EvictionProjection,
+}
+
+/// Per-instance transition evaluation within one deployment's admission check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InstanceAdmissionReport {
+    pub instance_index: u32,
+    pub current_state: String,
+    pub intended_transition: &'static str,
+    pub verdict: AdmissionVerdict,
+    pub admitted_now: Option<bool>,
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_fields: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_device: Option<String>,
+    pub reclaims_parked: bool,
+    pub candidates: Vec<CandidateAdmissionReport>,
+    pub with_eviction: EvictionProjection,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CandidateProfileView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub engine: String,
+    pub executable: String,
+    pub build_fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MeasurementMatchView {
+    pub evidence_version: u32,
+    pub evidence_identity: Option<String>,
+    pub matched_domains: Vec<String>,
+    pub nonmatch_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CandidateStartupView {
+    pub estimate: StartupEstimate,
+    pub selected_startup_bytes: i64,
+    pub selected_provenance: StartupProvenance,
+    pub whole_host_substituted: bool,
+    pub measurement: MeasurementMatchView,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DomainAdmissionView {
+    pub domain: String,
+    pub memory: DomainMemory,
+    pub steady_bytes: i64,
+    pub estimated_startup_bytes: Option<i64>,
+    pub selected_startup_bytes: i64,
+    pub selected_provenance: StartupProvenance,
+    pub managed_limit_bytes: i64,
+    pub host_kv_limit_bytes: Option<i64>,
+    pub parked_limit_bytes: Option<i64>,
+    pub free_reserve_bytes: i64,
+    pub candidate_transition_bytes: i64,
+    pub candidate_replaced_parked_bytes: i64,
+    pub already_held_bytes: i64,
+    pub managed_shortfall_bytes: i64,
+    pub observed_capacity_bytes: Option<i64>,
+    pub observed_available_bytes: Option<i64>,
+    pub observed_at_ms: Option<i64>,
+    pub observation_age_ms: Option<i64>,
+    pub observation_fresh: Option<bool>,
+    pub physical_required_free_bytes: Option<i64>,
+    pub physical_shortfall_bytes: Option<i64>,
+    pub ledger_fits: bool,
+    pub physical_fits: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResidentOwnerView {
+    pub owner_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_index: Option<u32>,
+    pub kind: &'static str,
+    pub phase: String,
+    pub state: String,
+    pub bytes_by_domain: BTreeMap<String, i64>,
+    pub blocking: bool,
+    pub releasable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nonreleasable_reason: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedVictimView {
+    pub owner_id: String,
+    pub deployment_id: String,
+    pub deployment_name: String,
+    pub instance_index: u32,
+    pub action: &'static str,
+    pub serves_elsewhere: bool,
+    pub last_ready: bool,
+    pub released_bytes_by_domain: BTreeMap<String, i64>,
+    pub remaining_bytes_by_domain: BTreeMap<String, i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EvictionProjection {
+    pub plan_available: bool,
+    pub admitted_now: Option<bool>,
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    pub victims: Vec<PlannedVictimView>,
+    pub predicted_released_bytes_by_domain: BTreeMap<String, i64>,
+    pub predicted_remaining_bytes_by_domain: BTreeMap<String, i64>,
+    pub assumptions: Vec<String>,
+}
+
+impl EvictionProjection {
+    fn unavailable(reason: impl Into<String>, detail: Option<String>) -> Self {
+        Self {
+            plan_available: false,
+            admitted_now: Some(false),
+            reason: Some(reason.into()),
+            detail: detail.map(|d| bound_bytes(&d, 512)),
+            host_id: None,
+            device: None,
+            victims: Vec::new(),
+            predicted_released_bytes_by_domain: BTreeMap::new(),
+            predicted_remaining_bytes_by_domain: BTreeMap::new(),
+            assumptions: Vec::new(),
+        }
+    }
+
+    fn no_eviction_needed(
+        admitted_now: Option<bool>,
+        host_id: Option<String>,
+        device: Option<String>,
+    ) -> Self {
+        Self {
+            plan_available: admitted_now == Some(true),
+            admitted_now,
+            reason: None,
+            detail: None,
+            host_id,
+            device,
+            victims: Vec::new(),
+            predicted_released_bytes_by_domain: BTreeMap::new(),
+            predicted_remaining_bytes_by_domain: BTreeMap::new(),
+            assumptions: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CandidateAdmissionReport {
+    pub host_id: String,
+    pub profile: CandidateProfileView,
+    pub devices: Vec<String>,
+    pub eligible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ineligible_reason: Option<String>,
+    pub occupied: bool,
+    pub requires_empty_host: bool,
+    pub verdict: AdmissionVerdict,
+    pub admitted_now: Option<bool>,
+    pub ledger_fits: bool,
+    pub physical_fits: Option<bool>,
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_fields: Vec<String>,
+    pub startup: CandidateStartupView,
+    pub domains: Vec<DomainAdmissionView>,
+    pub resident_owners: Vec<ResidentOwnerView>,
+    pub blocking_owners: Vec<String>,
+    pub fits_if_released: Option<bool>,
+    pub with_eviction: EvictionProjection,
+}
+
+struct SnapshotMeta {
+    snapshot_id: String,
+    cursor: String,
+    ledger_epoch: String,
+    session_epoch: String,
+}
+
+fn read_snapshot_meta(tx: &Transaction<'_>) -> Result<SnapshotMeta, AdmissionQueryError> {
+    let row: Option<(String, i64, i64, i64)> = tx
+        .query_row(
+            "SELECT incarnation,
+                    COALESCE((SELECT seq FROM sqlite_sequence WHERE name='management_events'),0),
+                    (SELECT epoch FROM resource_ledger_meta WHERE singleton=1),
+                    (SELECT epoch FROM coordinator_session WHERE singleton=1)
+               FROM event_meta WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let (incarnation, seq, ledger, session) = row.ok_or(AdmissionQueryError::CorruptData)?;
+    let cursor = format!("{incarnation}:{seq}");
+    let ledger_epoch = ledger.to_string();
+    let session_epoch = session.to_string();
+    let snapshot_id = format!("{cursor}/ledger:{ledger_epoch}/session:{session_epoch}");
+    Ok(SnapshotMeta {
+        snapshot_id,
+        cursor,
+        ledger_epoch,
+        session_epoch,
+    })
+}
+
+impl crate::Store {
+    /// ADR 0048: evaluate start admission for one accepted deployment against
+    /// one coherent read-only SQLite snapshot and cached controller evidence.
+    pub fn deployment_admission(
+        &self,
+        deployment_id: &str,
+        input: &AdmissionQueryInput,
+    ) -> Result<DeploymentAdmissionReport, AdmissionQueryError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let meta = read_snapshot_meta(&tx)?;
+        evaluate_one_deployment(&tx, &meta, deployment_id, input)
+    }
+
+    /// ADR 0048 §4: evaluate start admission for every non-deleted deployment
+    /// independently against the same captured snapshot, ordered by deployment ID.
+    pub fn all_deployments_admission(
+        &self,
+        input: &AdmissionQueryInput,
+    ) -> Result<AllDeploymentsAdmissionReport, AdmissionQueryError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let meta = read_snapshot_meta(&tx)?;
+        let ids: Vec<String> = tx
+            .prepare("SELECT id FROM deployments WHERE kind!='deleted' ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut deployments = Vec::with_capacity(ids.len());
+        for id in ids {
+            deployments.push(evaluate_one_deployment(&tx, &meta, &id, input)?);
+        }
+        Ok(AllDeploymentsAdmissionReport {
+            api_version: "1",
+            snapshot_id: meta.snapshot_id,
+            cursor: meta.cursor,
+            ledger_epoch: meta.ledger_epoch,
+            session_epoch: meta.session_epoch,
+            collected_at_ms: input.now_ms,
+            independent_only: true,
+            deployments,
+        })
+    }
+}
+
+fn evaluate_one_deployment(
+    tx: &Transaction<'_>,
+    meta: &SnapshotMeta,
+    deployment_id: &str,
+    input: &AdmissionQueryInput,
+) -> Result<DeploymentAdmissionReport, AdmissionQueryError> {
+    let row: Option<(String, String, i64, bool)> = tx
+        .query_row(
+            "SELECT name,kind,revision,suspended FROM deployments WHERE id=?1",
+            [deployment_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((deployment_name, kind, revision, suspended)) = row else {
+        return Err(AdmissionQueryError::NotFound);
+    };
+    if kind == "deleted" {
+        return Err(AdmissionQueryError::NotFound);
+    }
+
+    let targets = placement::active(tx, deployment_id, false)?;
+    let make_refusal =
+        |verdict: AdmissionVerdict, reason: &str, detail: String, missing_fields: Vec<String>| {
+            DeploymentAdmissionReport {
+                api_version: "1",
+                snapshot_id: meta.snapshot_id.clone(),
+                cursor: meta.cursor.clone(),
+                ledger_epoch: meta.ledger_epoch.clone(),
+                session_epoch: meta.session_epoch.clone(),
+                collected_at_ms: input.now_ms,
+                deployment_id: deployment_id.to_owned(),
+                deployment_name: deployment_name.clone(),
+                revision,
+                intended_transition: "none",
+                target_instances: targets.clone(),
+                verdict,
+                admitted_now: verdict.admitted_now(),
+                reason: Some(reason.to_owned()),
+                detail: Some(bound_bytes(&detail, 512)),
+                missing_fields,
+                instances: Vec::new(),
+                with_eviction: EvictionProjection::unavailable(reason, Some(detail)),
+            }
+        };
+
+    if kind != "model" {
+        return Ok(make_refusal(
+            AdmissionVerdict::DoesNotFit,
+            "lifecycle_conflict",
+            format!("deployment kind `{kind}` cannot be started"),
+            Vec::new(),
+        ));
+    }
+    if suspended {
+        return Ok(make_refusal(
+            AdmissionVerdict::DoesNotFit,
+            "lifecycle_conflict",
+            "deployment is suspended".into(),
+            Vec::new(),
+        ));
+    }
+    if targets.is_empty() {
+        return Ok(make_refusal(
+            AdmissionVerdict::DoesNotFit,
+            "host_policy_denied",
+            "deployment has no active instances".into(),
+            Vec::new(),
+        ));
+    }
+    if let Err(err) = crate::Store::check_engine_support(tx, deployment_id, revision) {
+        return Ok(make_refusal(
+            AdmissionVerdict::DoesNotFit,
+            keystone_config::registration::RETIRED_ENGINE_CODE,
+            err.to_string(),
+            Vec::new(),
+        ));
+    }
+
+    // Check checkpoint digest & model sources (exact gates Start runs before placement).
+    if let Err(err) = crate::checkpoint_digests::admit_start(tx, deployment_id, revision) {
+        return Ok(match err {
+            LifecycleError::CheckpointDigestPending => make_refusal(
+                AdmissionVerdict::Unknown,
+                "checkpoint_digest_pending",
+                "checkpoint digest or weight sizing is still pending".into(),
+                vec!["checkpoint_digest".into()],
+            ),
+            LifecycleError::CheckpointMismatch => make_refusal(
+                AdmissionVerdict::DoesNotFit,
+                "checkpoint_mismatch",
+                "checkpoint digest does not match declared or recorded digest".into(),
+                Vec::new(),
+            ),
+            LifecycleError::CheckpointUnusable(reason) => make_refusal(
+                AdmissionVerdict::DoesNotFit,
+                "insufficient_device_memory",
+                reason,
+                Vec::new(),
+            ),
+            LifecycleError::CheckpointUnusableConfig(reason) => make_refusal(
+                AdmissionVerdict::DoesNotFit,
+                "checkpoint_unusable",
+                reason,
+                Vec::new(),
+            ),
+            other => make_refusal(
+                AdmissionVerdict::DoesNotFit,
+                "lifecycle_conflict",
+                other.to_string(),
+                Vec::new(),
+            ),
+        });
+    }
+    if let Err(err) = crate::model_sources::admit_start(tx, deployment_id, revision) {
+        return Ok(match err {
+            LifecycleError::ModelSourcePending => make_refusal(
+                AdmissionVerdict::Unknown,
+                "model_source_pending",
+                "declared remote model source is not yet verified on disk".into(),
+                vec!["model_sources".into()],
+            ),
+            LifecycleError::ModelSourceFailed => make_refusal(
+                AdmissionVerdict::DoesNotFit,
+                "model_source_failed",
+                "declared remote model source failed verification".into(),
+                Vec::new(),
+            ),
+            other => make_refusal(
+                AdmissionVerdict::DoesNotFit,
+                "lifecycle_conflict",
+                other.to_string(),
+                Vec::new(),
+            ),
+        });
+    }
+
+    // Group shape if this revision is a multi-node group.
+    let group_hosts =
+        super::worker::group_shape(tx, deployment_id, revision)?.map(|shape| shape.hosts);
+    let placement_spec: Placement = tx
+        .query_row(
+            "SELECT placement_json FROM deployment_revision_instances
+              WHERE deployment_id=?1 AND revision=?2",
+            params![deployment_id, revision],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .map(|json| serde_json::from_str::<Placement>(&json))
+        .transpose()
+        .map_err(|_| AdmissionQueryError::CorruptData)?
+        .unwrap_or_default();
+
+    // Multi-instance simulation within one deployment: track hypothetical
+    // pending steady charges for earlier placed instances of THIS deployment
+    // (purely in memory, mirroring `accept_scoped_start_in_transaction`), and
+    // assumed charges/releases for the `--evict` projection (mirroring
+    // `plan_start_in`).
+    let mut hypothetical_pending: Vec<(String, String, PhaseFootprint)> = Vec::new();
+    let mut evict_assumed_charges: Vec<(String, String, PhaseFootprint)> = Vec::new();
+    let mut evict_assumed_released: BTreeSet<String> = BTreeSet::new();
+
+    let mut instance_reports = Vec::with_capacity(targets.len());
+    let mut start_outcomes: Vec<InstanceStartOutcome> = Vec::with_capacity(targets.len());
+    let mut other_reasons: Vec<(AdmissionVerdict, String, Option<String>, Vec<String>)> =
+        Vec::new();
+    let mut all_eviction_victims: Vec<PlannedVictimView> = Vec::new();
+    let mut seen_evict_victims: BTreeSet<(String, u32)> = BTreeSet::new();
+    let mut any_eviction_needed = false;
+    let mut all_eviction_plans_available = true;
+    let mut first_eviction_failure: Option<(String, Option<String>)> = None;
+
+    for &instance in &targets {
+        let eval = evaluate_instance(
+            tx,
+            deployment_id,
+            revision,
+            instance,
+            &placement_spec,
+            group_hosts.as_deref(),
+            input,
+            &mut hypothetical_pending,
+            &mut evict_assumed_charges,
+            &mut evict_assumed_released,
+        )?;
+        match eval.start_outcome {
+            InstanceOutcomeKind::Standard(outcome) => start_outcomes.push(outcome),
+            InstanceOutcomeKind::Custom {
+                verdict,
+                reason,
+                detail,
+                missing_fields,
+            } => {
+                let idx = other_reasons.len();
+                other_reasons.push((verdict, reason, detail, missing_fields));
+                start_outcomes.push(InstanceStartOutcome::OtherRefusal(idx));
+            }
+        }
+        if eval.report.verdict != AdmissionVerdict::Fits
+            && eval.report.intended_transition != "already_running"
+        {
+            if eval.report.with_eviction.plan_available {
+                if !eval.report.with_eviction.victims.is_empty() {
+                    any_eviction_needed = true;
+                    for victim in &eval.report.with_eviction.victims {
+                        if seen_evict_victims
+                            .insert((victim.deployment_id.clone(), victim.instance_index))
+                        {
+                            all_eviction_victims.push(victim.clone());
+                        }
+                    }
+                }
+            } else {
+                all_eviction_plans_available = false;
+                if first_eviction_failure.is_none() {
+                    first_eviction_failure = Some((
+                        eval.report
+                            .with_eviction
+                            .reason
+                            .clone()
+                            .or_else(|| eval.report.reason.clone())
+                            .unwrap_or_else(|| "insufficient_capacity".into()),
+                        eval.report
+                            .with_eviction
+                            .detail
+                            .clone()
+                            .or_else(|| eval.report.detail.clone()),
+                    ));
+                }
+            }
+        }
+        instance_reports.push(eval.report);
+    }
+
+    // Determine intended_transition summary.
+    let mut has_cold = false;
+    let mut has_wake = false;
+    let mut has_join = false;
+    for inst in &instance_reports {
+        match inst.intended_transition {
+            "cold_start" => has_cold = true,
+            "wake" => has_wake = true,
+            "join_initialize" | "join_restore" => has_join = true,
+            _ => {}
+        }
+    }
+    let intended_transition = match (has_cold, has_wake, has_join) {
+        (true, true, _) => "mixed",
+        (true, false, _) => "cold_start",
+        (false, true, _) => "wake",
+        (false, false, true) => "join",
+        (false, false, false) => "none",
+    };
+
+    // Aggregate ordinary Start outcome via the shared pure aggregator.
+    let aggregate = aggregate_start_outcomes(&start_outcomes, false);
+    let (verdict, reason, detail, missing_fields) = match aggregate {
+        AggregateStartOutcome::Started => (AdmissionVerdict::Fits, None, None, Vec::new()),
+        AggregateStartOutcome::AlreadyRunning => (
+            AdmissionVerdict::DoesNotFit,
+            Some("deployment_already_running".into()),
+            Some("all active instances are already running".into()),
+            Vec::new(),
+        ),
+        AggregateStartOutcome::StartupRequiresEmptyHost => {
+            let v = if all_eviction_plans_available && any_eviction_needed {
+                AdmissionVerdict::NeedsRoom
+            } else {
+                AdmissionVerdict::DoesNotFit
+            };
+            let first_detail = instance_reports.iter().find_map(|i| i.detail.clone());
+            (
+                v,
+                Some("startup_requires_empty_host".into()),
+                first_detail,
+                Vec::new(),
+            )
+        }
+        AggregateStartOutcome::HostIneligible => (
+            AdmissionVerdict::DoesNotFit,
+            Some("host_ineligible".into()),
+            instance_reports.iter().find_map(|i| i.detail.clone()),
+            Vec::new(),
+        ),
+        AggregateStartOutcome::PlacementGate { code, detail } => {
+            let verdict = if code == "checkpoint_digest_pending" {
+                AdmissionVerdict::Unknown
+            } else {
+                AdmissionVerdict::DoesNotFit
+            };
+            (
+                verdict,
+                Some(code.to_owned()),
+                Some(bound_bytes(&detail, 512)),
+                Vec::new(),
+            )
+        }
+        AggregateStartOutcome::CapacityBeyondLimit { detail } => {
+            let first_code = first_capacity_code(&instance_reports)
+                .unwrap_or_else(|| "insufficient_capacity".into());
+            (
+                AdmissionVerdict::DoesNotFit,
+                Some(first_code),
+                Some(bound_bytes(&detail, 512)),
+                Vec::new(),
+            )
+        }
+        AggregateStartOutcome::CapacityBlocked { detail } => {
+            let code = first_capacity_code(&instance_reports)
+                .unwrap_or_else(|| "insufficient_capacity".into());
+            let v = if all_eviction_plans_available && any_eviction_needed {
+                AdmissionVerdict::NeedsRoom
+            } else {
+                AdmissionVerdict::DoesNotFit
+            };
+            (
+                v,
+                Some(code),
+                detail.map(|d| bound_bytes(&d, 512)),
+                Vec::new(),
+            )
+        }
+        AggregateStartOutcome::RuntimeRetained => {
+            let code = instance_reports
+                .iter()
+                .find_map(|i| i.reason.clone())
+                .unwrap_or_else(|| "runtime_retained".into());
+            let detail = instance_reports.iter().find_map(|i| i.detail.clone());
+            (AdmissionVerdict::DoesNotFit, Some(code), detail, Vec::new())
+        }
+        AggregateStartOutcome::OtherRefusal(idx) => {
+            let (mut v, r, d, mf) = other_reasons[idx].clone();
+            if v == AdmissionVerdict::DoesNotFit
+                && all_eviction_plans_available
+                && any_eviction_needed
+                && is_evictable_refusal(&r)
+            {
+                v = AdmissionVerdict::NeedsRoom;
+            }
+            (v, Some(r), d.map(|s| bound_bytes(&s, 512)), mf)
+        }
+    };
+
+    let with_eviction = if verdict == AdmissionVerdict::Fits {
+        let first = instance_reports.first();
+        EvictionProjection::no_eviction_needed(
+            Some(true),
+            first.and_then(|i| i.selected_host.clone()),
+            first.and_then(|i| i.selected_device.clone()),
+        )
+    } else if all_eviction_plans_available && any_eviction_needed {
+        let mut released_by_domain: BTreeMap<String, i64> = BTreeMap::new();
+        let mut remaining_by_domain: BTreeMap<String, i64> = BTreeMap::new();
+        for victim in &all_eviction_victims {
+            for (d, b) in &victim.released_bytes_by_domain {
+                *released_by_domain.entry(d.clone()).or_insert(0) += *b;
+            }
+            for (d, b) in &victim.remaining_bytes_by_domain {
+                *remaining_by_domain.entry(d.clone()).or_insert(0) += *b;
+            }
+        }
+        EvictionProjection {
+            plan_available: true,
+            // ADR 0048 §3: never claim physical admission after future cleanup
+            // is proven; a fresh reading after verified cleanup is required.
+            admitted_now: None,
+            reason: None,
+            detail: None,
+            host_id: instance_reports
+                .iter()
+                .find_map(|i| i.with_eviction.host_id.clone()),
+            device: instance_reports
+                .iter()
+                .find_map(|i| i.with_eviction.device.clone()),
+            victims: all_eviction_victims,
+            predicted_released_bytes_by_domain: released_by_domain,
+            predicted_remaining_bytes_by_domain: remaining_by_domain,
+            assumptions: vec![
+                "victims must drain and complete verified cleanup before arming".into(),
+                "fresh physical memory observations are still required after cleanup".into(),
+            ],
+        }
+    } else if let Some((code, detail)) = first_eviction_failure {
+        EvictionProjection::unavailable(code, detail)
+    } else {
+        EvictionProjection::unavailable(
+            reason
+                .clone()
+                .unwrap_or_else(|| "insufficient_capacity".into()),
+            detail.clone(),
+        )
+    };
+
+    Ok(DeploymentAdmissionReport {
+        api_version: "1",
+        snapshot_id: meta.snapshot_id.clone(),
+        cursor: meta.cursor.clone(),
+        ledger_epoch: meta.ledger_epoch.clone(),
+        session_epoch: meta.session_epoch.clone(),
+        collected_at_ms: input.now_ms,
+        deployment_id: deployment_id.to_owned(),
+        deployment_name,
+        revision,
+        intended_transition,
+        target_instances: targets,
+        verdict,
+        admitted_now: verdict.admitted_now(),
+        reason,
+        detail,
+        missing_fields,
+        instances: instance_reports,
+        with_eviction,
+    })
+}
+
+fn is_evictable_refusal(code: &str) -> bool {
+    matches!(
+        code,
+        "insufficient_capacity"
+            | "insufficient_memory"
+            | "startup_requires_empty_host"
+            | "host_occupied"
+            | "device_conflict"
+            | "category_limit"
+            | "no_host_fits"
+    )
+}
+
+fn first_capacity_code(instances: &[InstanceAdmissionReport]) -> Option<String> {
+    instances.iter().find_map(|i| {
+        i.reason
+            .as_ref()
+            .and_then(|r| (r != "deployment_already_running").then(|| r.clone()))
+    })
+}
+
+enum InstanceOutcomeKind {
+    Standard(InstanceStartOutcome),
+    Custom {
+        verdict: AdmissionVerdict,
+        reason: String,
+        detail: Option<String>,
+        missing_fields: Vec<String>,
+    },
+}
+
+struct InstanceEval {
+    report: InstanceAdmissionReport,
+    start_outcome: InstanceOutcomeKind,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_instance(
+    tx: &Transaction<'_>,
+    deployment_id: &str,
+    revision: i64,
+    instance: u32,
+    placement_spec: &Placement,
+    group_hosts: Option<&[String]>,
+    input: &AdmissionQueryInput,
+    hypothetical_pending: &mut Vec<(String, String, PhaseFootprint)>,
+    evict_assumed_charges: &mut Vec<(String, String, PhaseFootprint)>,
+    evict_assumed_released: &mut BTreeSet<String>,
+) -> Result<InstanceEval, AdmissionQueryError> {
+    type Row = (Option<i64>, Option<String>, String, String);
+    let row: Option<Row> = tx
+        .query_row(
+            "SELECT revision,host_id,observed_state,state FROM deployment_instances
+              WHERE deployment_id=?1 AND instance_index=?2",
+            params![deployment_id, instance],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let (_, last_host, observed_state, _lifecycle) = row.ok_or(AdmissionQueryError::NotFound)?;
+
+    // Check open lifecycle runs on this instance.
+    let open_run: Option<(String, String, i64)> = tx
+        .query_row(
+            "SELECT o.kind,r.state,r.revision FROM lifecycle_runs r JOIN operations o ON o.id=r.operation_id
+              WHERE r.deployment_id=?1 AND r.instance_index=?2 AND r.state IN ('queued','running','uncertain')
+              ORDER BY r.rowid DESC LIMIT 1",
+            params![deployment_id, instance],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    if let Some((kind, state, run_rev)) = open_run {
+        if state == "uncertain" {
+            return Ok(blocked_instance(
+                instance,
+                "uncertain",
+                "runtime_retained",
+                "instance has an uncertain lifecycle run; cleanup must be verified first",
+                InstanceStartOutcome::RuntimeRetained,
+            ));
+        }
+        if kind == "initialize" {
+            let same_runtime = crate::instances::runtime_revision(tx, deployment_id, run_rev)?
+                == crate::instances::runtime_revision(tx, deployment_id, revision)?;
+            if same_runtime {
+                return Ok(InstanceEval {
+                    report: InstanceAdmissionReport {
+                        instance_index: instance,
+                        current_state: "starting".into(),
+                        intended_transition: "join_initialize",
+                        verdict: AdmissionVerdict::Fits,
+                        admitted_now: Some(true),
+                        reason: None,
+                        detail: Some(
+                            "an initialization of this revision is already in flight".into(),
+                        ),
+                        missing_fields: Vec::new(),
+                        selected_host: last_host,
+                        selected_device: None,
+                        reclaims_parked: false,
+                        candidates: Vec::new(),
+                        with_eviction: EvictionProjection::no_eviction_needed(
+                            Some(true),
+                            None,
+                            None,
+                        ),
+                    },
+                    start_outcome: InstanceOutcomeKind::Standard(InstanceStartOutcome::Started),
+                });
+            }
+            return Ok(blocked_instance(
+                instance,
+                "starting",
+                "runtime_retained",
+                "an initialization of an earlier revision is still in flight",
+                InstanceStartOutcome::RuntimeRetained,
+            ));
+        }
+        if kind == "restore" {
+            return Ok(InstanceEval {
+                report: InstanceAdmissionReport {
+                    instance_index: instance,
+                    current_state: "starting".into(),
+                    intended_transition: "join_restore",
+                    verdict: AdmissionVerdict::Fits,
+                    admitted_now: Some(true),
+                    reason: None,
+                    detail: Some("a wake of this instance is already in flight".into()),
+                    missing_fields: Vec::new(),
+                    selected_host: last_host,
+                    selected_device: None,
+                    reclaims_parked: false,
+                    candidates: Vec::new(),
+                    with_eviction: EvictionProjection::no_eviction_needed(Some(true), None, None),
+                },
+                start_outcome: InstanceOutcomeKind::Standard(InstanceStartOutcome::Started),
+            });
+        }
+        if kind == "stop" {
+            return Ok(blocked_instance(
+                instance,
+                "stopping",
+                "still_stopping",
+                "instance stop is still settling; retry after cleanup completes",
+                InstanceStartOutcome::RuntimeRetained,
+            ));
+        }
+        return Ok(blocked_instance(
+            instance,
+            &observed_state,
+            "runtime_retained",
+            &format!("instance has a {kind} operation in progress"),
+            InstanceStartOutcome::RuntimeRetained,
+        ));
+    }
+
+    if already_running(tx, deployment_id, instance)? {
+        return Ok(InstanceEval {
+            report: InstanceAdmissionReport {
+                instance_index: instance,
+                current_state: "ready".into(),
+                intended_transition: "already_running",
+                verdict: AdmissionVerdict::DoesNotFit,
+                admitted_now: Some(false),
+                reason: Some("deployment_already_running".into()),
+                detail: Some("instance is already running and dispatch-open".into()),
+                missing_fields: Vec::new(),
+                selected_host: last_host,
+                selected_device: None,
+                reclaims_parked: false,
+                candidates: Vec::new(),
+                with_eviction: EvictionProjection::unavailable(
+                    "deployment_already_running",
+                    Some("instance is already running".into()),
+                ),
+            },
+            start_outcome: InstanceOutcomeKind::Standard(InstanceStartOutcome::AlreadyRunning),
+        });
+    }
+
+    // Check parked wake vs retained non-parked runtime vs cold start.
+    let holds_binding: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_bindings WHERE deployment_id=?1 AND instance_index=?2 AND state!='released')",
+        params![deployment_id, instance],
+        |r| r.get(0),
+    )?;
+    let is_wake = observed_state == "parked" && holds_binding;
+    if holds_binding && !is_wake {
+        return Ok(blocked_instance(
+            instance,
+            &observed_state,
+            "runtime_retained",
+            "instance still holds a retained runtime binding",
+            InstanceStartOutcome::RuntimeRetained,
+        ));
+    }
+
+    let owner = instance_owner_id(deployment_id, instance);
+
+    // Check queue capacity (`max_pending_total`) on cold starts.
+    let outstanding_initializes: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM lifecycle_runs r JOIN operations o ON o.id=r.operation_id
+          WHERE o.kind='initialize' AND r.state NOT IN ('succeeded','failed')",
+        [],
+        |r| r.get(0),
+    )?;
+
+    // Build candidate hosts using the EXACT same `placement::candidates` builder as Start!
+    let eligible = input.eligible_hosts.as_ref();
+    let mut hosts_no_reclaim =
+        placement::candidates(tx, deployment_id, revision, instance, eligible, false)?;
+    let mut hosts_with_reclaim =
+        placement::candidates(tx, deployment_id, revision, instance, eligible, true)?;
+
+    // Apply hypothetical pending charges from earlier instances of this same deployment.
+    for hosts in [&mut hosts_no_reclaim, &mut hosts_with_reclaim] {
+        for c in hosts.iter_mut() {
+            for (on, charged_owner, footprint) in hypothetical_pending.iter() {
+                if on == &c.host_id && !c.ledger.owners.contains_key(charged_owner) {
+                    c.ledger
+                        .owners
+                        .insert(charged_owner.clone(), footprint.clone());
+                    c.instances_here += 1;
+                }
+            }
+        }
+    }
+
+    // For a parked wake, restrict to sticky host and wake peak footprint (mirroring `switching::plan_in`).
+    let mut sticky_device: Option<String> = None;
+    if is_wake {
+        let parked_host = last_host.as_deref();
+        sticky_device = tx
+            .query_row(
+                "SELECT COALESCE(device_set,device) FROM deployment_instances WHERE deployment_id=?1 AND instance_index=?2",
+                params![deployment_id, instance],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        if let Some(host_name) = parked_host {
+            let (source, e, _) = super::park::launch(tx, deployment_id, instance)?;
+            let peak = super::park::charged_footprints(tx, &source, &e)?.wake;
+            for hosts in [&mut hosts_no_reclaim, &mut hosts_with_reclaim] {
+                hosts.retain(|c| c.host_id == host_name);
+                for c in hosts.iter_mut() {
+                    c.footprint = peak.clone();
+                    c.whole_host = false;
+                    c.device_options.clear();
+                    if c.gate.is_some_and(|gate| {
+                        gate != keystone_config::topology::LOCAL_TP_CAPABILITY_MISSING
+                            && placement::PLACEMENT_REFUSALS.contains(&gate)
+                    }) {
+                        c.gate = None;
+                        c.gate_detail = None;
+                    }
+                }
+            }
+        }
+    }
+
+    // For a multi-node group, adjust candidate footprints to member cold/wake footprints.
+    if let Some(hosts) = group_hosts {
+        let member_owners: BTreeMap<String, String> = hosts
+            .iter()
+            .enumerate()
+            .map(|(rank, host)| {
+                (
+                    host.clone(),
+                    crate::groups::member_owner_id(deployment_id, instance, rank as u32),
+                )
+            })
+            .collect();
+        for candidates in [&mut hosts_no_reclaim, &mut hosts_with_reclaim] {
+            candidates.retain(|c| member_owners.contains_key(&c.host_id));
+            for c in candidates.iter_mut() {
+                let (raw, _) = frozen_on_host(tx, deployment_id, revision, Some(&c.host_id))?;
+                let e = decode_effective_snapshot(&raw)
+                    .map_err(|_| AdmissionQueryError::CorruptData)?;
+                c.footprint = if is_wake {
+                    super::park::wake_peak(&e)
+                } else {
+                    super::phase(&e.resources.cold, ResourcePhase::Cold)
+                };
+                c.whole_host = false;
+                c.device_options.clear();
+            }
+        }
+    }
+
+    // Build detailed candidate reports for EVERY resolved candidate host.
+    let mut candidate_reports = Vec::with_capacity(hosts_no_reclaim.len());
+    let mut evict_hosts: Vec<HostCandidate> = hosts_with_reclaim.clone();
+    for c in &mut evict_hosts {
+        for released in evict_assumed_released.iter() {
+            c.ledger.owners.remove(released);
+        }
+        for (on, charged_owner, footprint) in evict_assumed_charges.iter() {
+            if on == &c.host_id {
+                c.ledger
+                    .owners
+                    .insert(charged_owner.clone(), footprint.clone());
+                c.instances_here += 1;
+            }
+        }
+    }
+
+    let planning_obs: switching::PlanningObservations = input
+        .observations
+        .iter()
+        .map(|(h, o)| (h.clone(), (o.samples.clone(), o.residents.clone())))
+        .collect();
+    let activity_fn = |d: &str, g: i64| input.last_activity(d, g);
+
+    // Evaluate each candidate host in detail.
+    let mut best_eviction: Option<(usize, usize, u32, String, EvictionProjection, Vec<String>)> =
+        None;
+    for (idx, c_no_reclaim) in hosts_no_reclaim.iter().enumerate() {
+        let c_with_reclaim = &hosts_with_reclaim[idx];
+        let c_evict = &evict_hosts[idx];
+        let cand_owner = match group_hosts {
+            Some(hosts) => hosts
+                .iter()
+                .position(|h| h == &c_no_reclaim.host_id)
+                .map(|rank| crate::groups::member_owner_id(deployment_id, instance, rank as u32))
+                .unwrap_or_else(|| owner.clone()),
+            None => owner.clone(),
+        };
+        let (cand_report, victim_owner_ids) = evaluate_candidate_host(
+            tx,
+            deployment_id,
+            revision,
+            instance,
+            &cand_owner,
+            is_wake,
+            if is_wake {
+                None
+            } else {
+                placement_spec.max_per_host
+            },
+            c_no_reclaim,
+            c_with_reclaim,
+            c_evict,
+            input,
+            &planning_obs,
+            &activity_fn,
+            outstanding_initializes,
+        )?;
+        if cand_report.with_eviction.plan_available && !cand_report.with_eviction.victims.is_empty()
+        {
+            let vcount = cand_report.with_eviction.victims.len();
+            let last_ready = cand_report
+                .with_eviction
+                .victims
+                .iter()
+                .filter(|v| !v.serves_elsewhere)
+                .count();
+            let key = (
+                vcount,
+                last_ready,
+                c_evict.instances_here,
+                c_evict.host_id.clone(),
+            );
+            let better = match &best_eviction {
+                None => true,
+                Some((bv, bl, bi, bh, _, _)) => key < (*bv, *bl, *bi, bh.clone()),
+            };
+            if better {
+                best_eviction = Some((
+                    vcount,
+                    last_ready,
+                    c_evict.instances_here,
+                    c_evict.host_id.clone(),
+                    cand_report.with_eviction.clone(),
+                    victim_owner_ids,
+                ));
+            }
+        }
+        candidate_reports.push(cand_report);
+    }
+
+    // Now run the EXACT shared placement evaluator (`evaluate_placement` or `evaluate_group_placement`).
+    if let Some(hosts) = group_hosts {
+        let owners: BTreeMap<String, String> = hosts
+            .iter()
+            .enumerate()
+            .map(|(rank, host)| {
+                (
+                    host.clone(),
+                    crate::groups::member_owner_id(deployment_id, instance, rank as u32),
+                )
+            })
+            .collect();
+        let head_owner = hosts
+            .first()
+            .and_then(|h| owners.get(h))
+            .cloned()
+            .unwrap_or_default();
+        return Ok(finalize_group_instance(
+            instance,
+            is_wake,
+            &observed_state,
+            &hosts_no_reclaim,
+            &hosts_with_reclaim,
+            &owners,
+            &head_owner,
+            candidate_reports,
+        ));
+    }
+
+    let placement_outcome = evaluate_placement(
+        &hosts_no_reclaim,
+        &hosts_with_reclaim,
+        &owner,
+        placement::strategy(placement_spec),
+        if is_wake {
+            None
+        } else {
+            placement_spec.max_per_host
+        },
+        last_host.as_deref(),
+    );
+
+    match placement_outcome {
+        PlacementOutcome::Admitted {
+            placement,
+            reclaims_parked,
+        } => {
+            let chosen_report = candidate_reports
+                .iter()
+                .find(|c| c.host_id == placement.host_id);
+            let selected_device = sticky_device.or(placement.device.clone());
+            // Check physical admission on the chosen candidate host!
+            let (verdict, reason, detail, missing_fields, start_outcome) = match chosen_report {
+                Some(r) if r.verdict == AdmissionVerdict::Fits => {
+                    // Add hypothetical steady charge for subsequent instances of this deployment.
+                    if let Ok((raw, _)) = frozen_on_device(
+                        tx,
+                        deployment_id,
+                        revision,
+                        Some(&placement.host_id),
+                        selected_device.as_deref(),
+                    ) {
+                        if let Ok(e) = decode_effective_snapshot(&raw) {
+                            if let Ok(steady) = super::startup::prospective_steady(
+                                tx,
+                                deployment_id,
+                                revision,
+                                instance,
+                                &placement.host_id,
+                                &e,
+                            ) {
+                                hypothetical_pending.push((
+                                    placement.host_id.clone(),
+                                    owner.clone(),
+                                    steady.clone(),
+                                ));
+                                evict_assumed_charges.push((
+                                    placement.host_id.clone(),
+                                    owner.clone(),
+                                    steady,
+                                ));
+                            }
+                        }
+                    }
+                    (
+                        AdmissionVerdict::Fits,
+                        None,
+                        None,
+                        Vec::new(),
+                        InstanceOutcomeKind::Standard(InstanceStartOutcome::Started),
+                    )
+                }
+                Some(r) if r.verdict == AdmissionVerdict::Unknown => {
+                    let reason = r
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| ADMISSION_EVIDENCE_MISSING.into());
+                    (
+                        AdmissionVerdict::Unknown,
+                        Some(reason.clone()),
+                        r.detail.clone(),
+                        r.missing_fields.clone(),
+                        InstanceOutcomeKind::Custom {
+                            verdict: AdmissionVerdict::Unknown,
+                            reason,
+                            detail: r.detail.clone(),
+                            missing_fields: r.missing_fields.clone(),
+                        },
+                    )
+                }
+                Some(r) => {
+                    // Ledger fit succeeded, but physical admission (or queue limit) refused!
+                    let reason = r
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "insufficient_memory".into());
+                    let verdict =
+                        if r.with_eviction.plan_available && !r.with_eviction.victims.is_empty() {
+                            AdmissionVerdict::NeedsRoom
+                        } else {
+                            AdmissionVerdict::DoesNotFit
+                        };
+                    (
+                        verdict,
+                        Some(reason.clone()),
+                        r.detail.clone(),
+                        r.missing_fields.clone(),
+                        InstanceOutcomeKind::Custom {
+                            verdict,
+                            reason,
+                            detail: r.detail.clone(),
+                            missing_fields: r.missing_fields.clone(),
+                        },
+                    )
+                }
+                None => (
+                    AdmissionVerdict::Unknown,
+                    Some(ADMISSION_EVIDENCE_MISSING.into()),
+                    Some("selected host candidate could not be inspected".into()),
+                    vec!["candidates".into()],
+                    InstanceOutcomeKind::Custom {
+                        verdict: AdmissionVerdict::Unknown,
+                        reason: ADMISSION_EVIDENCE_MISSING.into(),
+                        detail: Some("selected host candidate could not be inspected".into()),
+                        missing_fields: vec!["candidates".into()],
+                    },
+                ),
+            };
+            let with_eviction = if verdict == AdmissionVerdict::Fits {
+                EvictionProjection::no_eviction_needed(
+                    Some(true),
+                    Some(placement.host_id.clone()),
+                    selected_device.clone(),
+                )
+            } else if let Some((_, _, _, host_id, proj, victim_owners)) = best_eviction {
+                for vo in victim_owners {
+                    evict_assumed_released.insert(vo);
+                }
+                let _ = host_id;
+                proj
+            } else {
+                EvictionProjection::unavailable(
+                    reason
+                        .clone()
+                        .unwrap_or_else(|| "insufficient_memory".into()),
+                    detail.clone(),
+                )
+            };
+            Ok(InstanceEval {
+                report: InstanceAdmissionReport {
+                    instance_index: instance,
+                    current_state: observed_state,
+                    intended_transition: if is_wake { "wake" } else { "cold_start" },
+                    verdict,
+                    admitted_now: verdict.admitted_now(),
+                    reason,
+                    detail,
+                    missing_fields,
+                    selected_host: Some(placement.host_id),
+                    selected_device,
+                    reclaims_parked,
+                    candidates: candidate_reports,
+                    with_eviction,
+                },
+                start_outcome,
+            })
+        }
+        PlacementOutcome::Refused {
+            code,
+            detail,
+            beyond_limits,
+            ..
+        } => {
+            let is_gate = keystone_config::lmcache::PLACEMENT_REFUSALS.contains(&code)
+                || keystone_config::tensorfold_native::PLACEMENT_REFUSALS.contains(&code)
+                || placement::PLACEMENT_REFUSALS.contains(&code);
+            let (verdict, with_eviction) =
+                if let Some((_, _, _, evict_host, proj, victim_owners)) = best_eviction {
+                    for vo in victim_owners {
+                        evict_assumed_released.insert(vo);
+                    }
+                    if let Ok((raw, _)) = frozen_on_device(
+                        tx,
+                        deployment_id,
+                        revision,
+                        Some(&evict_host),
+                        proj.device.as_deref(),
+                    ) {
+                        if let Ok(e) = decode_effective_snapshot(&raw) {
+                            if let Ok(steady) = super::startup::prospective_steady(
+                                tx,
+                                deployment_id,
+                                revision,
+                                instance,
+                                &evict_host,
+                                &e,
+                            ) {
+                                evict_assumed_charges.push((evict_host, owner, steady));
+                            }
+                        }
+                    }
+                    (AdmissionVerdict::NeedsRoom, proj)
+                } else {
+                    let v = if code == "checkpoint_digest_pending" {
+                        AdmissionVerdict::Unknown
+                    } else {
+                        AdmissionVerdict::DoesNotFit
+                    };
+                    (
+                        v,
+                        EvictionProjection::unavailable(code, Some(detail.clone())),
+                    )
+                };
+            Ok(InstanceEval {
+                report: InstanceAdmissionReport {
+                    instance_index: instance,
+                    current_state: observed_state,
+                    intended_transition: if is_wake { "wake" } else { "cold_start" },
+                    verdict,
+                    admitted_now: verdict.admitted_now(),
+                    reason: Some(code.to_owned()),
+                    detail: Some(bound_bytes(&detail, 512)),
+                    missing_fields: Vec::new(),
+                    selected_host: None,
+                    selected_device: sticky_device,
+                    reclaims_parked: false,
+                    candidates: candidate_reports,
+                    with_eviction,
+                },
+                start_outcome: InstanceOutcomeKind::Standard(InstanceStartOutcome::Unplaceable {
+                    code,
+                    detail,
+                    beyond_limits,
+                    is_gate,
+                }),
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_group_instance(
+    instance: u32,
+    is_wake: bool,
+    observed_state: &str,
+    members_no_reclaim: &[HostCandidate],
+    members_with_reclaim: &[HostCandidate],
+    owners: &BTreeMap<String, String>,
+    head_owner: &str,
+    candidate_reports: Vec<CandidateAdmissionReport>,
+) -> InstanceEval {
+    match evaluate_group_placement(members_no_reclaim, members_with_reclaim, owners, head_owner) {
+        GroupPlacementOutcome::Admitted { reclaims_parked } => {
+            if let Some(unknown) = candidate_reports
+                .iter()
+                .find(|c| c.verdict == AdmissionVerdict::Unknown)
+            {
+                let reason = unknown
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| ADMISSION_EVIDENCE_MISSING.into());
+                return InstanceEval {
+                    report: InstanceAdmissionReport {
+                        instance_index: instance,
+                        current_state: observed_state.to_owned(),
+                        intended_transition: if is_wake { "wake" } else { "cold_start" },
+                        verdict: AdmissionVerdict::Unknown,
+                        admitted_now: None,
+                        reason: Some(reason.clone()),
+                        detail: unknown.detail.clone(),
+                        missing_fields: unknown.missing_fields.clone(),
+                        selected_host: None,
+                        selected_device: None,
+                        reclaims_parked,
+                        candidates: candidate_reports.clone(),
+                        with_eviction: EvictionProjection::unavailable(
+                            reason.clone(),
+                            unknown.detail.clone(),
+                        ),
+                    },
+                    start_outcome: InstanceOutcomeKind::Custom {
+                        verdict: AdmissionVerdict::Unknown,
+                        reason,
+                        detail: unknown.detail.clone(),
+                        missing_fields: unknown.missing_fields.clone(),
+                    },
+                };
+            }
+            if let Some(refused) = candidate_reports
+                .iter()
+                .find(|c| c.verdict != AdmissionVerdict::Fits)
+            {
+                let reason = refused
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "insufficient_memory".into());
+                return InstanceEval {
+                    report: InstanceAdmissionReport {
+                        instance_index: instance,
+                        current_state: observed_state.to_owned(),
+                        intended_transition: if is_wake { "wake" } else { "cold_start" },
+                        verdict: AdmissionVerdict::DoesNotFit,
+                        admitted_now: Some(false),
+                        reason: Some(reason.clone()),
+                        detail: refused.detail.clone(),
+                        missing_fields: Vec::new(),
+                        selected_host: None,
+                        selected_device: None,
+                        reclaims_parked,
+                        candidates: candidate_reports.clone(),
+                        with_eviction: EvictionProjection::unavailable(
+                            reason.clone(),
+                            refused.detail.clone(),
+                        ),
+                    },
+                    start_outcome: InstanceOutcomeKind::Custom {
+                        verdict: AdmissionVerdict::DoesNotFit,
+                        reason,
+                        detail: refused.detail.clone(),
+                        missing_fields: Vec::new(),
+                    },
+                };
+            }
+            InstanceEval {
+                report: InstanceAdmissionReport {
+                    instance_index: instance,
+                    current_state: observed_state.to_owned(),
+                    intended_transition: if is_wake { "wake" } else { "cold_start" },
+                    verdict: AdmissionVerdict::Fits,
+                    admitted_now: Some(true),
+                    reason: None,
+                    detail: None,
+                    missing_fields: Vec::new(),
+                    selected_host: None,
+                    selected_device: None,
+                    reclaims_parked,
+                    candidates: candidate_reports,
+                    with_eviction: EvictionProjection::no_eviction_needed(Some(true), None, None),
+                },
+                start_outcome: InstanceOutcomeKind::Standard(InstanceStartOutcome::Started),
+            }
+        }
+        GroupPlacementOutcome::Refused {
+            code,
+            detail,
+            beyond_limits,
+            ..
+        } => {
+            let is_gate = keystone_config::lmcache::PLACEMENT_REFUSALS.contains(&code)
+                || keystone_config::tensorfold_native::PLACEMENT_REFUSALS.contains(&code)
+                || placement::PLACEMENT_REFUSALS.contains(&code);
+            let all_hosts_evictable = !candidate_reports.is_empty()
+                && candidate_reports
+                    .iter()
+                    .all(|c| c.verdict == AdmissionVerdict::Fits || c.with_eviction.plan_available);
+            let mut victims = Vec::new();
+            let mut released = BTreeMap::new();
+            let mut remaining = BTreeMap::new();
+            if all_hosts_evictable {
+                let mut seen = BTreeSet::new();
+                for c in &candidate_reports {
+                    for v in &c.with_eviction.victims {
+                        if seen.insert((v.deployment_id.clone(), v.instance_index)) {
+                            for (d, b) in &v.released_bytes_by_domain {
+                                *released.entry(d.clone()).or_insert(0) += *b;
+                            }
+                            for (d, b) in &v.remaining_bytes_by_domain {
+                                *remaining.entry(d.clone()).or_insert(0) += *b;
+                            }
+                            victims.push(v.clone());
+                        }
+                    }
+                }
+            }
+            let (verdict, with_eviction) = if all_hosts_evictable && !victims.is_empty() {
+                (
+                    AdmissionVerdict::NeedsRoom,
+                    EvictionProjection {
+                        plan_available: true,
+                        admitted_now: None,
+                        reason: None,
+                        detail: None,
+                        host_id: None,
+                        device: None,
+                        victims,
+                        predicted_released_bytes_by_domain: released,
+                        predicted_remaining_bytes_by_domain: remaining,
+                        assumptions: vec![
+                            "every group member host must complete verified victim cleanup".into(),
+                            "fresh physical memory observations are still required after cleanup"
+                                .into(),
+                        ],
+                    },
+                )
+            } else {
+                (
+                    AdmissionVerdict::DoesNotFit,
+                    EvictionProjection::unavailable(code, Some(detail.clone())),
+                )
+            };
+            InstanceEval {
+                report: InstanceAdmissionReport {
+                    instance_index: instance,
+                    current_state: observed_state.to_owned(),
+                    intended_transition: if is_wake { "wake" } else { "cold_start" },
+                    verdict,
+                    admitted_now: verdict.admitted_now(),
+                    reason: Some(code.to_owned()),
+                    detail: Some(bound_bytes(&detail, 512)),
+                    missing_fields: Vec::new(),
+                    selected_host: None,
+                    selected_device: None,
+                    reclaims_parked: false,
+                    candidates: candidate_reports,
+                    with_eviction,
+                },
+                start_outcome: InstanceOutcomeKind::Standard(InstanceStartOutcome::Unplaceable {
+                    code,
+                    detail,
+                    beyond_limits,
+                    is_gate,
+                }),
+            }
+        }
+    }
+}
+
+fn blocked_instance(
+    instance: u32,
+    state: &str,
+    code: &str,
+    detail: &str,
+    outcome: InstanceStartOutcome,
+) -> InstanceEval {
+    InstanceEval {
+        report: InstanceAdmissionReport {
+            instance_index: instance,
+            current_state: state.to_owned(),
+            intended_transition: "blocked",
+            verdict: AdmissionVerdict::DoesNotFit,
+            admitted_now: Some(false),
+            reason: Some(code.to_owned()),
+            detail: Some(bound_bytes(detail, 512)),
+            missing_fields: Vec::new(),
+            selected_host: None,
+            selected_device: None,
+            reclaims_parked: false,
+            candidates: Vec::new(),
+            with_eviction: EvictionProjection::unavailable(code, Some(detail.to_owned())),
+        },
+        start_outcome: InstanceOutcomeKind::Standard(outcome),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_candidate_host(
+    tx: &Transaction<'_>,
+    deployment_id: &str,
+    revision: i64,
+    instance: u32,
+    owner: &str,
+    is_wake: bool,
+    max_per_host: Option<u32>,
+    c: &HostCandidate,
+    c_with_reclaim: &HostCandidate,
+    c_evict: &HostCandidate,
+    input: &AdmissionQueryInput,
+    planning_obs: &switching::PlanningObservations,
+    activity: &dyn Fn(&str, i64) -> Option<i64>,
+    outstanding_initializes: i64,
+) -> Result<(CandidateAdmissionReport, Vec<String>), AdmissionQueryError> {
+    let host_id = &c.host_id;
+    let (raw, _) = frozen_on_host(tx, deployment_id, revision, Some(host_id))?;
+    let e = decode_effective_snapshot(&raw).map_err(|_| AdmissionQueryError::CorruptData)?;
+    let profile_name: Option<String> = tx
+        .query_row(
+            "SELECT COALESCE(json_extract(h.source_json,'$.runtime_profile'),
+                             (SELECT json_extract(s.config_json,'$.runtime_profile')
+                                FROM managed_configuration_sources s
+                               WHERE s.deployment_id=h.deployment_id AND s.revision=h.revision))
+               FROM host_effective_revisions h
+              WHERE h.deployment_id=?1 AND h.revision=?2 AND h.host_id=?3",
+            params![deployment_id, revision, host_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    let profile = CandidateProfileView {
+        name: profile_name,
+        engine: format!("{:?}", e.profile.engine).to_lowercase(),
+        executable: e.profile.executable.clone(),
+        build_fingerprint: e.profile.build_fingerprint.clone(),
+    };
+    let devices: Vec<String> = e.selected_devices.iter().map(|d| d.id.clone()).collect();
+
+    // Raw startup estimate + selected startup reservation + measurement match identity.
+    let known = known_weights_with_source(tx, deployment_id, revision)?;
+    let estimate = startup_estimate(&e, known);
+    let frozen = frozen_plan_startup(tx, deployment_id, revision, &e, &c.lmcache_bytes)?;
+    let lookup = measurement_lookup(tx, deployment_id, revision, &e)?;
+    let selected_provenance = if frozen.whole_host {
+        StartupProvenance::WholeHost
+    } else if frozen.estimated {
+        StartupProvenance::Default
+    } else if frozen.bytes.is_some() || !frozen.domains.is_empty() {
+        StartupProvenance::Measured
+    } else {
+        startup_budget(&e).provenance
+    };
+    let selected_startup_bytes: i64 = c
+        .footprint
+        .allocations
+        .iter()
+        .fold(0_i64, |sum, a| sum.saturating_add(a.bytes));
+    let startup_view = CandidateStartupView {
+        estimate: estimate.clone(),
+        selected_startup_bytes,
+        selected_provenance,
+        whole_host_substituted: frozen.whole_host,
+        measurement: MeasurementMatchView {
+            evidence_version: lookup.evidence_version,
+            evidence_identity: lookup.evidence_identity,
+            matched_domains: lookup.matched_domains,
+            nonmatch_reason: lookup.nonmatch_reason,
+        },
+    };
+
+    // Policy and cached physical observations for this host.
+    let policy = read_selected_policy(tx, host_id).map_err(|_| AdmissionQueryError::CorruptData)?;
+    let cached = input.observations.get(host_id);
+    let observations: Vec<MemoryObservation> =
+        cached.map(|o| o.samples.clone()).unwrap_or_default();
+    let residents: Vec<ProcessResident> = cached.map(|o| o.residents.clone()).unwrap_or_default();
+
+    // Build ledger and resident floors for physical admission parity with `arm_step`.
+    let ledger_full = read_snapshot(tx).map_err(|_| AdmissionQueryError::CorruptData)?;
+    let mut scoped_actual =
+        scoped_to_domain_hosts(tx, &ledger_full, c.limits.iter().map(|l| l.domain.as_str()))
+            .map_err(|_| AdmissionQueryError::CorruptData)?;
+    let floors = match &policy {
+        Some(policy) => {
+            super::observed_floors(tx, &scoped_actual, owner, policy, &observations, &residents)?
+        }
+        None => Vec::new(),
+    };
+
+    // Determine the exact candidate footprint (selected device if multi-GPU fits),
+    // mirroring `evaluate_placement`: try without reclaiming parked capacity,
+    // then fall back to counting reclaimable parked capacity (SPEC §6.5 / W5).
+    let eval_ledger = |cand: &HostCandidate| {
+        if let Some(code) = cand.gate {
+            Err(HostRefusal::Gate(code))
+        } else if !cand.eligible {
+            Err(HostRefusal::Ineligible)
+        } else if !is_wake && max_per_host.is_some_and(|max| cand.instances_here >= max) {
+            Err(HostRefusal::MaxPerHost)
+        } else if cand.occupied {
+            Err(HostRefusal::Occupied)
+        } else if cand.whole_host && cand.ledger.owners.keys().any(|other| other != owner) {
+            Err(HostRefusal::RequiresEmptyHost)
+        } else {
+            candidate_fits(cand, owner)
+        }
+    };
+    let (ledger_result, active_candidate, reclaims_parked_here) = match eval_ledger(c) {
+        Ok(ok) => (Ok(ok), c, false),
+        Err(initial_err) => match eval_ledger(c_with_reclaim) {
+            Ok(ok) => (Ok(ok), c_with_reclaim, true),
+            Err(_) => (Err(initial_err), c, false),
+        },
+    };
+    let chosen_device = ledger_result.as_ref().ok().and_then(|(_, d)| d.as_deref());
+    let chosen_footprint = selected_footprint(active_candidate, chosen_device)?;
+
+    // Also include candidate's pending steady/cold context for physical metrics.
+    // Note: `c.ledger` already has `steady_view` + pending charges; for physical
+    // admission (`admit_phase`), `arm_step` checks against `scoped_actual`
+    // (actual durable ledger on the host's domains).
+    let _ = &mut scoped_actual;
+    let ttl_ms = policy
+        .as_ref()
+        .map(|p| p.controls.observation_ttl_ms)
+        .unwrap_or(0);
+    let domain_metrics = domain_admission_metrics(
+        &c.ledger,
+        owner,
+        chosen_footprint,
+        &c.limits,
+        &observations,
+        &floors,
+        input.now_ms,
+        ttl_ms,
+    );
+
+    let domains: Vec<DomainAdmissionView> = domain_metrics
+        .into_iter()
+        .map(|m| {
+            let est_domain = estimate.domains.iter().find(|d| d.domain == m.domain);
+            let memory = e
+                .host
+                .domains
+                .get(&m.domain)
+                .map(|d| d.memory)
+                .or_else(|| est_domain.map(|d| d.memory))
+                .unwrap_or(DomainMemory::Unified);
+            let steady_bytes = est_domain.map(|d| d.steady_bytes).unwrap_or(0);
+            let domain_prov = if frozen.whole_host
+                && (memory == DomainMemory::Unified || memory == DomainMemory::Distinct)
+            {
+                StartupProvenance::WholeHost
+            } else if frozen.domains.contains_key(&m.domain) && !frozen.estimated {
+                StartupProvenance::Measured
+            } else if frozen.estimated && memory == DomainMemory::Distinct {
+                StartupProvenance::Default
+            } else {
+                est_domain
+                    .map(|d| d.input_provenance)
+                    .unwrap_or(selected_provenance)
+            };
+            DomainAdmissionView {
+                domain: m.domain,
+                memory,
+                steady_bytes,
+                estimated_startup_bytes: est_domain.and_then(|d| d.estimated_startup_bytes),
+                selected_startup_bytes: m.candidate_transition_bytes,
+                selected_provenance: domain_prov,
+                managed_limit_bytes: m.managed_limit_bytes,
+                host_kv_limit_bytes: m.host_kv_limit_bytes,
+                parked_limit_bytes: m.parked_limit_bytes,
+                free_reserve_bytes: m.free_reserve_bytes,
+                candidate_transition_bytes: m.candidate_transition_bytes,
+                candidate_replaced_parked_bytes: m.candidate_replaced_parked_bytes,
+                already_held_bytes: m.already_held_bytes,
+                managed_shortfall_bytes: m.managed_shortfall_bytes,
+                observed_capacity_bytes: m.observed_capacity_bytes,
+                observed_available_bytes: m.observed_available_bytes,
+                observed_at_ms: m.observed_at_ms,
+                observation_age_ms: m.observation_age_ms,
+                observation_fresh: m.observation_fresh,
+                physical_required_free_bytes: m.physical_required_free_bytes,
+                physical_shortfall_bytes: m.physical_shortfall_bytes,
+                ledger_fits: m.ledger_fits,
+                physical_fits: m.physical_fits,
+            }
+        })
+        .collect();
+
+    // Offer victims & evaluate the shared `--evict` policy on this host!
+    let offered = offer_victims(tx, c_evict, deployment_id, &input.protected, activity)?;
+    let occupants = if c_evict.occupied {
+        host_occupants(tx, host_id, deployment_id, instance)?
+    } else {
+        Vec::new()
+    };
+    let offered_owners: BTreeSet<String> = offered.by_owner.keys().cloned().collect();
+    let evict_floors = planning_floors(tx, c_evict, owner, planning_obs)?;
+    let room = |state: &LedgerSnapshot| match &evict_floors {
+        Some((obs, fl)) => observed_room(&c_evict.ledger, &c_evict.limits, obs, fl, state),
+        None => true,
+    };
+
+    // Inspect EVERY resident owner on this host's domains (Ready, parked,
+    // starting, stopping, uncertain, group member, independent/cache/install).
+    let reclaimable_parked: BTreeSet<String> = super::park::reclaimable_parked_owners(tx)?
+        .into_iter()
+        .collect();
+    let (resident_owners, blocking_owners) = collect_resident_owners(
+        tx,
+        &c.ledger,
+        owner,
+        deployment_id,
+        c.whole_host,
+        &offered,
+        &reclaimable_parked,
+        &input.protected,
+        ledger_result.is_err(),
+    )?;
+
+    // Hypothetical `fits_if_released`: does this candidate fit if all other
+    // owners were removed from the ledger?
+    let fits_if_released =
+        {
+            let mut empty = c.ledger.clone();
+            empty.owners.retain(|id, _| id == owner);
+            if c.gate.is_some() || !c.eligible {
+                Some(false)
+            } else if !c.device_options.is_empty() {
+                Some(c.device_options.iter().any(|opt| {
+                    fits(&empty, owner, &opt.footprint, &c.limits, c.max_parked).is_ok()
+                }))
+            } else {
+                Some(fits(&empty, owner, &c.footprint, &c.limits, c.max_parked).is_ok())
+            }
+        };
+
+    // Evaluate physical admission on actual host ledger when ledger placement succeeds.
+    // When SPEC §6.5 (W5) parked reclamation is needed, forecast removal of
+    // reclaimable parked owners restoring only verified resident floors (never
+    // unverified ledger reservations), matching `placement::check_fit`.
+    let physical_outcome = match &policy {
+        Some(policy) => {
+            let mut phys_ledger = scoped_actual.clone();
+            let mut phys_obs = observations.clone();
+            let mut phys_floors = floors.clone();
+            if reclaims_parked_here {
+                for parked_owner in &reclaimable_parked {
+                    if phys_ledger.owners.contains_key(parked_owner) {
+                        keystone_scheduler::sequence::forecast_removal(
+                            &mut phys_ledger,
+                            &mut phys_obs,
+                            &mut phys_floors,
+                            parked_owner,
+                        );
+                    }
+                }
+            }
+            evaluate_physical_admission(
+                &phys_ledger,
+                owner,
+                chosen_footprint,
+                AdmissionContext::new(
+                    &phys_obs,
+                    &c.limits,
+                    input.now_ms,
+                    policy.controls.observation_ttl_ms,
+                    c.max_parked,
+                )
+                .with_resident_floors(&phys_floors),
+            )
+        }
+        None => PhysicalAdmissionOutcome::Unknown {
+            code: ADMISSION_EVIDENCE_MISSING,
+            detail: "host has no published resource policy".into(),
+            missing_fields: vec!["resource_policy".into()],
+        },
+    };
+    let physical_fits = match &physical_outcome {
+        PhysicalAdmissionOutcome::Admitted => Some(true),
+        PhysicalAdmissionOutcome::Refused { .. } => Some(false),
+        PhysicalAdmissionOutcome::Unknown { .. } => None,
+    };
+
+    // Evaluate with-eviction projection using the EXACT shared `evaluate_host_eviction`.
+    let eviction_outcome = evaluate_host_eviction(
+        c_evict,
+        owner,
+        is_wake,
+        max_per_host,
+        &offered.candidates,
+        &offered_owners,
+        &offered.parkable,
+        &occupants,
+        &room,
+    );
+    let (with_eviction, victim_owner_ids) = match eviction_outcome {
+        HostEvictionOutcome::FitsWithoutEviction => (
+            EvictionProjection::no_eviction_needed(
+                physical_fits,
+                Some(host_id.clone()),
+                chosen_device.map(str::to_owned),
+            ),
+            Vec::new(),
+        ),
+        HostEvictionOutcome::Evict { device, victims } => {
+            build_eviction_projection(tx, host_id, device, &victims, c_evict, &offered)?
+        }
+        HostEvictionOutcome::Refused(refusal) => (
+            EvictionProjection::unavailable(
+                refusal.code(),
+                Some(refusal_detail(c, owner, refusal)),
+            ),
+            Vec::new(),
+        ),
+    };
+
+    // Combine ledger result, queue limit, and physical admission into candidate verdict.
+    let queue_full = !is_wake
+        && policy.as_ref().is_some_and(|p| {
+            outstanding_initializes >= i64::from(p.controls.queue.max_pending_total)
+        });
+
+    let (verdict, reason, detail, missing_fields) = match ledger_result {
+        Err(refusal) => {
+            let code = refusal.code();
+            let msg = refusal_detail(c, owner, refusal);
+            let verdict = if code == "checkpoint_digest_pending" {
+                AdmissionVerdict::Unknown
+            } else if with_eviction.plan_available && !with_eviction.victims.is_empty() {
+                AdmissionVerdict::NeedsRoom
+            } else {
+                AdmissionVerdict::DoesNotFit
+            };
+            (verdict, Some(code.to_owned()), Some(msg), Vec::new())
+        }
+        Ok(_) if queue_full => (
+            AdmissionVerdict::DoesNotFit,
+            Some("queue_full".into()),
+            Some("initialization queue is at max_pending_total".into()),
+            Vec::new(),
+        ),
+        Ok(_) => match physical_outcome {
+            PhysicalAdmissionOutcome::Admitted => (AdmissionVerdict::Fits, None, None, Vec::new()),
+            PhysicalAdmissionOutcome::Unknown {
+                code,
+                detail,
+                missing_fields,
+            } => (
+                AdmissionVerdict::Unknown,
+                Some(code.to_owned()),
+                Some(bound_bytes(&detail, 512)),
+                missing_fields,
+            ),
+            PhysicalAdmissionOutcome::Refused { code, detail, .. } => {
+                let verdict = if with_eviction.plan_available && !with_eviction.victims.is_empty() {
+                    AdmissionVerdict::NeedsRoom
+                } else {
+                    AdmissionVerdict::DoesNotFit
+                };
+                (
+                    verdict,
+                    Some(code.to_owned()),
+                    Some(bound_bytes(&detail, 512)),
+                    Vec::new(),
+                )
+            }
+        },
+    };
+
+    let ineligible_reason = (!c.eligible)
+        .then(|| input.ineligible_hosts.get(host_id).cloned())
+        .flatten();
+
+    Ok((
+        CandidateAdmissionReport {
+            host_id: host_id.clone(),
+            profile,
+            devices,
+            eligible: c.eligible,
+            ineligible_reason,
+            occupied: c.occupied,
+            requires_empty_host: c.whole_host,
+            verdict,
+            admitted_now: verdict.admitted_now(),
+            ledger_fits: ledger_result.is_ok(),
+            physical_fits,
+            reason,
+            detail,
+            missing_fields,
+            startup: startup_view,
+            domains,
+            resident_owners,
+            blocking_owners,
+            fits_if_released,
+            with_eviction,
+        },
+        victim_owner_ids,
+    ))
+}
+
+fn refusal_detail(c: &HostCandidate, owner: &str, refusal: HostRefusal) -> String {
+    let u = Unplaceable {
+        refusals: vec![(c.host_id.clone(), refusal)],
+    };
+    bound_bytes(&u.detail(std::slice::from_ref(c), owner), 512)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_resident_owners(
+    tx: &Transaction<'_>,
+    ledger: &LedgerSnapshot,
+    candidate_owner: &str,
+    target_deployment: &str,
+    whole_host: bool,
+    offered: &Offered,
+    reclaimable_parked: &BTreeSet<String>,
+    protected: &BTreeSet<String>,
+    candidate_refused: bool,
+) -> Result<(Vec<ResidentOwnerView>, Vec<String>), AdmissionQueryError> {
+    let mut owners = Vec::new();
+    let mut blocking = Vec::new();
+
+    for (owner_id, footprint) in &ledger.owners {
+        let bytes_by_domain: BTreeMap<String, i64> = footprint
+            .allocations
+            .iter()
+            .map(|a| (a.domain.clone(), a.bytes))
+            .collect();
+        let phase = format!("{:?}", footprint.phase).to_lowercase();
+
+        // Look up owner metadata in `resource_owners` + `deployments` + `deployment_instances`.
+        type OwnerRow = (Option<String>, Option<u32>, Option<u32>, Option<String>);
+        let meta: Option<OwnerRow> = tx
+            .query_row(
+                "SELECT deployment_id,instance_index,member_rank,install_operation_id
+                   FROM resource_owners WHERE owner_id=?1",
+                [owner_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+
+        let (dep_id, inst_idx, member_rank, install_op) = meta.unwrap_or((None, None, None, None));
+        let dep_name: Option<String> = match &dep_id {
+            Some(id) => tx
+                .query_row("SELECT name FROM deployments WHERE id=?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?,
+            None => None,
+        };
+
+        let kind = if install_op.is_some() {
+            "engine_install"
+        } else if member_rank.is_some() {
+            "group_member"
+        } else if dep_id.is_some() {
+            "model"
+        } else {
+            "other"
+        };
+
+        let is_self = owner_id == candidate_owner;
+        let state = if let (Some(did), Some(idx)) = (&dep_id, inst_idx) {
+            let has_uncertain: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM lifecycle_runs WHERE deployment_id=?1 AND instance_index=?2 AND state='uncertain')",
+                params![did, idx],
+                |r| r.get(0),
+            )?;
+            if has_uncertain {
+                "uncertain".to_owned()
+            } else {
+                tx.query_row(
+                    "SELECT observed_state FROM deployment_instances WHERE deployment_id=?1 AND instance_index=?2",
+                    params![did, idx],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| phase.clone())
+            }
+        } else if install_op.is_some() {
+            "installing".to_owned()
+        } else {
+            "retained".to_owned()
+        };
+
+        let (releasable, nonreleasable_reason) = if is_self {
+            (false, Some("candidate_self"))
+        } else if offered.by_owner.contains_key(owner_id) {
+            (true, None)
+        } else if reclaimable_parked.contains(owner_id) {
+            (true, Some("parked_reclaimable"))
+        } else if install_op.is_some() {
+            (false, Some("engine_install_job"))
+        } else if dep_id.as_deref() == Some(target_deployment) {
+            (false, Some("same_deployment"))
+        } else if offered.uncertain.contains(owner_id) || state == "uncertain" {
+            (false, Some("uncertain_state"))
+        } else if let (Some(did), Some(idx)) = (&dep_id, inst_idx) {
+            if protected.contains(did) {
+                (false, Some("protected_group"))
+            } else {
+                let reason = classify_nonreleasable_instance(tx, did, idx, &state)?;
+                (false, Some(reason))
+            }
+        } else {
+            (false, Some("independent_owner"))
+        };
+
+        let is_blocking = !is_self && (whole_host || candidate_refused);
+        if is_blocking {
+            let label = match (&dep_name, inst_idx) {
+                (Some(name), Some(0)) => name.clone(),
+                (Some(name), Some(i)) => format!("{name}/{i}"),
+                _ => owner_id.clone(),
+            };
+            blocking.push(label);
+        }
+
+        owners.push(ResidentOwnerView {
+            owner_id: owner_id.clone(),
+            deployment_id: dep_id,
+            deployment_name: dep_name,
+            instance_index: inst_idx,
+            kind,
+            phase,
+            state,
+            bytes_by_domain,
+            blocking: is_blocking,
+            releasable,
+            nonreleasable_reason,
+        });
+    }
+    blocking.sort();
+    blocking.dedup();
+    Ok((owners, blocking))
+}
+
+fn classify_nonreleasable_instance(
+    tx: &Transaction<'_>,
+    deployment_id: &str,
+    instance_index: u32,
+    state: &str,
+) -> Result<&'static str, AdmissionQueryError> {
+    let has_open_run: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_runs WHERE deployment_id=?1 AND instance_index=?2 AND state NOT IN ('succeeded','failed'))",
+        params![deployment_id, instance_index],
+        |r| r.get(0),
+    )?;
+    if has_open_run {
+        return Ok("lifecycle_in_flight");
+    }
+    let has_claim: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM lifecycle_claims WHERE deployment_id=?1 AND instance_index=?2)",
+        params![deployment_id, instance_index],
+        |r| r.get(0),
+    )?;
+    if has_claim {
+        return Ok("lifecycle_claimed");
+    }
+    let exempt: Option<String> = tx
+        .query_row(
+            "SELECT CASE
+               WHEN EXISTS(SELECT 1 FROM effective_revisions e JOIN deployments d ON d.id=e.deployment_id AND e.revision=d.revision
+                            WHERE d.id=?1 AND json_extract(e.effective_json,'$.lifecycle.warm')=1) THEN 'warm_residency'
+               WHEN EXISTS(SELECT 1 FROM effective_revisions e JOIN deployments d ON d.id=e.deployment_id AND e.revision=d.revision
+                            WHERE d.id=?1 AND json_extract(e.effective_json,'$.lifecycle.activation')='explicit') THEN 'explicit_activation'
+               ELSE NULL
+             END",
+            [deployment_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(reason) = exempt {
+        return Ok(match reason.as_str() {
+            "warm_residency" => "warm_residency",
+            _ => "explicit_activation",
+        });
+    }
+    if state == "parked" {
+        return Ok("parked_not_reclaimable");
+    }
+    Ok("not_eligible_victim")
+}
+
+fn build_eviction_projection(
+    tx: &Transaction<'_>,
+    host_id: &str,
+    device: Option<String>,
+    chosen: &[Victim],
+    c_evict: &HostCandidate,
+    offered: &Offered,
+) -> Result<(EvictionProjection, Vec<String>), AdmissionQueryError> {
+    let mut victims = Vec::with_capacity(chosen.len());
+    let mut victim_owner_ids = Vec::new();
+    let mut total_released: BTreeMap<String, i64> = BTreeMap::new();
+    let mut total_remaining: BTreeMap<String, i64> = BTreeMap::new();
+
+    // Precompute remaining READY instances for `last_ready`.
+    let chosen_pairs: BTreeSet<(String, u32)> = chosen
+        .iter()
+        .filter_map(|v| {
+            offered
+                .by_owner
+                .get(&v.owner)
+                .map(|(d, i, ..)| (d.clone(), *i))
+        })
+        .collect();
+
+    for victim in chosen {
+        let Some((dep_id, inst_idx, generation, elsewhere)) = offered.by_owner.get(&victim.owner)
+        else {
+            continue;
+        };
+        let dep_name: String = tx
+            .query_row("SELECT name FROM deployments WHERE id=?1", [dep_id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .unwrap_or_else(|| dep_id.clone());
+        let others_ready: Vec<u32> = tx
+            .prepare(
+                "SELECT instance_index FROM deployment_instances WHERE deployment_id=?1
+                   AND observed_state='ready' AND dispatch_enabled=1",
+            )?
+            .query_map([dep_id], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let last_ready = others_ready
+            .iter()
+            .all(|k| chosen_pairs.contains(&(dep_id.clone(), *k)));
+
+        let action = match victim.release {
+            Release::Park => "park",
+            Release::Stop => "stop",
+        };
+        let current_bytes: BTreeMap<String, i64> = c_evict
+            .ledger
+            .owners
+            .get(&victim.owner)
+            .map(|f| {
+                f.allocations
+                    .iter()
+                    .map(|a| (a.domain.clone(), a.bytes))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let remaining_bytes: BTreeMap<String, i64> = if victim.release == Release::Park {
+            offered
+                .candidates
+                .iter()
+                .find(|vc| vc.owner == victim.owner)
+                .and_then(|vc| vc.parked.as_ref())
+                .map(|p| {
+                    p.allocations
+                        .iter()
+                        .map(|a| (a.domain.clone(), a.bytes))
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        let mut released_bytes = BTreeMap::new();
+        for (domain, &before) in &current_bytes {
+            let after = remaining_bytes.get(domain).copied().unwrap_or(0);
+            let freed = before.saturating_sub(after).max(0);
+            if freed > 0 {
+                released_bytes.insert(domain.clone(), freed);
+                *total_released.entry(domain.clone()).or_insert(0) += freed;
+            }
+        }
+        for (domain, &after) in &remaining_bytes {
+            if after > 0 {
+                *total_remaining.entry(domain.clone()).or_insert(0) += after;
+            }
+        }
+
+        let sv = switching::SwitchVictim {
+            deployment_id: dep_id.clone(),
+            instance: *inst_idx,
+            generation: *generation,
+            parks: victim.release == Release::Park,
+            park_does_not_fit: false,
+            last_ready,
+            serves_elsewhere: *elsewhere,
+        };
+        victim_owner_ids.extend(switching::victim_owners(tx, &sv)?);
+
+        victims.push(PlannedVictimView {
+            owner_id: victim.owner.clone(),
+            deployment_id: dep_id.clone(),
+            deployment_name: dep_name,
+            instance_index: *inst_idx,
+            action,
+            serves_elsewhere: *elsewhere,
+            last_ready,
+            released_bytes_by_domain: released_bytes,
+            remaining_bytes_by_domain: remaining_bytes,
+        });
+    }
+
+    Ok((
+        EvictionProjection {
+            plan_available: true,
+            // ADR 0048 §3: physical admission after cleanup cannot be proven
+            // from this snapshot; never subtract ledger bytes from available memory.
+            admitted_now: None,
+            reason: None,
+            detail: None,
+            host_id: Some(host_id.to_owned()),
+            device,
+            victims,
+            predicted_released_bytes_by_domain: total_released,
+            predicted_remaining_bytes_by_domain: total_remaining,
+            assumptions: vec![
+                "victims must drain and complete verified cleanup before arming".into(),
+                "fresh physical memory observations are still required after cleanup".into(),
+            ],
+        },
+        victim_owner_ids,
+    ))
+}

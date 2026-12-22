@@ -36,6 +36,8 @@ pub fn supports(command: &Command) -> bool {
         command,
         Command::Deploy { .. }
             | Command::Status { .. }
+            | Command::CheckDeployment { .. }
+            | Command::CheckDeployments
             | Command::DesktopStatus
             | Command::List {
                 resource: ListResource::Deployments
@@ -1604,6 +1606,46 @@ pub async fn execute_with_start_options(
             // it, its basis and its warning, from the snapshot status reads.
             if let Some(lmcache) = effective_lmcache(view) {
                 body["lmcache"] = lmcache;
+            }
+            Ok(body)
+        }
+        Command::CheckDeployment { deployment: id } => {
+            let snapshot = api.snapshot().await?;
+            let view = deployment(&snapshot, id)?;
+            let deployment_id = view["id"]
+                .as_str()
+                .ok_or_else(|| error("internal", "Deployment has no id"))?
+                .to_owned();
+            let path = format!("/deployments/{deployment_id}/admission");
+            let (status, body) = api.exchange(Method::GET, &path, None).await?;
+            if status == reqwest::StatusCode::NOT_FOUND {
+                let code = body["error"]["code"].as_str().unwrap_or("");
+                let msg = body["error"]["message"].as_str().unwrap_or("");
+                if code == "not_found" && msg == "Route not found" {
+                    return Err(error(
+                        "unsupported",
+                        "This role does not support read-only start admission queries; upgrade the role",
+                    ));
+                }
+                return Err(refusal(status, &body));
+            }
+            if !status.is_success() {
+                return Err(refusal(status, &body));
+            }
+            Ok(body)
+        }
+        Command::CheckDeployments => {
+            let (status, body) = api
+                .exchange(Method::GET, "/deployments/admission", None)
+                .await?;
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(error(
+                    "unsupported",
+                    "This role does not support read-only start admission queries; upgrade the role",
+                ));
+            }
+            if !status.is_success() {
+                return Err(refusal(status, &body));
             }
             Ok(body)
         }

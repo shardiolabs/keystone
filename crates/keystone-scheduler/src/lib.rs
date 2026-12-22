@@ -6,6 +6,8 @@ pub mod ledger;
 pub mod placement;
 pub mod residency;
 pub mod sequence;
+// ADR 0048: one shared pure start-admission and eviction evaluator.
+pub mod start_admission;
 // ADR 0013 §8 (W10): victim choice for request-driven switching.
 pub mod switching;
 

@@ -1,6 +1,6 @@
 //! ADR 0046 P3 / T59: passive scalar observations, never a sampler.
 use crate::coordinator::{ObservationFuture, ResidentObservationFuture, ServiceObservation};
-use keystone_domain::resources::MemoryObservation;
+use keystone_domain::resources::{MemoryObservation, ProcessResident};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
@@ -9,11 +9,20 @@ use std::sync::{Arc, RwLock};
 #[derive(Default)]
 pub struct ObservationCache {
     values: RwLock<BTreeMap<(String, String), CachedMemoryObservation>>,
+    /// ADR 0048 §2: process resident bytes paired with a `MemoryObservation`
+    /// timestamp, retained solely for read-only resident-floor parity with
+    /// `arm_step`. Never holds outside-process metadata or names.
+    residents: RwLock<BTreeMap<String, CachedResidents>>,
 }
 
 struct CachedMemoryObservation {
     memory: MemoryObservation,
     outside_use_bytes: Option<u64>,
+}
+
+struct CachedResidents {
+    sampled_at_ms: i64,
+    residents: Vec<ProcessResident>,
 }
 impl ObservationCache {
     pub fn record(&self, host: &str, samples: &[MemoryObservation]) {
@@ -51,6 +60,78 @@ impl ObservationCache {
             );
         }
     }
+    /// ADR 0048 §2: record memory observations together with their paired
+    /// process resident figures (from `observe_with_residents`), without
+    /// altering `for_host`'s scalar-only contract.
+    pub fn record_with_residents(
+        &self,
+        host: &str,
+        samples: &[MemoryObservation],
+        residents: &[ProcessResident],
+    ) {
+        self.record(host, samples);
+        let max_ts = samples
+            .iter()
+            .filter(|s| {
+                s.capacity_bytes > 0
+                    && s.available_bytes >= 0
+                    && s.available_bytes <= s.capacity_bytes
+                    && s.sampled_at_ms > 0
+            })
+            .map(|s| s.sampled_at_ms)
+            .max();
+        let Some(sampled_at_ms) = max_ts else {
+            return;
+        };
+        let Ok(mut map) = self.residents.write() else {
+            return;
+        };
+        if map
+            .get(host)
+            .is_some_and(|old| old.sampled_at_ms > sampled_at_ms)
+            || (!map.contains_key(host) && map.len() >= 4096)
+        {
+            return;
+        }
+        map.insert(
+            host.to_owned(),
+            CachedResidents {
+                sampled_at_ms,
+                residents: residents.to_vec(),
+            },
+        );
+    }
+
+    /// ADR 0048 §2: read retained memory observations and paired process
+    /// residents for `host`, returning residents only when their timestamp
+    /// matches the retained memory samples. Never triggers sampling.
+    pub fn for_host_with_residents(
+        &self,
+        host: &str,
+    ) -> (Vec<MemoryObservation>, Vec<ProcessResident>) {
+        let samples: Vec<MemoryObservation> = self
+            .for_host(host)
+            .into_iter()
+            .map(|(memory, _)| memory)
+            .collect();
+        if samples.is_empty() {
+            return (samples, Vec::new());
+        }
+        let residents = self
+            .residents
+            .read()
+            .ok()
+            .and_then(|map| {
+                let entry = map.get(host)?;
+                let all_match = samples
+                    .iter()
+                    .all(|s| s.sampled_at_ms == entry.sampled_at_ms);
+                all_match.then(|| entry.residents.clone())
+            })
+            .unwrap_or_default();
+        (samples, residents)
+    }
+
     /// Atomically read each retained memory sample with its outside-use scalar.
     /// `None` is unavailable, not zero; attribution shares the sample's age.
     pub fn for_host(&self, host: &str) -> Vec<(MemoryObservation, Option<u64>)> {
@@ -113,7 +194,7 @@ impl ServiceObservation for CachedObservation {
         let cache = self.cache.clone();
         Box::pin(async move {
             let (samples, residents) = future.await?;
-            cache.record(&host, &samples);
+            cache.record_with_residents(&host, &samples, &residents);
             Ok((samples, residents))
         })
     }

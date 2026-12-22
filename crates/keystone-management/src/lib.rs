@@ -30,6 +30,8 @@ use tokio::sync::Semaphore;
 // ADR 0040 §8: the snapshot's supported-action hints, as handler codes.
 mod action_hints;
 pub mod actions;
+// ADR 0048: read-only start-admission query routes.
+pub mod admission;
 pub mod check;
 pub mod configuration;
 mod deployment_source;

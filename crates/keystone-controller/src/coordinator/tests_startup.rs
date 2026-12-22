@@ -1311,7 +1311,13 @@ async fn status_shows_the_whole_host_a_start_above_the_managed_limit_reserves() 
     assert_eq!(held.allocations[0].bytes, LIMIT);
     let reserved =
         serde_json::to_value(status(&owner).instances[0].startup.clone().unwrap()).unwrap();
-    assert_eq!(reserved, shown);
+    // ADR 0048 §5: deployment status carries additive `estimate` alongside the
+    // selected reservation; strip deployment-level `estimate` when comparing to
+    // the instance's StartupReservation.
+    assert!(shown["estimate"].is_object());
+    let mut shown_reserved = shown.clone();
+    shown_reserved.as_object_mut().unwrap().remove("estimate");
+    assert_eq!(reserved, shown_reserved);
     gate.release.add_permits(1);
     until("the solo start to reach Ready", || {
         footprint(&owner, &id).is_some_and(|held| held.phase == ResourcePhase::Ready)
@@ -1595,9 +1601,11 @@ async fn a_discrete_startup_peak_is_measured_per_memory_domain() {
     assert_eq!(on(&cold, "gpu0"), 14 * GIB);
     assert_eq!(on(&cold, "system"), 7 * GIB);
     let reserved = instance_startup(&owner, &fence.deployment_id);
+    assert!(shown["estimate"].is_object());
     assert_eq!(reserved, {
         let mut shown = shown.clone();
         shown.as_object_mut().unwrap().remove("measured");
+        shown.as_object_mut().unwrap().remove("estimate");
         shown
     });
     again.release.add_permits(1);

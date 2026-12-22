@@ -26,6 +26,8 @@ pub fn render(command: &Command, value: &Value, context: &Context) -> String {
             None => generic(command, value),
         },
         Command::Doctor { .. } => crate::doctor::render(value),
+        Command::CheckDeployment { .. } => crate::admission_view::render_deployment(value),
+        Command::CheckDeployments => crate::admission_view::render_all(value),
         Command::Start(_) | Command::ConfigShow { .. } => generic(command, value),
         Command::Deploy { .. } => deploy(value, context),
         Command::Lifecycle { action, deployment } => {

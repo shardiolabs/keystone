@@ -1,3 +1,5 @@
+// ADR 0048: read-only start admission text views and exit codes.
+pub mod admission_view;
 // The version and build commit `keystone version` prints.
 pub mod build_info;
 pub mod client;
