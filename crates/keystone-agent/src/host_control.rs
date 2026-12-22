@@ -474,66 +474,89 @@ impl HostControl {
                     .collect()
             })
             .unwrap_or_default();
-        if to_probe.is_empty() {
-            return true;
-        }
-        let probed = tokio::task::spawn_blocking(move || {
-            let mut results = Vec::with_capacity(to_probe.len());
-            for (name, engine, exe) in to_probe {
-                match (probe)(engine, &exe) {
-                    Ok(fp) => results.push((name, fp)),
-                    Err(err) => return Err((name, err)),
+        let updated_running = if to_probe.is_empty() {
+            // Even if `self.running` was already probed on an earlier attempt,
+            // a previous publish may have failed (`SessionEnded`, `Busy`, or
+            // `Rejected`) leaving `updates.profiles().accepted()` still on
+            // `held:unprobed`. Only short-circuit when the accepted set itself
+            // no longer carries any unprobed placeholder.
+            let accepted_has_unprobed = self
+                .updates
+                .profiles()
+                .accepted()
+                .config
+                .document
+                .get("runtime_profiles")
+                .and_then(Value::as_object)
+                .is_some_and(|profiles| {
+                    profiles.values().any(|p| {
+                        p.get("build_fingerprint").and_then(Value::as_str) == Some("held:unprobed")
+                    })
+                });
+            if !accepted_has_unprobed {
+                return true;
+            }
+            running
+        } else {
+            let probed = tokio::task::spawn_blocking(move || {
+                let mut results = Vec::with_capacity(to_probe.len());
+                for (name, engine, exe) in to_probe {
+                    match (probe)(engine, &exe) {
+                        Ok(fp) => results.push((name, fp)),
+                        Err(err) => return Err((name, err)),
+                    }
+                }
+                Ok(results)
+            })
+            .await;
+            let probed = match probed {
+                Ok(Ok(results)) => results,
+                Ok(Err((name, err))) => {
+                    keystone_domain::role_log::notice(
+                        keystone_domain::role_log::Level::Warning,
+                        &format!(
+                            "post-resume version probe failed for profile `{name}`: {err}; profile remains held:unprobed"
+                        ),
+                    );
+                    return false;
+                }
+                Err(_) => {
+                    keystone_domain::role_log::notice(
+                        keystone_domain::role_log::Level::Warning,
+                        "post-resume version probe task failed; profile remains held:unprobed",
+                    );
+                    return false;
+                }
+            };
+            let mut updated_doc = running.document.clone();
+            if let Some(profiles) = updated_doc
+                .get_mut("runtime_profiles")
+                .and_then(Value::as_object_mut)
+            {
+                for (name, fp) in &probed {
+                    if let Some(profile) = profiles.get_mut(name).and_then(Value::as_object_mut) {
+                        profile.insert("build_fingerprint".into(), Value::String(fp.clone()));
+                    }
                 }
             }
-            Ok(results)
-        })
-        .await;
-        let probed = match probed {
-            Ok(Ok(results)) => results,
-            Ok(Err((name, err))) => {
-                keystone_domain::role_log::notice(
-                    keystone_domain::role_log::Level::Warning,
-                    &format!(
-                        "post-resume version probe failed for profile `{name}`: {err}; profile remains held:unprobed"
-                    ),
-                );
-                return false;
-            }
-            Err(_) => {
-                keystone_domain::role_log::notice(
-                    keystone_domain::role_log::Level::Warning,
-                    "post-resume version probe task failed; profile remains held:unprobed",
-                );
-                return false;
-            }
-        };
-        let mut updated_doc = running.document.clone();
-        if let Some(profiles) = updated_doc
-            .get_mut("runtime_profiles")
-            .and_then(Value::as_object_mut)
-        {
-            for (name, fp) in &probed {
-                if let Some(profile) = profiles.get_mut(name).and_then(Value::as_object_mut) {
-                    profile.insert("build_fingerprint".into(), Value::String(fp.clone()));
+            let mut updated_running = match HostConfig::parse(&updated_doc.to_string()) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    keystone_domain::role_log::notice(
+                        keystone_domain::role_log::Level::Warning,
+                        &format!(
+                            "post-resume host document parse failed ({}: {}); profile remains held:unprobed",
+                            err.path, err.detail
+                        ),
+                    );
+                    return false;
                 }
-            }
-        }
-        let mut updated_running = match HostConfig::parse(&updated_doc.to_string()) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                keystone_domain::role_log::notice(
-                    keystone_domain::role_log::Level::Warning,
-                    &format!(
-                        "post-resume host document parse failed ({}: {}); profile remains held:unprobed",
-                        err.path, err.detail
-                    ),
-                );
-                return false;
-            }
+            };
+            updated_running.overrides = running.overrides.clone();
+            updated_running.held_out_profiles = running.held_out_profiles.clone();
+            *self.running.write().unwrap_or_else(|e| e.into_inner()) = updated_running.clone();
+            updated_running
         };
-        updated_running.overrides = running.overrides.clone();
-        updated_running.held_out_profiles = running.held_out_profiles.clone();
-        *self.running.write().unwrap_or_else(|e| e.into_inner()) = updated_running.clone();
 
         let accepted = self.updates.profiles().accepted();
         let set = match self.measured().await {
@@ -563,6 +586,9 @@ impl HostControl {
         }
         let dropped = removed_profiles(&accepted.config.document, &set.config.document);
         match self.updates.publish(set, PUBLISH_BOUND).await {
+            // `RestartRequired` means an older server lacks `live_profile_update`
+            // (ADR 0017); nothing more can be published on this session, and the
+            // next host start publishes the updated document.
             PublishOutcome::Accepted | PublishOutcome::RestartRequired => {
                 self.hold.notify_changed();
                 true
@@ -848,5 +874,112 @@ impl ControlHandler for HostControl {
                 .await
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reprobe_retry_tests {
+    use super::*;
+    use crate::profiles::HostProfiles;
+    use crate::session::ProfileRequest;
+    use keystone_domain::hold::{HoldGate, HoldRole};
+    use keystone_protocol::{capabilities, pb};
+    use std::os::unix::fs::PermissionsExt;
+
+    // T18 T24 (ADR 0047 R1): Connected `reprobe_unprobed_profiles` whose first
+    // publish fails (`SessionEnded`) MUST NOT short-circuit on retry when
+    // `self.running` already holds the probed fingerprint; the second attempt
+    // must re-measure and publish the probed set to `Accepted`.
+    #[tokio::test]
+    async fn host_reprobe_retries_publish_after_transient_session_end() {
+        let dir = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let journal_dir = dir.path().join("journal");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        std::fs::set_permissions(&journal_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = HostJournal::open(&journal_dir, "ctrl-1", "host-1").unwrap();
+
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../keystone-config/tests/fixtures/effective-sglang-golden.json"
+        ))
+        .unwrap();
+        let mut doc = fixture["input"]["host"].clone();
+        doc["state_dir"] = json!(dir.path().display().to_string());
+        doc["identity_dir"] = json!(dir.path().join("identity").display().to_string());
+        let profile_name = doc["runtime_profiles"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap()
+            .clone();
+        doc["runtime_profiles"][&profile_name]["build_fingerprint"] = json!("held:unprobed");
+        let host_yaml = dir.path().join("host.yaml");
+        std::fs::write(&host_yaml, doc.to_string()).unwrap();
+
+        let config = HostConfig::parse(&doc.to_string()).unwrap();
+        let inv = pb::ReportInventory {
+            approved_host_config_json: config.document.to_string(),
+            policy_fingerprint: keystone_config::remote_resources::policy_fingerprint(
+                &config.document,
+            ),
+            ..Default::default()
+        };
+        let profiles = HostProfiles::new(ProfileSet::new(config.clone(), inv));
+        let updates = ProfileUpdates::new(profiles.clone());
+        updates.observe_session(Some(&[capabilities::LIVE_PROFILE_UPDATE.to_owned()]));
+
+        let hold = HoldGate::held(HoldRole::Host);
+        let probe_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_calls_c = probe_calls.clone();
+        let probe: EngineVersionProbe = Arc::new(move |_, _| {
+            probe_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok("vllm-0.35.0-probed".to_owned())
+        });
+        let control = HostControl::with_hold_and_probe(
+            host_yaml,
+            dir.path().join("engines.yaml"),
+            config,
+            updates.clone(),
+            journal,
+            hold.clone(),
+            None,
+            None,
+            Some(probe),
+        );
+        hold.release("r-conn", "local_admin", None, "sha256:fp", 1_000)
+            .unwrap();
+
+        let updates_srv = updates.clone();
+        let responder = tokio::spawn(async move {
+            let mut rx = updates_srv.receiver.lock().await;
+            // Attempt 1: simulate SessionEnded (settle false -> accepted stays held:unprobed).
+            if let Some(ProfileRequest::Publish { request_id, reply }) = rx.recv().await {
+                updates_srv.profiles().settle(&request_id, false);
+                let _ = reply.send(PublishOutcome::SessionEnded);
+            }
+            // Attempt 2: accept and settle true -> accepted gets probed fingerprint.
+            if let Some(ProfileRequest::Publish { request_id, reply }) = rx.recv().await {
+                assert!(updates_srv.profiles().settle(&request_id, true));
+                let _ = reply.send(PublishOutcome::Accepted);
+            }
+        });
+
+        assert!(!control.reprobe_unprobed_profiles().await);
+        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            profiles.accepted().config.document["runtime_profiles"][&profile_name]
+                ["build_fingerprint"],
+            "held:unprobed"
+        );
+
+        assert!(control.reprobe_unprobed_profiles().await);
+        assert_eq!(probe_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            profiles.accepted().config.document["runtime_profiles"][&profile_name]
+                ["build_fingerprint"],
+            "vllm-0.35.0-probed"
+        );
+        responder.await.unwrap();
     }
 }

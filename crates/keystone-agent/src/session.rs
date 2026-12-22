@@ -596,7 +596,7 @@ impl Drop for Connected {
 pub struct ProfileUpdates {
     profiles: Arc<crate::profiles::HostProfiles>,
     sender: mpsc::Sender<ProfileRequest>,
-    receiver: tokio::sync::Mutex<mpsc::Receiver<ProfileRequest>>,
+    pub(crate) receiver: tokio::sync::Mutex<mpsc::Receiver<ProfileRequest>>,
     connected: watch::Sender<bool>,
     server: watch::Sender<std::collections::BTreeSet<String>>,
     /// ADR 0040 §10: the host's administration operations, once the role
@@ -606,7 +606,7 @@ pub struct ProfileUpdates {
     host_admin_running: Arc<tokio::sync::Semaphore>,
 }
 
-enum ProfileRequest {
+pub(crate) enum ProfileRequest {
     Publish {
         request_id: String,
         reply: tokio::sync::oneshot::Sender<PublishOutcome>,
@@ -1417,6 +1417,11 @@ async fn connect_once(
                 // it takes them.
                 if let Some(u) = &updates {
                     u.observe_session(Some(&ready.capabilities));
+                }
+                // ADR 0047 §1: wake any post-resume reprobe/publish retry that
+                // was interrupted by a session disconnect.
+                if let Some(gate) = execution.as_ref().and_then(|e| e.hold_gate()) {
+                    gate.notify_changed();
                 }
             }
             Some(server_to_agent::Msg::InferenceBodyLimits(limits))

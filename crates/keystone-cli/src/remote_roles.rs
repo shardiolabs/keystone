@@ -1644,8 +1644,14 @@ async fn serve_host(
                 let in_flight = in_flight.clone();
                 let done = done.clone();
                 handle.spawn(async move {
-                    if control.reprobe_unprobed_profiles().await {
-                        done.store(true, std::sync::atomic::Ordering::SeqCst);
+                    for attempt in 0..5 {
+                        if control.reprobe_unprobed_profiles().await {
+                            done.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        if attempt < 4 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
                     }
                     in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
                 });
