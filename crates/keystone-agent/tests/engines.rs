@@ -1197,3 +1197,23 @@ fn native_versions_are_custom_until_certified() {
     }
     .custom());
 }
+
+// T41 (ADR 0039 A5): `check_native_release` records whether `serve.flags`
+// advertised `--drafter` (`Some(false)` on 1.0.0, `Some(true)` on 1.1.5+).
+#[test]
+fn native_registration_records_drafter_capability_from_serve_flags() {
+    use keystone_agent::installation::check_native_release;
+    let dir = tempfile::tempdir().unwrap();
+    let r100 = dir.path().join("tf-1.0.0");
+    let b100 = native_release(&r100, "1.0.0");
+    let reg100 = check_native_release(&b100, "1.0.0", Duration::from_secs(5)).unwrap();
+    assert_eq!(reg100.drafter_supported, Some(false));
+
+    let r115 = dir.path().join("tf-1.1.5");
+    let mut doc = native_capabilities_doc("1.1.5");
+    doc["serve"]["flags"]["--drafter"] = serde_json::json!({});
+    let b115 = native_binary(&r115, "1.1.5", &doc);
+    std::fs::write(r115.join("VERSION"), "1.1.5\n").unwrap();
+    let reg115 = check_native_release(&b115, "1.1.5", Duration::from_secs(5)).unwrap();
+    assert_eq!(reg115.drafter_supported, Some(true));
+}

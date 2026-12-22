@@ -226,3 +226,44 @@ fn a_wrong_row_fails_the_check() {
         .iter()
         .any(|m| m.contains("typed option `--kv-dtype`")));
 }
+
+// T21 (ADR 0018 A10): vLLM's closed SPECULATIVE_CONFIG_KEYS list stays in
+// exact parity across Rust, the Python launch gate, and the flag table doc.
+#[test]
+fn speculative_config_keys_match_python_and_docs() {
+    use keystone_config::engine_policy::SPECULATIVE_CONFIG_KEYS;
+
+    let rust_keys: BTreeSet<&str> = SPECULATIVE_CONFIG_KEYS.iter().copied().collect();
+
+    // Parse SPECULATIVE_KEYS = frozenset(( ... )) from runtime/extra_args_policy.py.
+    let py = include_str!("../../../runtime/extra_args_policy.py");
+    let start = py
+        .find("SPECULATIVE_KEYS = frozenset((")
+        .expect("SPECULATIVE_KEYS in runtime/extra_args_policy.py");
+    let rest = &py[start + "SPECULATIVE_KEYS = frozenset((".len()..];
+    let end = rest.find("))").expect("closing )) of SPECULATIVE_KEYS");
+    let py_keys: BTreeSet<&str> = rest[..end].split('"').skip(1).step_by(2).collect();
+    assert_eq!(
+        rust_keys, py_keys,
+        "Rust SPECULATIVE_CONFIG_KEYS and Python SPECULATIVE_KEYS diverged"
+    );
+
+    // Parse the "Only the keys ... are accepted." sentence in docs/guide/engine-flags.md.
+    let line = PAGE
+        .lines()
+        .find(|line| line.contains("`--speculative-config`"))
+        .expect("--speculative-config row in docs/guide/engine-flags.md");
+    let keys_start = line
+        .find("Only the keys ")
+        .expect("Only the keys clause in --speculative-config row");
+    let keys_rest = &line[keys_start + "Only the keys ".len()..];
+    let keys_end = keys_rest
+        .find(" are accepted.")
+        .expect("are accepted clause in --speculative-config row");
+    let doc_keys: BTreeSet<String> = code_spans(&keys_rest[..keys_end]).into_iter().collect();
+    let rust_owned: BTreeSet<String> = rust_keys.iter().map(|k| (*k).to_owned()).collect();
+    assert_eq!(
+        rust_owned, doc_keys,
+        "Rust SPECULATIVE_CONFIG_KEYS and docs/guide/engine-flags.md diverged"
+    );
+}

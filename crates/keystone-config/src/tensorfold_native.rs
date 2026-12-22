@@ -174,11 +174,16 @@ pub const TYPED_OPTIONS: &[(&str, &str)] = &[
     ("--no-thinking", "tensorfold.thinking"),
 ];
 
-/// ADR 0039 §6 (amended): `--drafter` names a draft model directory on
-/// TensorFold native builds that accept it (1.4.7+ / PR #10942); requires
-/// named approval and an approved path when passed in `extra_args`, or is
-/// rendered by Keystone from `model.draft`.
+/// ADR 0039 amendment A5: `--drafter` names a draft model directory on
+/// TensorFold native builds that advertise it (1.1.5+); requires named
+/// approval and an approved path when passed in `extra_args`, or is rendered
+/// by Keystone from `model.draft`.
 pub const DRAFTER: &str = "--drafter";
+
+/// ADR 0039 amendment A5: why `model.draft` or `--drafter` is refused on a
+/// native build that does not advertise `--drafter` (such as 1.0.0).
+pub const DRAFTER_UNSUPPORTED_REFUSAL: &str = "capability_missing: this TensorFold native build \
+     does not advertise `--drafter` in serve.flags (requires 1.1.5 or newer)";
 
 /// ADR 0039 §4: the requests the native engine decodes together.
 pub const PARALLEL: &str = "--parallel";
@@ -461,7 +466,7 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
     ),
     (
         "TF_INK_DRAFTER",
-        "Keystone renders no external drafter on the native line",
+        "it loads an external drafter outside the declared deployment",
     ),
     (
         "TF_LOOP_ADAPTER",
@@ -1047,9 +1052,10 @@ pub fn is_certified_checkpoint(repo: &str, revision: &str) -> bool {
             .any(|certified| certified.eq_ignore_ascii_case(repo))
 }
 
-/// ADR 0039 §2, §7: what `engine add` records on a native profile from the
-/// installation: the capabilities document's families with their weight
-/// formats, and whether the root carried the publisher's checksum list.
+/// ADR 0039 §2, §7, amendment A5: what `engine add` records on a native
+/// profile from the installation: the capabilities document's families with
+/// their weight formats, whether the root carried the publisher's checksum
+/// list, and whether `serve.flags` advertised `--drafter`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeRegistration {
@@ -1062,6 +1068,39 @@ pub struct NativeRegistration {
     /// `false` when the root had none (`engine list` says the publisher's
     /// list was absent).
     pub checksums_verified: bool,
+    /// ADR 0039 amendment A5: whether the installation's capabilities document
+    /// listed `--drafter` in `serve.flags` (`false` on 1.0.0, `true` from
+    /// 1.1.5 onward). `None` on registrations written before this field
+    /// existed, which fall back to `build_fingerprint >= 1.1.5`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafter_supported: Option<bool>,
+}
+
+fn parse_semver_triple(version: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let core = trimmed.split(['-', '+', ' ']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// ADR 0039 amendment A5: whether a native TensorFold profile supports
+/// `--drafter` / `model.draft`. Prefers the capabilities document's recorded
+/// `drafter_supported` flag when present; otherwise falls back to
+/// `build_fingerprint >= 1.1.5` (failing closed on unparseable versions).
+pub fn supports_drafter(
+    registration: Option<&NativeRegistration>,
+    build_fingerprint: &str,
+) -> bool {
+    if let Some(supported) = registration.and_then(|r| r.drafter_supported) {
+        return supported;
+    }
+    parse_semver_triple(build_fingerprint).is_some_and(|v| v >= (1, 1, 5))
 }
 
 /// ADR 0039 §7: a checkpoint's family and weight format from its
@@ -1206,6 +1245,23 @@ mod tests {
         validate_args(&args(&["--no-drafts", "--loop-guard", "on"]), None).unwrap();
     }
 
+    // T41 (ADR 0039 A5)
+    #[test]
+    fn supports_drafter_prefers_registration_then_version() {
+        let with_flag = |flag: Option<bool>| NativeRegistration {
+            families: BTreeMap::new(),
+            checksums_verified: true,
+            drafter_supported: flag,
+        };
+        assert!(!supports_drafter(Some(&with_flag(Some(false))), "1.4.7"));
+        assert!(supports_drafter(Some(&with_flag(Some(true))), "1.0.0"));
+        assert!(!supports_drafter(Some(&with_flag(None)), "1.0.0"));
+        assert!(!supports_drafter(Some(&with_flag(None)), "1.1.4"));
+        assert!(supports_drafter(Some(&with_flag(None)), "1.1.5"));
+        assert!(supports_drafter(None, "1.4.7"));
+        assert!(!supports_drafter(None, "unknown"));
+    }
+
     // T41
     #[test]
     fn typed_spellings_and_host_fixed_duplicates_are_refused_in_extra_args() {
@@ -1326,6 +1382,7 @@ mod tests {
         let registration = NativeRegistration {
             families: [("nemotron_h".to_owned(), vec!["mlx-q4g64".to_owned()])].into(),
             checksums_verified: true,
+            drafter_supported: None,
         };
         for repo in CERTIFIED_CHECKPOINT_REPOS {
             assert!(checkpoint_notes(

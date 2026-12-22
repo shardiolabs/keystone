@@ -170,6 +170,9 @@ fn never_a_default_drafter_a_kv_dtype_or_idle_unload() {
             .any(|w| w == ["--drafter", "/srv/drafters/d"]),
         "{argv:?}"
     );
+    // Fake-engine parser: 1.0.0 refuses `--drafter`, 1.1.5+ accepts it.
+    assert!(parse_serve(NativeRelease::V1_0_0, &argv[2..]).is_err());
+    parse_serve(NativeRelease::V1_1_5, &argv[2..]).unwrap();
     drafter.extra_args = strings(&["--no-drafts"]);
     assert_eq!(
         render_command(&drafter).unwrap_err(),
@@ -188,6 +191,52 @@ fn never_a_default_drafter_a_kv_dtype_or_idle_unload() {
         .unwrap()
         .argv
         .ends_with(&strings(&["--drafter", "none"])));
+}
+
+// T41 T37 (ADR 0039 A5): launch-time symlink escape on native `--drafter` is refused.
+#[test]
+fn native_approved_drafter_refuses_symlink_escape() {
+    use keystone_adapters::tensorfold::TensorfoldPlanError;
+    let dir = tempfile::tempdir().unwrap();
+    let approved = dir.path().join("approved");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&approved).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let real = approved.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let escape = approved.join("escape");
+    std::os::unix::fs::symlink(&outside, &escape).unwrap();
+
+    let all: Value = serde_json::from_str(include_str!(
+        "../../keystone-config/tests/fixtures/f2-deployment.json"
+    ))
+    .expect("fixture JSON");
+    let plan_for = |drafter: &std::path::Path| {
+        let (mut deployment, mut host) = (all["deployment"].clone(), all["host"].clone());
+        let profile = &mut host["runtime_profiles"]["local"];
+        profile["engine"] = json!("tensorfold");
+        profile["line"] = json!("native");
+        profile["executable"] = json!("/opt/tf-1.1.5/bin/tensorfold-native");
+        profile["build_fingerprint"] = json!("1.1.5");
+        profile["args"] = json!([]);
+        profile["security"]["deep_park"] = json!("disabled");
+        profile["security"]["approved_options"] = json!(["--drafter"]);
+        profile["security"]["approved_paths"] = json!([approved.to_str().unwrap()]);
+        deployment["residency"] = json!("restart_only");
+        deployment["engine_config"] = json!({
+            "context_length": 8192,
+            "accept_extra_args": true,
+            "extra_args": ["--drafter", drafter.to_str().unwrap()],
+        });
+        let effective = resolve_effective(&deployment, &host).unwrap();
+        plan_from_effective(&effective, 8101, "/var/log/i.log".into(), None)
+    };
+    plan_for(&real).unwrap();
+    let error = plan_for(&escape).unwrap_err();
+    assert!(
+        matches!(error, TensorfoldPlanError::PathNotApproved(ref name) if name == "--drafter"),
+        "{error:?}"
+    );
 }
 
 // T41 T21 (ADR 0039 §4): each reserved option is refused by its exact name,

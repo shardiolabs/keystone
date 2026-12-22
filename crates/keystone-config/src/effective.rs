@@ -2444,6 +2444,10 @@ fn resolve_with(
             engine: profile.engine,
             api: d.api,
             line: profile.line,
+            native_drafter_supported: crate::tensorfold_native::supports_drafter(
+                profile.native.as_ref(),
+                &profile.build_fingerprint,
+            ),
             residency,
             security: &profile.security,
             profile_args: &profile.args,

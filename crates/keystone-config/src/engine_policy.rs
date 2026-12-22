@@ -528,9 +528,12 @@ pub enum Sensitivity {
 }
 
 /// The `--speculative-config` keys a deployment may set. Only `model` names a
-/// path; every other key is a number or a closed word (`moe_backend` picks the
-/// draft's MoE kernels, e.g. `triton` where FlashInfer would JIT-compile). A key outside this list
-/// (a tokenizer, a revision, a quantization config) is refused.
+/// path; `num_speculative_tokens_per_batch_size` is a non-empty list of
+/// `[min_bs, max_bs, num_tokens]` non-negative integer triples; the
+/// `suffix_decoding_*` keys are non-negative integers; every other key is a
+/// scalar string, number, or boolean (`moe_backend` picks the draft's MoE
+/// kernels, e.g. `triton` where FlashInfer would JIT-compile). A key outside
+/// this list (a tokenizer, a revision, a quantization config) is refused.
 pub const SPECULATIVE_CONFIG_KEYS: &[&str] = &[
     "method",
     "model",
@@ -542,12 +545,12 @@ pub const SPECULATIVE_CONFIG_KEYS: &[&str] = &[
     "moe_backend",
     // ADR 0018 amendment A5 / #239: only the drafter head's fp8/nvfp4 kernels.
     "draft_lm_head_quantization",
-    // vLLM 0.35/0.36 scalar batch-threshold and GPU suffix-decoding tunables.
-    "disable_by_batch_size",
+    // ADR 0018 amendment A10 (vLLM 0.35.0, vllm/config/speculative.py:565-590):
+    // dynamic batch-size schedule and GPU suffix-decoding integer tunables.
+    "num_speculative_tokens_per_batch_size",
     "suffix_decoding_max_tree_depth",
-    "suffix_decoding_corpus_tokens",
-    "suffix_decoding_min_token_prob",
     "suffix_decoding_max_cached_requests",
+    "suffix_decoding_corpus_tokens",
 ];
 
 /// ADR 0014 §5 amendment A6: the draft model directory a launch's arguments
@@ -825,26 +828,51 @@ pub fn disk_table_cache_bytes(engine: Engine, args: &[String]) -> Option<i64> {
 /// default.
 pub const SGLANG_TABLE_BUDGET_ENV: &str = "SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB";
 
+/// Whether a non-`model` key/value pair in vLLM's `--speculative-config` is
+/// admissible (ADR 0014 §8, ADR 0018 amendment A10). Shared by deployment
+/// validation and the drafter catalog validator.
+pub fn speculative_config_non_model_value_admitted(key: &str, field: &serde_json::Value) -> bool {
+    if key == "model" || !SPECULATIVE_CONFIG_KEYS.contains(&key) {
+        return false;
+    }
+    match (key, field) {
+        ("num_speculative_tokens_per_batch_size", serde_json::Value::Array(entries)) => {
+            !entries.is_empty()
+                && entries.iter().all(|entry| {
+                    entry.as_array().is_some_and(|triple| {
+                        triple.len() == 3 && triple.iter().all(|v| v.as_u64().is_some())
+                    })
+                })
+        }
+        ("num_speculative_tokens_per_batch_size", _) => false,
+        ("suffix_decoding_max_tree_depth", serde_json::Value::Number(n)) => {
+            n.as_u64().is_some_and(|v| v >= 1)
+        }
+        ("suffix_decoding_max_tree_depth", _) => false,
+        (
+            "suffix_decoding_max_cached_requests" | "suffix_decoding_corpus_tokens",
+            serde_json::Value::Number(n),
+        ) => n.as_u64().is_some(),
+        ("suffix_decoding_max_cached_requests" | "suffix_decoding_corpus_tokens", _) => false,
+        (_, serde_json::Value::String(_) | serde_json::Value::Number(_)) => true,
+        (_, serde_json::Value::Bool(_)) => true,
+        _ => false,
+    }
+}
+
 /// Whether a `--speculative-config` value is admissible under the host's
-/// approved directories (ADR 0014 §8).
+/// approved directories (ADR 0014 §8, ADR 0018 amendment A10).
 fn speculative_config_admitted(value: &str, approved_paths: &[PathBuf]) -> bool {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(value)
     else {
         return false;
     };
-    map.iter().all(|(key, field)| {
-        if !SPECULATIVE_CONFIG_KEYS.contains(&key.as_str()) {
-            return false;
+    map.iter().all(|(key, field)| match (key.as_str(), field) {
+        ("model", serde_json::Value::String(path)) => {
+            approved_paths.iter().any(|root| path_within(path, root))
         }
-        match (key.as_str(), field) {
-            ("model", serde_json::Value::String(path)) => {
-                approved_paths.iter().any(|root| path_within(path, root))
-            }
-            ("model", _) => false,
-            (_, serde_json::Value::String(_) | serde_json::Value::Number(_)) => true,
-            (_, serde_json::Value::Bool(_)) => true,
-            _ => false,
-        }
+        ("model", _) => false,
+        (other, value) => speculative_config_non_model_value_admitted(other, value),
     })
 }
 

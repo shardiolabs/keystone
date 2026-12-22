@@ -1282,7 +1282,7 @@ figures.
 | TF1 | Registration: `engine detect` lists `~/tensorfold-1.0.0/bin/tensorfold-native` at 1.0.0 from `VERSION`; `engine add` checks the version on standard output, every `SHA256SUMS` line and the capabilities document, writes `line: native`, deep park disabled, no toolchain asked; with the 0.6.6 profile already named `tensorfold`, `add` without `--name` refuses and asks for it, and `add --name tensorfold-1.0.0` registers beside the 0.6.6 profile, which stays listed; `engine list` shows the digest, `verified` once the rows pass, and "LMCache off: TensorFold has no LMCache integration". |
 | TF2 | Start and memory: the rendered command is exactly §4's; ready after the connection opens, `/health` `status: ok` with the served name and `max_batch_size` 8; cold and warm start times; the startup line's model bytes, stream count and stream bytes (compared with 0.29 GiB computed here); peak `device_memory_peak_bytes` under 8 concurrent full-context requests, CapyCTL's per-process reading of the engine and the pool's `MemAvailable` drop, which together set the recipe figure and say whether the cap needs the context's difference taken off (§8). |
 | TF3 | Requests: chat streamed and collected, thinking on and off, greedy and sampled (the docs disagree), `reasoning_content`, the `tensorfold` object passed through, `cache_salt` refused on releases without `capabilities.cache_salt: true` (or forwarded as effective salt with verified isolation on 1.3.4+ backends advertising `true`, Amendment A3), a `--no-drafts` deployment answering the same greedy tokens (`token_sha`) as a drafted one; decode tokens per second at 1 and 8 streams against 0.6.6 on the same requests. |
-| TF4 | Refusals and admission: `kv_cache_dtype`, `model.draft`, a one-host `topology` with exactly `multi_gpu_unsupported`, a multi-host topology with exactly `group_shape_unsupported:tensorfold` (owner-decision amendment, 2026-11-12), and a parking residency refused at resolution; a Qwen3-4B BF16 checkpoint runs uncertified with the unlisted-family note, the engine refuses it at start, and the launch failure shows the note and names the 0.6 line; `max_concurrent_requests: 16` at a 262,144-token context under the 32 GiB cap (17.25 GiB of weights and 16 streams of 1.82 GiB) refused by the engine with the fix shown; with another deployment holding memory so that the pool's free memory is between the engine's default reserve and its need, the launch with `TENSORFOLD_MEMORY_RESERVE_GIB=2` (rendered) starts where the default reserve (set by hand in a scratch run) refuses; `--compact-at auto` in `extra_args` starts and compacts nothing by default otherwise, and the same deployment with `retention: zero` is refused `retention_zero:compaction` before any launch. |
+| TF4 | Refusals and admission: `kv_cache_dtype`, `model.draft` and `--drafter` on 1.0.0 (which does not advertise `--drafter`), a one-host `topology` with exactly `multi_gpu_unsupported`, a multi-host topology with exactly `group_shape_unsupported:tensorfold` (owner-decision amendment, 2026-11-12), and a parking residency refused at resolution; a Qwen3-4B BF16 checkpoint runs uncertified with the unlisted-family note, the engine refuses it at start, and the launch failure shows the note and names the 0.6 line; `max_concurrent_requests: 16` at a 262,144-token context under the 32 GiB cap (17.25 GiB of weights and 16 streams of 1.82 GiB) refused by the engine with the fix shown; with another deployment holding memory so that the pool's free memory is between the engine's default reserve and its need, the launch with `TENSORFOLD_MEMORY_RESERVE_GIB=2` (rendered) starts where the default reserve (set by hand in a scratch run) refuses; `--compact-at auto` in `extra_args` starts and compacts nothing by default otherwise, and the same deployment with `retention: zero` is refused `retention_zero:compaction` before any launch. |
 | TF5 | Idle gate and stop: a stop under 8 running streams waits for CapyCTL's drain, reads the two gauges at 0, signals, and the process is gone within the measured time (expected about 2 s); a stop with the engine still busy at the 30 s bound is not signalled and reported uncertain; `capyctl park deployment` refused. |
 | TF6 | Cancelled requests: the "How quickly each engine stops" protocol (four long generations, clients killed once the gauges read four, the gauges read every 100 ms), streamed and not, three repeats each, for the guide's table; a request cut before any output stays `cancelling` until the next verified stop; 32 such requests restart the instance (ADR 0032 item 7), journaled, and the next request is served. |
 | TF7 | Host path: host A as a host of a server on the control host; load reports read idle when the engine is idle and busy under load, with `kv_cache_usage_ratio` per pool and both histograms forwarded; a cancelled answered request settles on the remote idle reading; per-request `ttft_ms` and `prefill_ms` from the `tensorfold` object. |
@@ -1327,3 +1327,59 @@ Owner rule of 2026-10-27, applied throughout: certified engine, version and chec
 combinations are advertised as certified; anything else runs as an uncertified custom
 setup and is never refused for being uncertified. Safety refusals (reserved options,
 loopback-only controls, malformed requests) are unaffected.
+
+## Amendment A5 (2026-12-22): External drafters (`model.draft` and `--drafter`) on native 1.1.5+ (owner decision)
+
+Reverses the §6 blanket refusal of `model.draft` and `--drafter` on TensorFold
+native builds that advertise `--drafter` in `serve.flags` (1.1.5 and newer),
+while keeping 1.0.0 refused at resolution time. CPU and Fake-engine tests are
+not qualification.
+
+### Upstream evidence
+
+- **1.0.0:** `--drafter` is not served (`tensorfold serve` refuses it as
+  unserved).
+- **1.1.5:** [`ashhart/TensorFold` `v1.1.5` `zig/src/server/cli.zig:101`](https://github.com/ashhart/TensorFold/blob/v1.1.5/zig/src/server/cli.zig#L101)
+  registers `.{ .name = "--drafter", .native = true }`, parsed at `:395` into
+  `drafter: ?[]const u8 = null` (`:210`).
+- **1.4.7:** [`ashhart/TensorFold` `v1.4.7` `zig/src/server/cli.zig:120`](https://github.com/ashhart/TensorFold/blob/v1.4.7/zig/src/server/cli.zig#L120)
+  retains `.{ .name = "--drafter", .native = true }`, parsed at `:451` and wired
+  to `.drafter = args.drafter` at `:514`.
+
+### Policy and capability gate
+
+1. **Registration capability record:** `NativeRegistration` records optional
+   `drafter_supported: Option<bool>` (omitted when `None` so existing snapshots
+   and fingerprints remain byte-identical). `engine add` (`check_native_release`)
+   sets `drafter_supported: Some(flags.get("--drafter").is_some())` from the
+   release's `capabilities --json` `serve.flags`.
+2. **Resolution & adapter gate:** `tensorfold_native::supports_drafter` uses
+   `drafter_supported` when recorded, and falls back to `build_fingerprint >= 1.1.5`
+   (failing closed on unparseable versions). On builds where it is `false`
+   (including `1.0.0`), `model.draft` and `--drafter` (in `extra_args` or
+   host-fixed `profile.args`) are refused at resolution and adapter planning
+   with `capability_missing`.
+3. **Declared drafter (`model.draft`):** On builds supporting `--drafter`,
+   `model.draft` is materialized, sized alongside the checkpoint weights,
+   rendered as `--drafter <dir>` in `engine_args` without requiring
+   `approved_paths`, and granted read-only access under `engine_isolation: files`
+   (ADR 0051). Conflicting `--drafter`, `--no-drafts`, or `speculation: off` are
+   refused.
+4. **Explicit `--drafter` in `extra_args`:** Class `approval` on native builds
+   supporting `--drafter`: requires `security.approved_options: ["--drafter"]`,
+   deploy-time lexical containment in `security.approved_paths`, and launch-time
+   canonical symlink containment in `tensorfold::plan_from_effective`. As on
+   other engines, argument-named draft paths are not automatically added to
+   Landlock read rules under `engine_isolation: files` (use `model.draft` under
+   Landlock), and host-fixed `profile.args` `--drafter` behaves identically to
+   the Python line (skipping `approved_paths` and symlink checks).
+5. **Default omission preserved:** Launches without `model.draft` or `--drafter`
+   continue to omit `--drafter` completely on the native line, preserving 1.0.0
+   and checkpoint-MTP defaults.
+
+### Additional live qualification rows
+
+| Row | What it shows |
+|---|---|
+| TF15 | Native 1.1.5+ with `model.draft`: Keystone materializes and sizes the drafter, renders `--drafter <dir>`, serves streamed and collected chat, and passes read-only Landlock isolation under `engine_isolation: files`. |
+| TF16 | Native 1.0.0 with `model.draft` or `--drafter`: refused at deploy time with `capability_missing` before any download or launch. |

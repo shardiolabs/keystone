@@ -4,7 +4,8 @@
 //! only; none of this qualifies TensorFold native (the TF rows do).
 
 use keystone_config::effective::{
-    check_runtime_profile, resolve_effective, EffectiveDeployment, TENSORFOLD_FIRST_BUILD_MS,
+    check_runtime_profile, checkpoint_location, resolve_effective, DrafterLocation,
+    EffectiveDeployment, TENSORFOLD_FIRST_BUILD_MS,
 };
 use keystone_config::engine_policy::{
     validate_extra_args, Engine, ExtraArgsContext, TENSORFOLD_DECLARED_DRAFTER_CONFLICT,
@@ -12,8 +13,8 @@ use keystone_config::engine_policy::{
 };
 use keystone_config::model_source::ModelSource;
 use keystone_config::tensorfold_native::{
-    self, deployment_notes, TensorfoldLine, CHECKPOINT_NOTE, KV_CACHE_DTYPE_REFUSAL,
-    RESERVED_FLAGS, RETENTION_ZERO_COMPACTION, RETENTION_ZERO_ENGINE_DISK,
+    self, deployment_notes, TensorfoldLine, CHECKPOINT_NOTE, DRAFTER_UNSUPPORTED_REFUSAL,
+    KV_CACHE_DTYPE_REFUSAL, RESERVED_FLAGS, RETENTION_ZERO_COMPACTION, RETENTION_ZERO_ENGINE_DISK,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -414,13 +415,50 @@ fn native_refusals_carry_their_codes() {
     }
 }
 
-// T41 T21 (ADR 0039 §6 amended): `--drafter` on TensorFold native requires
-// named approval + approved path in `extra_args`, contradicts `--no-drafts`,
-// and `model.draft` resolves cleanly without extra path approval.
+// T41 T21 (ADR 0039 A5): 1.0.0/1.0.3 (and any registration with
+// `drafter_supported: false`) refuses `model.draft` and `--drafter` with
+// `capability_missing`; 1.1.5+ admits `model.draft` without extra approval,
+// requires named approval + approved path for `--drafter` in `extra_args`,
+// refuses conflicts/duplicates, and feeds `drafter_location` sizing.
 #[test]
 fn native_drafter_requires_approval_and_admits_declared_draft() {
-    // Unapproved `--drafter` in extra_args is refused.
+    let native_115 = || {
+        let (deployment, mut host) = native();
+        let profile = &mut host["runtime_profiles"]["local"];
+        profile["executable"] = "/opt/tensorfold-1.1.5/bin/tensorfold-native".into();
+        profile["build_fingerprint"] = "1.1.5".into();
+        profile["native"]["drafter_supported"] = true.into();
+        (deployment, host)
+    };
+
+    // 1.0.3 (and explicit `drafter_supported: false`) refuses `model.draft` and `--drafter`.
     let (mut deployment, host) = native();
+    deployment["model"]["draft"] = json!({"type": "local", "path": "/srv/drafters/d"});
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert_eq!(error.path, "model.draft");
+    assert_eq!(error.detail, DRAFTER_UNSUPPORTED_REFUSAL);
+
+    let (mut deployment, mut host) = native();
+    host["runtime_profiles"]["local"]["security"]["approved_options"] = json!(["--drafter"]);
+    host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/drafters"]);
+    with_extra(&mut deployment, &["--drafter", "/srv/drafters/d"]);
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert_eq!(error.detail, DRAFTER_UNSUPPORTED_REFUSAL);
+
+    let (deployment, mut host) = native();
+    host["runtime_profiles"]["local"]["args"] = json!(["--drafter=/srv/drafters/d"]);
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert_eq!(error.detail, DRAFTER_UNSUPPORTED_REFUSAL);
+
+    // Capabilities document false overrides a newer version string.
+    let (mut deployment, mut host) = native_115();
+    host["runtime_profiles"]["local"]["native"]["drafter_supported"] = false.into();
+    deployment["model"]["draft"] = json!({"type": "local", "path": "/srv/drafters/d"});
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert_eq!(error.detail, DRAFTER_UNSUPPORTED_REFUSAL);
+
+    // 1.1.5+: unapproved `--drafter` in extra_args is refused.
+    let (mut deployment, host) = native_115();
     with_extra(&mut deployment, &["--drafter", "/srv/drafters/d"]);
     let error = resolve_effective(&deployment, &host).unwrap_err();
     assert!(
@@ -429,7 +467,7 @@ fn native_drafter_requires_approval_and_admits_declared_draft() {
     );
 
     // Approved option but unapproved path is refused.
-    let (mut deployment, mut host) = native();
+    let (mut deployment, mut host) = native_115();
     host["runtime_profiles"]["local"]["security"]["approved_options"] = json!(["--drafter"]);
     host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/models"]);
     with_extra(&mut deployment, &["--drafter", "/srv/drafters/d"]);
@@ -439,11 +477,32 @@ fn native_drafter_requires_approval_and_admits_declared_draft() {
         "expected approved_paths refusal: {error}"
     );
 
-    // Approved option + approved path is admitted.
+    // Approved option + approved path is admitted (both space and `=` forms) and sized.
     host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/drafters"]);
     resolve_effective(&deployment, &host).unwrap();
+    assert_eq!(
+        checkpoint_location(&deployment, &host).unwrap().drafter,
+        Some(DrafterLocation {
+            root: "/srv/drafters".into(),
+            path: "/srv/drafters/d".into(),
+            outside_root_allowed: false,
+        })
+    );
+    with_extra(&mut deployment, &["--drafter=/srv/drafters/d"]);
+    resolve_effective(&deployment, &host).unwrap();
+
+    // Host-fixed `--drafter` + extra `--drafter` is refused as duplicate.
+    let (mut deployment, mut host) = native_115();
+    host["runtime_profiles"]["local"]["args"] = json!(["--drafter", "/srv/drafters/a"]);
+    host["runtime_profiles"]["local"]["security"]["approved_options"] = json!(["--drafter"]);
+    host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/drafters"]);
+    with_extra(&mut deployment, &["--drafter", "/srv/drafters/b"]);
+    assert!(resolve_effective(&deployment, &host).is_err());
 
     // `--drafter` + `--no-drafts` is refused.
+    let (mut deployment, mut host) = native_115();
+    host["runtime_profiles"]["local"]["security"]["approved_options"] = json!(["--drafter"]);
+    host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/drafters"]);
     with_extra(
         &mut deployment,
         &["--drafter", "/srv/drafters/d", "--no-drafts"],
@@ -451,23 +510,55 @@ fn native_drafter_requires_approval_and_admits_declared_draft() {
     let error = resolve_effective(&deployment, &host).unwrap_err();
     assert_eq!(error.detail, TENSORFOLD_DRAFTS_CONFLICT);
 
-    // `model.draft` resolves on native without requiring option/path approval.
-    let (mut deployment, host) = native();
+    // `speculation: off` conflicts with an approved `--drafter`.
+    let (mut deployment, mut host) = native_115();
+    host["runtime_profiles"]["local"]["security"]["approved_options"] = json!(["--drafter"]);
+    host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/drafters"]);
+    with_extra(&mut deployment, &["--drafter", "/srv/drafters/d"]);
+    deployment["speculation"] = "off".into();
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert_eq!(error.path, "speculation");
+
+    // `model.draft` resolves on native 1.1.5+ without option/path approval and sizes via Declared.
+    let (mut deployment, host) = native_115();
     deployment["model"]["draft"] = json!({"type": "local", "path": "/srv/drafters/d"});
     let effective = resolve_effective(&deployment, &host).unwrap();
     assert_eq!(
-        effective.model.draft.unwrap().resolved_path.as_deref(),
+        effective
+            .model
+            .draft
+            .as_ref()
+            .unwrap()
+            .resolved_path
+            .as_deref(),
         Some("/srv/drafters/d")
     );
+    assert_eq!(
+        checkpoint_location(&deployment, &host).unwrap().drafter,
+        Some(DrafterLocation {
+            root: "/srv/models".into(),
+            path: "/srv/drafters/d".into(),
+            outside_root_allowed: true,
+        })
+    );
 
-    // `model.draft` conflicts with `--no-drafts`.
+    // `model.draft` conflicts with `--no-drafts` and with an explicit `--drafter`.
     with_extra(&mut deployment, &["--no-drafts"]);
     let error = resolve_effective(&deployment, &host).unwrap_err();
     assert_eq!(error.path, "model.draft");
     assert_eq!(error.detail, TENSORFOLD_DECLARED_DRAFTER_CONFLICT);
 
+    let (mut deployment, mut host) = native_115();
+    host["runtime_profiles"]["local"]["security"]["approved_options"] = json!(["--drafter"]);
+    host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/drafters"]);
+    deployment["model"]["draft"] = json!({"type": "local", "path": "/srv/drafters/d"});
+    with_extra(&mut deployment, &["--drafter", "/srv/drafters/other"]);
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert_eq!(error.path, "model.draft");
+    assert_eq!(error.detail, TENSORFOLD_DECLARED_DRAFTER_CONFLICT);
+
     // `speculation: off` conflicts with `model.draft`.
-    let (mut deployment, host) = native();
+    let (mut deployment, host) = native_115();
     deployment["model"]["draft"] = json!({"type": "local", "path": "/srv/drafters/d"});
     deployment["speculation"] = "off".into();
     let error = resolve_effective(&deployment, &host).unwrap_err();

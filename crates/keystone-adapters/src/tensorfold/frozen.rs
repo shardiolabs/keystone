@@ -83,6 +83,16 @@ pub fn plan_from_effective(
     let mut engine_args = profile.args.clone();
     let native = profile.line.is_native();
     if let Some(draft) = &effective.model.draft {
+        if native
+            && !keystone_config::tensorfold_native::supports_drafter(
+                profile.native.as_ref(),
+                &profile.build_fingerprint,
+            )
+        {
+            return Err(TensorfoldPlanError::Unresolved(
+                keystone_config::tensorfold_native::DRAFTER_UNSUPPORTED_REFUSAL.into(),
+            ));
+        }
         let dir = draft.resolved_path.clone().ok_or_else(|| {
             TensorfoldPlanError::Unresolved("the drafter resolves to no directory".into())
         })?;
