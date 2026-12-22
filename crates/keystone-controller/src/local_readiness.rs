@@ -117,6 +117,9 @@ pub struct LocalReadiness {
     /// ADR 0033 §§9, 10: the standalone host's settings say `lmcache: off`
     /// or `retention: zero`; no launch with a server is re-proved.
     lmcache_forbidden: bool,
+    /// ADR 0047 §4: while started held (`--hold`), defer model/canary/listener
+    /// probes and dispatch reopening until explicit Resume.
+    hold: Arc<keystone_domain::hold::HoldGate>,
 }
 
 impl LocalReadiness {
@@ -127,6 +130,19 @@ impl LocalReadiness {
     /// ADR 0033 §§9, 10: `lmcache_forbidden` when the host's settings say
     /// `lmcache: off` or `retention: zero`.
     pub fn on_host(owner: SharedCoordinatorState, lmcache_forbidden: bool) -> Arc<Self> {
+        Self::on_host_with_hold(
+            owner,
+            lmcache_forbidden,
+            keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Standalone),
+        )
+    }
+
+    /// ADR 0047: construct local readiness supervisor bound to `hold`.
+    pub fn on_host_with_hold(
+        owner: SharedCoordinatorState,
+        lmcache_forbidden: bool,
+        hold: Arc<keystone_domain::hold::HoldGate>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             owner,
             client: reqwest::Client::builder()
@@ -138,6 +154,7 @@ impl LocalReadiness {
             probes: Mutex::new(BTreeMap::new()),
             children: Default::default(),
             lmcache_forbidden,
+            hold,
         })
     }
 
@@ -178,6 +195,10 @@ impl LocalReadiness {
     /// the probe state of launches that no longer await one (review finding
     /// 13: the map was never pruned).
     pub fn pass(self: &Arc<Self>) {
+        // ADR 0047 §4: defer probes and dispatch reopening while held.
+        if self.hold.is_held() {
+            return;
+        }
         let launches = self.awaiting();
         if let Ok(mut probes) = self.probes.lock() {
             let awaiting: std::collections::BTreeSet<&str> =

@@ -710,15 +710,31 @@ pub struct CheckpointDigests {
     source: Arc<dyn DigestSource>,
     running: Mutex<BTreeSet<String>>,
     attempts: Mutex<BTreeMap<(String, i64), Attempt>>,
+    /// ADR 0047 §4: while started held (`--hold`), defer checkpoint hashing and
+    /// sizing requests until explicit Resume.
+    hold: Arc<keystone_domain::hold::HoldGate>,
 }
 
 impl CheckpointDigests {
     pub fn new(owner: SharedCoordinatorState, source: Arc<dyn DigestSource>) -> Arc<Self> {
+        Self::with_hold(
+            owner,
+            source,
+            keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Standalone),
+        )
+    }
+
+    pub fn with_hold(
+        owner: SharedCoordinatorState,
+        source: Arc<dyn DigestSource>,
+        hold: Arc<keystone_domain::hold::HoldGate>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             owner,
             source,
             running: Mutex::default(),
             attempts: Mutex::default(),
+            hold,
         })
     }
 
@@ -758,6 +774,10 @@ impl CheckpointDigests {
     /// One pass: start a measurement for every due pending digest whose host
     /// is reachable and has none running.
     pub fn pass(self: Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+        // ADR 0047 §4: checkpoint hashing/sizing is an effect; wait while held.
+        if self.hold.is_held() {
+            return Vec::new();
+        }
         let pending = match self.owner.lock() {
             Ok(owner) => owner
                 .store()

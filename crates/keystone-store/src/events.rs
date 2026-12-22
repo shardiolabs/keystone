@@ -109,6 +109,18 @@ pub(crate) enum EventMetadata {
         #[serde(flatten)]
         actor: crate::inference_keys::Actor,
     },
+    /// ADR 0047 §6: audit event written before opening a held role's gate.
+    #[serde(rename = "1")]
+    RoleHoldResumed {
+        role: String,
+        boot_id: String,
+        request_id: String,
+        principal: String,
+        snapshot_fingerprint: String,
+        snapshot_checked: bool,
+        outcome: String,
+        detail: String,
+    },
     #[serde(rename = "1")]
     UnarmedStopRecorded {
         transition: UnarmedStopTransition,
@@ -497,6 +509,7 @@ impl EventMetadata {
             Self::HostRecoveryInvited { .. } => "host_recovery_invited",
             Self::HostRecovered { .. } => "host_recovered",
             Self::HostDrainIntentExpired { .. } => "host_drain_intent_expired",
+            Self::RoleHoldResumed { .. } => "role_hold_resumed",
             Self::SwitchRecorded { phase, .. } => match phase {
                 SwitchPhase::Planned => "switch_planned",
                 SwitchPhase::AdmissionClosed => "switch_admission_closed",
@@ -568,7 +581,8 @@ impl EventMetadata {
             | Self::HostRevoked { .. }
             | Self::HostRecoveryInvited { .. }
             | Self::HostRecovered { .. }
-            | Self::HostDrainIntentExpired { .. } => (None, None),
+            | Self::HostDrainIntentExpired { .. }
+            | Self::RoleHoldResumed { .. } => (None, None),
             Self::SwitchRecorded {
                 target_deployment, ..
             } => (Some(target_deployment.as_str()), None),
@@ -595,6 +609,39 @@ impl EventMetadata {
 }
 
 impl crate::Store {
+    /// ADR 0047 §6: append an audit event for a role Resume attempt BEFORE
+    /// opening the hold gate. An audit write failure leaves the role held.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_role_hold_resumed(
+        &self,
+        role: &str,
+        boot_id: &str,
+        request_id: &str,
+        principal: &str,
+        snapshot_fingerprint: &str,
+        snapshot_checked: bool,
+        outcome: &str,
+        detail: &str,
+    ) -> Result<(), crate::StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        append_event(
+            &tx,
+            &EventMetadata::RoleHoldResumed {
+                role: role.to_owned(),
+                boot_id: boot_id.to_owned(),
+                request_id: request_id.to_owned(),
+                principal: principal.to_owned(),
+                snapshot_fingerprint: snapshot_fingerprint.to_owned(),
+                snapshot_checked,
+                outcome: outcome.to_owned(),
+                detail: detail.chars().take(512).collect(),
+            },
+        )
+        .map_err(|_| crate::StoreError::Conflict)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// ADR 0008 (owner decision 2026-09-23): journal one installation drift a
     /// host reported. Fields are bounded tokens (profile name, `sha256:`
     /// digests or `unmeasured`); anything else is refused.

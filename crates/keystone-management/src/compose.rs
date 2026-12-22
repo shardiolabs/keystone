@@ -147,6 +147,11 @@ pub fn standalone(
                 routes.host.host_id.clone(),
             ),
             crate::lifecycle_router(routes.actions.clone()),
+            crate::hold::standalone_router(
+                routes.actions.clone(),
+                routes.host.host_id.clone(),
+                routes.host.document.clone(),
+            ),
             crate::admission::router(routes.actions.clone(), None),
             crate::check::router(
                 routes.actions.configuration().clone(),
@@ -213,6 +218,7 @@ pub fn server(
                 routes.sessions.clone(),
             ),
             crate::lifecycle_router(routes.actions.clone()),
+            crate::hold::server_router(routes.actions.clone(), routes.sessions.clone()),
             crate::admission::router(routes.actions.clone(), Some(routes.sessions.clone())),
             crate::check::router(
                 routes.actions.configuration().clone(),

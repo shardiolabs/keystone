@@ -527,6 +527,15 @@ impl EngineBindings for InstalledBindings {
         &self,
         work: &InitializeWork,
     ) -> Result<keystone_adapters::resolve::AdapterSpec, CoordinatorError> {
+        // ADR 0047 §1: a deferred `held:unprobed` placeholder fingerprint must
+        // never launch; if an older revision ever froze it, tell the operator
+        // to re-apply the configuration after resume rather than claiming the
+        // role is still held.
+        if work.effective().profile.build_fingerprint == "held:unprobed" {
+            return Err(CoordinatorError::Service(
+                "unprobed_held_profile: deployment revision was resolved against a deferred held:unprobed profile; apply the configuration again after resume".into(),
+            ));
+        }
         self.inner.spec(work)
     }
 

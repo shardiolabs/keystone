@@ -808,6 +808,30 @@ impl crate::Store {
         Ok(result)
     }
 
+    /// ADR 0047 §§1, 4: while a role is started held (`--hold`), adopt retired
+    /// planned Initializes (recovering intent and original deadlines) and expire
+    /// any past-deadline unarmed step, without preparing or launching any work.
+    pub fn adopt_and_expire_planned_initializes(
+        &self,
+        session: &CoordinatorSession,
+        now_ms: i64,
+        busy: &super::lanes::BusyLanes,
+    ) -> Result<bool, LifecycleError> {
+        if now_ms < 0 {
+            return Err(LifecycleError::Invalid);
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        check_session(&tx, session)?;
+        adopt_retired_planned(&tx, session)?;
+        let mut expired = false;
+        while let Some((plan, effective)) = next_expired_plan(&tx, session, now_ms, busy)? {
+            expiry::expire_in_transaction(&tx, session, &plan, &effective, "planned", now_ms)?;
+            expired = true;
+        }
+        tx.commit()?;
+        Ok(expired)
+    }
+
     /// Record an uncertain effect without releasing any grant, identity, claim or
     /// endpoint. May run after the deadline. Exact retries append no second event.
     /// A stale session or superseded fence is rejected without touching newer work;

@@ -28,6 +28,8 @@ pub fn render(command: &Command, value: &Value, context: &Context) -> String {
         Command::Doctor { .. } => crate::doctor::render(value),
         Command::CheckDeployment { .. } => crate::admission_view::render_deployment(value),
         Command::CheckDeployments => crate::admission_view::render_all(value),
+        Command::RoleStatus(_) => role_hold_status(value),
+        Command::Resume { .. } => resume_receipt(value),
         Command::Start(_) | Command::ConfigShow { .. } => generic(command, value),
         Command::Deploy { .. } => deploy(value, context),
         Command::Lifecycle { action, deployment } => {
@@ -430,6 +432,136 @@ fn generic(command: &Command, value: &Value) -> String {
 }
 
 /// ADR 0040 §5 / KTD6; ADR 0021: generate the QR only for the text view.
+fn role_hold_status(value: &Value) -> String {
+    let role = s(&value["role"]);
+    let held = value["held"].as_bool().unwrap_or(false);
+    let mut detail = Detail::new(format!("Role status ({role})"))
+        .row("held", if held { "true" } else { "false" })
+        .row("boot_id", s(&value["boot_id"]))
+        .row("hold_revision", value["hold_revision"].to_string())
+        .row("snapshot", s(&value["snapshot_fingerprint"]));
+    if let Some(at) = value["resumed_at_ms"].as_i64() {
+        detail = detail.row("resumed_at_ms", at.to_string());
+    }
+    if let Some(by) = value["resumed_by"].as_str() {
+        detail = detail.row("resumed_by", by);
+    }
+    if let Some(waiting) = value["waiting_effects"].as_array() {
+        for item in waiting {
+            let target = item["deployment_name"]
+                .as_str()
+                .or_else(|| item["deployment_id"].as_str())
+                .or_else(|| item["operation_id"].as_str())
+                .unwrap_or("effect");
+            let action = item["intended_action"].as_str().unwrap_or("waiting");
+            let reason = item["reason"].as_str().unwrap_or("startup_held");
+            let reg = item["registration_match"]
+                .as_str()
+                .map(|m| format!("; registration {m}"))
+                .unwrap_or_default();
+            let confirm = if item["confirmation_required"].as_bool().unwrap_or(false) {
+                "; normal installation confirmation still required"
+            } else {
+                ""
+            };
+            detail = detail.row(
+                "waiting",
+                format!("{target}: {action} waiting; {reason}{reg}{confirm}"),
+            );
+        }
+    }
+    if let Some(surviving) = value["surviving_work"].as_array() {
+        if !surviving.is_empty() {
+            detail = detail.row(
+                "surviving",
+                format!(
+                    "{} surviving item(s) remain charged; no new requests are admitted while held",
+                    surviving.len()
+                ),
+            );
+            for item in surviving {
+                let target = item["deployment_name"]
+                    .as_str()
+                    .or_else(|| item["deployment_id"].as_str())
+                    .or_else(|| item["operation_id"].as_str())
+                    .unwrap_or("work");
+                let kind = item["kind"].as_str().unwrap_or("engine");
+                let state = item["state"].as_str().unwrap_or("running");
+                let reg = item["registration_match"]
+                    .as_str()
+                    .map(|m| format!("; registration {m}"))
+                    .unwrap_or_default();
+                detail = detail.row("survivor", format!("{kind} {target}: {state}{reg}"));
+            }
+        }
+    }
+    if let Some(hosts) = value["hosts"].as_array() {
+        for host in hosts {
+            let name = host["host_name"]
+                .as_str()
+                .or_else(|| host["host_id"].as_str())
+                .unwrap_or("host");
+            let state = host["state"].as_str().unwrap_or("unknown");
+            let conn = if host["connected"].as_bool().unwrap_or(false) {
+                "connected"
+            } else {
+                "offline"
+            };
+            let pending = host["pending_resume_request_id"]
+                .as_str()
+                .map(|id| format!("; pending resume {id}"))
+                .unwrap_or_default();
+            detail = detail.row("host", format!("{name}: {state} ({conn}){pending}"));
+        }
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings {
+            if let Some(text) = warning.as_str() {
+                detail = detail.row("warning", text);
+            }
+        }
+    }
+    detail.render()
+}
+
+fn resume_receipt(value: &Value) -> String {
+    let role = s(&value["role"]);
+    let already = value["already_resumed"].as_bool().unwrap_or(false);
+    let all_ack = value["all_hosts_acknowledged"].as_bool().unwrap_or(true);
+    let heading = if already {
+        format!("Already resumed ({role})")
+    } else if all_ack {
+        "Resumed all waiting work. Normal admission and readiness checks still apply.".into()
+    } else {
+        format!("Resumed {role}; one or more hosts are still pending or did not acknowledge")
+    };
+    let mut detail = Detail::new(heading)
+        .row("role", role)
+        .row("boot_id", s(&value["boot_id"]))
+        .row("request_id", s(&value["request_id"]))
+        .row("snapshot", s(&value["snapshot_fingerprint"]))
+        .row(
+            "all_hosts_acknowledged",
+            if all_ack { "true" } else { "false" },
+        );
+    if let Some(hosts) = value["hosts"].as_array() {
+        for host in hosts {
+            let name = host["host_name"]
+                .as_str()
+                .or_else(|| host["host_id"].as_str())
+                .unwrap_or("host");
+            let outcome = host["outcome"].as_str().unwrap_or("unknown");
+            let extra = host["detail"]
+                .as_str()
+                .or_else(|| host["error_code"].as_str())
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
+            detail = detail.row("host", format!("{name}: {outcome}{extra}"));
+        }
+    }
+    detail.render()
+}
+
 fn open_ui(value: &Value) -> String {
     let url = s(&value["url"]);
     let code = qrcode::QrCode::new(url.as_bytes()).expect("validated sign-in URL fits a QR code");

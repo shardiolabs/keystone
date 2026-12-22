@@ -489,6 +489,18 @@ impl NativeHostExecution {
                 "fixed_share_memory_total_changed: memory total changed since deployment; deploy it again and upgrade the server to report this reason; server_capability_missing:fixed_share_memory_total_changed"
             );
             "unauthorized".to_owned()
+        } else if reason == keystone_domain::hold::STARTUP_HELD_CODE
+            && !self.server_takes_refusal(&reason)
+        {
+            // ADR 0047 / ADR 0017: a newer host started with `--hold` keeps its
+            // local hold when connected to an older server lacking
+            // `held_start_v1`, downgrading the wire refusal to `unauthorized`
+            // so the older server handles it cleanly.
+            keystone_domain::role_log::notice(
+                keystone_domain::role_log::Level::Warning,
+                "startup_held: host is started held and refused an effectful command from a server without held_start_v1; run `keystone resume` locally on this host or upgrade the server",
+            );
+            "unauthorized".to_owned()
         } else {
             reason
         };
@@ -536,6 +548,114 @@ impl NativeHostExecution {
         result.observed_at_unix_ms = now;
         result.checkpoint = None;
         result.refused = reason;
+        keystone_protocol::execution::validate_result(command, &result)
+            .map_err(|_| SessionError)?;
+        Ok(result)
+    }
+
+    /// ADR 0047 §§3–5: typed refusal for any effectful command while the host's
+    /// hold gate is held or prepared for exact-snapshot resume. Never retires
+    /// ingress credentials (preserving surviving engines' credentials on
+    /// replay/retry) and produces a wire-valid completed result for every
+    /// effectful `MemberAction` so the control session never flaps.
+    pub(super) async fn refused_held(
+        &self,
+        command: &MemberCommand,
+    ) -> Result<pb::MemberExecutionResult, SessionError> {
+        let now = keystone_protocol::now_unix_ms();
+        let takes_held = self.server_takes_refusal(keystone_domain::hold::STARTUP_HELD_CODE);
+        let mut result = match &command.action {
+            MemberAction::LaunchSingle(_)
+            | MemberAction::Launch { .. }
+            | MemberAction::Park { .. }
+            | MemberAction::Restore { .. } => {
+                return self
+                    .refused(
+                        command,
+                        Some(keystone_domain::hold::STARTUP_HELD_CODE.to_owned()),
+                    )
+                    .await;
+            }
+            MemberAction::Prepare(_) => {
+                let code = if takes_held {
+                    keystone_domain::hold::STARTUP_HELD_CODE.to_owned()
+                } else {
+                    keystone_domain::role_log::notice(
+                        keystone_domain::role_log::Level::Warning,
+                        "startup_held: host is started held and refused group Prepare from a server without held_start_v1; run `keystone resume` locally on this host or upgrade the server",
+                    );
+                    "group_profile_mismatch".to_owned()
+                };
+                pb::MemberExecutionResult {
+                    identity: command.to_wire().identity,
+                    state: "completed".into(),
+                    observed_at_unix_ms: now,
+                    refused: code,
+                    ..Default::default()
+                }
+            }
+            MemberAction::DigestCheckpoint(_) => pb::MemberExecutionResult {
+                identity: command.to_wire().identity,
+                state: "completed".into(),
+                observed_at_unix_ms: now,
+                checkpoint: Some(pb::CheckpointDigestEvidence {
+                    state: "refused".into(),
+                    reason: "unauthorized".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            MemberAction::MaterializeSource(plan) => pb::MemberExecutionResult {
+                identity: command.to_wire().identity,
+                state: "completed".into(),
+                observed_at_unix_ms: now,
+                source: Some(pb::ModelSourceEvidence {
+                    source_key: plan.source_key.clone(),
+                    state: "failed".into(),
+                    reason: crate::sources::reason::DENIED.into(),
+                    detail: String::new(),
+                    reservation_retained: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            MemberAction::Probe { owned_handle, .. } => {
+                // Return non-usable evidence without sending any HTTP probe to
+                // the engine and without opening dispatch.
+                let mut result = self
+                    .journal
+                    .retained_command(owned_handle)
+                    .ok()
+                    .filter(|owner| owner.identity.deployment_id == command.identity.deployment_id)
+                    .and_then(|_| self.journal.execution_result(owned_handle, now).ok())
+                    .unwrap_or_default();
+                result.identity = command.to_wire().identity;
+                result.state = "completed".into();
+                result.observed_at_unix_ms = now;
+                result.owned_handle = owned_handle.clone();
+                result.model_usable = false;
+                result.refused = String::new();
+                result.launch_failure = String::new();
+                result.lmcache = None;
+                result.engine_tracing = String::new();
+                result.checkpoint = None;
+                result.source = None;
+                result.residency = None;
+                result.probe_tokens.clear();
+                result.probe_text.clear();
+                result.probe_decision = None;
+                result.probe_embedding = None;
+                result.probe_extraction = None;
+                result.cache_salt_supported = false;
+                result.kernel_builds.clear();
+                result.escalated = false;
+                result
+            }
+            _ => return Err(SessionError),
+        };
+        result.identity = command.to_wire().identity;
+        result.state = "completed".into();
+        result.observed_at_unix_ms = now;
         keystone_protocol::execution::validate_result(command, &result)
             .map_err(|_| SessionError)?;
         Ok(result)

@@ -70,6 +70,9 @@ pub enum CoordinatorError {
     /// worker is running; the same command can be sent again once it settles.
     #[error("new starts are paused: {0}")]
     Paused(String),
+    /// ADR 0047: role was started with `--hold` and has not been resumed.
+    #[error("startup held: {0}")]
+    StartupHeld(String),
     #[error("coordinator observer capacity exhausted")]
     Busy,
     #[error("caller observation deadline elapsed")]
@@ -203,6 +206,8 @@ pub struct CoordinatorOptions {
     /// name) whose launch runs a server is stopped with it, a Ready one
     /// started again without LMCache.
     pub retire_lmcache: Option<(String, keystone_config::lmcache::LmcacheOffReason)>,
+    /// ADR 0047: ephemeral per-boot hold gate (`--hold`). Default: unheld.
+    pub hold: Arc<keystone_domain::hold::HoldGate>,
 }
 impl Default for CoordinatorOptions {
     fn default() -> Self {
@@ -222,6 +227,9 @@ impl Default for CoordinatorOptions {
             stop_drain_timeout: Duration::from_secs(30),
             group_member_evidence: Default::default(),
             retire_lmcache: None,
+            hold: keystone_domain::hold::HoldGate::unheld(
+                keystone_domain::hold::HoldRole::Standalone,
+            ),
         }
     }
 }
@@ -427,6 +435,16 @@ impl CoordinatorCommands {
             .map_err(Into::into)
     }
 
+    /// ADR 0047: the role's ephemeral per-boot hold gate (`--hold`).
+    pub fn hold(&self) -> &Arc<keystone_domain::hold::HoldGate> {
+        &self.shared.options.hold
+    }
+
+    /// ADR 0047: whether this role is currently started held.
+    pub fn is_held(&self) -> bool {
+        self.shared.options.hold.is_held()
+    }
+
     /// The coordinator's own clock, so a deadline is judged against the same epoch
     /// that records it.
     pub fn now_ms(&self) -> Result<i64, crate::fault::LifecycleFault> {
@@ -598,6 +616,7 @@ impl CoordinatorCommands {
         key: &str,
         requested_deadline_ms: i64,
     ) -> Result<OrdinaryStopReceipt, CoordinatorCommandError> {
+        self.shared.options.hold.invalidate_seal();
         self.stop_inner(
             principal,
             deployment_id,
@@ -617,6 +636,7 @@ impl CoordinatorCommands {
         key: &str,
         requested_deadline_ms: i64,
     ) -> Result<OrdinaryStopReceipt, CoordinatorCommandError> {
+        self.shared.options.hold.invalidate_seal();
         self.stop_inner(
             principal,
             deployment_id,
@@ -640,6 +660,7 @@ impl CoordinatorCommands {
         key: &str,
         requested_deadline_ms: i64,
     ) -> Result<Option<OrdinaryStopReceipt>, CoordinatorCommandError> {
+        self.shared.options.hold.invalidate_seal();
         self.stop_instance_inner(
             principal,
             deployment_id,
@@ -665,6 +686,7 @@ impl CoordinatorCommands {
         key: &str,
         bound_ms: i64,
     ) -> Result<Option<OrdinaryStopReceipt>, CoordinatorCommandError> {
+        self.shared.options.hold.invalidate_seal();
         self.stop_instance_inner(
             principal,
             deployment_id,
@@ -1081,6 +1103,14 @@ impl CoordinatorCommands {
         {
             return Ok(receipt);
         }
+        // ADR 0047 §4: refuse new effectful start commands before creating
+        // activation work while the role is started held (`--hold`).
+        if self.shared.options.hold.is_held() {
+            return Err(CoordinatorError::StartupHeld(
+                "role is started held; run `keystone resume` before starting deployments".into(),
+            )
+            .into());
+        }
         if !self.shared.accepting.load(Ordering::Acquire)
             || !self.shared.initializing.load(Ordering::Acquire)
         {
@@ -1220,6 +1250,14 @@ impl CoordinatorCommands {
             drop(error);
             self.shared.fail("ownership mutex poisoned")
         })?;
+        // ADR 0047 §4: refuse new park/wake/preinitialize commands while held.
+        if self.shared.options.hold.is_held() {
+            return Err(CoordinatorError::StartupHeld(
+                "role is started held; run `keystone resume` before starting or parking deployments"
+                    .into(),
+            )
+            .into());
+        }
         if !self.shared.accepting.load(Ordering::Acquire)
             || (increases && !self.shared.initializing.load(Ordering::Acquire))
         {
@@ -2019,6 +2057,18 @@ impl OwnedCoordinator {
             stalls: Default::default(),
             traces: Default::default(),
         });
+        // ADR 0047: wake the scheduler immediately when the role hold is released.
+        // Hold a Weak reference so the listener never forms an Arc cycle with
+        // `Shared` (which owns the process-level coordinator lock).
+        {
+            let wake_shared = Arc::downgrade(&shared);
+            shared.options.hold.on_change(Arc::new(move || {
+                if let Some(shared) = wake_shared.upgrade() {
+                    shared.wake.notify_waiters();
+                    shared.changed.notify_waiters();
+                }
+            }));
+        }
         let (stop, stop_rx) = watch::channel(false);
         let (status_tx, status) = watch::channel(WorkerStatus::Running);
         let task_shared = shared.clone();
@@ -2852,6 +2902,7 @@ pub(super) fn step_code(error: &CoordinatorError) -> &'static str {
         CoordinatorError::Service(_) => "service_failed",
         CoordinatorError::Invalid => "invalid",
         CoordinatorError::Deferred(_) => "deferred",
+        CoordinatorError::StartupHeld(_) => keystone_domain::hold::STARTUP_HELD_CODE,
     }
 }
 

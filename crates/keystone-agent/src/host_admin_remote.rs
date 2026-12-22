@@ -83,8 +83,37 @@ impl HostAdminHandler for HostAdminService {
     fn handle(self: Arc<Self>, request: pb::HostAdminRequest) -> ReplyFuture {
         Box::pin(async move {
             let request_id = request.request_id.clone();
-            let reply = if request.deadline_unix_ms <= keystone_protocol::now_unix_ms() {
+            let now_ms = keystone_protocol::now_unix_ms();
+            let hold = self.role.0.hold();
+            let is_non_effectful = match &request.op {
+                Some(Op::ModelStoreList(_))
+                | Some(Op::ModelStorePrune(_))
+                | Some(Op::Remove(_)) => true,
+                Some(Op::EngineInstall(ctrl)) => {
+                    let action = serde_json::from_str::<Value>(&ctrl.request_json)
+                        .ok()
+                        .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_owned));
+                    matches!(
+                        action.as_deref(),
+                        Some("list" | "status" | "inspect" | "cancel" | "uninstall")
+                    )
+                }
+                _ => false,
+            };
+            if matches!(
+                request.op,
+                Some(Op::Remove(_)) | Some(Op::ModelStorePrune(_))
+            ) || matches!(&request.op, Some(Op::EngineInstall(ctrl)) if serde_json::from_str::<Value>(&ctrl.request_json).ok().and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_owned)).is_some_and(|a| matches!(a.as_str(), "cancel" | "uninstall")))
+            {
+                hold.invalidate_seal();
+            }
+            let reply = if request.deadline_unix_ms <= now_ms {
                 refusal(DEADLINE_EXCEEDED, "the request arrived past its deadline")
+            } else if !is_non_effectful && (hold.is_held() || hold.is_sealed(now_ms)) {
+                refusal(
+                    keystone_domain::hold::STARTUP_HELD_CODE,
+                    "host is started held; run `keystone resume` before running host operations",
+                )
             } else {
                 match request.op {
                     Some(Op::PinAndSize(pin)) => pb::HostAdminReply {
@@ -333,5 +362,143 @@ fn bounded(reply: pb::HostAdminReply) -> pb::HostAdminReply {
             REPLY_TOO_LARGE,
             "the answer exceeds one control-session message",
         )
+    }
+}
+
+#[cfg(test)]
+mod hold_gate_tests {
+    use super::*;
+    use crate::journal::HostJournal;
+    use crate::profiles::{HostProfiles, ProfileSet};
+    use crate::session::ProfileUpdates;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SpyPinner(Arc<AtomicUsize>);
+    impl SourcePinner for SpyPinner {
+        fn pin_and_size(
+            &self,
+            _: Vec<String>,
+        ) -> Pin<Box<dyn Future<Output = Vec<pb::PinnedSource>> + Send + '_>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Vec::new() })
+        }
+    }
+
+    // ADR 0047 (I6): HostAdminService refuses effectful ops (`EngineInstall`
+    // start, `PinSources`) with `startup_held` before touching the installer or
+    // source pinner, while keeping read/safety ops (`ModelStoreList`,
+    // `EngineInstall` cancel) available and invalidating any prepare seal.
+    #[tokio::test]
+    async fn held_host_admin_refuses_effectful_ops_and_allows_safety_ops() {
+        let dir = tempfile::tempdir_in(std::env::var_os("HOME").unwrap()).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let jdir = dir.path().join("journal");
+        std::fs::create_dir_all(&jdir).unwrap();
+        std::fs::set_permissions(&jdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let journal = HostJournal::open(&jdir, "ctrl-1", "host-1").unwrap();
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../keystone-config/tests/fixtures/effective-sglang-golden.json"
+        ))
+        .unwrap();
+        let mut doc = fixture["input"]["host"].clone();
+        doc["state_dir"] = serde_json::json!(dir.path().display().to_string());
+        doc["identity_dir"] = serde_json::json!(dir.path().join("identity").display().to_string());
+        let config = keystone_config::remote_roles::HostConfig::parse(&doc.to_string()).unwrap();
+        let inv = pb::ReportInventory {
+            approved_host_config_json: config.document.to_string(),
+            policy_fingerprint: keystone_config::remote_resources::policy_fingerprint(
+                &config.document,
+            ),
+            ..Default::default()
+        };
+        let updates = ProfileUpdates::new(HostProfiles::new(ProfileSet::new(config.clone(), inv)));
+        let hold = keystone_domain::hold::HoldGate::held(keystone_domain::hold::HoldRole::Host);
+        let control = HostControl::with_hold(
+            dir.path().join("host.yaml"),
+            dir.path().join("engines.yaml"),
+            config,
+            updates,
+            journal,
+            hold.clone(),
+            None,
+            None,
+        );
+        let pin_calls = Arc::new(AtomicUsize::new(0));
+        let svc = Arc::new(HostAdminService {
+            host_id: "host-1".into(),
+            install_observation: None,
+            install: Default::default(),
+            target: Target {
+                role_document: dir.path().join("host.yaml"),
+                kind: host_admin::RoleKind::Host,
+                engines: dir.path().join("engines.yaml"),
+                state_dir: dir.path().to_path_buf(),
+                socket: dir.path().join("control.sock"),
+            },
+            roots: ScanRoots::from_env(Vec::new()),
+            toolchain: Default::default(),
+            cuda_home_env: None,
+            measurer: Arc::new(InstallationMeasurer::new()),
+            role: InProcessRole(control),
+            model_env: ModelOverrides::default(),
+            pinner: Arc::new(SpyPinner(pin_calls.clone())),
+        });
+
+        let now = keystone_protocol::now_unix_ms();
+        // 1. Effectful EngineInstall start is refused `startup_held`.
+        let reply = svc
+            .clone()
+            .handle(pb::HostAdminRequest {
+                request_id: "req-inst".into(),
+                deadline_unix_ms: now + 30_000,
+                op: Some(Op::EngineInstall(pb::EngineInstallControl {
+                    request_json: r#"{"action":"install","engine":"vllm","version":"0.35.0"}"#
+                        .into(),
+                    usage_json: "{}".into(),
+                })),
+            })
+            .await;
+        assert_eq!(reply.error_code, keystone_domain::hold::STARTUP_HELD_CODE);
+
+        // 2. Effectful PinAndSize is refused `startup_held` without calling pinner.
+        let reply = svc
+            .clone()
+            .handle(pb::HostAdminRequest {
+                request_id: "req-pin".into(),
+                deadline_unix_ms: now + 30_000,
+                op: Some(Op::PinAndSize(pb::PinAndSize {
+                    sources: vec!["hf:org/model@rev".into()],
+                })),
+            })
+            .await;
+        assert_eq!(reply.error_code, keystone_domain::hold::STARTUP_HELD_CODE);
+        assert_eq!(pin_calls.load(Ordering::SeqCst), 0);
+
+        // 3. Safety Remove invalidates active prepare seal and is NOT refused `startup_held`.
+        hold.prepare_seal(
+            "prep-rm",
+            hold.boot_id(),
+            1,
+            "sha256:a",
+            "sha256:a",
+            i64::MAX,
+            now,
+        )
+        .unwrap();
+        assert!(hold.is_sealed(now));
+        let reply = svc
+            .clone()
+            .handle(pb::HostAdminRequest {
+                request_id: "req-rm".into(),
+                deadline_unix_ms: now + 30_000,
+                op: Some(Op::Remove(pb::RemoveEngine {
+                    name: "nonexistent".into(),
+                    drain: false,
+                })),
+            })
+            .await;
+        assert_ne!(reply.error_code, keystone_domain::hold::STARTUP_HELD_CODE);
+        assert!(!hold.is_sealed(now));
     }
 }

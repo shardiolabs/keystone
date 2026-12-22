@@ -107,6 +107,378 @@ pub trait SessionExecution: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Provisioned, SessionError>> + Send>> {
         Box::pin(async { Err(SessionError) })
     }
+
+    /// ADR 0047: this host boot's hold gate, if held-start reporting and
+    /// control are wired.
+    fn hold_gate(&self) -> Option<Arc<keystone_domain::hold::HoldGate>> {
+        None
+    }
+
+    /// ADR 0047 §3, §5: current waiting effects and surviving work for the
+    /// host hold report and snapshot fingerprint.
+    fn hold_lists(
+        &self,
+    ) -> (
+        Vec<keystone_domain::hold::WaitingEffectView>,
+        Vec<keystone_domain::hold::SurvivingWorkView>,
+    ) {
+        (Vec::new(), Vec::new())
+    }
+}
+
+fn build_host_hold_report(
+    host_id: &str,
+    execution: Option<&dyn SessionExecution>,
+) -> Option<pb::HostHoldReport> {
+    let exec = execution?;
+    let gate = exec.hold_gate()?;
+    let (waiting, surviving) = exec.hold_lists();
+    let (resumed_at_ms, resumed_by) = gate.resumed_meta();
+    let snapshot = keystone_domain::hold::HoldSnapshot::build(
+        keystone_domain::hold::HoldRole::Host,
+        gate.boot_id().to_owned(),
+        gate.is_held(),
+        gate.hold_revision(),
+        waiting.clone(),
+        surviving.clone(),
+        Vec::new(),
+        resumed_at_ms,
+        resumed_by,
+    );
+    Some(pb::HostHoldReport {
+        host_id: host_id.to_owned(),
+        role_boot_id: gate.boot_id().to_owned(),
+        held: gate.is_held(),
+        hold_revision: gate.hold_revision(),
+        effect_fingerprint: snapshot.snapshot_fingerprint,
+        waiting_effects_json: serde_json::to_string(&waiting).unwrap_or_default(),
+        surviving_work_json: serde_json::to_string(&surviving).unwrap_or_default(),
+    })
+}
+
+/// ADR 0047 §§3, 6: execute one authenticated boot-bound hold control from the
+/// enrolled controller. Writes the durable host audit record before opening the
+/// gate; failure leaves the host held.
+fn handle_host_hold_control(
+    host_id: &str,
+    controller_id: &str,
+    journal: &HostJournal,
+    execution: Option<&dyn SessionExecution>,
+    ctrl: pb::HostHoldControl,
+) -> pb::HostHoldControlReply {
+    let make_reply = |outcome: &str,
+                      boot_id: String,
+                      held: bool,
+                      hold_revision: u64,
+                      effect_fingerprint: String,
+                      error_code: &str,
+                      detail: String| {
+        pb::HostHoldControlReply {
+            request_id: ctrl.request_id.clone(),
+            host_id: host_id.to_owned(),
+            host_boot_id: boot_id,
+            held,
+            hold_revision,
+            effect_fingerprint,
+            outcome: outcome.to_owned(),
+            error_code: error_code.to_owned(),
+            detail,
+        }
+    };
+    let Some(gate) = execution.and_then(|e| e.hold_gate()) else {
+        return make_reply(
+            "rejected",
+            String::new(),
+            false,
+            0,
+            String::new(),
+            "hold_unsupported",
+            "host has no hold gate configured".into(),
+        );
+    };
+    let current = build_host_hold_report(host_id, execution).unwrap_or_default();
+    let now_ms = keystone_protocol::now_unix_ms();
+    if ctrl.host_id != host_id {
+        return make_reply(
+            "rejected",
+            current.role_boot_id,
+            current.held,
+            current.hold_revision,
+            current.effect_fingerprint,
+            "host_mismatch",
+            "host_id mismatch".into(),
+        );
+    }
+    if ctrl.host_boot_id.is_empty() || ctrl.host_boot_id != gate.boot_id() {
+        return make_reply(
+            "rejected",
+            current.role_boot_id,
+            current.held,
+            current.hold_revision,
+            current.effect_fingerprint,
+            "changed_boot",
+            "host boot_id mismatch or missing".into(),
+        );
+    }
+    if ctrl.deadline_unix_ms > 0 && now_ms > ctrl.deadline_unix_ms {
+        return make_reply(
+            "rejected",
+            current.role_boot_id,
+            current.held,
+            current.hold_revision,
+            current.effect_fingerprint,
+            "deadline_exceeded",
+            "hold control deadline exceeded".into(),
+        );
+    }
+    let principal = if ctrl.principal.is_empty() {
+        format!("controller:{controller_id}")
+    } else {
+        ctrl.principal.clone()
+    };
+    match ctrl.action.as_str() {
+        "prepare_resume" => {
+            if !gate.is_held() {
+                return make_reply(
+                    "already_resumed",
+                    current.role_boot_id,
+                    false,
+                    current.hold_revision,
+                    current.effect_fingerprint,
+                    "",
+                    String::new(),
+                );
+            }
+            let expected_rev = ctrl.expected_hold_revision;
+            let expected_fp = &ctrl.expected_effect_fingerprint;
+            if (expected_rev > 0 && expected_rev != current.hold_revision)
+                || (!expected_fp.is_empty() && expected_fp != &current.effect_fingerprint)
+            {
+                return make_reply(
+                    "rejected",
+                    current.role_boot_id,
+                    current.held,
+                    current.hold_revision,
+                    current.effect_fingerprint,
+                    keystone_domain::hold::RESUME_SNAPSHOT_CHANGED_CODE,
+                    "host hold snapshot changed before prepare".into(),
+                );
+            }
+            let deadline = if ctrl.deadline_unix_ms > now_ms {
+                ctrl.deadline_unix_ms
+            } else {
+                now_ms + 30_000
+            };
+            match gate.prepare_seal(
+                &ctrl.request_id,
+                gate.boot_id(),
+                current.hold_revision,
+                &current.effect_fingerprint,
+                &current.effect_fingerprint,
+                deadline,
+                now_ms,
+            ) {
+                Ok(()) => make_reply(
+                    "prepared",
+                    current.role_boot_id,
+                    current.held,
+                    current.hold_revision,
+                    current.effect_fingerprint,
+                    "",
+                    String::new(),
+                ),
+                Err(err) => make_reply(
+                    "rejected",
+                    current.role_boot_id,
+                    current.held,
+                    current.hold_revision,
+                    current.effect_fingerprint,
+                    err.code(),
+                    err.to_string(),
+                ),
+            }
+        }
+        "cancel_prepare" => {
+            gate.cancel_seal(&ctrl.request_id);
+            make_reply(
+                "cancelled",
+                current.role_boot_id,
+                current.held,
+                current.hold_revision,
+                current.effect_fingerprint,
+                "",
+                String::new(),
+            )
+        }
+        "commit_resume" => {
+            let already = match gate.check_prepared_commit(
+                &ctrl.request_id,
+                &current.effect_fingerprint,
+                now_ms,
+            ) {
+                Ok(already) => already,
+                Err(err) => {
+                    return make_reply(
+                        "rejected",
+                        current.role_boot_id,
+                        gate.is_held(),
+                        gate.hold_revision(),
+                        current.effect_fingerprint,
+                        err.code(),
+                        err.to_string(),
+                    );
+                }
+            };
+            if already {
+                return make_reply(
+                    "already_resumed",
+                    current.role_boot_id,
+                    false,
+                    current.hold_revision,
+                    current.effect_fingerprint,
+                    "",
+                    String::new(),
+                );
+            }
+            if let Err(err) = journal.record_hold_resumed(
+                &ctrl.request_id,
+                gate.boot_id(),
+                &principal,
+                controller_id,
+                true,
+                &current.effect_fingerprint,
+                "acknowledged",
+                now_ms,
+            ) {
+                return make_reply(
+                    "rejected",
+                    current.role_boot_id,
+                    true,
+                    current.hold_revision,
+                    current.effect_fingerprint,
+                    "audit_failed",
+                    format!("host audit write failed; host remains held ({err})"),
+                );
+            }
+            match gate.commit_prepared_resume(
+                &ctrl.request_id,
+                &principal,
+                &current.effect_fingerprint,
+                now_ms,
+            ) {
+                Ok(transition) => {
+                    let after = build_host_hold_report(host_id, execution).unwrap_or_default();
+                    let outcome = if transition.already_resumed {
+                        "already_resumed"
+                    } else {
+                        "acknowledged"
+                    };
+                    make_reply(
+                        outcome,
+                        after.role_boot_id,
+                        after.held,
+                        after.hold_revision,
+                        after.effect_fingerprint,
+                        "",
+                        String::new(),
+                    )
+                }
+                Err(err) => {
+                    let after = build_host_hold_report(host_id, execution).unwrap_or_default();
+                    let _ = journal.record_hold_resumed(
+                        &ctrl.request_id,
+                        gate.boot_id(),
+                        &principal,
+                        controller_id,
+                        true,
+                        &after.effect_fingerprint,
+                        "aborted",
+                        keystone_protocol::now_unix_ms(),
+                    );
+                    make_reply(
+                        "rejected",
+                        after.role_boot_id,
+                        gate.is_held(),
+                        gate.hold_revision(),
+                        after.effect_fingerprint,
+                        err.code(),
+                        err.to_string(),
+                    )
+                }
+            }
+        }
+        "resume" => {
+            let outcome = if gate.is_held() {
+                "acknowledged"
+            } else {
+                "already_resumed"
+            };
+            if let Err(err) = journal.record_hold_resumed(
+                &ctrl.request_id,
+                gate.boot_id(),
+                &principal,
+                controller_id,
+                false,
+                &current.effect_fingerprint,
+                outcome,
+                now_ms,
+            ) {
+                return make_reply(
+                    "rejected",
+                    current.role_boot_id,
+                    gate.is_held(),
+                    gate.hold_revision(),
+                    current.effect_fingerprint,
+                    "audit_failed",
+                    format!("host audit write failed; host remains held ({err})"),
+                );
+            }
+            let transition = match gate.release(
+                &ctrl.request_id,
+                &principal,
+                None,
+                &current.effect_fingerprint,
+                now_ms,
+            ) {
+                Ok(t) => t,
+                Err(err) => {
+                    return make_reply(
+                        "rejected",
+                        current.role_boot_id,
+                        gate.is_held(),
+                        gate.hold_revision(),
+                        current.effect_fingerprint,
+                        err.code(),
+                        err.to_string(),
+                    );
+                }
+            };
+            let after = build_host_hold_report(host_id, execution).unwrap_or_default();
+            let final_outcome = if transition.already_resumed {
+                "already_resumed"
+            } else {
+                "acknowledged"
+            };
+            make_reply(
+                final_outcome,
+                after.role_boot_id,
+                after.held,
+                after.hold_revision,
+                after.effect_fingerprint,
+                "",
+                String::new(),
+            )
+        }
+        other => make_reply(
+            "rejected",
+            current.role_boot_id,
+            current.held,
+            current.hold_revision,
+            current.effect_fingerprint,
+            "invalid_action",
+            format!("unknown hold control action {other}"),
+        ),
+    }
 }
 
 /// ADR 0036 §10: every session starts from the legacy promise, even after
@@ -224,7 +596,7 @@ impl Drop for Connected {
 pub struct ProfileUpdates {
     profiles: Arc<crate::profiles::HostProfiles>,
     sender: mpsc::Sender<ProfileRequest>,
-    receiver: tokio::sync::Mutex<mpsc::Receiver<ProfileRequest>>,
+    pub(crate) receiver: tokio::sync::Mutex<mpsc::Receiver<ProfileRequest>>,
     connected: watch::Sender<bool>,
     server: watch::Sender<std::collections::BTreeSet<String>>,
     /// ADR 0040 §10: the host's administration operations, once the role
@@ -234,7 +606,7 @@ pub struct ProfileUpdates {
     host_admin_running: Arc<tokio::sync::Semaphore>,
 }
 
-enum ProfileRequest {
+pub(crate) enum ProfileRequest {
     Publish {
         request_id: String,
         reply: tokio::sync::oneshot::Sender<PublishOutcome>,
@@ -655,6 +1027,7 @@ async fn connect_once(
                         .is_some_and(|u| u.host_admin.lock().is_ok_and(|h| h.is_some()))
             })
             .collect(),
+        hold_report: build_host_hold_report(&host, execution.as_deref()),
     })))
     .await
     .map_err(end("outbound stream closed"))?;
@@ -840,6 +1213,15 @@ async fn connect_once(
     // leaves engines and claims exactly as any other session end does.
     let mut lost_after: Option<Duration> = None;
     let mut server_body_limits = false;
+    let mut server_held_start = false;
+    let hold_changed = Arc::new(tokio::sync::Notify::new());
+    let _hold_guard = execution.as_ref().and_then(|e| e.hold_gate()).map(|gate| {
+        let notify = hold_changed.clone();
+        gate.subscribe_change(Arc::new(move || notify.notify_one()))
+    });
+    let mut last_hold_sent: Option<(bool, u64, String)> =
+        build_host_hold_report(&host, execution.as_deref())
+            .map(|r| (r.held, r.hold_revision, r.effect_fingerprint));
     let mut last_heard = tokio::time::Instant::now();
     let mut beat = tokio::time::interval(Duration::from_secs(1));
     // ADR 0018: requests from the control handler, held for this session.
@@ -854,6 +1236,19 @@ async fn connect_once(
     let _disconnected = Disconnected(updates.clone());
     loop {
         let message = tokio::select! {
+            _ = hold_changed.notified(), if fence.is_some() && server_held_start => {
+                if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
+                    let key = (report.held, report.hold_revision, report.effect_fingerprint.clone());
+                    if last_hold_sent.as_ref() != Some(&key)
+                        && reports
+                            .try_send(frame(agent_to_server::Msg::HostHoldReport(report)))
+                            .is_ok()
+                    {
+                        last_hold_sent = Some(key);
+                    }
+                }
+                continue;
+            },
             _ = drain_requested(&mut requested), if fence.is_some() && !announced => {
                 announced = true;
                 reports
@@ -926,6 +1321,18 @@ async fn connect_once(
                     inventory.tracing = Some(crate::host_tracing::status(&crate::host_tracing::get()));
                     reports.try_send(frame(agent_to_server::Msg::ReportInventory(inventory))).map_err(end("outbound report queue is full"))?;
                 }
+                if server_held_start {
+                    if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
+                        let key = (report.held, report.hold_revision, report.effect_fingerprint.clone());
+                        if last_hold_sent.as_ref() != Some(&key)
+                            && reports
+                                .try_send(frame(agent_to_server::Msg::HostHoldReport(report)))
+                                .is_ok()
+                        {
+                            last_hold_sent = Some(key);
+                        }
+                    }
+                }
                 continue;
             },
             result = effects.join_next(), if !effects.is_empty() => {
@@ -938,6 +1345,18 @@ async fn connect_once(
                     .await
                     .map_err(end("outbound report queue stalled"))?
                     .map_err(end("outbound stream closed"))?;
+                if fence.is_some() && server_held_start {
+                    if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
+                        let key = (report.held, report.hold_revision, report.effect_fingerprint.clone());
+                        if last_hold_sent.as_ref() != Some(&key)
+                            && reports
+                                .try_send(frame(agent_to_server::Msg::HostHoldReport(report)))
+                                .is_ok()
+                        {
+                            last_hold_sent = Some(key);
+                        }
+                    }
+                }
                 continue;
             }
         };
@@ -986,6 +1405,10 @@ async fn connect_once(
                     .capabilities
                     .iter()
                     .any(|name| name == keystone_protocol::capabilities::INFERENCE_BODY_LIMITS);
+                server_held_start = ready
+                    .capabilities
+                    .iter()
+                    .any(|name| name == keystone_protocol::capabilities::HELD_START_V1);
                 let _ = load_ready.send(true);
                 if let Some(drain) = &drain {
                     drain.connected.send_replace(true);
@@ -994,6 +1417,11 @@ async fn connect_once(
                 // it takes them.
                 if let Some(u) = &updates {
                     u.observe_session(Some(&ready.capabilities));
+                }
+                // ADR 0047 §1: wake any post-resume reprobe/publish retry that
+                // was interrupted by a session disconnect.
+                if let Some(gate) = execution.as_ref().and_then(|e| e.hold_gate()) {
+                    gate.notify_changed();
                 }
             }
             Some(server_to_agent::Msg::InferenceBodyLimits(limits))
@@ -1142,6 +1570,22 @@ async fn connect_once(
                         "a profile publication was accepted after the host gave up on it",
                     ));
                 }
+                if server_held_start {
+                    if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
+                        let key = (
+                            report.held,
+                            report.hold_revision,
+                            report.effect_fingerprint.clone(),
+                        );
+                        if last_hold_sent.as_ref() != Some(&key)
+                            && reports
+                                .try_send(frame(agent_to_server::Msg::HostHoldReport(report)))
+                                .is_ok()
+                        {
+                            last_hold_sent = Some(key);
+                        }
+                    }
+                }
             }
             // ADR 0018 §4: relayed to the waiting handler; `draining` is progress.
             Some(server_to_agent::Msg::ProfileRetirement(answer))
@@ -1198,6 +1642,38 @@ async fn connect_once(
                         reports
                             .try_send(frame(agent_to_server::Msg::HostAdminReply(reply)))
                             .map_err(end("outbound report queue is full"))?;
+                    }
+                }
+            }
+            // ADR 0047 §3: authenticated boot-bound hold resume / prepare / commit / cancel.
+            Some(server_to_agent::Msg::HostHoldControl(ctrl))
+                if fence.is_some() && server_held_start =>
+            {
+                let reply = handle_host_hold_control(
+                    &host,
+                    &identity.controller_id(),
+                    &journal,
+                    execution.as_deref(),
+                    ctrl,
+                );
+                let send_report =
+                    matches!(reply.outcome.as_str(), "acknowledged" | "already_resumed");
+                reports
+                    .try_send(frame(agent_to_server::Msg::HostHoldControlReply(reply)))
+                    .map_err(end("outbound report queue is full"))?;
+                if send_report {
+                    if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
+                        let key = (
+                            report.held,
+                            report.hold_revision,
+                            report.effect_fingerprint.clone(),
+                        );
+                        if reports
+                            .try_send(frame(agent_to_server::Msg::HostHoldReport(report)))
+                            .is_ok()
+                        {
+                            last_hold_sent = Some(key);
+                        }
                     }
                 }
             }

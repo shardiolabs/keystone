@@ -1327,6 +1327,14 @@ fn store_shaped(kind: &str) -> (serde_json::Value, Option<String>, Option<String
             "tensor_parallel":2,"devices":["gpu0","gpu1"]}),
             (Some(DEP.to_owned()), None),
         ),
+        // ADR 0047 §6: durable audit written before opening a held role's gate.
+        "role_hold_resumed" => (
+            serde_json::json!({"version":"1","role":"standalone","boot_id":DEP,
+            "request_id":"resume-1","principal":"admin",
+            "snapshot_fingerprint":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "snapshot_checked":true,"outcome":"acknowledged","detail":""}),
+            (None, None),
+        ),
         k if k.starts_with("switch_") => (
             serde_json::json!({"version":"1","phase":&k["switch_".len()..],
             "switch_id":"sw-1","target_deployment":DEP,"host":"host-a",

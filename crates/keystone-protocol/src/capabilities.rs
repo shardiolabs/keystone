@@ -238,6 +238,8 @@ pub const OUTSIDE_GPU_PROCESSES: &str = "outside_gpu_processes";
 /// live body-byte limits and their application acknowledgements. Without
 /// this capability either peer keeps the legacy 8 MiB host body limit.
 pub const INFERENCE_BODY_LIMITS: &str = "inference_body_limits";
+/// ADR 0047: held starts and boot-bound explicit resume across roles.
+pub const HELD_START_V1: &str = keystone_domain::hold::HELD_START_CAPABILITY;
 
 /// ADR 0018: bounds on the new messages' strings and lists.
 pub const MAX_REQUEST_ID: usize = 64;
@@ -257,6 +259,7 @@ pub fn server_capabilities() -> Vec<String> {
         DRAFT_INCOMPATIBLE.to_owned(),
         STOP_DURING_INITIALIZE.to_owned(),
         INFERENCE_BODY_LIMITS.to_owned(),
+        HELD_START_V1.to_owned(),
     ]
 }
 
@@ -267,6 +270,9 @@ pub fn server_takes_refusal(server: &[String], reason: &str) -> bool {
         return server
             .iter()
             .any(|name| name == FIXED_SHARE_MEMORY_TOTAL_CHANGED);
+    }
+    if reason == keystone_domain::hold::STARTUP_HELD_CODE {
+        return server.iter().any(|name| name == HELD_START_V1);
     }
     if reason.starts_with("source_incomplete:") {
         return server.iter().any(|name| name == SOURCE_INCOMPLETE);
@@ -335,6 +341,7 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (ENGINE_INSTALL_V1, Direction::ServerToHost),
     (OUTSIDE_GPU_PROCESSES, Direction::HostToServer),
     (INFERENCE_BODY_LIMITS, Direction::ServerToHost),
+    (HELD_START_V1, Direction::ServerToHost),
 ];
 
 /// What this build's agent declares: it implements every feature it knows.
@@ -617,6 +624,12 @@ pub fn is_gate_refusal(reason: &str) -> bool {
             .strip_prefix(HOST_CAPABILITY_MISSING)
             .and_then(|rest| rest.strip_prefix(':'))
             .is_some_and(|name| CATALOGUE.iter().any(|(known, _)| *known == name))
+}
+
+/// ADR 0047: a server never sends hold/resume controls to a host without
+/// `held_start_v1`.
+pub fn held_start_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
+    (!host_capabilities.contains(HELD_START_V1)).then(|| missing(HELD_START_V1))
 }
 
 /// ADR 0028 §14: the typed refusal for placing a group member on a host that

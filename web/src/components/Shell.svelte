@@ -12,6 +12,7 @@
   import Settings from '../routes/settings/Settings.svelte';
   import InferenceKeys from '../routes/keys/InferenceKeys.svelte';
   import Brand from './Brand.svelte';
+  import HoldBanner from './HoldBanner.svelte';
   import ReconnectingIndicator from './ReconnectingIndicator.svelte';
   import Sidebar from './Sidebar.svelte';
 
@@ -45,6 +46,7 @@
   <Sidebar open={menuOpen} onnavigate={() => (menuOpen = false)} />
   <main class="content">
     <ReconnectingIndicator />
+    <HoldBanner />
     <Screen />
   </main>
   <!-- ADR 0040, owner decision 2026-11-13: quick actions from a phone. -->

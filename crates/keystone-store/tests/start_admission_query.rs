@@ -186,6 +186,8 @@ fn input_with(host: &str, samples: Vec<MemoryObservation>, now_ms: i64) -> Admis
         observations,
         protected: BTreeSet::new(),
         activity: BTreeMap::new(),
+        role_held: false,
+        held_hosts: BTreeSet::new(),
     }
 }
 
@@ -1123,6 +1125,8 @@ fn multi_instance_and_multi_host_no_host_fits_match_real_start() {
             observations,
             protected: BTreeSet::new(),
             activity: BTreeMap::new(),
+            role_held: false,
+            held_hosts: BTreeSet::new(),
         };
         let q = db
             .store
@@ -1842,6 +1846,8 @@ fn live_resident_requires_paired_residents_before_physical_refusal_and_admits_wh
         observations: paired_obs_map,
         protected: BTreeSet::new(),
         activity: BTreeMap::new(),
+        role_held: false,
+        held_hosts: BTreeSet::new(),
     };
     let paired = db
         .store

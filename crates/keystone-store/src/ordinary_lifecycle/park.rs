@@ -1636,6 +1636,47 @@ impl crate::Store {
         Ok(work)
     }
 
+    /// ADR 0047 §4: expire planned parks and restores whose original deadline
+    /// passed while the role is started held (`--hold`), without arming or
+    /// returning any work to dispatch.
+    pub fn expire_planned_residency(
+        &self,
+        s: &CoordinatorSession,
+        now: i64,
+    ) -> Result<bool, LifecycleError> {
+        let any: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_steps s JOIN operations o ON o.id=s.operation_id JOIN lifecycle_runs r ON r.operation_id=s.operation_id
+              WHERE o.kind IN ('park','restore') AND s.state='planned' AND s.session_id=?1 AND r.deadline_ms<=?2)",
+            params![s.id(), now],
+            |r| r.get(0),
+        )?;
+        if !any {
+            return Ok(false);
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        check_session(&tx, s)?;
+        let expired: Vec<String> = tx
+            .prepare(
+                "SELECT s.id FROM lifecycle_steps s JOIN operations o ON o.id=s.operation_id JOIN lifecycle_runs r ON r.operation_id=s.operation_id
+                  WHERE o.kind IN ('park','restore') AND s.state='planned' AND s.session_id=?1 AND r.deadline_ms<=?2",
+            )?
+            .query_map(params![s.id(), now], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let changed = !expired.is_empty();
+        for id in expired {
+            let (p, _) = read(&tx, &id)?;
+            cancel(
+                &tx,
+                s,
+                &p,
+                "deadline",
+                "the deadline passed before it armed; nothing was sent",
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
     /// Arm one planned park or restore against fresh host observations.
     /// Only `ResidencyArm::New` permits a send, exactly once.
     pub fn arm_residency(

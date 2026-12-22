@@ -440,6 +440,9 @@ pub struct SourceMaterializer {
     host: Arc<dyn SourceHost>,
     running: Mutex<BTreeSet<SourceKey>>,
     attempts: Mutex<BTreeMap<SourceKey, Attempt>>,
+    /// ADR 0047 §4: while started held (`--hold`), defer remote source
+    /// downloads and materialization requests until explicit Resume.
+    hold: Arc<keystone_domain::hold::HoldGate>,
 }
 
 /// Deployment, revision, host and store key.
@@ -447,11 +450,24 @@ type SourceKey = (String, i64, String, String);
 
 impl SourceMaterializer {
     pub fn new(owner: SharedCoordinatorState, host: Arc<dyn SourceHost>) -> Arc<Self> {
+        Self::with_hold(
+            owner,
+            host,
+            keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Standalone),
+        )
+    }
+
+    pub fn with_hold(
+        owner: SharedCoordinatorState,
+        host: Arc<dyn SourceHost>,
+        hold: Arc<keystone_domain::hold::HoldGate>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             owner,
             host,
             running: Mutex::default(),
             attempts: Mutex::default(),
+            hold,
         })
     }
 
@@ -484,6 +500,10 @@ impl SourceMaterializer {
     /// One pass: ask about every due pending source whose host is reachable
     /// and has no request running for it.
     pub fn pass(self: Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+        // ADR 0047 §4: downloads consume resources/credentials; wait while held.
+        if self.hold.is_held() {
+            return Vec::new();
+        }
         let pending = match self.owner.lock() {
             Ok(owner) => owner.store().pending_model_sources().unwrap_or_default(),
             Err(_) => return Vec::new(),

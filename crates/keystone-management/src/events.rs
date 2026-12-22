@@ -484,6 +484,8 @@ enum Field {
     OptionalNonNegativeReal,
     /// ADR 0036 EM4: the closed comparison verdict, pass or fail.
     CanaryVerdict,
+    /// A JSON boolean (`true` or `false`).
+    Bool,
 }
 
 const STEP_FIELDS: &[(&str, Field)] = &[
@@ -601,7 +603,7 @@ fn project(event: &ManagementEvent) -> Result<String, Failure> {
         return Err(Failure::Internal);
     }
     use Field::{
-        CanaryVerdict, Id, LmcacheReason, NonNegativeReal, Number, OptionalNonNegativeReal,
+        Bool, CanaryVerdict, Id, LmcacheReason, NonNegativeReal, Number, OptionalNonNegativeReal,
         OptionalToken, Phase, Text, Token, Tokens,
     };
     // Absent in historical records and queue-only updates. No other event
@@ -808,6 +810,17 @@ fn project(event: &ManagementEvent) -> Result<String, Failure> {
             ("tensor_parallel", Number),
             ("devices", Tokens),
         ],
+        // ADR 0047 §6: durable audit written before releasing a held role.
+        "role_hold_resumed" => &[
+            ("role", Token),
+            ("boot_id", Token),
+            ("request_id", Text),
+            ("principal", Token),
+            ("snapshot_fingerprint", Token),
+            ("snapshot_checked", Bool),
+            ("outcome", Token),
+            ("detail", Text),
+        ],
         _ => return Err(Failure::Internal),
     };
     if input.len() != fields.len() + 1 {
@@ -935,6 +948,10 @@ fn project(event: &ManagementEvent) -> Result<String, Failure> {
                     .as_str()
                     .and_then(keystone_config::lmcache::LmcacheOffReason::parse)
                     .ok_or(Failure::Internal)?;
+                value.clone()
+            }
+            Field::Bool => {
+                value.as_bool().ok_or(Failure::Internal)?;
                 value.clone()
             }
         };

@@ -4,6 +4,7 @@ pub mod disk_tables;
 pub mod error;
 pub mod gguf;
 pub mod group;
+pub mod hold;
 pub mod identity;
 pub mod latency;
 pub mod launch;

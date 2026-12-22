@@ -64,6 +64,10 @@ pub struct RawHostSession {
     pub unresponsive: bool,
     pub placeable: bool,
     pub device_domains_missing: bool,
+    /// ADR 0047: whether the host is currently reporting `held: true`.
+    pub held: bool,
+    /// ADR 0047: whether the host declared `held_start_v1`.
+    pub hold_supported: bool,
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -739,6 +743,75 @@ struct Session {
     /// `device_memory_domains`. Every launch there names that domain, so the
     /// host takes no placement (`host_capability_missing:device_memory_domains`).
     device_domains_missing: bool,
+    /// ADR 0047: per-boot hold state reported by a `held_start_v1` host.
+    held: bool,
+    hold_boot_id: Option<String>,
+    hold_revision: u64,
+    hold_effect_fingerprint: Option<String>,
+    hold_waiting_effects: Vec<keystone_domain::hold::WaitingEffectView>,
+    hold_surviving_work: Vec<keystone_domain::hold::SurvivingWorkView>,
+}
+
+/// ADR 0047: last known hold posture for a host boot (retained across brief
+/// disconnects so Resume can deliver to the matching boot on reconnect and
+/// exclude a restarted boot).
+#[derive(Clone, Debug)]
+struct KnownHostHold {
+    supported: bool,
+    held: bool,
+    boot_id: Option<String>,
+    hold_revision: u64,
+    effect_fingerprint: Option<String>,
+    waiting_effects: Vec<keystone_domain::hold::WaitingEffectView>,
+    surviving_work: Vec<keystone_domain::hold::SurvivingWorkView>,
+}
+
+fn is_effectful_member_action(command: &pb::ExecuteMember) -> bool {
+    use pb::execute_member::Action;
+    !matches!(
+        command.action,
+        Some(Action::TerminateOwnedHandle(_))
+            | Some(Action::CloseIngress(_))
+            | Some(Action::Inspect(_))
+            | Some(Action::EngineLogTail(_))
+            | Some(Action::AbortRequest(_))
+    )
+}
+
+fn is_effectful_host_admin_op(op: &pb::host_admin_request::Op) -> bool {
+    use pb::host_admin_request::Op;
+    match op {
+        Op::ModelStoreList(_) | Op::ModelStorePrune(_) | Op::Remove(_) => false,
+        Op::EngineInstall(ctrl) => {
+            let action = serde_json::from_str::<serde_json::Value>(&ctrl.request_json)
+                .ok()
+                .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_owned));
+            !matches!(
+                action.as_deref(),
+                Some("list" | "status" | "inspect" | "cancel" | "uninstall")
+            )
+        }
+        _ => true,
+    }
+}
+
+fn parse_hold_report_lists(
+    report: &pb::HostHoldReport,
+) -> (
+    Vec<keystone_domain::hold::WaitingEffectView>,
+    Vec<keystone_domain::hold::SurvivingWorkView>,
+) {
+    let waiting = if report.waiting_effects_json.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&report.waiting_effects_json).unwrap_or_default()
+    };
+    let surviving = if report.surviving_work_json.is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&report.surviving_work_json).unwrap_or_default()
+    };
+    (waiting, surviving)
 }
 /// Owner decision 2026-09-23: application heartbeats on the control session.
 /// The server sends one every `interval` to a host that declared heartbeats and
@@ -871,6 +944,28 @@ pub struct AgentSessions {
     admin: Arc<Mutex<BTreeMap<String, PendingAdmin>>>,
     /// ADR 0036 §10: current router bound, sent on the authenticated session.
     body_limits: Arc<tokio::sync::watch::Sender<pb::InferenceBodyLimits>>,
+    /// ADR 0047: server role's ephemeral per-boot hold gate (`--hold`).
+    hold: Arc<keystone_domain::hold::HoldGate>,
+    /// ADR 0047: last known hold state per host (including offline known boots).
+    known_host_holds: Arc<Mutex<BTreeMap<String, KnownHostHold>>>,
+    /// ADR 0047: pending idempotent server-to-host resume controls for offline
+    /// known boots (delivered on reconnect only if `boot_id` matches).
+    pending_host_resumes: Arc<Mutex<BTreeMap<String, pb::HostHoldControl>>>,
+    /// ADR 0047: in-flight `HostHoldControl` requests awaiting `HostHoldControlReply`.
+    hold_waiters: Arc<HoldWaiterMap>,
+}
+type HoldWaiterMap =
+    Mutex<BTreeMap<(String, String), tokio::sync::oneshot::Sender<pb::HostHoldControlReply>>>;
+
+struct SessionHoldSnap {
+    online: bool,
+    supported: bool,
+    held: bool,
+    boot_id: Option<String>,
+    revision: u64,
+    effect_fingerprint: Option<String>,
+    waiting_effects: Vec<keystone_domain::hold::WaitingEffectView>,
+    surviving_work: Vec<keystone_domain::hold::SurvivingWorkView>,
 }
 /// Suspends dispatch to every engine on the named host.
 pub type DrainHook = Arc<dyn Fn(&str) + Send + Sync>;
@@ -908,6 +1003,18 @@ impl AgentSessions {
         authority: Arc<EnrollmentAuthority>,
         heartbeat: HeartbeatPolicy,
     ) -> Arc<Self> {
+        Self::with_heartbeats_and_hold(
+            authority,
+            heartbeat,
+            keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Server),
+        )
+    }
+    /// ADR 0047: construct `AgentSessions` bound to the server role's `hold` gate.
+    pub fn with_heartbeats_and_hold(
+        authority: Arc<EnrollmentAuthority>,
+        heartbeat: HeartbeatPolicy,
+        hold: Arc<keystone_domain::hold::HoldGate>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             authority,
             sessions: Arc::new(Mutex::new(BTreeMap::new())),
@@ -932,7 +1039,234 @@ impl AgentSessions {
                 })
                 .0,
             ),
+            hold,
+            known_host_holds: Default::default(),
+            pending_host_resumes: Default::default(),
+            hold_waiters: Default::default(),
         })
+    }
+
+    /// ADR 0047: server role's hold gate.
+    pub fn hold(&self) -> &Arc<keystone_domain::hold::HoldGate> {
+        &self.hold
+    }
+
+    /// Enrolled controller identity for authenticated boot-bound host controls.
+    pub fn controller_id(&self) -> String {
+        self.authority.controller_id()
+    }
+
+    /// ADR 0047: whether `host` is currently reporting `held: true`.
+    pub fn is_host_held(&self, host: &str) -> bool {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|s| s.get(host).map(|s| s.view.online && s.held))
+            .unwrap_or(false)
+    }
+
+    /// ADR 0047: set of currently connected host IDs reporting `held: true`.
+    pub fn held_host_ids(&self) -> std::collections::BTreeSet<String> {
+        self.sessions
+            .lock()
+            .map(|s| {
+                s.iter()
+                    .filter(|(_, sess)| sess.view.online && sess.held)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// ADR 0047: per-host hold views across all enrolled + connected hosts.
+    pub fn host_hold_views(
+        &self,
+        enrolled: &[(String, String)],
+    ) -> Vec<keystone_domain::hold::HostHoldView> {
+        use keystone_domain::hold::{HostHoldStatus, HostHoldView};
+        let mut names: BTreeMap<String, String> = enrolled.iter().cloned().collect();
+        let sessions_snap: BTreeMap<String, SessionHoldSnap> = self
+            .sessions
+            .lock()
+            .map(|s| {
+                s.iter()
+                    .map(|(id, sess)| {
+                        names.entry(id.clone()).or_insert_with(|| id.clone());
+                        (
+                            id.clone(),
+                            SessionHoldSnap {
+                                online: sess.view.online,
+                                supported: sess.capabilities.contains(capabilities::HELD_START_V1),
+                                held: sess.held,
+                                boot_id: sess.hold_boot_id.clone(),
+                                revision: sess.hold_revision,
+                                effect_fingerprint: sess.hold_effect_fingerprint.clone(),
+                                waiting_effects: sess.hold_waiting_effects.clone(),
+                                surviving_work: sess.hold_surviving_work.clone(),
+                            },
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let known = self
+            .known_host_holds
+            .lock()
+            .map(|k| k.clone())
+            .unwrap_or_default();
+        let pending_resumes: BTreeMap<String, String> = self
+            .pending_host_resumes
+            .lock()
+            .map(|p| {
+                p.iter()
+                    .map(|(id, ctrl)| (id.clone(), ctrl.request_id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut views = Vec::with_capacity(names.len());
+        for (host_id, host_name) in names {
+            let pending_req = pending_resumes.get(&host_id).cloned();
+            if let Some(snap) = sessions_snap.get(&host_id) {
+                if snap.online {
+                    let state = if !snap.supported {
+                        HostHoldStatus::HoldUnsupported
+                    } else if snap.held {
+                        HostHoldStatus::Held
+                    } else {
+                        HostHoldStatus::Unheld
+                    };
+                    views.push(HostHoldView {
+                        host_id,
+                        host_name,
+                        connected: true,
+                        state,
+                        boot_id: snap.boot_id.clone(),
+                        hold_revision: snap.supported.then_some(snap.revision),
+                        effect_fingerprint: snap.effect_fingerprint.clone(),
+                        pending_resume_request_id: pending_req,
+                        waiting_effects: snap.waiting_effects.clone(),
+                        surviving_work: snap.surviving_work.clone(),
+                    });
+                    continue;
+                }
+            }
+            if let Some(k) = known.get(&host_id) {
+                views.push(HostHoldView {
+                    host_id,
+                    host_name,
+                    connected: false,
+                    state: HostHoldStatus::Offline,
+                    boot_id: k.boot_id.clone(),
+                    hold_revision: k.supported.then_some(k.hold_revision),
+                    effect_fingerprint: k.effect_fingerprint.clone(),
+                    pending_resume_request_id: pending_req,
+                    waiting_effects: k.waiting_effects.clone(),
+                    surviving_work: k.surviving_work.clone(),
+                });
+            } else {
+                views.push(HostHoldView {
+                    host_id,
+                    host_name,
+                    connected: false,
+                    state: HostHoldStatus::Offline,
+                    boot_id: None,
+                    hold_revision: None,
+                    effect_fingerprint: None,
+                    pending_resume_request_id: pending_req,
+                    waiting_effects: Vec::new(),
+                    surviving_work: Vec::new(),
+                });
+            }
+        }
+        views
+    }
+
+    /// ADR 0047: queue an idempotent resume control for an offline known boot.
+    /// Delivered on reconnect ONLY if the host reconnects with the exact same
+    /// `host_boot_id`; a restarted boot drops the pending control.
+    pub fn queue_pending_host_resume(&self, host: &str, control: pb::HostHoldControl) {
+        if let Ok(mut pending) = self.pending_host_resumes.lock() {
+            pending.insert(host.to_owned(), control);
+        }
+    }
+
+    /// ADR 0047: host IDs whose last known boot was supporting & held while
+    /// currently offline (for server Resume scope capture).
+    pub fn known_offline_held_hosts(&self) -> std::collections::BTreeSet<String> {
+        let online: std::collections::BTreeSet<String> = self
+            .sessions
+            .lock()
+            .map(|s| {
+                s.iter()
+                    .filter(|(_, sess)| sess.view.online)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.known_host_holds
+            .lock()
+            .map(|k| {
+                k.iter()
+                    .filter(|(id, info)| !online.contains(*id) && info.supported && info.held)
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// ADR 0047: send one authenticated boot-bound `HostHoldControl` to `host`
+    /// and wait for its `HostHoldControlReply`. Never sends to a host lacking
+    /// `held_start_v1`.
+    pub async fn send_hold_control(
+        &self,
+        host: &str,
+        control: pb::HostHoldControl,
+        timeout: Duration,
+    ) -> Result<pb::HostHoldControlReply, String> {
+        let request_id = control.request_id.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| "session lock poisoned".to_owned())?;
+            let Some(session) = sessions
+                .get(host)
+                .filter(|s| s.view.online && s.view.reconciled)
+            else {
+                return Err("host_offline".to_owned());
+            };
+            if let Some(missing) = capabilities::held_start_refusal(&session.capabilities) {
+                return Err(missing);
+            }
+            let outgoing = session
+                .outgoing
+                .as_ref()
+                .ok_or_else(|| "host_offline".to_owned())?;
+            let mut waiters = self
+                .hold_waiters
+                .lock()
+                .map_err(|_| "hold waiters poisoned".to_owned())?;
+            waiters.insert((host.to_owned(), request_id.clone()), tx);
+            if !send_command(
+                outgoing,
+                pb::ServerToAgent {
+                    msg: Some(server_to_agent::Msg::HostHoldControl(control)),
+                },
+            ) {
+                waiters.remove(&(host.to_owned(), request_id));
+                return Err("host_control_busy".to_owned());
+            }
+        }
+        let res = tokio::time::timeout(timeout, rx).await;
+        if let Ok(mut waiters) = self.hold_waiters.lock() {
+            waiters.remove(&(host.to_owned(), request_id));
+        }
+        match res {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(_)) => Err("host_disconnected".to_owned()),
+            Err(_) => Err("deadline_elapsed".to_owned()),
+        }
     }
 
     /// ADR 0036 §10 / ADR 0041 §3: refresh connected hosts without restarting
@@ -997,6 +1331,12 @@ impl AgentSessions {
         // ADR 0017: a drain-only host takes nothing that changes it.
         if session.drain_only {
             return Err(Refusal::HostUpgradeRequired);
+        }
+        // ADR 0047 §4: while server or target host is held, refuse effectful
+        // host-admin operations (probes, installs, source pins) while keeping
+        // read-only inspection and cancellation/cleanup available.
+        if is_effectful_host_admin_op(&op) && (self.hold.is_held() || session.held) {
+            return Err(Refusal::StartupHeld);
         }
         // ADR 0017: capability and dispatch use this same session under one
         // lock, so reconnect cannot substitute a host that never declared it.
@@ -1303,6 +1643,12 @@ impl AgentSessions {
         let Some(session) = sessions.get(host).filter(|s| s.view.online) else {
             return Ok(());
         };
+        if effect && (self.hold.is_held() || session.held) {
+            return Err(format!(
+                "{}:{host}",
+                keystone_domain::hold::STARTUP_HELD_CODE
+            ));
+        }
         if effect && session.drain_only {
             return Err(capabilities::HOST_UPGRADE_REQUIRED.into());
         }
@@ -1354,6 +1700,8 @@ impl AgentSessions {
                         unresponsive: s.unresponsive,
                         placeable: s.placeable,
                         device_domains_missing: s.device_domains_missing,
+                        held: s.held,
+                        hold_supported: s.capabilities.contains(capabilities::HELD_START_V1),
                     })
                     .collect()
             })
@@ -1380,6 +1728,7 @@ impl AgentSessions {
                         && s.view.eligible
                         && !s.draining
                         && !s.unresponsive
+                        && !s.held
                         && s.placeable
                         && !s.device_domains_missing
                         && !pending.contains(&s.host_id)
@@ -1407,6 +1756,8 @@ impl AgentSessions {
                     )
                 } else if !s.view.online {
                     "is offline".to_owned()
+                } else if s.held {
+                    format!("is held ({})", keystone_domain::hold::STARTUP_HELD_CODE)
                 } else if s.draining {
                     "is draining (it announced a graceful shutdown)".to_owned()
                 } else if pending_drains.is_none() {
@@ -1475,6 +1826,13 @@ impl AgentSessions {
             })
         {
             return Err(denied().into());
+        }
+        // ADR 0047 §4: refuse effectful member commands while the server or
+        // target host is held, keeping Stop/Terminate/Observe/Abort always open.
+        if is_effectful_member_action(&command) && (self.hold.is_held() || session.held) {
+            return Err(Box::new(Status::failed_precondition(
+                keystone_domain::hold::STARTUP_HELD_CODE,
+            )));
         }
         // ADR 0017: never send a drain-only host new work, nor any host a
         // field or action it did not declare (it would refuse the command by
@@ -2122,6 +2480,94 @@ impl AgentSessions {
                                     }
                                     false
                                 }
+                                // ADR 0047 (capability `held_start_v1`): host reports its
+                                // hold posture on state changes; if held, close dispatch
+                                // immediately via `drain_hook`.
+                                Some(agent_to_server::Msg::HostHoldReport(report))
+                                    if s.capabilities.contains(capabilities::HELD_START_V1) =>
+                                {
+                                    if report.host_id != host {
+                                        return Err(denied());
+                                    }
+                                    let (waiting, surviving) = parse_hold_report_lists(&report);
+                                    let became_held = report.held && !s.held;
+                                    let changed_fp = s.held != report.held
+                                        || s.hold_revision != report.hold_revision
+                                        || s.hold_effect_fingerprint.as_deref()
+                                            != (!report.effect_fingerprint.is_empty())
+                                                .then_some(report.effect_fingerprint.as_str());
+                                    s.held = report.held;
+                                    s.hold_boot_id = (!report.role_boot_id.is_empty()).then_some(report.role_boot_id.clone());
+                                    s.hold_revision = report.hold_revision;
+                                    s.hold_effect_fingerprint = (!report.effect_fingerprint.is_empty()).then_some(report.effect_fingerprint.clone());
+                                    s.hold_waiting_effects = waiting.clone();
+                                    s.hold_surviving_work = surviving.clone();
+                                    if changed_fp {
+                                        self.hold.invalidate_seal();
+                                    }
+                                    if let Ok(mut known) = self.known_host_holds.lock() {
+                                        known.insert(
+                                            host.clone(),
+                                            KnownHostHold {
+                                                supported: true,
+                                                held: report.held,
+                                                boot_id: s.hold_boot_id.clone(),
+                                                hold_revision: report.hold_revision,
+                                                effect_fingerprint: s.hold_effect_fingerprint.clone(),
+                                                waiting_effects: waiting,
+                                                surviving_work: surviving,
+                                            },
+                                        );
+                                    }
+                                    if !report.held {
+                                        if let Ok(mut pending) = self.pending_host_resumes.lock() {
+                                            pending.remove(&host);
+                                        }
+                                    }
+                                    if became_held {
+                                        draining = true;
+                                    }
+                                    self.changed();
+                                    false
+                                }
+                                // ADR 0047 (capability `held_start_v1`): reply to a
+                                // server-sent HostHoldControl.
+                                Some(agent_to_server::Msg::HostHoldControlReply(reply))
+                                    if s.capabilities.contains(capabilities::HELD_START_V1) =>
+                                {
+                                    if reply.host_id != host {
+                                        return Err(denied());
+                                    }
+                                    s.held = reply.held;
+                                    if !reply.host_boot_id.is_empty() {
+                                        s.hold_boot_id = Some(reply.host_boot_id.clone());
+                                    }
+                                    s.hold_revision = reply.hold_revision;
+                                    if !reply.effect_fingerprint.is_empty() {
+                                        s.hold_effect_fingerprint = Some(reply.effect_fingerprint.clone());
+                                    }
+                                    if !reply.held {
+                                        if let Ok(mut pending) = self.pending_host_resumes.lock() {
+                                            pending.remove(&host);
+                                        }
+                                    }
+                                    if let Ok(mut known) = self.known_host_holds.lock() {
+                                        if let Some(entry) = known.get_mut(&host) {
+                                            entry.held = reply.held;
+                                            entry.hold_revision = reply.hold_revision;
+                                            if !reply.effect_fingerprint.is_empty() {
+                                                entry.effect_fingerprint = Some(reply.effect_fingerprint.clone());
+                                            }
+                                        }
+                                    }
+                                    if let Ok(mut waiters) = self.hold_waiters.lock() {
+                                        if let Some(tx) = waiters.remove(&(host.clone(), reply.request_id.clone())) {
+                                            let _ = tx.send(reply);
+                                        }
+                                    }
+                                    self.changed();
+                                    false
+                                }
                                 // SPEC §13.2 (W13): an owned engine process exited on this
                                 // host. A malformed report, or one naming another host, ends
                                 // the session; generation, handle and group are validated
@@ -2343,6 +2789,51 @@ impl AgentSessions {
                                     msg: Some(server_to_agent::Msg::InferenceBodyLimits(limits)),
                                 }).await.map_err(|status| *status)?;
                             }
+                            // ADR 0047 §3: if this host reconnected held, close
+                            // its routes immediately; if an earlier server Resume
+                            // was pending for THIS exact boot ID, deliver it now
+                            // (a different boot is excluded and dropped).
+                            let (is_held_on_connect, pending_resume_to_send) = {
+                                let sessions = self.sessions.lock().ok();
+                                let sess = sessions.as_ref().and_then(|m| m.get(&host));
+                                let held_now = sess.is_some_and(|s| s.held);
+                                let boot_now = sess.and_then(|s| s.hold_boot_id.clone());
+                                let supports_hold = sess.is_some_and(|s| {
+                                    s.capabilities.contains(capabilities::HELD_START_V1)
+                                });
+                                let mut to_send = None;
+                                if supports_hold {
+                                    if let Ok(mut pending) = self.pending_host_resumes.lock() {
+                                        if let Some(ctrl) = pending.get(&host).cloned() {
+                                            if held_now && boot_now.as_deref() == Some(ctrl.host_boot_id.as_str()) {
+                                                to_send = Some(ctrl);
+                                            } else {
+                                                // Host restarted into a different boot or is already unheld.
+                                                pending.remove(&host);
+                                            }
+                                        }
+                                    }
+                                }
+                                (held_now, to_send)
+                            };
+                            if is_held_on_connect {
+                                let hook = self.drain_hook.lock().ok().and_then(|h| h.clone());
+                                if let Some(hook) = hook {
+                                    let named = host.clone();
+                                    tokio::task::spawn_blocking(move || hook(&named))
+                                        .await
+                                        .map_err(|_| Status::internal("held host dispatch suspension failed"))?;
+                                }
+                            }
+                            if let Some(ctrl) = pending_resume_to_send {
+                                let _ = send_reply(
+                                    &outgoing,
+                                    pb::ServerToAgent {
+                                        msg: Some(server_to_agent::Msg::HostHoldControl(ctrl)),
+                                    },
+                                )
+                                .await;
+                            }
                         }
                     }
                 }
@@ -2358,6 +2849,9 @@ impl AgentSessions {
                 s.outgoing.take();
                 // SPEC §13.2: a lost session leaves no current load for its host.
                 self.load.forget_host(&host);
+                // ADR 0047 §3: a host disconnecting invalidates any in-flight
+                // exact-snapshot prepare seal on the server.
+                self.hold.invalidate_seal();
             }
         }
         // ADR 0040 §10: requests outstanding on the lost session end
@@ -2533,6 +3027,42 @@ impl AgentControl for AgentSessions {
                 .iter()
                 .all(|need| declared.contains(*need));
         let host = connect.host_id;
+        let hold_supported = declared.contains(capabilities::HELD_START_V1);
+        let (
+            initial_held,
+            initial_boot_id,
+            initial_hold_rev,
+            initial_fp,
+            initial_waiting,
+            initial_surviving,
+        ) = match connect.hold_report.filter(|_| hold_supported) {
+            Some(report) if report.host_id == host || report.host_id.is_empty() => {
+                let (w, sv) = parse_hold_report_lists(&report);
+                (
+                    report.held,
+                    (!report.role_boot_id.is_empty()).then_some(report.role_boot_id),
+                    report.hold_revision,
+                    (!report.effect_fingerprint.is_empty()).then_some(report.effect_fingerprint),
+                    w,
+                    sv,
+                )
+            }
+            _ => (false, None, 0, None, Vec::new(), Vec::new()),
+        };
+        if let Ok(mut known) = self.known_host_holds.lock() {
+            known.insert(
+                host.clone(),
+                KnownHostHold {
+                    supported: hold_supported,
+                    held: initial_held,
+                    boot_id: initial_boot_id.clone(),
+                    hold_revision: initial_hold_rev,
+                    effect_fingerprint: initial_fp.clone(),
+                    waiting_effects: initial_waiting.clone(),
+                    surviving_work: initial_surviving.clone(),
+                },
+            );
+        }
         let id = ulid::Ulid::new().to_string();
         let (outgoing, receiver) = mpsc::channel(CAPACITY);
         let (cancel, cancellation) = tokio::sync::watch::channel(false);
@@ -2581,6 +3111,12 @@ impl AgentControl for AgentSessions {
                     capabilities: declared,
                     placeable,
                     device_domains_missing: false,
+                    held: initial_held,
+                    hold_boot_id: initial_boot_id,
+                    hold_revision: initial_hold_rev,
+                    hold_effect_fingerprint: initial_fp,
+                    hold_waiting_effects: initial_waiting,
+                    hold_surviving_work: initial_surviving,
                 },
             ) {
                 let _ = old.cancel.send(true);

@@ -79,6 +79,7 @@ async fn boot(
         &ModelOverrides::default(),
         &no_overrides(),
         ConfigHome::Isolated(state.join(".config")),
+        false,
     )
     .await
     .expect("standalone boots with the stated inventory")

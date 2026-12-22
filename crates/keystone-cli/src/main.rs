@@ -697,9 +697,15 @@ async fn serve_standalone(
     // Owner decision 2026-09-25: `--models-root`, `--model-sources` and
     // `--model-sources-max` win over the environment and the document; the
     // generic overrides win over the document too.
-    let mut app =
-        roles::start_standalone_with_overrides(state_dir, config, models, engines, overrides)
-            .await?;
+    let mut app = roles::start_standalone_with_overrides_and_hold(
+        state_dir,
+        config,
+        models,
+        engines,
+        overrides,
+        invocation.hold,
+    )
+    .await?;
     let management_address = management_override.unwrap_or(app.management_bind());
     // Design §9: `--listen` > KEYSTONE_INFERENCE_ADDR > the document.
     let inference_address = roles::effective_inference_address(app.inference_bind(), listen)?;
@@ -730,6 +736,9 @@ async fn serve_standalone(
     ));
     // Design §9 ("Where the key is"): the ready line names the owner-only
     // credentials file that holds the API key, never the key.
+    if invocation.hold {
+        println!("Standalone started held.");
+    }
     print!(
         "{}",
         keystone_cli::role_text::banner(&serde_json::json!({

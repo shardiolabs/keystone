@@ -21,3 +21,9 @@ export const BUILD_ASSETS = {
   commit: '/ui/BUILD_COMMIT',
   licenses: '/ui/licenses.txt',
 } as const;
+
+// ADR 0047: held starts and explicit Resume.
+export const HOLD = {
+  status: '/management/v1/hold',
+  resume: '/management/v1/resume',
+} as const;

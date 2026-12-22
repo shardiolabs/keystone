@@ -71,6 +71,10 @@ const MANAGEMENT_CODES = [...new Set([
   'python_unavailable',
   'invalid_engine_install',
   'installation_failed',
+  // ADR 0047: held starts and explicit Resume.
+  'startup_held',
+  'resume_snapshot_changed',
+  'host_capability_missing:held_start_v1',
 ])].sort();
 
 // Every code the router envelope carries (crates/keystone-router/src/chat.rs).
@@ -92,6 +96,7 @@ const ROUTER_CODES = [
   'deployment_inactive',
   'activation_uncertain',
   'activation_failed',
+  'startup_held',
   'unavailable',
   'shutting_down',
   'engine_rejected',

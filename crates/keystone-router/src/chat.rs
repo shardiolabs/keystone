@@ -1102,6 +1102,9 @@ fn err(code: &str, message: &str) -> (StatusCode, Json<serde_json::Value>) {
             // SPEC §6.5, §10: an explicit activation that is not serving
             // starts only on an operator's action; waiting does not help.
             "deployment_inactive" => StatusCode::CONFLICT,
+            // ADR 0047 §6: role or required host is started held (`--hold`);
+            // explicit Resume is required (HTTP 409, retryable: false).
+            keystone_domain::hold::STARTUP_HELD_CODE => StatusCode::CONFLICT,
             // Still in progress as far as anyone can tell: not a failure the client
             // should read as "nothing happened".
             "activation_uncertain" => StatusCode::SERVICE_UNAVAILABLE,
@@ -1114,6 +1117,9 @@ fn err(code: &str, message: &str) -> (StatusCode, Json<serde_json::Value>) {
         Json(match code {
             "activation_uncertain" | "unavailable" | "shutting_down" | "queue_full" => {
                 serde_json::json!({ "code": code, "message": message, "retryable": true })
+            }
+            keystone_domain::hold::STARTUP_HELD_CODE => {
+                serde_json::json!({ "code": code, "message": message, "retryable": false })
             }
             _ => serde_json::json!({ "code": code, "message": message }),
         }),
@@ -1137,6 +1143,7 @@ pub(crate) fn map_controller(
         ),
         F::Stopped(m) => err("deployment_stopped", &m),
         F::Inactive(m) => err("deployment_inactive", &m),
+        F::StartupHeld(m) => err(keystone_domain::hold::STARTUP_HELD_CODE, &m),
         F::Conflict(m) => err("conflict", &m),
         // The activation may still be running. Saying it failed would invite a
         // client to treat the deployment as untouched.

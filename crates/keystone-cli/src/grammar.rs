@@ -174,6 +174,15 @@ pub enum Command {
         deployment: String,
         watch: bool,
     },
+    /// ADR 0047: inspect a role's hold posture, waiting effects, surviving work,
+    /// participating hosts, and snapshot fingerprint.
+    RoleStatus(Role),
+    /// ADR 0047: release waiting work on the target role (standalone, server,
+    /// or local host), optionally verifying an exact snapshot fingerprint.
+    Resume {
+        snapshot: Option<String>,
+        role: Option<Role>,
+    },
     Lifecycle {
         action: LifecycleAction,
         deployment: String,
@@ -394,6 +403,8 @@ impl Command {
                 let tail = if *watch { " --watch" } else { "" };
                 format!("status deployment {deployment}{tail}")
             }
+            Command::RoleStatus(role) => format!("status {role:?}").to_lowercase(),
+            Command::Resume { .. } => "resume".to_string(),
             Command::Lifecycle { action, deployment } => {
                 let (action, resource) = match action {
                     LifecycleAction::Start => ("start", "deployment"),
@@ -590,10 +601,19 @@ enum CliCommand {
         #[command(subcommand)]
         resource: DeployArgs,
     },
-    /// Show a deployment's state and its instances.
+    /// Show a deployment's state and its instances, or a role's held-start state.
     Status {
         #[command(subcommand)]
         resource: StatusArgs,
+    },
+    /// Release waiting work on a role started with `--hold`.
+    Resume {
+        /// Require the current held-start snapshot fingerprint to match before releasing anything.
+        #[arg(long, value_name = "FINGERPRINT")]
+        snapshot: Option<String>,
+        /// Target role when ambiguous (`standalone`, `server`, or `host`).
+        #[arg(long, value_name = "ROLE", value_parser = parse_role)]
+        role: Option<Role>,
     },
     /// Park a deployment: free its GPU memory and keep it ready to wake. The
     /// next request for it wakes it.
@@ -1238,6 +1258,10 @@ enum StartTarget {
         /// groups.stall_timeout.
         #[arg(long, value_name = "DURATION", value_parser = parse_group_stall_timeout)]
         group_stall_timeout: Option<std::time::Duration>,
+        /// Start held: recover state and accounting, but defer engine, source
+        /// and installation work and refuse inference until explicit `keystone resume`.
+        #[arg(long)]
+        hold: bool,
         #[command(flatten)]
         overrides: SetArgs,
     },
@@ -1246,6 +1270,10 @@ enum StartTarget {
         /// Retain full native engine logs in private files (may contain secrets).
         #[arg(long)]
         debug_engine_logs: bool,
+        /// Start held: reconnect and report retained effects, but execute nothing
+        /// new and refuse ingress requests until explicit `keystone resume`.
+        #[arg(long)]
+        hold: bool,
         #[command(flatten)]
         settings: RoleSettingsArgs,
         #[command(flatten)]
@@ -1256,6 +1284,10 @@ enum StartTarget {
         /// Retain full native engine logs in private files (may contain secrets).
         #[arg(long)]
         debug_engine_logs: bool,
+        /// Start held: recover state and accounting, but defer engine, source
+        /// and installation work and refuse inference until explicit `keystone resume`.
+        #[arg(long)]
+        hold: bool,
         /// Serve inference on this address for this run instead of the
         /// document's `listeners.inference.bind` (default 0.0.0.0:8443), for
         /// example 127.0.0.1:8443 or a Tailscale address. Wins over
@@ -1462,6 +1494,12 @@ enum StatusArgs {
         #[arg(long)]
         watch: bool,
     },
+    /// The standalone role's held-start state, waiting work and survivors.
+    Standalone,
+    /// The server role's held-start state, connected hosts and warnings.
+    Server,
+    /// The local host role's held-start state and retained work.
+    Host,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
@@ -1705,7 +1743,11 @@ impl From<CliCommand> for Command {
                 StatusArgs::Deployment { deployment, watch } => {
                     Command::Status { deployment, watch }
                 }
+                StatusArgs::Standalone => Command::RoleStatus(Role::Standalone),
+                StatusArgs::Server => Command::RoleStatus(Role::Server),
+                StatusArgs::Host => Command::RoleStatus(Role::Host),
             },
+            CliCommand::Resume { snapshot, role } => Command::Resume { snapshot, role },
             CliCommand::Park { deployment, .. } => Command::Lifecycle {
                 action: LifecycleAction::Park,
                 deployment,
@@ -1905,6 +1947,8 @@ pub struct Invocation {
     /// `--json` is `--format json`.
     pub format: Option<String>,
     pub debug_engine_logs: bool,
+    /// ADR 0047: `--hold` on `start standalone|server|host` (never persisted).
+    pub hold: bool,
     pub request_id: Option<String>,
     /// ADR 0014 amendment A1: `--initialize-timeout` on `deploy model
     /// --activate`, `start deployment` and `start instance`, in milliseconds.
@@ -2042,6 +2086,14 @@ where
         })?;
         cli.request_id = Some(parsed.to_string());
     }
+    let hold = matches!(
+        &cli.command,
+        CliCommand::Start {
+            target: StartTarget::Server { hold: true, .. }
+                | StartTarget::Host { hold: true, .. }
+                | StartTarget::Standalone { hold: true, .. }
+        }
+    );
     let debug_engine_logs = matches!(
         &cli.command,
         CliCommand::Start {
@@ -2219,6 +2271,7 @@ where
         && !matches!(
             command,
             Command::Deploy { .. }
+                | Command::Resume { .. }
                 | Command::Drain { .. }
                 | Command::Revoke { .. }
                 | Command::InstanceLifecycle { .. }
@@ -2237,6 +2290,7 @@ where
     Ok(Invocation {
         desktop_action,
         debug_engine_logs,
+        hold,
         command,
         config: cli.config,
         output: cli.output,

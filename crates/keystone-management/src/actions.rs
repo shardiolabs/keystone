@@ -162,6 +162,10 @@ pub trait ActionSource: Send + Sync + 'static {
         command: ActionCommand,
     ) -> Result<ActionReceipt, ConfigurationFailure>;
 
+    /// ADR 0047 §3: invalidate any active exact-snapshot prepare seal after a
+    /// configuration create/replace commits.
+    fn invalidate_hold_seal(&self) {}
+
     /// ADR 0046 / T61: a source must explicitly support grant attribution and
     /// private default windows; falling back to the local principal is unsafe.
     fn accept_desktop_action(
@@ -301,6 +305,10 @@ impl OwnedActionSource {
     }
 }
 impl ActionSource for OwnedActionSource {
+    fn invalidate_hold_seal(&self) {
+        self.commands.hold().invalidate_seal();
+    }
+
     fn switcher(&self) -> Option<Arc<keystone_controller::switching::Switcher>> {
         self.switcher.clone()
     }
@@ -563,6 +571,18 @@ impl OwnedActionSource {
                 // is answered from history below and changes no mark first, so
                 // a replayed start never lifts a stop made after it.
                 let replay = self.start_key_used(principal, deployment, None, key, &command)?;
+                if replay.is_none()
+                    && (self.commands.is_held()
+                        || self
+                            .commands
+                            .hold()
+                            .is_sealed(keystone_protocol::now_unix_ms()))
+                {
+                    return Err(ConfigurationFailure::StartupHeld(
+                        "role is started held; run `keystone resume` before starting deployments"
+                            .into(),
+                    ));
+                }
                 let previous = if replay.is_some() {
                     Vec::new()
                 } else {
@@ -705,6 +725,7 @@ impl OwnedActionSource {
             // cleanup." Accepted only once every instance is stopped with
             // verified cleanup; it never stops anything or releases accounting.
             Action::Delete => {
+                self.commands.hold().invalidate_seal();
                 let receipt = self
                     .commands
                     .delete(
@@ -751,6 +772,16 @@ impl OwnedActionSource {
             .is_some()
         {
             return Ok(true);
+        }
+        if self.commands.is_held()
+            || self
+                .commands
+                .hold()
+                .is_sealed(keystone_protocol::now_unix_ms())
+        {
+            return Err(ConfigurationFailure::StartupHeld(
+                "role is started held; run `keystone resume` before starting deployments".into(),
+            ));
         }
         let (deleted, revision, rows) = self
             .commands
@@ -806,6 +837,7 @@ impl OwnedActionSource {
         // setting the mark first let a replayed stop re-set a mark a later start
         // lifted (or a replayed start lift a later stop).
         let (replay, start_replay) = if stop {
+            self.commands.hold().invalidate_seal();
             (
                 self.stop_key_used(principal, deployment, instance, key, &command)?,
                 None,
@@ -813,6 +845,17 @@ impl OwnedActionSource {
         } else {
             let found =
                 self.start_key_used(principal, deployment, Some(instance), key, &command)?;
+            if found.is_none()
+                && (self.commands.is_held()
+                    || self
+                        .commands
+                        .hold()
+                        .is_sealed(keystone_protocol::now_unix_ms()))
+            {
+                return Err(ConfigurationFailure::StartupHeld(
+                    "role is started held; run `keystone resume` before starting instances".into(),
+                ));
+            }
             (found.is_some(), found)
         };
         let previous = if replay {
@@ -1092,6 +1135,9 @@ fn command_failure(error: CoordinatorCommandError) -> ConfigurationFailure {
             F::ReconciliationRequired
         }
         CoordinatorCommandError::Coordinator(CoordinatorError::Paused(_)) => F::StillStopping,
+        CoordinatorCommandError::Coordinator(CoordinatorError::StartupHeld(reason)) => {
+            F::StartupHeld(reason)
+        }
         CoordinatorCommandError::Coordinator(CoordinatorError::CallerTimeout) => {
             F::DeadlineExceeded
         }

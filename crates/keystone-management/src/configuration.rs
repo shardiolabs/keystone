@@ -119,6 +119,9 @@ pub enum ConfigurationFailure {
     ModelSourcePending,
     /// ADR 0008: the declared remote model source failed terminally.
     ModelSourceFailed,
+    /// ADR 0047: the role or a required host was started with `--hold` and
+    /// refuses new effectful work until explicit Resume.
+    StartupHeld(String),
     /// ADR 0040 §§9–10: preserve a chosen host's administration refusal.
     HostAdmin(crate::host_admin::Failure),
     Internal,
@@ -206,6 +209,22 @@ impl ConfigurationFailure {
                 };
                 return detailed(StatusCode::SERVICE_UNAVAILABLE, "host_ineligible", message);
             }
+            StartupHeld(reason) => {
+                let message = if reason.is_empty() {
+                    "Role is started held; run `keystone resume` before starting or activating work"
+                } else {
+                    reason.as_str()
+                };
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"api_version":"1","error":{
+                        "code":keystone_domain::hold::STARTUP_HELD_CODE,
+                        "message":message,
+                        "retryable":false,
+                        "operation_id":null,"details":{}}})),
+                )
+                    .into_response();
+            }
             CheckpointUnusable(reason) => {
                 let message = format!(
                     "The checkpoint measured to its digest, but this revision's memory does not resolve with the measured weights: {reason}. Deploy a corrected configuration (a new revision); `keystone status deployment <name>` shows the reason"
@@ -257,6 +276,7 @@ impl ConfigurationFailure {
             | RemovedEngine { .. }
             | CapacityBlockedBecause(_)
             | HostIneligible(_)
+            | StartupHeld(_)
             | CheckpointUnusable(_)
             | ProfileNotPublished { .. }
             | FailedDeploymentNameHeld { .. }
@@ -881,6 +901,31 @@ impl ConfigurationSource for SharedConfigurationSource {
         let (ConfigurationCommand::Create { config_json }
         | ConfigurationCommand::Replace { config_json, .. }) = &command;
         let (mut targets, refusals) = self.targets(store, config_json, !retry)?;
+        if !retry {
+            // ADR 0047 §1: never freeze a boot-deferred `held:unprobed`
+            // placeholder fingerprint into a newly accepted deployment
+            // revision; refuse cleanly until Resume probes the real version.
+            let requested =
+                keystone_config::parse_strict(keystone_config::ConfigKind::Deployment, config_json)
+                    .ok()
+                    .and_then(|d| d["runtime_profile"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+            for target in &targets {
+                if let Some(name) = keystone_config::deployment_defaults::profile_on_host(
+                    &requested,
+                    &target.trusted_host,
+                ) {
+                    if target.trusted_host["runtime_profiles"][&name]["build_fingerprint"].as_str()
+                        == Some("held:unprobed")
+                    {
+                        return Err(ConfigurationFailure::StartupHeld(format!(
+                            "runtime profile `{name}` on host `{}` has not been probed yet because it started with --hold; run `keystone resume` first, then apply the configuration",
+                            target.host_name
+                        )));
+                    }
+                }
+            }
+        }
         for target in &mut targets {
             target.observations = observations.remove(&target.host_id).unwrap_or_default();
         }
@@ -1540,6 +1585,7 @@ fn require_published(
         .unwrap_or_default()
         .to_owned();
     let mut held_out = None;
+    let mut unprobed: Option<String> = None;
     for (_, document) in &published {
         if let Some(name) =
             keystone_config::deployment_defaults::profile_on_host(&profile, document)
@@ -1553,10 +1599,22 @@ fn require_published(
                 held_out = Some(error);
                 continue;
             }
+            // ADR 0047 §1: a deferred `held:unprobed` profile must not freeze
+            // into a deployment revision before Resume probes its real version.
+            if document["runtime_profiles"][&name]["build_fingerprint"].as_str()
+                == Some("held:unprobed")
+            {
+                unprobed = Some(name);
+                continue;
+            }
             return Ok(profile);
         }
     }
-    if let Some(error) = held_out {
+    if let Some(name) = unprobed {
+        Err(ConfigurationFailure::StartupHeld(format!(
+            "runtime profile `{name}` has not been probed yet because the role started with --hold; run `keystone resume` first, then apply the configuration"
+        )))
+    } else if let Some(error) = held_out {
         Err(error.into())
     } else {
         Err(ConfigurationFailure::ProfileNotPublished {
@@ -1817,6 +1875,9 @@ async fn accept_inner(
             })
     {
         return Err(Internal);
+    }
+    if let Some(actions) = &state.actions {
+        actions.invalidate_hold_seal();
     }
     Ok(receipt)
 }

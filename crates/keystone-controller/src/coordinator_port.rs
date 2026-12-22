@@ -166,7 +166,7 @@ impl RoutingSignals {
         Self {
             load: sessions.load_table(),
             host_live: std::sync::Arc::new(move |host: &str| {
-                presence.current_session(host).is_some()
+                presence.current_session(host).is_some() && !presence.is_host_held(host)
             }),
             host_unresponsive: {
                 let sessions = sessions.clone();
@@ -684,11 +684,112 @@ impl CoordinatorLifecycle {
         format!("stop:{intent}:{deployment}:{revision}:{generation}")
     }
 
+    /// ADR 0047 §3, §6: when the server itself is unheld, check whether this
+    /// deployment has no serving unheld instance and is blocked by one or more
+    /// held hosts (either a required group member or all allowed/surviving hosts).
+    fn host_hold_blocker(&self, deployment: &str) -> Result<Option<String>, LifecycleFault> {
+        let (eligible, reasons) = self.commands.eligibility();
+        let held_hosts: std::collections::BTreeSet<&str> = reasons
+            .iter()
+            .filter_map(|(host_id, reason)| {
+                reason
+                    .contains(keystone_domain::hold::STARTUP_HELD_CODE)
+                    .then_some(host_id.as_str())
+            })
+            .collect();
+        if held_hosts.is_empty() {
+            return Ok(None);
+        }
+        let (serving, effective) = {
+            let owner = self.commands.owner_for_read()?;
+            let serving = owner
+                .store()
+                .serving_instances(deployment)
+                .map_err(LifecycleFault::from)?;
+            let effective = owner
+                .store()
+                .effective_configuration(deployment)
+                .map_err(LifecycleFault::from)?;
+            (serving, effective)
+        };
+        let has_ready_unheld = serving.iter().any(|row| {
+            let live = match (&self.routing, &row.remote_host) {
+                (Some(routing), Some(host)) => (routing.host_live)(host),
+                _ => true,
+            };
+            let host = row.remote_host.as_deref().or(row.host_id.as_deref());
+            row.dispatch_open
+                && !row.engine_exited
+                && live
+                && host.is_none_or(|h| !held_hosts.contains(h))
+        });
+        if has_ready_unheld {
+            return Ok(None);
+        }
+        let mut group_required = false;
+        let mut allowed_hosts: Vec<String> = Vec::new();
+        if let Some(cfg) = &effective {
+            if cfg.effective.get("group").is_some()
+                || cfg
+                    .effective
+                    .pointer("/placement/group")
+                    .is_some_and(|v| !v.is_null())
+            {
+                group_required = true;
+            }
+            for host in &cfg.hosts {
+                if host.outcome == "resolved" {
+                    allowed_hosts.push(host.host_id.clone());
+                }
+            }
+        }
+        let held_allowed: Vec<&str> = allowed_hosts
+            .iter()
+            .filter(|h| held_hosts.contains(h.as_str()))
+            .map(String::as_str)
+            .collect();
+        if group_required && !held_allowed.is_empty() {
+            return Ok(Some(format!(
+                "deployment {deployment} is blocked because required group host(s) {} are held; run `keystone resume`",
+                held_allowed.join(", ")
+            )));
+        }
+        let eligible_allowed = allowed_hosts
+            .iter()
+            .any(|h| eligible.as_ref().is_none_or(|set| set.contains(h.as_str())));
+        if !allowed_hosts.is_empty() && !eligible_allowed && !held_allowed.is_empty() {
+            return Ok(Some(format!(
+                "deployment {deployment} is blocked because target host(s) {} are held; run `keystone resume`",
+                held_allowed.join(", ")
+            )));
+        }
+        let held_serving: Vec<&str> = serving
+            .iter()
+            .filter_map(|r| r.remote_host.as_deref().or(r.host_id.as_deref()))
+            .filter(|h| held_hosts.contains(h))
+            .collect();
+        if !held_serving.is_empty() && !eligible_allowed {
+            return Ok(Some(format!(
+                "deployment {deployment} is blocked because host(s) {} are held; run `keystone resume`",
+                held_serving.join(", ")
+            )));
+        }
+        Ok(None)
+    }
+
     /// One on-demand activation attempt (owner decision Q5): refuse an
     /// operator's stop and an explicit activation, wake a parked instance in
     /// place, else start one instance cold. Capacity refusal is reported
     /// apart, for W10.
     fn activate_once(&self, deployment: &str) -> Result<Activation, LifecycleFault> {
+        if self.commands.is_held() {
+            return Err(crate::fault::startup_held(
+                "role is started held; run `keystone resume` before activating deployments",
+            ));
+        }
+        if let Some(reason) = self.host_hold_blocker(deployment)? {
+            return Err(crate::fault::startup_held(reason));
+        }
         let row = self.refuse_operator_stop(deployment)?;
         self.refuse_explicit_activation(deployment)?;
         // Commands fence on the effective revision, which is not the row's schema
@@ -841,6 +942,16 @@ impl CoordinatorLifecycle {
         root: &mut keystone_trace::Span,
     ) -> Result<(), LifecycleFault> {
         use keystone_store::ordinary_lifecycle::switching::RequestView;
+        // ADR 0047 §6: refuse before queueing, waking, evicting, or clearing
+        // an operator Stop when the role is started held (`--hold`).
+        if self.commands.is_held() {
+            return Err(crate::fault::startup_held(
+                "role is started held; run `keystone resume` before sending inference requests",
+            ));
+        }
+        if let Some(reason) = self.host_hold_blocker(deployment)? {
+            return Err(crate::fault::startup_held(reason));
+        }
         // ADR 0013 §8 rule 4: a deployment with a waiting group is never a
         // victim while it waits.
         let _waiting = self.switching.wait_for(deployment);
@@ -1110,6 +1221,13 @@ impl LifecyclePort for CoordinatorLifecycle {
         &self,
         deployment: &str,
     ) -> Result<Option<RuntimeEndpoint>, LifecycleFault> {
+        // ADR 0047 §5, §6: a surviving engine keeps running while held but
+        // receives no new inference requests until explicit Resume.
+        if self.commands.is_held() {
+            return Err(crate::fault::startup_held(
+                "role is started held; run `keystone resume` before sending inference requests",
+            ));
+        }
         let owner = self.commands.owner_for_read()?;
         // ADR 0013 §10: the instance a lease without a fence is charged to. The
         // router's instance choice uses `instance_endpoint` instead (I3).
@@ -1159,6 +1277,14 @@ impl LifecyclePort for CoordinatorLifecycle {
     /// progress or a serving instance does not.
     fn refuse_inactive(&self, deployment: &str) -> Result<(), LifecycleFault> {
         use keystone_store::ordinary_lifecycle::switching::RequestView;
+        if self.commands.is_held() {
+            return Err(crate::fault::startup_held(
+                "role is started held; run `keystone resume` before sending inference requests",
+            ));
+        }
+        if let Some(reason) = self.host_hold_blocker(deployment)? {
+            return Err(crate::fault::startup_held(reason));
+        }
         if !matches!(
             self.commands
                 .request_view(deployment)
@@ -1177,6 +1303,12 @@ impl LifecyclePort for CoordinatorLifecycle {
         &self,
         deployment: &str,
     ) -> Result<Option<Vec<crate::port::ServingInstance>>, LifecycleFault> {
+        // ADR 0047 §5, §6: while held, surviving engines receive no new requests.
+        if self.commands.is_held() {
+            return Err(crate::fault::startup_held(
+                "role is started held; run `keystone resume` before sending inference requests",
+            ));
+        }
         let rows = {
             let owner = self.commands.owner_for_read()?;
             owner
@@ -1355,6 +1487,11 @@ impl LifecyclePort for CoordinatorLifecycle {
         deployment_id: &str,
     ) -> Result<crate::port::HeldRestart, LifecycleFault> {
         use keystone_store::ordinary_lifecycle::held_restart::HeldRestartDecision;
+        if self.commands.is_held() {
+            return Err(crate::fault::startup_held(
+                "role is started held; run `keystone resume` before restarting deployments",
+            ));
+        }
         let decision = self.commands.restart_for_held_requests(
             deployment_id,
             self.deployment_request_limit(deployment_id)?

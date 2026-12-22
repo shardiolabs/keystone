@@ -90,6 +90,8 @@ struct InMemorySnapshot {
     raw_sessions: Option<Vec<RawHostSession>>,
     activity: BTreeMap<(String, i64), i64>,
     protected: BTreeSet<String>,
+    role_held: bool,
+    held_hosts: BTreeSet<String>,
 }
 
 fn capture_in_memory(state: &AdmissionState) -> Result<InMemorySnapshot, AdmissionQueryError> {
@@ -101,6 +103,12 @@ fn capture_in_memory(state: &AdmissionState) -> Result<InMemorySnapshot, Admissi
     // we never lock `AgentSessions` inside `owned_state` and never trigger
     // drain/retirement expiry SQLite writes (ADR 0048 §2).
     let raw_sessions = state.sessions.as_ref().map(|s| s.raw_session_snapshot());
+    let held_hosts = state
+        .sessions
+        .as_ref()
+        .map(|s| s.held_host_ids())
+        .unwrap_or_default();
+    let role_held = commands.is_held();
     let activity = commands.activity_snapshot();
     let protected = state
         .actions
@@ -112,6 +120,8 @@ fn capture_in_memory(state: &AdmissionState) -> Result<InMemorySnapshot, Admissi
         raw_sessions,
         activity,
         protected,
+        role_held,
+        held_hosts,
     })
 }
 
@@ -134,6 +144,8 @@ async fn all_deployments(State(state): State<Arc<AdmissionState>>) -> Response {
             mem.raw_sessions.as_deref(),
             mem.activity,
             mem.protected,
+            mem.role_held,
+            mem.held_hosts,
         );
         owner.store().all_deployments_admission(&input)
     })
@@ -170,6 +182,8 @@ async fn one_deployment(
             mem.raw_sessions.as_deref(),
             mem.activity,
             mem.protected,
+            mem.role_held,
+            mem.held_hosts,
         );
         owner.store().deployment_admission(&id, &input)
     })
@@ -190,6 +204,8 @@ fn build_cached_input(
     raw_sessions: Option<&[RawHostSession]>,
     activity: BTreeMap<(String, i64), i64>,
     protected: BTreeSet<String>,
+    role_held: bool,
+    held_hosts: BTreeSet<String>,
 ) -> AdmissionQueryInput {
     let store = owner.store();
     let cache = owner.observations();
@@ -293,5 +309,7 @@ fn build_cached_input(
         observations,
         protected,
         activity,
+        role_held,
+        held_hosts,
     }
 }

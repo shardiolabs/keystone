@@ -49,6 +49,11 @@ pub enum LifecycleFault {
     #[error("inactive: {0}")]
     Inactive(String),
 
+    /// ADR 0047 §6: the role or a required host was started with `--hold` and
+    /// has not been explicitly resumed. HTTP 409 `startup_held`, `retryable: false`.
+    #[error("startup held: {0}")]
+    StartupHeld(String),
+
     /// A revision, generation or idempotency precondition did not hold. The caller
     /// is acting on a view of the world that has moved.
     #[error("conflict: {0}")]
@@ -86,6 +91,11 @@ pub fn operator_stopped(deployment: &str, instances: bool) -> LifecycleFault {
             "deployment {deployment} was stopped by an operator; inference does not start it; start it with `keystone start deployment {deployment}`"
         )
     })
+}
+
+/// ADR 0047 §6: refusal when a role or required host is started held (`--hold`).
+pub fn startup_held(detail: impl Into<String>) -> LifecycleFault {
+    LifecycleFault::StartupHeld(detail.into())
 }
 
 /// SPEC §6.5, §10: what a request for a deployment whose activation is
@@ -215,6 +225,8 @@ impl From<CoordinatorError> for LifecycleFault {
             CoordinatorError::Stopped(_) => Self::Unavailable(text),
             // Nothing was admitted; it clears once the stop or launch settles.
             CoordinatorError::Paused(_) => Self::Unavailable(text),
+            // ADR 0047: role or required host is held until explicit Resume.
+            CoordinatorError::StartupHeld(_) => Self::StartupHeld(text),
             // A definite refusal before any effect, and nothing in this role's
             // lifetime changes it. It arises only inside the worker's launch
             // construction today, so no API caller receives this mapping.

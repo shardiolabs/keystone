@@ -81,6 +81,18 @@ impl CommandState {
         })
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostHoldAuditRecord {
+    pub request_id: String,
+    pub boot_id: String,
+    pub principal: String,
+    pub controller_id: String,
+    pub snapshot_checked: bool,
+    pub snapshot_fingerprint: String,
+    pub outcome: String,
+    pub at_unix_ms: i64,
+}
+
 #[derive(Clone, Debug)]
 pub struct CommandRecord {
     pub sequence: i64,
@@ -496,6 +508,25 @@ impl HostJournal {
         // retained launches may need after a host restart. Like the other
         // additive evidence tables, old journals have no saved document.
         tx.execute_batch("CREATE TABLE IF NOT EXISTS launch_profiles(command_id TEXT PRIMARY KEY REFERENCES commands(command_id),config_json TEXT NOT NULL,inventory BLOB NOT NULL);")?;
+        // ADR 0047 §6: durable host-side audit trail of Resume approvals
+        // (server-driven and local administrative), written before opening the
+        // host hold gate. Additive evidence table at schema version 5. Keyed by
+        // (boot_id, request_id, outcome) so a reused request_id across boots
+        // still records a fresh audit row and aborted commits remain distinct
+        // while exact idempotent retries stay deduplicated.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS host_hold_audits(\
+                request_id TEXT NOT NULL,\
+                boot_id TEXT NOT NULL,\
+                principal TEXT NOT NULL,\
+                controller_id TEXT NOT NULL,\
+                snapshot_checked INTEGER NOT NULL,\
+                snapshot_fingerprint TEXT NOT NULL,\
+                outcome TEXT NOT NULL,\
+                at_unix_ms INTEGER NOT NULL,\
+                PRIMARY KEY(boot_id, request_id, outcome)\
+            );",
+        )?;
         let bound: (String, String) = tx.query_row(
             "SELECT controller,host FROM authority WHERE singleton=1",
             [],
@@ -527,6 +558,72 @@ impl HostJournal {
             host: host.into(),
         }))
     }
+    /// ADR 0047 §6: write a durable host audit record before opening the
+    /// process hold gate. Failure leaves the host held. Exact request_id
+    /// retries remain idempotent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_hold_resumed(
+        &self,
+        request_id: &str,
+        boot_id: &str,
+        principal: &str,
+        controller_id: &str,
+        snapshot_checked: bool,
+        snapshot_fingerprint: &str,
+        outcome: &str,
+        at_unix_ms: i64,
+    ) -> Result<(), JournalError> {
+        self.validate()?;
+        let mut db = self.db.lock().map_err(|_| JournalError::Storage)?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO host_hold_audits(\
+                request_id,boot_id,principal,controller_id,snapshot_checked,\
+                snapshot_fingerprint,outcome,at_unix_ms\
+             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                request_id,
+                boot_id,
+                principal,
+                controller_id,
+                i64::from(snapshot_checked),
+                snapshot_fingerprint,
+                outcome,
+                at_unix_ms,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Read recorded host hold resume audits (newest first).
+    pub fn hold_audits(&self) -> Result<Vec<HostHoldAuditRecord>, JournalError> {
+        self.validate()?;
+        let db = self.db.lock().map_err(|_| JournalError::Storage)?;
+        let mut stmt = db.prepare(
+            "SELECT request_id,boot_id,principal,controller_id,snapshot_checked,\
+                    snapshot_fingerprint,outcome,at_unix_ms \
+             FROM host_hold_audits ORDER BY at_unix_ms DESC, request_id DESC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(HostHoldAuditRecord {
+                request_id: row.get(0)?,
+                boot_id: row.get(1)?,
+                principal: row.get(2)?,
+                controller_id: row.get(3)?,
+                snapshot_checked: row.get::<_, i64>(4)? != 0,
+                snapshot_fingerprint: row.get(5)?,
+                outcome: row.get(6)?,
+                at_unix_ms: row.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     fn validate(&self) -> Result<(), JournalError> {
         self.directory
             .validate()

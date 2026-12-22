@@ -790,7 +790,13 @@ async fn serve_server(
     config: ServerConfig,
     ownership: keystone_controller::ownership::CoordinatorStateLock,
     storage: IdentityDirectory,
+    hold: bool,
 ) -> Result<Value, StructuredError> {
+    let hold_gate = if hold {
+        keystone_domain::hold::HoldGate::held(keystone_domain::hold::HoldRole::Server)
+    } else {
+        keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Server)
+    };
     let credentials = management_credentials(&load_credentials(&config)?)?;
     // ADR 0037 §§1, 8: the server's tracing, from its own settings only; off
     // unless the document names an endpoint.
@@ -820,13 +826,14 @@ async fn serve_server(
     let authority = Arc::new(EnrollmentAuthority::new(owner.clone(), ca));
     // Owner decision 2026-09-23: heartbeats every second on each control
     // session; silence suspends a host's dispatch, then loses its session.
-    let sessions = AgentSessions::with_heartbeats(
+    let sessions = AgentSessions::with_heartbeats_and_hold(
         authority.clone(),
         keystone_controller::agent_sessions::HeartbeatPolicy {
             interval: keystone_config::remote_roles::HEARTBEAT_INTERVAL,
             suspend_after: config.heartbeat.suspend_after,
             lost_after: config.heartbeat.lost_after,
         },
+        hold_gate.clone(),
     );
     let bindings = keystone_controller::remote_execution::RemoteProfileBindings::new(
         owner.clone(),
@@ -852,6 +859,7 @@ async fn serve_server(
                 // SPEC §6.3: a Stop drains accepted requests for the same bound a
                 // switch does (`switching.drain_timeout`) before it terminates.
                 stop_drain_timeout: config.switch_drain_timeout,
+                hold: hold_gate.clone(),
                 ..Default::default()
             },
             bindings,
@@ -859,11 +867,12 @@ async fn serve_server(
         .map_err(|_| unavailable())?;
     // SPEC §§6.1, 13.2 (G2, D8): a Ready remote engine dispatches only while the
     // host session that proved it is current; a new session must re-prove it.
-    let supervisor = keystone_controller::remote_readiness::RemoteReadiness::new(
+    let supervisor = keystone_controller::remote_readiness::RemoteReadiness::with_hold(
         owner.clone(),
         sessions.clone(),
         authority.controller_id(),
         readiness,
+        hold_gate.clone(),
     );
     // ADR 0015 invariant 6: the server's supervisors share one cancel signal
     // and are joined at shutdown (`crate::shutdown::Supervision`).
@@ -872,26 +881,28 @@ async fn serve_server(
     // ADR 0014 §7 (WE3): pending checkpoint digests are measured by the host
     // that holds each checkpoint and recorded here, one measurement per host.
     supervision.supervise(
-        keystone_controller::checkpoint_digests::CheckpointDigests::new(
+        keystone_controller::checkpoint_digests::CheckpointDigests::with_hold(
             owner.clone(),
             keystone_controller::checkpoint_digests::RemoteDigests::new(
                 owner.clone(),
                 sessions.clone(),
                 authority.controller_id(),
             ),
+            hold_gate.clone(),
         )
         .spawn_until(supervision.cancel_signal()),
     );
     // ADR 0008: declared remote model sources are materialized by the host
     // each resolved on, and their progress recorded here.
     supervision.supervise(
-        keystone_controller::model_sources::SourceMaterializer::new(
+        keystone_controller::model_sources::SourceMaterializer::with_hold(
             owner.clone(),
             keystone_controller::model_sources::RemoteSources::new(
                 owner.clone(),
                 sessions.clone(),
                 authority.controller_id(),
             ),
+            hold_gate.clone(),
         )
         .spawn_until(supervision.cancel_signal()),
     );
@@ -1155,6 +1166,9 @@ async fn serve_server(
         );
     // Design §9 ("Where the key is"): the owner-only file holding the API key
     // and admin token, never the key itself.
+    if hold {
+        println!("Server started held; no new work is dispatched.");
+    }
     print!(
         "{}",
         crate::role_text::banner(&json!({"role":"server","ready":true,
@@ -1310,6 +1324,7 @@ fn load_host(
     flags: &keystone_config::model_settings::ModelOverrides,
     engine_flags: &keystone_config::engine_settings::EngineOverrides,
     overrides: &keystone_config::setting_overrides::SettingOverrides,
+    hold: bool,
 ) -> Result<HostConfig, StructuredError> {
     let invalid = |e: keystone_config::ConfigError| {
         let mut e = overrides.annotate(e);
@@ -1329,7 +1344,12 @@ fn load_host(
     HostConfig::load_with_overrides(path, engines, overrides)
         .and_then(|config| config.with_models(flags, &env, home.as_deref()))
         .and_then(|config| {
-            config.with_engines(engine_flags, &engine_env, &crate::roles::engine_version)
+            let probe = if hold {
+                crate::roles::deferred_engine_version
+            } else {
+                crate::roles::engine_version
+            };
+            config.with_engines(engine_flags, &engine_env, &probe)
         })
         .inspect(|config| {
             // SPEC R01/T68, ADR 0038: name skipped inline profiles too.
@@ -1346,6 +1366,7 @@ fn load_host(
 /// `document` is the host.yaml `config` was loaded from, merged with
 /// `engines` (the role's engines.yaml); the control handler re-reads both
 /// (ADR 0018 §3).
+#[allow(clippy::too_many_arguments)]
 async fn serve_host(
     mut config: HostConfig,
     document: PathBuf,
@@ -1353,7 +1374,14 @@ async fn serve_host(
     storage: IdentityDirectory,
     identity_created: bool,
     boot_gpu: Option<keystone_agent::gpu_memory::GpuObservation>,
+    hold: bool,
 ) -> Result<Value, StructuredError> {
+    let hold_gate = if hold {
+        keystone_domain::hold::HoldGate::held(keystone_domain::hold::HoldRole::Host)
+    } else {
+        keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Host)
+    };
+    let local_admin_token = load_or_create_host_admin_token(&config.identity_dir)?;
     let resource_policy = config
         .document
         .get("resource_policy")
@@ -1491,7 +1519,8 @@ async fn serve_host(
         // report it sends.
         tracing: None,
     };
-    let ingress = keystone_agent::ingress::Ingress::new().map_err(|_| unavailable())?;
+    let ingress = keystone_agent::ingress::Ingress::with_hold(hold_gate.clone())
+        .map_err(|_| unavailable())?;
     let (execution, ingress_listener) = if let Some(settings) = &config.ingress {
         private_dir(&config.state_dir.join("ingress-identity"))?;
         private_dir(&config.state_dir.join("logs"))?;
@@ -1530,6 +1559,7 @@ async fn serve_host(
             config.state_dir.join("logs"),
             inventory.clone(),
         )
+        .with_hold(hold_gate.clone())
         // ADR 0014 §7, Q9: the per-host checkpoint stat cache is private state.
         .with_checkpoint_cache(config.state_dir.join("checkpoints"))
         // SPEC §8.2 / T21 (found live 2026-09-23): a signalled SGLang stop
@@ -1575,15 +1605,61 @@ async fn serve_host(
         ),
     };
     let updates = keystone_agent::session::ProfileUpdates::new(host_profiles);
-    // ADR 0040 §10: remote operations and the local socket share the same
-    // host authority, even when the optional socket cannot be bound.
-    let handler = keystone_agent::host_control::HostControl::new(
+    // ADR 0040 §10 / ADR 0047 §6: remote operations and the local socket share
+    // the same host authority, including boot hold status and local Resume.
+    let handler = keystone_agent::host_control::HostControl::with_hold_and_probe(
         document.clone(),
         engines.clone(),
         config.clone(),
         updates.clone(),
         journal.clone(),
+        hold_gate.clone(),
+        execution.clone(),
+        Some(local_admin_token),
+        hold.then(|| {
+            Arc::new(crate::roles::engine_version)
+                as keystone_agent::host_control::EngineVersionProbe
+        }),
     );
+    // ADR 0047 §1: when started with `--hold`, re-probe any deferred
+    // `held:unprobed` engine build fingerprints in place once Resume opens the
+    // gate and publish through the ordinary ADR 0018 §3 path.
+    if hold {
+        let weak_handler = Arc::downgrade(&handler);
+        let weak_gate = Arc::downgrade(&hold_gate);
+        let handle = tokio::runtime::Handle::current();
+        let in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        hold_gate.on_change(Arc::new(move || {
+            let Some(gate) = weak_gate.upgrade() else {
+                return;
+            };
+            if gate.is_held() || done.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if in_flight.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if let Some(control) = weak_handler.upgrade() {
+                let in_flight = in_flight.clone();
+                let done = done.clone();
+                handle.spawn(async move {
+                    for attempt in 0..5 {
+                        if control.reprobe_unprobed_profiles().await {
+                            done.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        if attempt < 4 {
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
+                    in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
+                });
+            } else {
+                in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+    }
     let models = keystone_config::model_settings::resolve(
         &config.document,
         &Default::default(),
@@ -1666,6 +1742,9 @@ async fn serve_host(
     let router = admission.gate(ingress.router());
     // Design §9 ("Where the key is"): ready, said as `start standalone` says
     // it, naming the owner-only identity file and never its contents.
+    if hold {
+        println!("Host started held; connected and reporting retained effects.");
+    }
     print!(
         "{}",
         crate::role_text::banner(&host_banner(
@@ -1770,6 +1849,8 @@ pub fn supports(command: &Command) -> bool {
                 ..
             }
             | Command::Doctor { .. }
+            | Command::RoleStatus(_)
+            | Command::Resume { .. }
     )
 }
 pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, StructuredError> {
@@ -1937,7 +2018,7 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                 // Owner decision 2026-09-26: client commands run later on
                 // this machine without --config find this server.
                 crate::local_role::record_document(root, "server", named.as_deref());
-                serve_server(config, ownership, storage).await
+                serve_server(config, ownership, storage, invocation.hold).await
             } else {
                 // SPEC §§4.1, 13.1, 13.2 / T03 T04: the host uses its existing
                 // identity flock, not a controller session. Pure validation
@@ -1992,11 +2073,12 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                     &invocation.model_overrides,
                     &invocation.engine_overrides,
                     &overrides,
+                    invocation.hold,
                 )?;
                 // Final review I8-bis: `--state-dir` > KEYSTONE_STATE_DIR > the
                 // document, resolved once above.
-                if let Some(dir) = state_override {
-                    host = host.with_state_dir(dir);
+                if let Some(ref dir) = state_override {
+                    host = host.with_state_dir(dir.clone());
                 }
                 // Owner decision 2026-10-20: `engine_logs` holds for every
                 // launch from here on; `--debug-engine-logs` is refused with
@@ -2029,6 +2111,7 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                     storage,
                     identity_created,
                     boot_gpu,
+                    invocation.hold,
                 )
                 .await
             }
@@ -2097,6 +2180,7 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                 &Default::default(),
                 &Default::default(),
                 &overrides,
+                false,
             )?;
             let mut pending = if *recover {
                 PendingEnrollment::prepare_recovery(&storage, &invitation).map_err(|_| {
@@ -2252,8 +2336,258 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                 hosts_resp["server_version"].as_str(),
             ))
         }
+        Command::RoleStatus(role) => {
+            if *role == Role::Host {
+                let (state_dir, _) = resolve_host_control_dirs(invocation, root)?;
+                let socket = state_dir.join(keystone_agent::control_socket::SOCKET_NAME);
+                let reply = keystone_agent::control_socket::request(
+                    &socket,
+                    &keystone_agent::control_socket::ControlRequest::HoldStatus,
+                    Duration::from_secs(15),
+                )
+                .await
+                .map_err(|e| StructuredError {
+                    code: "management_unavailable",
+                    message: format!("Host control socket unavailable: {e}"),
+                    retry_after_ms: None,
+                })?;
+                if reply["ok"].as_bool() == Some(true) && reply["hold"].is_object() {
+                    Ok(reply["hold"].clone())
+                } else {
+                    Err(host_control_refusal(&reply))
+                }
+            } else {
+                let target = crate::local_role::resolve(root, invocation.config.as_deref())?;
+                management_call_hold(
+                    &target.endpoint,
+                    &target.token,
+                    reqwest::Method::GET,
+                    "/hold",
+                    None,
+                )
+                .await
+            }
+        }
+        Command::Resume { snapshot, role } => {
+            let target_is_host = match role {
+                Some(Role::Host) => true,
+                Some(Role::Server | Role::Standalone) => false,
+                None => is_host_document(invocation.config.as_deref(), root),
+            };
+            if target_is_host {
+                let (state_dir, identity_dir) = resolve_host_control_dirs(invocation, root)?;
+                let socket = state_dir.join(keystone_agent::control_socket::SOCKET_NAME);
+                let token = read_host_admin_token(&identity_dir)?;
+                let request_id = invocation
+                    .request_id
+                    .clone()
+                    .unwrap_or_else(|| format!("resume-{}", ulid::Ulid::new()));
+                let req = keystone_agent::control_socket::ControlRequest::Resume {
+                    request_id,
+                    snapshot: snapshot.clone(),
+                    principal: "local_host_admin".into(),
+                    auth_token: Some(token),
+                };
+                let reply =
+                    keystone_agent::control_socket::request(&socket, &req, Duration::from_secs(30))
+                        .await
+                        .map_err(|e| StructuredError {
+                            code: "management_unavailable",
+                            message: format!("Host control socket unavailable: {e}"),
+                            retry_after_ms: None,
+                        })?;
+                if reply["ok"].as_bool() == Some(true) && reply["receipt"].is_object() {
+                    Ok(reply["receipt"].clone())
+                } else {
+                    Err(host_control_refusal(&reply))
+                }
+            } else {
+                let target = crate::local_role::resolve(root, invocation.config.as_deref())?;
+                let mut body = serde_json::Map::new();
+                if let Some(fp) = snapshot {
+                    body.insert("snapshot".into(), json!(fp));
+                }
+                if let Some(id) = &invocation.request_id {
+                    body.insert("request_id".into(), json!(id));
+                }
+                management_call_hold(
+                    &target.endpoint,
+                    &target.token,
+                    reqwest::Method::POST,
+                    "/resume",
+                    Some(Value::Object(body)),
+                )
+                .await
+            }
+        }
         _ => Err(error("Unsupported remote role command")),
     }
+}
+
+const HOST_ADMIN_TOKEN_FILE: &str = "host_admin_token";
+
+fn load_or_create_host_admin_token(identity_dir: &Path) -> Result<String, StructuredError> {
+    let path = identity_dir.join(HOST_ADMIN_TOKEN_FILE);
+    if let Ok(bytes) = private_read(&path) {
+        let existing = String::from_utf8(bytes)
+            .map_err(|_| unavailable())?
+            .trim()
+            .to_owned();
+        if existing.len() >= 32 {
+            return Ok(existing);
+        }
+    }
+    let generated = token();
+    write_new(&path, format!("{generated}\n").as_bytes())?;
+    Ok(generated)
+}
+
+fn read_host_admin_token(identity_dir: &Path) -> Result<String, StructuredError> {
+    let path = identity_dir.join(HOST_ADMIN_TOKEN_FILE);
+    let bytes = private_read(&path).map_err(|_| StructuredError {
+        code: "unauthorized",
+        message: format!(
+            "Host local administrator credential is missing or unreadable at {}",
+            path.display()
+        ),
+        retry_after_ms: None,
+    })?;
+    let token = String::from_utf8(bytes)
+        .map_err(|_| StructuredError {
+            code: "unauthorized",
+            message: "Host local administrator credential is invalid".into(),
+            retry_after_ms: None,
+        })?
+        .trim()
+        .to_owned();
+    if token.len() < 32 {
+        return Err(StructuredError {
+            code: "unauthorized",
+            message: "Host local administrator credential is invalid".into(),
+            retry_after_ms: None,
+        });
+    }
+    Ok(token)
+}
+
+fn is_host_document(explicit: Option<&Path>, root: &Path) -> bool {
+    let Some(path) = explicit else {
+        // If no explicit config, check if local_role recorded a host without a
+        // standalone/server management role.
+        return crate::local_role::resolve(root, None).is_err()
+            && root
+                .join(keystone_agent::control_socket::SOCKET_NAME)
+                .exists();
+    };
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|src| HostConfig::parse(&src).ok())
+        .is_some()
+}
+
+fn resolve_host_control_dirs(
+    invocation: &Invocation,
+    root: &Path,
+) -> Result<(PathBuf, PathBuf), StructuredError> {
+    if let Some(config_path) = invocation.config.as_deref() {
+        let source = read_config(config_path)?;
+        let parsed = HostConfig::parse(&source).map_err(|e| {
+            error(&format!(
+                "Invalid host configuration: {}: {}",
+                e.path, e.detail
+            ))
+        })?;
+        let state_dir = invocation.state_dir.clone().unwrap_or(parsed.state_dir);
+        return Ok((state_dir, parsed.identity_dir));
+    }
+    let state_dir = invocation
+        .state_dir
+        .clone()
+        .unwrap_or_else(|| root.to_path_buf());
+    let implicit_host = implicit(&state_dir, "host");
+    if let Ok(source) = std::fs::read_to_string(&implicit_host) {
+        if let Ok(parsed) = HostConfig::parse(&source) {
+            return Ok((parsed.state_dir, parsed.identity_dir));
+        }
+    }
+    Ok((state_dir.clone(), state_dir.join("identity")))
+}
+
+fn host_control_refusal(reply: &Value) -> StructuredError {
+    let raw = reply["code"].as_str().unwrap_or("command_rejected");
+    let code = match raw {
+        "unauthorized" => "unauthorized",
+        "startup_held" => "startup_held",
+        "resume_snapshot_changed" => "resume_snapshot_changed",
+        "unsupported" => "unsupported",
+        "audit_failed" | "internal" => "internal",
+        _ => "command_rejected",
+    };
+    let message = reply["message"]
+        .as_str()
+        .unwrap_or("Host control request refused")
+        .to_owned();
+    StructuredError {
+        code,
+        message,
+        retry_after_ms: None,
+    }
+}
+
+/// ADR 0047 Consequences: new clients treat HTTP 404 or missing hold fields
+/// from an older role as `unsupported`, never as a successful Resume.
+async fn management_call_hold(
+    endpoint: &str,
+    token: &str,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<Value, StructuredError> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|_| unavailable())?;
+    let mut request = client
+        .request(method, format!("{endpoint}{path}"))
+        .bearer_auth(token);
+    if let Some(body) = body {
+        request = request.json(&body);
+    }
+    let mut response = request.send().await.map_err(|_| unavailable())?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
+        if bytes.len() + chunk.len() > 8 * 1024 * 1024 {
+            return Err(unavailable());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Err(StructuredError {
+            code: "unsupported",
+            message: "Target role does not support held starts (HTTP 404)".into(),
+            retry_after_ms: None,
+        });
+    }
+    if !status.is_success() {
+        return Err(match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) if value["error"]["code"].is_string() => {
+                crate::client::refusal(status, &value)
+            }
+            _ => error("Management command rejected"),
+        });
+    }
+    let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
+    if !parsed.is_object() || parsed.get("boot_id").is_none() || parsed.get("held").is_none() {
+        return Err(StructuredError {
+            code: "unsupported",
+            message: "Target role returned an unexpected hold response".into(),
+            retry_after_ms: None,
+        });
+    }
+    Ok(parsed)
 }
 pub fn server_context(
     explicit: Option<&Path>,
@@ -2465,6 +2799,7 @@ mod install_settings_tests {
             &flags,
             &Default::default(),
             &overrides,
+            false,
         )
         .unwrap();
         let read_back = keystone_config::model_settings::resolve(

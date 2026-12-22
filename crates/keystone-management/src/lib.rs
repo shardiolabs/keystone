@@ -33,8 +33,10 @@ pub mod actions;
 // ADR 0048: read-only start-admission query routes.
 pub mod admission;
 pub mod check;
+// ADR 0047: held-start inspection and explicit Resume routes.
 pub mod configuration;
 mod deployment_source;
+pub mod hold;
 // ADR 0040 §§2–4: the one composition point and principal resolution.
 pub mod compose;
 mod credentials;

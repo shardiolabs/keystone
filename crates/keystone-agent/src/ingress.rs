@@ -275,17 +275,39 @@ pub struct Ingress {
     /// ADR 0037 §6: the tracing this ingress records with; `None` reads the
     /// host role's installed tracing ([`crate::host_tracing::get`]).
     tracing: Option<Tracing>,
+    /// ADR 0047 §2, §5: host boot hold gate. When held, new inference requests
+    /// are refused after authentication with HTTP 409 `startup_held` while
+    /// already-accepted in-flight requests may finish.
+    hold: Arc<keystone_domain::hold::HoldGate>,
 }
 impl Ingress {
     pub fn new() -> Result<Arc<Self>, IngressError> {
-        Self::build(None)
+        Self::build(
+            None,
+            keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Host),
+        )
+    }
+    /// ADR 0047: an ingress bound to this host boot's hold gate.
+    pub fn with_hold(
+        hold: Arc<keystone_domain::hold::HoldGate>,
+    ) -> Result<Arc<Self>, IngressError> {
+        Self::build(None, hold)
     }
     /// An ingress that records its spans with `tracing` instead of the host
     /// role's installed tracing (a test's capture, or tracing off).
     pub fn traced(tracing: Tracing) -> Result<Arc<Self>, IngressError> {
-        Self::build(Some(tracing))
+        Self::build(
+            Some(tracing),
+            keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Host),
+        )
     }
-    fn build(tracing: Option<Tracing>) -> Result<Arc<Self>, IngressError> {
+    pub fn is_held(&self) -> bool {
+        self.hold.is_held()
+    }
+    fn build(
+        tracing: Option<Tracing>,
+        hold: Arc<keystone_domain::hold::HoldGate>,
+    ) -> Result<Arc<Self>, IngressError> {
         // SPEC §10, ADR 0036 §10: as on the router's hop, each inference
         // request uses a fresh connection. Uncertain work is never replayed.
         let client = reqwest::Client::builder()
@@ -307,6 +329,7 @@ impl Ingress {
                 used: 0,
             })),
             tracing,
+            hold,
         }))
     }
     /// ADR 0036 §10 / ADR 0041 §3: only the authenticated control session
@@ -748,6 +771,25 @@ fn failure(status: StatusCode) -> Response {
         .insert(AnswerCode(keystone_adapters::forward::INGRESS_FAILURE_CODE));
     response
 }
+/// ADR 0047 §5, §6: host is started held (`--hold`); refuse new inference
+/// requests after authentication with HTTP 409 `startup_held`, `retryable: false`.
+fn startup_held() -> Response {
+    let mut response = (
+        StatusCode::CONFLICT,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"error":{
+            "code": keystone_domain::hold::STARTUP_HELD_CODE,
+            "message": "host is started held; run `keystone resume` before sending inference requests",
+            "retryable": false
+        }})),
+    )
+        .into_response();
+    response
+        .extensions_mut()
+        .insert(AnswerCode(keystone_domain::hold::STARTUP_HELD_CODE));
+    response
+}
+
 /// ADR 0036 §10: a host body refusal is never an engine rejection.
 fn body_too_large(limit: u64) -> Response {
     let mut response = (
@@ -883,6 +925,9 @@ async fn forward(ingress: Arc<Ingress>, request: Request, kind: Kind) -> Respons
     let Ok(entry) = ingress.authorize(&request, kind) else {
         return failure(StatusCode::FORBIDDEN);
     };
+    if ingress.is_held() {
+        return startup_held();
+    }
     let guard = InFlight {
         entry: entry.clone(),
         _capacity: capacity,
@@ -1306,6 +1351,9 @@ async fn forward_video_create(State(ingress): State<Arc<Ingress>>, request: Requ
     let Ok(entry) = ingress.authorize_bearer(&request) else {
         return failure(StatusCode::FORBIDDEN);
     };
+    if ingress.is_held() {
+        return startup_held();
+    }
     let mut guard = InFlight {
         entry: entry.clone(),
         _capacity: capacity,
@@ -1422,6 +1470,9 @@ async fn forward_video_control(
     let Ok(entry) = ingress.authorize_bearer(&request) else {
         return failure(StatusCode::FORBIDDEN);
     };
+    if ingress.is_held() {
+        return startup_held();
+    }
     let guard = InFlight {
         entry: entry.clone(),
         _capacity: capacity,
@@ -1499,6 +1550,9 @@ async fn forward_video_content(
     let Ok(entry) = ingress.authorize_bearer(&request) else {
         return failure(StatusCode::FORBIDDEN);
     };
+    if ingress.is_held() {
+        return startup_held();
+    }
     let guard = InFlight {
         entry: entry.clone(),
         _capacity: capacity,

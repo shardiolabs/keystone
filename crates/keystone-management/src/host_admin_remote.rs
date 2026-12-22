@@ -47,8 +47,21 @@ impl RemoteHostAdmin {
         })
     }
 
-    /// ADR 0044 §4: restart inspection begins only after role startup succeeds.
+    /// ADR 0044 §4 & ADR 0047 §4: restart inspection begins only after role
+    /// startup succeeds AND the role hold gate is open. While started with
+    /// `--hold`, defer until Resume fires.
     pub fn resume_installations(self: &Arc<Self>) {
+        if self.sessions.hold().is_held() {
+            let weak = Arc::downgrade(self);
+            self.sessions.hold().on_change(Arc::new(move || {
+                if let Some(running) = weak.upgrade() {
+                    if !running.sessions.hold().is_held() {
+                        running.resume_installations();
+                    }
+                }
+            }));
+            return;
+        }
         if !self.recovery.begin() {
             return;
         }
@@ -80,6 +93,30 @@ impl RemoteHostAdmin {
     }
 
     async fn run(&self, selector: String, operation: Operation) -> Result<Value, Failure> {
+        let non_effectful = match &operation {
+            Operation::Config
+            | Operation::ModelStore
+            | Operation::Prune(_)
+            | Operation::Remove { .. } => true,
+            Operation::EngineInstall(body) => matches!(
+                body["action"].as_str(),
+                Some("list" | "status" | "inspect" | "cancel" | "uninstall")
+            ),
+            _ => false,
+        };
+        if matches!(&operation, Operation::Prune(_) | Operation::Remove { .. })
+            || matches!(&operation, Operation::EngineInstall(body) if matches!(body["action"].as_str(), Some("cancel" | "uninstall")))
+        {
+            self.sessions.hold().invalidate_seal();
+        }
+        if !non_effectful && self.sessions.hold().is_held() {
+            return Err(Failure {
+                code: keystone_domain::hold::STARTUP_HELD_CODE.into(),
+                message:
+                    "Server is started held; run `keystone resume` before running host operations"
+                        .into(),
+            });
+        }
         if let Operation::EngineInstall(body) = &operation {
             self.recovery.admit(body, &self.inspections)?;
         }

@@ -428,6 +428,8 @@ fn every_post_baseline_field_names_its_capability() {
             ENGINE_INSTALL_V1,
             // T77 / ADR 0053: asynchronous video generation on custom engines.
             VIDEOS,
+            // T18 / ADR 0047: held starts and boot-bound explicit resume.
+            HELD_START_V1,
         ]
         .contains(name)
         {
@@ -599,6 +601,7 @@ fn live_profile_update_is_declared_both_ways() {
             DRAFT_INCOMPATIBLE.to_owned(),
             STOP_DURING_INITIALIZE.to_owned(),
             INFERENCE_BODY_LIMITS.to_owned(),
+            HELD_START_V1.to_owned(),
         ]
     );
     let before = pb::SessionReady {
@@ -1263,11 +1266,16 @@ fn installation_unsupported_reaches_only_a_server_that_takes_it() {
     let older = vec![LIVE_PROFILE_UPDATE.to_owned(), LMCACHE.to_owned()];
     for server in [older, Vec::new()] {
         assert!(!server_takes_refusal(&server, EDITABLE), "{server:?}");
+        assert!(
+            !server_takes_refusal(&server, keystone_domain::hold::STARTUP_HELD_CODE),
+            "{server:?}"
+        );
         for reason in POLICY_REFUSALS
             .iter()
             .filter(|reason| **reason != EDITABLE && **reason != FIXED_SHARE_MEMORY_TOTAL_CHANGED)
             .filter(|reason| !reason.starts_with("source_incomplete:"))
             .filter(|reason| !reason.starts_with("draft_incompatible:"))
+            .filter(|reason| **reason != keystone_domain::hold::STARTUP_HELD_CODE)
         {
             assert!(server_takes_refusal(&server, reason), "{reason}");
         }
