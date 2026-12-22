@@ -695,3 +695,41 @@ embeddings EM1–EM9, the decision row `P3-decisions-sglang100`, the LMCache row
 with SGLang 1.0.0, and any unified-memory `aarch64` host. A live `file://` media
 request was not sent; the row reads the resolved setting. CPU and Fake-engine
 tests are not qualification.
+
+## Amendment A10: vLLM `--speculative-config` batch-schedule and GPU suffix-decoding keys (owner decision 2026-12-22)
+
+This is a policy amendment grounded in upstream source inspection, not recipe
+qualification (§1, SPEC §8.2, T21). The upstream source examined was
+`vllm-project/vllm` tag `v0.35.0` (`4cc0dd4c`),
+[`vllm/config/speculative.py:565-597`](https://github.com/vllm-project/vllm/blob/v0.35.0/vllm/config/speculative.py#L565-L597),
+verified unchanged on `main` (`vllm/config/speculative.py:598-616`).
+
+Four active non-path keys are added to the closed `SPECULATIVE_CONFIG_KEYS`
+allowlist (ADR 0014 §8 Amendment A3) in both `crates/keystone-config/src/engine_policy.rs`
+and `runtime/extra_args_policy.py`:
+
+| Key | Upstream definition (`vllm/config/speculative.py`) | Keystone validation (Rust + Python) |
+|---|---|---|
+| `num_speculative_tokens_per_batch_size` | `list[tuple[int, int, int]] \| None = None` (`:565`), inclusive `(range_start, range_end, num_speculative_tokens)` batch-size schedule | Non-empty JSON array of 3-element arrays of non-negative integers (rejects strings, booleans, floats, `null`, objects, empty arrays, wrong lengths) |
+| `suffix_decoding_max_tree_depth` | `int = 24` (`:579`), maximum suffix match length | Strict integer `>= 1` (rejects booleans, strings, floats, `null`) |
+| `suffix_decoding_max_cached_requests` | `int = 10000` (`:582`), request cache cap; `0` disables cross-request matching | Strict integer `>= 0` |
+| `suffix_decoding_corpus_tokens` | `int = 1 << 20` (`:587`), integer token capacity of the GPU finished-response corpus (not a filesystem path); `0` disables cross-request matching | Strict integer `>= 0` |
+
+Deprecated no-op fields (`suffix_decoding_max_spec_factor`,
+`suffix_decoding_min_token_prob`, lines 593–597) and removed fields
+(`disable_by_batch_size`) are intentionally omitted. `model` remains the only
+path-valued key in `--speculative-config`; unknown keys, nested objects, `null`,
+`NaN`, and `Infinity` are refused in both deploy-time and launch-time gates.
+
+**Multi-tenant isolation note:** vLLM's `method: "suffix"` maintains an
+in-memory GPU corpus of finished responses across requests by default
+(`suffix_decoding_corpus_tokens = 1 << 20`,
+`suffix_decoding_max_cached_requests = 10000`). Operators serving untrusted or
+multi-tenant traffic with `method: "suffix"` should set
+`suffix_decoding_max_cached_requests: 0` or `suffix_decoding_corpus_tokens: 0`
+so matching stays strictly within each request's own prompt and output.
+
+Live check owed: run a live vLLM 0.35/0.36 deployment using
+`num_speculative_tokens_per_batch_size` and `method: "suffix"` with
+`suffix_decoding_*` keys through Keystone's protected entry. CPU and
+Fake-engine tests are not qualification.

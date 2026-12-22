@@ -488,10 +488,11 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
     // found in the registered environment, with its ADR 0008 digest.
     const LMCACHE_REGISTRATION: FieldSpec =
         FieldSpec::Struct(&[("version", SCALAR), ("digest", SCALAR)]);
-    // ADR 0039 §2, §7: what `engine add` recorded from a native release.
+    // ADR 0039 §2, §7, A5: what `engine add` recorded from a native release.
     const NATIVE_REGISTRATION: FieldSpec = FieldSpec::Struct(&[
         ("families", FieldSpec::MapOf(&FieldSpec::Seq(&SCALAR))),
         ("checksums_verified", SCALAR),
+        ("drafter_supported", SCALAR),
     ]);
     // ADR 0031 §2: the manifest as a profile carries it; its own validation
     // (placeholders, paths, the idle signal) runs at resolution.

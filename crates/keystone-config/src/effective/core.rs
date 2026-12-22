@@ -288,6 +288,22 @@ pub(super) fn normalize_profile(
             "only a TensorFold profile of `line: native` carries a native registration",
         ));
     }
+    // ADR 0039 amendment A5: refuse host-fixed `--drafter` on native builds
+    // that do not advertise `--drafter` in serve.flags (e.g. 1.0.0).
+    if raw_profile.engine == Engine::Tensorfold
+        && raw_profile.line.is_native()
+        && !crate::tensorfold_native::supports_drafter(
+            raw_profile.native.as_ref(),
+            &raw_profile.build_fingerprint,
+        )
+        && crate::engine_policy::tensorfold_drafts(&raw_profile.args)
+            .is_ok_and(|drafts| drafts.names_drafter)
+    {
+        return Err(invalid(
+            "runtime_profiles.args",
+            crate::tensorfold_native::DRAFTER_UNSUPPORTED_REFUSAL,
+        ));
+    }
     let profile = NormalizedProfile {
         engine: raw_profile.engine,
         revision: raw_profile.revision,

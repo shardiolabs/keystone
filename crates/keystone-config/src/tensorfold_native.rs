@@ -174,15 +174,19 @@ pub const TYPED_OPTIONS: &[(&str, &str)] = &[
     ("--no-thinking", "tensorfold.thinking"),
 ];
 
-/// ADR 0039 §6: Keystone renders no drafter on the native line.
+/// ADR 0039 amendment A5: `--drafter` names a draft model directory on
+/// TensorFold native builds that advertise it (1.1.5+); requires named
+/// approval and an approved path when passed in `extra_args`, or is rendered
+/// by Keystone from `model.draft`.
 pub const DRAFTER: &str = "--drafter";
+
+/// ADR 0039 amendment A5: why `model.draft` or `--drafter` is refused on a
+/// native build that does not advertise `--drafter` (such as 1.0.0).
+pub const DRAFTER_UNSUPPORTED_REFUSAL: &str = "capability_missing: this TensorFold native build \
+     does not advertise `--drafter` in serve.flags (requires 1.1.5 or newer)";
 
 /// ADR 0039 §4: the requests the native engine decodes together.
 pub const PARALLEL: &str = "--parallel";
-
-/// ADR 0039 §6: why a drafter is refused on the native line.
-pub const DRAFTER_REFUSAL: &str = "capability_missing: Keystone renders no drafter on the \
-     native line; TensorFold native drafts with the checkpoint's own MTP head";
 
 /// ADR 0039 §6: why `kv_cache_dtype` is refused on the native line.
 pub const KV_CACHE_DTYPE_REFUSAL: &str =
@@ -462,7 +466,7 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
     ),
     (
         "TF_INK_DRAFTER",
-        "Keystone renders no external drafter on the native line",
+        "it loads an external drafter outside the declared deployment",
     ),
     (
         "TF_LOOP_ADAPTER",
@@ -750,11 +754,11 @@ pub fn typed_field(name: &str) -> Option<&'static str> {
 
 /// ADR 0039 §4, §6: the checks of a native pass-through vector, every name
 /// compared exactly. Without `context` this is the check of host-fixed and
-/// rendered pass-through arguments (reserved names, `--drafter`,
-/// duplicates); with it, the deploy-time check of a deployment's extra
-/// arguments adds the typed fields' spellings and duplicates of host-fixed
-/// options. Anything else is ordinary: the binary refuses a flag it does not
-/// serve, at start.
+/// rendered pass-through arguments (reserved names, `--drafter` value
+/// presence, duplicates); with it, the deploy-time check of a deployment's
+/// extra arguments adds `--drafter` option/path approval, the typed fields'
+/// spellings, and duplicates of host-fixed options. Anything else is
+/// ordinary: the binary refuses a flag it does not serve, at start.
 pub fn validate_args(
     args: &[String],
     context: Option<&ExtraArgsContext<'_>>,
@@ -766,7 +770,22 @@ pub fn validate_args(
             return Err(ProfileArgError::Reserved(name));
         }
         if name == DRAFTER {
-            return Err(ProfileArgError::NativeDrafter(name));
+            let value = option
+                .value
+                .as_deref()
+                .ok_or_else(|| ProfileArgError::MissingValue(name.clone()))?;
+            if let Some(context) = context {
+                if !context.approved_options.contains(DRAFTER) {
+                    return Err(ProfileArgError::Sensitive(name));
+                }
+                if !context
+                    .approved_paths
+                    .iter()
+                    .any(|root| crate::engine_policy::path_within(value, root))
+                {
+                    return Err(ProfileArgError::PathNotApproved(name));
+                }
+            }
         }
         if let Some(context) = context {
             if let Some(field) = typed_field(&name) {
@@ -1033,9 +1052,10 @@ pub fn is_certified_checkpoint(repo: &str, revision: &str) -> bool {
             .any(|certified| certified.eq_ignore_ascii_case(repo))
 }
 
-/// ADR 0039 §2, §7: what `engine add` records on a native profile from the
-/// installation: the capabilities document's families with their weight
-/// formats, and whether the root carried the publisher's checksum list.
+/// ADR 0039 §2, §7, amendment A5: what `engine add` records on a native
+/// profile from the installation: the capabilities document's families with
+/// their weight formats, whether the root carried the publisher's checksum
+/// list, and whether `serve.flags` advertised `--drafter`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeRegistration {
@@ -1048,6 +1068,39 @@ pub struct NativeRegistration {
     /// `false` when the root had none (`engine list` says the publisher's
     /// list was absent).
     pub checksums_verified: bool,
+    /// ADR 0039 amendment A5: whether the installation's capabilities document
+    /// listed `--drafter` in `serve.flags` (`false` on 1.0.0, `true` from
+    /// 1.1.5 onward). `None` on registrations written before this field
+    /// existed, which fall back to `build_fingerprint >= 1.1.5`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafter_supported: Option<bool>,
+}
+
+fn parse_semver_triple(version: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let core = trimmed.split(['-', '+', ' ']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch))
+}
+
+/// ADR 0039 amendment A5: whether a native TensorFold profile supports
+/// `--drafter` / `model.draft`. Prefers the capabilities document's recorded
+/// `drafter_supported` flag when present; otherwise falls back to
+/// `build_fingerprint >= 1.1.5` (failing closed on unparseable versions).
+pub fn supports_drafter(
+    registration: Option<&NativeRegistration>,
+    build_fingerprint: &str,
+) -> bool {
+    if let Some(supported) = registration.and_then(|r| r.drafter_supported) {
+        return supported;
+    }
+    parse_semver_triple(build_fingerprint).is_some_and(|v| v >= (1, 1, 5))
 }
 
 /// ADR 0039 §7: a checkpoint's family and weight format from its
@@ -1148,13 +1201,65 @@ mod tests {
 
     // T41
     #[test]
-    fn a_drafter_is_refused_and_no_drafts_is_ordinary() {
-        let refused = validate_args(&args(&["--drafter", "none"]), None).unwrap_err();
-        assert!(
-            refused.to_string().starts_with("capability_missing"),
-            "{refused}"
+    fn a_drafter_requires_approval_and_approved_path_and_no_drafts_is_ordinary() {
+        let host_fixed = BTreeSet::new();
+        let none = BTreeSet::new();
+        let approved: BTreeSet<String> = ["--drafter".to_owned()].into();
+        let paths = [std::path::PathBuf::from("/srv/drafters")];
+        let unapproved_ctx = ExtraArgsContext {
+            engine: crate::engine_policy::Engine::Tensorfold,
+            api: crate::effective::DeploymentApi::Chat,
+            line: TensorfoldLine::Native,
+            sleep_mode: false,
+            approved_options: &none,
+            approved_paths: &paths,
+            checkpoint_root: None,
+            host_fixed: &host_fixed,
+        };
+        assert_eq!(
+            validate_args(
+                &args(&["--drafter", "/srv/drafters/d"]),
+                Some(&unapproved_ctx)
+            ),
+            Err(ProfileArgError::Sensitive("--drafter".into()))
         );
+        let approved_ctx = ExtraArgsContext {
+            approved_options: &approved,
+            ..unapproved_ctx
+        };
+        validate_args(
+            &args(&["--drafter", "/srv/drafters/d"]),
+            Some(&approved_ctx),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_args(&args(&["--drafter", "/elsewhere/d"]), Some(&approved_ctx)),
+            Err(ProfileArgError::PathNotApproved("--drafter".into()))
+        );
+        assert_eq!(
+            validate_args(&args(&["--drafter"]), Some(&approved_ctx)),
+            Err(ProfileArgError::MissingValue("--drafter".into()))
+        );
+        // Host-fixed / adapter-rendered pass-through admits `--drafter <dir>`.
+        validate_args(&args(&["--drafter", "/srv/drafters/d"]), None).unwrap();
         validate_args(&args(&["--no-drafts", "--loop-guard", "on"]), None).unwrap();
+    }
+
+    // T41 (ADR 0039 A5)
+    #[test]
+    fn supports_drafter_prefers_registration_then_version() {
+        let with_flag = |flag: Option<bool>| NativeRegistration {
+            families: BTreeMap::new(),
+            checksums_verified: true,
+            drafter_supported: flag,
+        };
+        assert!(!supports_drafter(Some(&with_flag(Some(false))), "1.4.7"));
+        assert!(supports_drafter(Some(&with_flag(Some(true))), "1.0.0"));
+        assert!(!supports_drafter(Some(&with_flag(None)), "1.0.0"));
+        assert!(!supports_drafter(Some(&with_flag(None)), "1.1.4"));
+        assert!(supports_drafter(Some(&with_flag(None)), "1.1.5"));
+        assert!(supports_drafter(None, "1.4.7"));
+        assert!(!supports_drafter(None, "unknown"));
     }
 
     // T41
@@ -1277,6 +1382,7 @@ mod tests {
         let registration = NativeRegistration {
             families: [("nemotron_h".to_owned(), vec!["mlx-q4g64".to_owned()])].into(),
             checksums_verified: true,
+            drafter_supported: None,
         };
         for repo in CERTIFIED_CHECKPOINT_REPOS {
             assert!(checkpoint_notes(

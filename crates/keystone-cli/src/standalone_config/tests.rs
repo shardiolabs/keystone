@@ -173,6 +173,7 @@ fn a_native_tensorfold_profile_publishes_its_line_beside_the_06_one() {
             native: line.is_native().then(|| NativeRegistration {
                 families: [("nemotron_h".to_owned(), vec!["mlx-q4g64".to_owned()])].into(),
                 checksums_verified: false,
+                drafter_supported: None,
             }),
         }
     };

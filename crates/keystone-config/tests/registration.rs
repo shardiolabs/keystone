@@ -367,6 +367,7 @@ fn native_spec(version: &str, checksums_verified: bool) -> ProfileSpec {
         native: Some(NativeRegistration {
             families: [("nemotron_h".to_owned(), vec!["mlx-q4g64".to_owned()])].into(),
             checksums_verified,
+            drafter_supported: None,
         }),
         ..spec(Engine::Tensorfold)
     }

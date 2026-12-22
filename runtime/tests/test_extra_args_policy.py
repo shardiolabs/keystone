@@ -118,13 +118,43 @@ class CheckTests(unittest.TestCase):
             policy.check("vllm", {"speculative_config": {
                 "method": "dflash", "model": "/srv/models/d",
                 "draft_lm_head_quantization": quantization}}, ok, "/srv/models/m")
+        policy.check("vllm", {"speculative_config": {
+            "method": "dflash", "model": "/srv/models/d",
+            "num_speculative_tokens": 16,
+            "num_speculative_tokens_per_batch_size": [[1, 8, 16], [9, 256, 0]]}},
+            ok, "/srv/models/m")
+        policy.check("vllm", {"speculative_config": {
+            "method": "suffix", "num_speculative_tokens": 32,
+            "suffix_decoding_max_tree_depth": 64,
+            "suffix_decoding_corpus_tokens": 4096,
+            "suffix_decoding_max_cached_requests": 128}}, ok, "/srv/models/m")
+        policy.check("vllm", {"speculative_config": {
+            "method": "suffix", "num_speculative_tokens": 16,
+            "suffix_decoding_corpus_tokens": 0,
+            "suffix_decoding_max_cached_requests": 0}}, ok, "/srv/models/m")
         for value in ({"method": "mtp"},):
             with self.assertRaises(policy.Refused):
                 policy.check("vllm", {"speculative_config": value}, approvals(paths=["/srv/models"]),
                              "/srv/models/m")
         for value in ({"model": "/etc/d"}, {"model": "/srv/models/../etc"}, {"model": "org/repo"},
                       {"model": ["/srv/models/d"]}, {"method": "mtp", "tokenizer": "/srv/models/t"},
-                      {"method": "mtp", "draft_model_config": {"x": 1}}, ["/srv/models/d"], "not json"):
+                      {"method": "mtp", "draft_model_config": {"x": 1}},
+                      {"method": "suffix", "suffix_decoding_max_tree_depth": "/etc/passwd"},
+                      {"method": "suffix", "suffix_decoding_max_tree_depth": 0},
+                      {"method": "suffix", "suffix_decoding_max_tree_depth": True},
+                      {"method": "suffix", "suffix_decoding_max_tree_depth": 2.5},
+                      {"method": "suffix", "suffix_decoding_corpus_tokens": "/etc/passwd"},
+                      {"method": "suffix", "suffix_decoding_corpus_tokens": -1},
+                      {"method": "suffix", "suffix_decoding_max_cached_requests": None},
+                      {"method": "dflash", "num_speculative_tokens_per_batch_size": []},
+                      {"method": "dflash", "num_speculative_tokens_per_batch_size": [[1, 8]]},
+                      {"method": "dflash", "num_speculative_tokens_per_batch_size": [[1, 8, "/etc/passwd"]]},
+                      {"method": "dflash", "num_speculative_tokens_per_batch_size": [[1, 8, True]]},
+                      {"method": "dflash", "disable_by_batch_size": 16},
+                      {"method": "mtp", "num_speculative_tokens": None},
+                      {"method": "mtp", "num_speculative_tokens": float("nan")},
+                      {"method": "mtp", "num_speculative_tokens": float("inf")},
+                      ["/srv/models/d"], "not json"):
             with self.subTest(value=value):
                 with self.assertRaises(policy.Refused):
                     policy.check("vllm", {"speculative_config": value}, ok, "/srv/models/m")

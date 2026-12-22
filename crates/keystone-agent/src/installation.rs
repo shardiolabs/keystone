@@ -1024,6 +1024,14 @@ pub fn native_capabilities(
     version: &str,
     timeout: Duration,
 ) -> Result<BTreeMap<String, Vec<String>>, NativeReleaseError> {
+    native_capabilities_record(executable, version, timeout).map(|(families, _)| families)
+}
+
+fn native_capabilities_record(
+    executable: &Path,
+    version: &str,
+    timeout: Duration,
+) -> Result<(BTreeMap<String, Vec<String>>, bool), NativeReleaseError> {
     let (status, output) = crate::engines::run_bounded(
         executable,
         &["capabilities", "--json"],
@@ -1048,7 +1056,7 @@ pub fn native_capabilities(
             "`capabilities --json` exited unsuccessfully".to_owned(),
         ));
     }
-    parse_native_capabilities(&output, version)
+    parse_native_capabilities_record(&output, version)
 }
 
 /// ADR 0039 §2 step 3: the capabilities document must have `schema` 1,
@@ -1061,6 +1069,13 @@ pub fn parse_native_capabilities(
     output: &[u8],
     version: &str,
 ) -> Result<BTreeMap<String, Vec<String>>, NativeReleaseError> {
+    parse_native_capabilities_record(output, version).map(|(families, _)| families)
+}
+
+fn parse_native_capabilities_record(
+    output: &[u8],
+    version: &str,
+) -> Result<(BTreeMap<String, Vec<String>>, bool), NativeReleaseError> {
     let refuse = |what: String| {
         NativeReleaseError(format!(
             "the capabilities document (`capabilities --json`) {what}, so Keystone cannot \
@@ -1124,6 +1139,7 @@ pub fn parse_native_capabilities(
             )));
         }
     }
+    let drafter_supported = flags.get(tensorfold_native::DRAFTER).is_some();
     let malformed = || refuse("has no families mapping of names to format lists".to_owned());
     let mut families = BTreeMap::new();
     for (family, formats) in document["families"].as_object().ok_or_else(malformed)? {
@@ -1135,7 +1151,7 @@ pub fn parse_native_capabilities(
             .collect::<Result<Vec<_>, _>>()?;
         families.insert(family.clone(), formats);
     }
-    Ok(families)
+    Ok((families, drafter_supported))
 }
 
 /// ADR 0039 §2 steps 2 and 3, after the version check read `version`: the
@@ -1153,10 +1169,11 @@ pub fn check_native_release(
         ))
     })?;
     let checksums_verified = verify_checksums(root)?;
-    let families = native_capabilities(executable, version, timeout)?;
+    let (families, drafter_supported) = native_capabilities_record(executable, version, timeout)?;
     Ok(tensorfold_native::NativeRegistration {
         families,
         checksums_verified,
+        drafter_supported: Some(drafter_supported),
     })
 }
 

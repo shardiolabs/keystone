@@ -251,7 +251,7 @@ entry is needed for it:
 |---|---|---|
 | SGLang | `--speculative-draft-model-path <dir>` | `--speculative-algorithm` (required); no draft path of their own |
 | vLLM | `model: <dir>` merged into the deployment's `--speculative-config` | a `--speculative-config` with `num_speculative_tokens` (and the method), approved as before; no `model` of its own |
-| TensorFold | `--drafter <dir>` instead of `--drafter none` | neither `--drafter` nor `--no-drafts` |
+| TensorFold | `--drafter <dir>` (replacing `--drafter none` on Python 0.6; rendered explicitly on native 1.1.5+, while native launches without a drafter omit `--drafter`) | neither `--drafter` nor `--no-drafts` |
 | llama.cpp | `--model-draft <gguf-file>` (selected automatically when a single GGUF or split set exists, or via `engine_config.llamacpp.draft_gguf_file`) | no `-md`, `--model-draft`, or `--spec-draft-model` of their own |
 
 ```yaml
@@ -270,8 +270,10 @@ TensorFold renders `--no-drafts`. A fixed TensorFold
 `--drafter none` conflicts with off because it does not disable checkpoint MTP.
 When the field is absent, the Python line still renders `--drafter none` only
 when neither `--drafter` nor `--no-drafts` is supplied; the native
-line renders no draft option and leaves checkpoint MTP enabled unless explicitly
-disabled, and refuses `--drafter`.
+line renders no draft option when no drafter is declared (leaving checkpoint
+MTP enabled unless explicitly disabled), admits `model.draft` and approved
+`--drafter <dir>` on builds advertising `--drafter` (1.1.5+), and refuses them
+on 1.0.0.
 Unsupported engine paths refuse the guarantee.
 
 An advisory `drafters.yaml` in the recipes repository can record compatible

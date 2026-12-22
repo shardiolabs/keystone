@@ -1089,8 +1089,11 @@ refuse a start Keystone's memory accounting admitted.
 
 Refused on the native line: typed `kv_cache_dtype` (Keystone has no native
 mapping, even though newer engines expose `--kv-cache`), `model.draft`
-and `--drafter` (Keystone uses the checkpoint's own MTP head;
-`--no-drafts` turns that off), a `topology` (one GPU, no group), `api:
+and `--drafter` on native builds that do not advertise `--drafter` (1.0.0;
+builds from 1.1.5 onward admit `model.draft`, rendered as `--drafter <dir>`,
+and approval-gated `--drafter <dir>`, while launches without a drafter omit
+`--drafter` and use the checkpoint's own MTP head unless `--no-drafts` turns
+it off), a `topology` (one GPU, no group), `api:
 decisions`, and `residency: deep` or `host_backed`. Its option checks compare
 exact names, as the binary does ([Engine options](engine-flags.md#tensorfold-native-100-and-115));
 1.1.5's `--idle-unload` is reserved, since the idle policy is Keystone's.
