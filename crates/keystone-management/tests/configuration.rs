@@ -2970,6 +2970,85 @@ async fn a_host_without_decisions_never_takes_a_decisions_deployment() {
     assert_eq!(state.lock().unwrap().store().deployment_count().unwrap(), 1);
 }
 
+/// ADR 0051 §5 (ADR 0017): a host that does not declare `engine_isolation_v1`
+/// is never a candidate for a deployment requiring `engine_isolation: files`:
+/// among several allowed hosts it is recorded refused with the typed reason,
+/// and named alone it refuses the deploy before any download or launch.
+// T37 T34
+#[tokio::test]
+async fn a_host_without_engine_isolation_v1_never_takes_a_files_deployment() {
+    let (_directory, state, mut config, _host) = fixture();
+    let mut ids = Vec::new();
+    for (index, (name, digest)) in [("host-a", 'c'), ("host-b", 'd')].into_iter().enumerate() {
+        let id = publish_host(&state, name, digest, json!({}));
+        let owner = state.lock().unwrap();
+        let mut capabilities = vec!["heartbeats".to_owned()];
+        if index == 1 {
+            capabilities.push(keystone_protocol::capabilities::ENGINE_ISOLATION_V1.to_owned());
+        }
+        owner
+            .store()
+            .record_host_version(
+                &id,
+                &keystone_store::host_versions::HostVersion {
+                    binary_version: "0.5.0".into(),
+                    compatibility: "supported".into(),
+                    reason: String::new(),
+                    capabilities,
+                    recorded_at_ms: 2000,
+                },
+            )
+            .unwrap();
+        ids.push(id);
+    }
+    let router = support::composed(
+        ManagementCredentials::from_trusted_resolver(MANAGEMENT, INFERENCE).unwrap(),
+        configuration_router(Arc::new(
+            SharedConfigurationSource::from_registry(state.clone(), "owner").unwrap(),
+        )),
+    );
+    config["engine_isolation"] = json!("files");
+    config["placement"] = json!({ "hosts": ["host-a", "host-b"] });
+    config["devices"] = json!([{"sharing": "shared"}]);
+    for phase in ["cold", "ready", "parking", "wake"] {
+        config["resources"][phase]["devices"] = json!([{"sharing": "shared"}]);
+    }
+
+    let (status, body) = deploy(&router, "iso-both", &config).await;
+    assert_eq!(status, 202, "{body}");
+    let id = body["deployment_id"].as_str().unwrap().to_owned();
+    let snapshot = state.lock().unwrap().store().snapshot().unwrap();
+    let deployment = snapshot.deployments.iter().find(|d| d.id == id).unwrap();
+    let hosts: Vec<_> = deployment
+        .hosts
+        .iter()
+        .map(|h| (h.host_id.clone(), h.outcome.clone(), h.diagnostic.clone()))
+        .collect();
+    assert!(
+        hosts.contains(&(
+            "host-a".into(),
+            "refused".into(),
+            Some("host_capability_missing:engine_isolation_v1".into())
+        )),
+        "{hosts:?}"
+    );
+    assert!(
+        hosts.contains(&(ids[1].clone(), "resolved".into(), None)),
+        "{hosts:?}"
+    );
+
+    config["placement"] = json!({ "hosts": ["host-a"] });
+    let (status, body) = deploy(&router, "iso-alone", &config).await;
+    assert_eq!(status, 400, "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("host_capability_missing:engine_isolation_v1"),
+        "{message}"
+    );
+    assert!(message.contains("host-a"), "{message}");
+    assert_eq!(state.lock().unwrap().store().deployment_count().unwrap(), 1);
+}
+
 /// Two enrolled hosts publishing one chat custom engine as `local` (its
 /// manifest renders `{api_key}` into an argument under an arbitrary option
 /// name); each declares `custom_engines` when `capable` says so.

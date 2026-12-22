@@ -1613,6 +1613,20 @@ pub fn validate_result(
             return Err(GroupIdentityError);
         }
     }
+    // ADR 0051 §§2, 5: `isolation_receipt` belongs only to a non-refused
+    // LaunchSingle, Launch or Restore and must pass strict receipt validation.
+    if let Some(ref receipt) = result.isolation_receipt {
+        let action_ok = matches!(
+            command.action,
+            MemberAction::LaunchSingle(_)
+                | MemberAction::Launch { .. }
+                | MemberAction::Restore { .. }
+        );
+        if !action_ok || !result.refused.is_empty() {
+            return Err(GroupIdentityError);
+        }
+        isolation_receipt_from_wire(receipt).ok_or(GroupIdentityError)?;
+    }
     // A probe, park, restore or abort reports on exactly the launch it names,
     // whatever the outcome.
     if let MemberAction::Probe { owned_handle, .. }
@@ -1906,7 +1920,46 @@ pub const POLICY_REFUSALS: &[&str] = &[
     keystone_domain::hold::STARTUP_HELD_CODE,
     // ADR 0049 §3 (I7): host policy ceilings on kernel-build timeouts exceeded.
     "kernel_build_ceiling_exceeded",
+    // ADR 0051 §5: required `engine_isolation: files` pre-exec refusals.
+    keystone_domain::engine_isolation::ENGINE_ISOLATION_LANDLOCK_UNAVAILABLE,
+    keystone_domain::engine_isolation::ENGINE_ISOLATION_LANDLOCK_ABI_TOO_OLD,
+    keystone_domain::engine_isolation::ENGINE_ISOLATION_NO_NEW_PRIVS_UNAVAILABLE,
+    keystone_domain::engine_isolation::ENGINE_ISOLATION_POLICY_INVALID,
+    keystone_domain::engine_isolation::ENGINE_ISOLATION_GPU_UNAVAILABLE,
+    keystone_domain::engine_isolation::ENGINE_ISOLATION_SOURCE_INCOMPLETE,
+    keystone_domain::engine_isolation::ENGINE_ISOLATION_IPC_UNSUPPORTED,
+    keystone_domain::engine_isolation::ENGINE_ISOLATION_SIDECAR_UNSUPPORTED,
+    keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
 ];
+
+/// Encode a validated [`keystone_domain::engine_isolation::IsolationReceipt`]
+/// to wire protobuf form.
+pub fn isolation_receipt_to_wire(
+    receipt: &keystone_domain::engine_isolation::IsolationReceipt,
+) -> pb::IsolationReceiptEvidence {
+    pb::IsolationReceiptEvidence {
+        mode: receipt.mode.as_str().to_owned(),
+        landlock_abi: receipt.landlock_abi.unwrap_or(0),
+        handled_access_fs: receipt.handled_access_fs.unwrap_or(0),
+        policy_digest: receipt.policy_digest.clone().unwrap_or_default(),
+    }
+}
+
+/// Decode and strictly validate a wire [`pb::IsolationReceiptEvidence`].
+pub fn isolation_receipt_from_wire(
+    wire: &pb::IsolationReceiptEvidence,
+) -> Option<keystone_domain::engine_isolation::IsolationReceipt> {
+    let mode =
+        keystone_domain::engine_isolation::EngineIsolationMode::parse_strict(&wire.mode).ok()?;
+    let receipt = keystone_domain::engine_isolation::IsolationReceipt {
+        mode,
+        landlock_abi: (wire.landlock_abi > 0).then_some(wire.landlock_abi),
+        handled_access_fs: (wire.handled_access_fs > 0).then_some(wire.handled_access_fs),
+        policy_digest: (!wire.policy_digest.is_empty()).then(|| wire.policy_digest.clone()),
+    };
+    receipt.validate().ok()?;
+    Some(receipt)
+}
 
 /// Whether `reason` is one of the closed [`POLICY_REFUSALS`].
 pub fn is_policy_refusal(reason: &str) -> bool {

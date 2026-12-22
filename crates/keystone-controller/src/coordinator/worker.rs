@@ -303,6 +303,9 @@ struct Shared {
     traces: crate::activation_trace::ActivationTraces,
     /// ADR 0049 §§6–7: controller-owned live startup phase and build progress cache.
     startup_observations: Arc<crate::startup_observations::StartupObservationCache>,
+    /// ADR 0051 §2: standalone isolation launch specs keyed by binding_id,
+    /// carrying the shim-verified confinement receipt back to completion.
+    isolation_specs: Arc<Mutex<BTreeMap<String, Arc<keystone_launchers::IsolationLaunchSpec>>>>,
     // Drop retained adapters and queues before releasing process ownership.
     owner: SharedCoordinatorState,
 }
@@ -1615,6 +1618,18 @@ pub trait EngineBindings: Send + Sync {
         None
     }
 
+    /// ADR 0051 §3: read-only Keystone runtime tree for standalone isolation
+    /// manifests, when the bindings drive real local engines.
+    fn runtime_dir(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    /// ADR 0051 §§3, 4: per-role writable engine cache and rendezvous roots
+    /// (`<state>/engines`, `<state>/rendezvous`) used by standalone adapters.
+    fn extra_isolation_cache_roots(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+
     /// SPEC §8.2 / T21: called once the launch `incarnation`'s recorded
     /// processes are proved gone, so per-launch host state (its rendezvous
     /// directory) can be removed on verified evidence only.
@@ -1699,11 +1714,13 @@ fn terminate_then_prove_gone(
     clock: ServiceClock,
     grace: Duration,
     bindings: Arc<dyn EngineBindings>,
+    isolation_root: Option<std::path::PathBuf>,
 ) -> Arc<dyn Fn(CleanupExecutionContext) -> CleanupFuture + Send + Sync> {
     Arc::new(move |context| {
         let tools = tools.clone();
         let clock = clock.clone();
         let bindings = bindings.clone();
+        let isolation_root = isolation_root.clone();
         Box::pin(async move {
             let identities = context.identities.clone();
             tokio::task::spawn_blocking(move || tools.terminate_owned(&identities, grace))
@@ -1714,6 +1731,16 @@ fn terminate_then_prove_gone(
             // SPEC §8.2 / T21: only after every recorded process is proved
             // gone is the launch's per-launch host state removed.
             bindings.launch_gone(&context.incarnation);
+            // ADR 0051 §2: remove the launch's private isolation home/tmp tree
+            // only after every recorded process is proved gone.
+            if let Some(root) = isolation_root {
+                if !context.incarnation.is_empty()
+                    && !context.incarnation.contains('/')
+                    && !context.incarnation.contains("..")
+                {
+                    let _ = std::fs::remove_dir_all(root.join(&context.incarnation));
+                }
+            }
             Ok(evidence)
         })
     })
@@ -1758,6 +1785,7 @@ impl OwnedCoordinator {
             true,
             None,
             groups,
+            Arc::default(),
         )
     }
 
@@ -1784,6 +1812,10 @@ impl OwnedCoordinator {
         let cleanup_clock = clock.clone();
         let grace = options.terminate_grace;
         let factory_owner = owner.clone();
+        let isolation_specs: Arc<
+            Mutex<BTreeMap<String, Arc<keystone_launchers::IsolationLaunchSpec>>>,
+        > = Arc::default();
+        let isolation_specs_for_factory = isolation_specs.clone();
         let adoption = local_adoption::factory(
             owner.clone(),
             bindings.clone(),
@@ -1954,11 +1986,120 @@ impl OwnedCoordinator {
                 // ADR 0033 §10: under `retention: zero` the launch's processes
                 // start with no core dumps and their output in memory.
                 let retention_zero = work.lmcache().is_some_and(|plan| plan.retention_zero);
+                // ADR 0051 §§2, 3, 5: when `engine_isolation: files` is active
+                // on standalone, probe Landlock live and build the sealed
+                // manifest fail-closed before launching; never fall back to
+                // an unconfined start.
+                let state_dir = {
+                    let owner = factory_owner.lock().map_err(|error| {
+                        drop(error);
+                        CoordinatorError::Service("ownership mutex poisoned".into())
+                    })?;
+                    owner.state_dir().to_path_buf()
+                };
+                let isolation_root = state_dir.join("isolation");
+                let isolation_spec = if work.effective().engine_isolation.is_files() {
+                    keystone_launchers::isolation::probe_landlock_abi()
+                        .map_err(|e| CoordinatorError::Service(e.message()))?;
+                    let (shim_program, shim_prefix_args) =
+                        keystone_launchers::isolation::resolve_default_shim()
+                            .map_err(|e| CoordinatorError::Service(e.message()))?;
+                    let target_program =
+                        keystone_adapters::isolation_manifest::resolved_target_program(
+                            work.effective(),
+                        )
+                        .map_err(|(code, detail)| {
+                            CoordinatorError::Service(
+                                keystone_domain::engine_isolation::refusal_message(
+                                    code,
+                                    Some(&detail),
+                                ),
+                            )
+                        })?;
+                    let incarnation =
+                        keystone_adapters::isolation_manifest::safe_incarnation_component(
+                            work.incarnation(),
+                        )
+                        .map_err(|(code, detail)| {
+                            CoordinatorError::Service(
+                                keystone_domain::engine_isolation::refusal_message(
+                                    code,
+                                    Some(&detail),
+                                ),
+                            )
+                        })?;
+                    let private_root = isolation_root.join(incarnation);
+                    let forbidden =
+                        keystone_adapters::isolation_manifest::role_state_forbidden_roots(
+                            &state_dir,
+                        );
+                    let mut cache_plan =
+                        keystone_adapters::isolation_manifest::default_kernel_cache_plan(
+                            work.effective(),
+                        )
+                        .map_err(|(code, detail)| {
+                            CoordinatorError::Service(
+                                keystone_domain::engine_isolation::refusal_message(
+                                    code,
+                                    Some(&detail),
+                                ),
+                            )
+                        })?;
+                    for extra in bindings.extra_isolation_cache_roots() {
+                        if !cache_plan.roots.contains(&extra) {
+                            cache_plan.roots.push(extra);
+                        }
+                    }
+                    let lmcache_active = work.lmcache().is_some_and(|plan| plan.grant().is_some());
+                    let built = keystone_adapters::isolation_manifest::build_isolation_policy(
+                        &keystone_adapters::isolation_manifest::IsolationManifestInputs {
+                            effective: work.effective(),
+                            target_program: &target_program,
+                            runtime_dir: bindings.runtime_dir(),
+                            private_root: &private_root,
+                            forbidden_role_roots: &forbidden,
+                            log_path: None,
+                            cache_roots: &cache_plan.roots,
+                            shared_cache_env: &cache_plan.env,
+                            require_gpu_devices: work
+                                .effective()
+                                .selected_devices
+                                .iter()
+                                .any(|d| d.id.starts_with("gpu")),
+                            lmcache_active,
+                            dry_run: false,
+                        },
+                    )
+                    .map_err(|(code, detail)| {
+                        let _ = std::fs::remove_dir_all(&private_root);
+                        CoordinatorError::Service(
+                            keystone_domain::engine_isolation::refusal_message(code, Some(&detail)),
+                        )
+                    })?;
+                    let spec = keystone_launchers::IsolationLaunchSpec::new(
+                        built,
+                        shim_program,
+                        shim_prefix_args,
+                    )
+                    .map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&private_root);
+                        CoordinatorError::Service(e.message())
+                    })?;
+                    Some(Arc::new(spec))
+                } else {
+                    None
+                };
+                if let Some(ref spec) = isolation_spec {
+                    if let Ok(mut specs) = isolation_specs_for_factory.lock() {
+                        specs.insert(work.binding_id().to_owned(), spec.clone());
+                    }
+                }
                 let tools = tools_factory(
                     association,
                     keystone_launchers::SpawnPolicy {
                         no_core_dumps: retention_zero,
                         memory_logs: retention_zero,
+                        isolation: isolation_spec,
                     },
                 );
                 // ADR 0033 (lifecycle design §2.3): the one state the adapter,
@@ -2006,6 +2147,7 @@ impl OwnedCoordinator {
                         cleanup_clock.clone(),
                         grace,
                         bindings.clone(),
+                        Some(isolation_root),
                     ),
                     tools: Some(tools),
                     settle: None,
@@ -2016,6 +2158,7 @@ impl OwnedCoordinator {
             false,
             Some(adoption),
             None,
+            isolation_specs,
         )
     }
 
@@ -2037,6 +2180,7 @@ impl OwnedCoordinator {
             false,
             None,
             None,
+            Arc::default(),
         )
     }
 
@@ -2055,6 +2199,7 @@ impl OwnedCoordinator {
         adopt_remote: bool,
         local_adoption: Option<DriverFactory>,
         groups: Option<Arc<dyn crate::group_activation::GroupHosts>>,
+        isolation_specs: Arc<Mutex<BTreeMap<String, Arc<keystone_launchers::IsolationLaunchSpec>>>>,
     ) -> Result<Self, CoordinatorError> {
         if options.poll_interval.is_zero()
             || options.poll_interval > Duration::from_secs(1)
@@ -2136,6 +2281,7 @@ impl OwnedCoordinator {
             stalls: Default::default(),
             traces: Default::default(),
             startup_observations: crate::startup_observations::StartupObservationCache::new(),
+            isolation_specs,
         });
         // ADR 0047: wake the scheduler immediately when the role hold is released.
         // Hold a Weak reference so the listener never forms an Arc cycle with
@@ -3658,6 +3804,98 @@ async fn drive(
                 )
             })
             .await?;
+    }
+    // ADR 0051 §§2, 5: record or verify the launch's isolation receipt before
+    // Ready. For `files`, a verified `Files` receipt MUST exist (from the
+    // standalone shim or the remote host's LaunchSingle result) before Ready;
+    // never promote a `files` launch without confinement evidence. For `off`,
+    // record an `off` receipt so status distinguishes explicit `off` launches
+    // from legacy pre-v74 launches (`not_recorded`).
+    let standalone_iso_spec = shared
+        .isolation_specs
+        .lock()
+        .ok()
+        .and_then(|mut specs| specs.remove(work.binding_id()));
+    if work.effective().engine_isolation.is_files() {
+        let binding = work.binding_id().to_owned();
+        let now_ms = (shared.clock)().unwrap_or(0);
+        if let Some(spec) = standalone_iso_spec {
+            let Some(receipt) = spec.recorded_receipt() else {
+                return Err(service(keystone_domain::engine_isolation::refusal_message(
+                    keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
+                    Some("standalone confinement shim produced no verified receipt"),
+                )));
+            };
+            receipt.validate().map_err(|reason| {
+                service(keystone_domain::engine_isolation::refusal_message(
+                    keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
+                    Some(reason),
+                ))
+            })?;
+            shared
+                .with_owner(move |owner| {
+                    owner
+                        .store()
+                        .record_launch_isolation_receipt(&binding, &receipt, now_ms)
+                        .map_err(|e| {
+                            CoordinatorError::Service(format!("isolation receipt not stored: {e}"))
+                        })
+                })
+                .await?;
+        } else {
+            // In production builds, EVERY `files` launch (standalone or remote)
+            // MUST have a persisted verified `Files` receipt before Ready — no
+            // open branch. Only pure in-process `#[cfg(test)]` FakeEngine
+            // harnesses with neither `settle` nor `tools` lack a process shim.
+            #[cfg(test)]
+            let allow_fake_without_receipt = driver.settle.is_none() && driver.tools.is_none();
+            #[cfg(not(test))]
+            let allow_fake_without_receipt = false;
+            if !allow_fake_without_receipt {
+                let existing = shared
+                    .with_owner(move |owner| {
+                        owner
+                            .store()
+                            .launch_isolation_receipt(&binding)
+                            .map_err(|e| {
+                                CoordinatorError::Service(format!(
+                                    "isolation receipt lookup failed: {e}"
+                                ))
+                            })
+                    })
+                    .await?;
+                let valid_files = existing.is_some_and(|r| {
+                    r.mode == keystone_domain::engine_isolation::EngineIsolationMode::Files
+                        && r.validate().is_ok()
+                });
+                if !valid_files {
+                    return Err(service(keystone_domain::engine_isolation::refusal_message(
+                        keystone_domain::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
+                        Some("launch completed without a verified confinement receipt"),
+                    )));
+                }
+            }
+        }
+    } else {
+        let binding = work.binding_id().to_owned();
+        let now_ms = (shared.clock)().unwrap_or(0);
+        // Always overwrite so a stale `Files` row on a binding can never
+        // survive an explicit `off` launch.
+        let _ = shared
+            .with_owner(move |owner| {
+                let _ = owner.store().record_launch_isolation_receipt(
+                    &binding,
+                    &keystone_domain::engine_isolation::IsolationReceipt {
+                        mode: keystone_domain::engine_isolation::EngineIsolationMode::Off,
+                        landlock_abi: None,
+                        handled_access_fs: None,
+                        policy_digest: None,
+                    },
+                    now_ms,
+                );
+                Ok(())
+            })
+            .await;
     }
     // ADR 0033 §6 (lifecycle design §7): the server's own charge, kept out
     // of the engine's measured startup peak.

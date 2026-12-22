@@ -176,6 +176,25 @@
     {#if deployment.development_controls.residency || deployment.parked}
       <div class="parking facts"><span class="eyebrow">Parking</span><span>{deployment.development_controls.residency === 'host_backed' ? 'Keeps weights in host memory' : deployment.development_controls.residency === 'deep' ? 'Keeps weights on disk' : deployment.development_controls.residency === 'restart_only' ? 'Stops the engine; Start launches it again' : ''}</span>{#if deployment.parked}<span>{gib(deployment.parked.bytes)} per parked instance</span>{/if}</div>
     {/if}
+    {#if deployment.isolation || deployment.instances.some((i) => i.isolation)}
+      {@const iso = deployment.instances.find((i) => i.isolation)?.isolation ?? deployment.isolation}
+      {#if iso}
+        <section class="panel" aria-label="Engine filesystem confinement">
+          <div class="facts">
+            <span class="eyebrow">Filesystem confinement</span>
+            <span>Requested: {iso.requested} ({iso.source})</span>
+            <span>Effective: {iso.effective === 'not_recorded' ? 'not recorded' : (iso.effective ?? 'not started')}</span>
+            {#if iso.landlock_abi != null}<span>Landlock ABI {iso.landlock_abi}</span>{/if}
+            {#if iso.handled_rights && iso.handled_rights.length > 0}<span>Rights: {iso.handled_rights.join(', ')}</span>{/if}
+            {#if iso.policy_digest}<span>Digest: {iso.policy_digest}</span>{/if}
+            {#if iso.restart_required}<span>Restart required</span>{/if}
+          </div>
+          {#if iso.effective === 'files'}
+            <p class="muted">{iso.summary ?? 'Files confined; network allowed; kernel cache shared'}</p>
+          {/if}
+        </section>
+      {/if}
+    {/if}
     <details class="panel disclosure"><summary>Effective configuration</summary>{#if configError}<Refusal error={configError} />{:else if config}<pre class="text">{stringify({ effective: config.effective, hosts: config.hosts })}</pre>{:else}<p class="muted">Reading configuration…</p>{/if}</details>
     {#if !why}<details class="panel disclosure"><summary>Engine log</summary><button type="button" onclick={() => readLog(deployment.instances[0]?.index ?? 0)}>Engine log</button>{@render logTail()}</details>{/if}
   </section>

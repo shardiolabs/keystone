@@ -2478,6 +2478,7 @@ mod cleanup_evidence {
             clock(7),
             Duration::from_millis(1),
             recording.clone(),
+            None,
         );
         let gone = vec![identity(0x7FFF_FFF0, 1, &boot())];
         assert!(cleanup(context(gone)).await.is_ok());
@@ -2575,6 +2576,7 @@ mod native {
                 Arc::new(|| Ok(1900)),
                 options.terminate_grace,
                 Arc::new(super::cleanup_evidence::Recording::default()),
+                None,
             ),
             tools: Some(tools),
             settle: None,

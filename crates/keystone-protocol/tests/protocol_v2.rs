@@ -245,6 +245,7 @@ fn parked_result(command: &MemberCommand) -> pb::MemberExecutionResult {
         probe_extraction: None,
         cache_salt_supported: false,
         build_terminal_cause: String::new(),
+        isolation_receipt: None,
         lmcache: None,
         engine_tracing: String::new(),
     }

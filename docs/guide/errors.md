@@ -250,6 +250,32 @@ A deployment on one machine can show these codes the same way:
   which requires a host advertising `kernel_build_phase_v1` (and
   `stop_during_initialize`). Upgrade Keystone on the host and reconnect it, or
   remove those settings to use legacy startup timing on older hosts.
+- **Engine filesystem isolation refusals ([ADR 0051](../design/adr/0051-engine-isolation.md)):**
+  when `engine_isolation: files` is requested and cannot be enforced, Keystone
+  refuses the start with one of these closed codes and never falls back to `off`:
+  - `engine_isolation_value_invalid`: unsupported value; choose `off` or `files`.
+  - `host_capability_missing:engine_isolation_v1`: the host cannot enforce the
+    isolation launch contract; upgrade the host before placing this deployment there.
+  - `engine_isolation_landlock_unavailable`: Landlock is missing, disabled or
+    blocked by host policy; enable Landlock or use `engine_isolation: off`.
+  - `engine_isolation_landlock_abi_too_old`: the kernel's Landlock ABI is below 3
+    (Linux 6.2+, required for truncation protection); use a supporting kernel or `off`.
+  - `engine_isolation_no_new_privs_unavailable`: `PR_SET_NO_NEW_PRIVS` could not
+    be set; correct the host launcher policy and retry.
+  - `engine_isolation_policy_invalid`: a path, descriptor or policy fingerprint is
+    undeclared, unsafe or changed; re-resolve the approved path manifest and retry.
+  - `engine_isolation_gpu_unavailable`: selected `/dev/nvidia*` or `/dev/nvidiactl`
+    nodes are missing under this policy; correct the selected GPU manifest.
+  - `engine_isolation_source_incomplete`: the pinned model or draft source lacks
+    a required local artifact; materialize the complete pinned source first.
+  - `engine_isolation_ipc_unsupported`: shared-memory or host IPC paths cannot be
+    excluded for this recipe; use a recipe with a qualified private path or `off`.
+  - `engine_isolation_sidecar_unsupported`: a helper or retained server (such as
+    LMCache, whether via `lmcache: required` or `lmcache: auto` on an
+    LMCache-eligible profile) cannot go through the isolation shim; disable that
+    feature explicitly (`lmcache: off`) or use `engine_isolation: off`.
+  - `engine_isolation_setup_failed`: confinement setup or its receipt failed before
+    `exec`; correct the named setup step and retry (no unconfined retry is made).
 - `source_incomplete:config`, `source_incomplete:tokenizer`,
   `source_incomplete:draft_config` (vLLM, SGLang): the model's directory on
   the host (or its draft model's) has no config file, or no tokenizer file.

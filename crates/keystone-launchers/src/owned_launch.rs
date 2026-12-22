@@ -114,6 +114,17 @@ impl DurableProcessLaunch {
         }
     }
 
+    /// ADR 0051 §§2, 5: return the verified Landlock enforcement receipt
+    /// recorded by the isolation shim during launch, if any.
+    pub fn recorded_isolation_receipt(
+        &self,
+    ) -> Option<keystone_domain::engine_isolation::IsolationReceipt> {
+        self.policy
+            .isolation
+            .as_ref()
+            .and_then(|spec| spec.recorded_receipt())
+    }
+
     fn spawn_as(
         &self,
         incarnation: &str,
@@ -127,7 +138,7 @@ impl DurableProcessLaunch {
             cmd,
             descriptors,
             self.association.as_ref(),
-            self.policy,
+            self.policy.clone(),
         ))
     }
 

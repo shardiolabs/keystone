@@ -4,6 +4,10 @@ mod durable;
 pub mod engine_log_relay;
 pub mod exec;
 pub mod group_observation;
+// ADR 0051 §§2–3: required, opt-in Linux Landlock filesystem confinement and
+// single-threaded in-place launcher shim.
+pub mod isolation;
+pub mod isolation_shim;
 // ADR 0033 A5: the shared memory an LMCache launch's engines leave behind.
 mod launch_shm;
 pub mod native_observation;
@@ -22,6 +26,7 @@ pub use durable::{
     AssociationError, DurableSpawn, DurableSpawnError, DurableSpawnOutcome, LaunchAssociation,
 };
 pub use exec::ExecLauncher;
+pub use isolation::{IsolationError, IsolationLaunchSpec};
 pub use spawn_policy::SpawnPolicy;
 // The descriptor type lives in `keystone-adapters` next to the process tools that
 // consume it; the launchers' public name for it is kept here.

@@ -21,7 +21,8 @@
     "desktop_grants": true,
     "credential_kind": "desktop_grant",
     "grant_scope": "manage",
-    "kernel_build_phase": true
+    "kernel_build_phase": true,
+    "engine_isolation": true
   },
   "hosts": [
     {

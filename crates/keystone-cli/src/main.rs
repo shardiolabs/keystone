@@ -9,6 +9,15 @@ use keystone_cli::table::{self, HostNames};
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
+    // ADR 0051 §2: single-threaded isolation shim executing the engine in
+    // place after descriptor sweep, private directories, PR_SET_NO_NEW_PRIVS,
+    // and Linux Landlock ABI 3+ confinement. Must run before any threads or
+    // Tokio runtime are created.
+    if args.get(1).and_then(|a| a.to_str())
+        == Some(keystone_launchers::isolation_shim::SHIM_SUBCOMMAND)
+    {
+        keystone_launchers::isolation_shim::main_from_env_args();
+    }
     // SPEC §13.3 / T21: this binary is also the redacting writer between an
     // engine and its log; launchers re-execute it with this one argument.
     if args.len() == 2 && args[1] == keystone_launchers::engine_log_relay::RELAY_ARG {

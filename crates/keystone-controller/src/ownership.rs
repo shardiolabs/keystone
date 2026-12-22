@@ -270,6 +270,10 @@ impl OwnedCoordinatorState {
     pub fn session(&self) -> &CoordinatorSession {
         &self.session
     }
+    /// Private 0700 state directory owned by this controller lock.
+    pub fn state_dir(&self) -> &Path {
+        &self._lock.state_dir
+    }
 
     /// ADR 0046 P3: reading the cache never invokes its observation source.
     pub fn observations(&self) -> std::sync::Arc<crate::observation_cache::ObservationCache> {

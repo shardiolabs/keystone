@@ -160,6 +160,15 @@ pub(super) fn snapshot_inputs(
             deployment[field] = declared.clone();
         }
     }
+    // ADR 0051 §1: restore explicit deployment `engine_isolation` (including
+    // explicit `off` overriding a host default of `files`).
+    if value.get("engine_isolation_source").and_then(Value::as_str) == Some("deployment") {
+        let mode = value
+            .get("engine_isolation")
+            .and_then(Value::as_str)
+            .unwrap_or("off");
+        deployment["engine_isolation"] = Value::String(mode.to_owned());
+    }
     if let Some(pool) = value.get("lmcache_pool_bytes") {
         deployment["lmcache_pool"] = json!(quantity(pool, "B")?);
     }
@@ -308,7 +317,7 @@ pub(super) fn snapshot_inputs(
     }
     // ADR 0033 §9, §10: the host's LMCache settings, encoded only away from
     // their defaults.
-    for field in ["lmcache", "retention"] {
+    for field in ["lmcache", "retention", "engine_isolation"] {
         if let Some(stated) = h.get(field) {
             host[field] = stated.clone();
         }

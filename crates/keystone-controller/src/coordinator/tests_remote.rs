@@ -616,6 +616,7 @@ impl crate::remote_readiness::ReadinessHosts for ScriptedReadiness {
             lmcache: None,
             engine_tracing: String::new(),
             build_terminal_cause: String::new(),
+            isolation_receipt: None,
         };
         Box::pin(async move { session.map(|s| (s, result)).ok_or(()) })
     }

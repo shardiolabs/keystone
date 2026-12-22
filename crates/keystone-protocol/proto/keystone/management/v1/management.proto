@@ -1061,6 +1061,18 @@ message MemberExecutionResult {
   // or respawning restore where cleanup is still owed (`claim_retained = true`,
   // `model_usable = false`). Empty otherwise, preserving legacy wire bytes.
   string build_terminal_cause = 26;
+  // ADR 0051 §§2, 5 (additive, requires `engine_isolation_v1`): durable
+  // Landlock enforcement receipt recorded by the isolation shim before exec
+  // on LaunchSingle, Launch, or respawning Restore. Absent when `off` or from
+  // an older host, preserving exact legacy wire bytes.
+  IsolationReceiptEvidence isolation_receipt = 27;
+}
+// ADR 0051 §§2, 5: durable Landlock enforcement receipt for one confined launch.
+message IsolationReceiptEvidence {
+  string mode = 1;               // files | off
+  uint32 landlock_abi = 2;
+  uint64 handled_access_fs = 3;
+  string policy_digest = 4;      // sha256:<64 hex>
 }
 // ADR 0033 §§3, 8, 9: `on` names the server's ports and pool; `off` names a
 // closed reason and its detail (at most 2048 bytes: the redacted engine log

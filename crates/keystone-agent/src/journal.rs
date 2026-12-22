@@ -504,6 +504,12 @@ impl HostJournal {
         // schema version like member_exits: an older journal has none, and
         // its launches are reported and re-bound untraced.
         tx.execute_batch("CREATE TABLE IF NOT EXISTS launch_engine_tracing(command_id TEXT PRIMARY KEY REFERENCES commands(command_id),state TEXT NOT NULL);")?;
+        // ADR 0051 §§2, 5, 6: verified Landlock enforcement receipt recorded
+        // for a `files` launch (single launch, group head, or non-serving group
+        // worker). Stored apart from `native_results` so recording it before
+        // readiness (or on a worker that never runs `record_launch_ready`) never
+        // marks the command ready early.
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS launch_isolation_receipts(command_id TEXT PRIMARY KEY REFERENCES commands(command_id),receipt BLOB NOT NULL);")?;
         // ADR 0018 §3; SPEC §13.2: the exact locally approved profile set
         // retained launches may need after a host restart. Like the other
         // additive evidence tables, old journals have no saved document.
@@ -1650,6 +1656,40 @@ impl HostJournal {
         Ok(())
     }
 
+    /// ADR 0051 §§2, 5, 6: persist the verified Landlock enforcement receipt
+    /// for `command_id` (serving launch or non-serving group worker) in the
+    /// additive `launch_isolation_receipts` table. Attached automatically by
+    /// `execution_result` so both worker results and `record_launch_ready`
+    /// results carry it without inserting a premature `native_results` row.
+    pub fn record_isolation_receipt(
+        &self,
+        session: u64,
+        command_id: &str,
+        receipt: &keystone_domain::engine_isolation::IsolationReceipt,
+    ) -> Result<(), JournalError> {
+        let _gate = self.transition.lock().map_err(|_| JournalError::Storage)?;
+        self.validate()?;
+        self.check_session(session)?;
+        receipt.validate().map_err(|_| JournalError::Conflict)?;
+        let db = self.db.lock().map_err(|_| JournalError::Storage)?;
+        let command = load_command(&db, command_id)?;
+        if !matches!(
+            command.action,
+            MemberAction::LaunchSingle(_)
+                | MemberAction::Launch { .. }
+                | MemberAction::Restore { .. }
+        ) {
+            return Err(JournalError::Unauthorized);
+        }
+        let wire = keystone_protocol::execution::isolation_receipt_to_wire(receipt);
+        db.execute(
+            "INSERT INTO launch_isolation_receipts(command_id,receipt) VALUES(?1,?2) \
+             ON CONFLICT(command_id) DO UPDATE SET receipt=excluded.receipt",
+            params![command_id, wire.encode_to_vec()],
+        )?;
+        Ok(())
+    }
+
     /// ADR 0035 §6: the rank processes readiness named for the launch
     /// `command_id` on several GPUs. Each one named `rank-N` is journaled
     /// under that role (a later scan keeps a recorded process's role), so the
@@ -2330,6 +2370,28 @@ impl HostJournal {
             probe_extraction: None,
             cache_salt_supported: false,
             build_terminal_cause: String::new(),
+            // ADR 0051 §§2, 5, 6: verified confinement receipt recorded for
+            // this launch (serving or group worker), attached here so both
+            // `record_launch_ready` and worker `result` queries carry it.
+            isolation_receipt: match command.action {
+                MemberAction::LaunchSingle(_)
+                | MemberAction::Launch { .. }
+                | MemberAction::Restore { .. } => {
+                    let db = self.db.lock().map_err(|_| JournalError::Storage)?;
+                    db.query_row(
+                        "SELECT receipt FROM launch_isolation_receipts WHERE command_id=?1",
+                        [command_id],
+                        |r| r.get::<_, Vec<u8>>(0),
+                    )
+                    .optional()?
+                    .map(|raw| {
+                        pb::IsolationReceiptEvidence::decode(raw.as_slice())
+                            .map_err(|_| JournalError::Storage)
+                    })
+                    .transpose()?
+                }
+                _ => None,
+            },
             // ADR 0033 §§8, 9: a LaunchSingle's or a Restore's own LMCache
             // report, as journaled when its Initialize ended.
             lmcache: match command.action {

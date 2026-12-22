@@ -808,6 +808,42 @@ processes are proven gone, and Stop during Initialize uses owned-group
 termination without waiting for either build bound. See
 [error recovery](../guide/errors.md).
 
+## Engine filesystem isolation (`engine_isolation`)
+
+[ADR 0051](../design/adr/0051-engine-isolation.md) adds optional, required-when-requested
+Landlock ABI 3+ filesystem confinement for engine processes.
+
+| Setting | YAML | Default |
+|---|---|---|
+| Host / standalone default | `engine_isolation: off\|files` | `off` |
+| Deployment override | `engine_isolation: off\|files` | inherits host default |
+| Custom engine extra paths | `custom.manifest.isolation_paths` (`path`, `access: read\|execute\|read_write`) | `[]` |
+
+- **`off` (default):** ordinary launch, no confinement claim.
+- **`files`:** every launch (including custom engines and `restart_only` wakes) runs
+  through Keystone's single-threaded in-place isolation shim (same PID and process
+  group), closes unapproved file descriptors, binds private 0700 `HOME`,
+  `XDG_CONFIG_HOME` and `TMPDIR`, sets `PR_SET_NO_NEW_PRIVS`, and applies Landlock
+  ABI 3+ (Linux 6.2+, denying writes, creations, removals, renames and truncation
+  outside the resolved allowlist).
+- **Required semantics:** if Landlock ABI 3+, `PR_SET_NO_NEW_PRIVS`, the shim, a
+  selected GPU node, the pinned model source or a helper (such as LMCache) cannot
+  satisfy `files`, the launch is refused with a closed ADR 0051 code and
+  `"The engine was not started."` — never silently retried with `off`. When
+  LMCache is registered and eligible under `lmcache: auto` (or `lmcache: required`),
+  `engine_isolation: files` refuses the launch with
+  `engine_isolation_sidecar_unsupported` rather than leaving the sidecar
+  unconfined; set `lmcache: off` explicitly or use `engine_isolation: off`.
+- **Shared kernel cache (ADR 0051 §4):** engine compiler and JIT caches remain
+  writable and shared so builds are reused across starts. Status and the web UI
+  always label confined launches `"Files confined; network allowed; kernel cache shared"`.
+- **Policy changes apply at the next launch** (or `restart_only` wake); running
+  engines are never relabelled in place (`restart_required: true` is shown in
+  status). A launch recovered without a stored receipt reports `effective: not_recorded`.
+- **Remote hosts:** placing a deployment requiring `files` on an older host that
+  does not advertise `engine_isolation_v1` is refused before any download or launch
+  with `host_capability_missing:engine_isolation_v1`.
+
 ## Custom engines
 
 A custom engine is a program Keystone has no integration for, registered with

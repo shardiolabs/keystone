@@ -656,6 +656,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
         // ADR 0033 §9, §10: LMCache and zero retention, as on a host.
         ("lmcache", SCALAR),
         ("retention", SCALAR),
+        // ADR 0051 §1: opt-in required filesystem confinement (`off` | `files`).
+        ("engine_isolation", SCALAR),
         // Owner decision 2026-10-22: the engines' own usage reporting, as on
         // a host.
         ("engine_telemetry", SCALAR),
@@ -752,6 +754,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 // Published with the document: placement reads them.
                 ("lmcache", SCALAR),
                 ("retention", SCALAR),
+                // ADR 0051 §1: opt-in required filesystem confinement (`off` | `files`).
+                ("engine_isolation", SCALAR),
                 // Role-local (owner decision 2026-10-22): `off` or `allow`,
                 // whether the engines' own usage reporting keeps its defaults.
                 ("engine_telemetry", SCALAR),
@@ -777,6 +781,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 ("lmcache_pool", SCALAR),
                 ("speculation", SCALAR),
                 ("retention", SCALAR),
+                // ADR 0051 §1: opt-in required filesystem confinement (`off` | `files`).
+                ("engine_isolation", SCALAR),
                 // ADR 0013 §2: `host` is shorthand for `placement.hosts: [host]`.
                 ("host", SCALAR),
                 ("instances", SCALAR),

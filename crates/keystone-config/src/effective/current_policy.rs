@@ -102,6 +102,10 @@ pub fn deployment_command_fingerprint(
     if !input.retention.is_standard() {
         semantic["retention"] = json!(input.retention);
     }
+    if let Some(raw) = input.engine_isolation.as_deref() {
+        let mode = super::parse_engine_isolation("deployment.engine_isolation", raw)?;
+        semantic["engine_isolation"] = json!(mode);
+    }
     // ADR 0014 amendment A1: declared timeouts are part of what the command
     // asks for. Omitted, they add nothing, so older commands keep their
     // fingerprint.

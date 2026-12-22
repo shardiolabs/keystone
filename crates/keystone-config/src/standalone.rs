@@ -646,6 +646,7 @@ pub fn check_honoured(
     // zero` beside `engine_logs: files`.
     crate::remote_roles::host_lmcache(host)
         .and_then(|_| crate::remote_roles::host_retention(host))
+        .and_then(|_| crate::remote_roles::host_engine_isolation(host))
         .and_then(|_| crate::remote_roles::engine_logs(host))
         .map_err(host_error)?;
     // Owner decision 2026-10-22: the engines' own usage reporting, as on a
@@ -718,7 +719,7 @@ pub fn check_honoured(
 /// placement sees them as it would a host's. Copied as stated (checked by
 /// [`check_honoured`]); an unstated one stays absent, its default.
 pub fn publish_host_settings(document: &mut Value, stated_host: &Value) {
-    for field in ["lmcache", "retention"] {
+    for field in ["lmcache", "retention", "engine_isolation"] {
         if let Some(value) = stated_host.get(field) {
             document[field] = value.clone();
         }

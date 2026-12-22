@@ -317,6 +317,51 @@ const HINTS: &[(&str, &str)] = &[
         "tensorfold_listener_exposed",
         "the TensorFold native engine listened on an address other than 127.0.0.1 or ::1, so the launch was stopped; remove the engine arguments that open another listener and start again",
     ),
+    // ADR 0051 §5: required, opt-in Landlock filesystem confinement refusals.
+    (
+        crate::engine_isolation::ENGINE_ISOLATION_VALUE_INVALID,
+        "choose `off` or `files` for engine_isolation",
+    ),
+    (
+        crate::engine_isolation::HOST_CAPABILITY_MISSING_ENGINE_ISOLATION,
+        "upgrade the host before placing a deployment requiring `engine_isolation: files` there",
+    ),
+    (
+        crate::engine_isolation::ENGINE_ISOLATION_LANDLOCK_UNAVAILABLE,
+        "Landlock is missing, disabled or blocked by host policy; ask the administrator to enable Landlock or use `engine_isolation: off`",
+    ),
+    (
+        crate::engine_isolation::ENGINE_ISOLATION_LANDLOCK_ABI_TOO_OLD,
+        "Landlock ABI lacks truncation protection (`files` requires ABI 3 / Linux 6.2+); use a supporting kernel or `engine_isolation: off`",
+    ),
+    (
+        crate::engine_isolation::ENGINE_ISOLATION_NO_NEW_PRIVS_UNAVAILABLE,
+        "no-new-privileges could not be set; correct the host launcher policy and retry",
+    ),
+    (
+        crate::engine_isolation::ENGINE_ISOLATION_POLICY_INVALID,
+        "a path, descriptor or policy fingerprint is undeclared, unsafe or changed; re-resolve the approved path manifest and retry",
+    ),
+    (
+        crate::engine_isolation::ENGINE_ISOLATION_GPU_UNAVAILABLE,
+        "the selected GPU devices or matching driver files are not available under this policy; correct the selected GPU manifest without exposing all devices",
+    ),
+    (
+        crate::engine_isolation::ENGINE_ISOLATION_SOURCE_INCOMPLETE,
+        "the local model or draft source lacks a required artifact; materialize the complete pinned source first",
+    ),
+    (
+        crate::engine_isolation::ENGINE_ISOLATION_IPC_UNSUPPORTED,
+        "unrelated host paths or shared-memory locations cannot be excluded for this recipe; use a recipe with a qualified private path or `engine_isolation: off`",
+    ),
+    (
+        crate::engine_isolation::ENGINE_ISOLATION_SIDECAR_UNSUPPORTED,
+        "a helper or retained server (such as LMCache) cannot go through the isolation shim; disable that feature or use `engine_isolation: off`",
+    ),
+    (
+        crate::engine_isolation::ENGINE_ISOLATION_SETUP_FAILED,
+        "confinement setup or its receipt failed before exec; correct the named setup step and retry (no unconfined retry is made)",
+    ),
 ];
 
 /// Text a status reader must not see quoted (lower-cased comparison).
