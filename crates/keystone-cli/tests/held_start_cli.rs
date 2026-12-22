@@ -83,7 +83,7 @@ async fn standalone_held_boot_executes_no_engine_version_probe() {
 
     let state_dir = dir.path().join("state");
     let engine_flags = keystone_config::engine_settings::EngineOverrides {
-        vllm: Some(fake_vllm),
+        vllm: Some(fake_vllm.clone()),
         ..Default::default()
     };
     let provider = Arc::new(
@@ -98,6 +98,29 @@ async fn standalone_held_boot_executes_no_engine_version_probe() {
     assert!(
         !marker.exists(),
         "engine binary must NOT be executed for --version probe while starting with --hold"
+    );
+
+    // ADR 0047 (I1): After Resume, deferred `held:unprobed` placeholders MUST
+    // be replaced by real `--version` probes! Rewrite sentinel to print a real
+    // version string and resume via the management API.
+    std::fs::write(
+        &fake_vllm,
+        format!("#!/bin/sh\necho ran > {}\necho 0.35.0\n", marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_vllm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Release hold gate (equivalent to POST /management/v1/resume).
+    app.hold()
+        .release("resume-reprobe", "admin", None, "sha256:test", 1_000)
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !marker.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        marker.exists(),
+        "deferred engine binary MUST be probed after Resume replaces held:unprobed"
     );
     let _ = app.shutdown().await;
 }

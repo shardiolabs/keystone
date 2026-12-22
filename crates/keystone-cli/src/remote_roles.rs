@@ -1366,6 +1366,7 @@ fn load_host(
 /// `document` is the host.yaml `config` was loaded from, merged with
 /// `engines` (the role's engines.yaml); the control handler re-reads both
 /// (ADR 0018 §3).
+#[allow(clippy::too_many_arguments)]
 async fn serve_host(
     mut config: HostConfig,
     document: PathBuf,
@@ -1374,6 +1375,9 @@ async fn serve_host(
     identity_created: bool,
     boot_gpu: Option<keystone_agent::gpu_memory::GpuObservation>,
     hold: bool,
+    reprobe_after_resume: Option<
+        Arc<dyn Fn() -> Result<HostConfig, StructuredError> + Send + Sync>,
+    >,
 ) -> Result<Value, StructuredError> {
     let hold_gate = if hold {
         keystone_domain::hold::HoldGate::held(keystone_domain::hold::HoldRole::Host)
@@ -1616,6 +1620,46 @@ async fn serve_host(
         execution.clone(),
         Some(local_admin_token),
     );
+    // ADR 0047 §1: when started with `--hold`, re-probe any deferred
+    // `held:unprobed` engine build fingerprints once Resume opens the gate and
+    // publish the real profiles to the server.
+    if hold {
+        if let Some(reprobe) = reprobe_after_resume {
+            let weak_handler = Arc::downgrade(&handler);
+            let weak_gate = Arc::downgrade(&hold_gate);
+            let handle = tokio::runtime::Handle::current();
+            let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let base_doc = config.document.clone();
+            hold_gate.on_change(Arc::new(move || {
+                let Some(gate) = weak_gate.upgrade() else {
+                    return;
+                };
+                if gate.is_held() {
+                    return;
+                }
+                if triggered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(control) = weak_handler.upgrade() {
+                    let reprobe = reprobe.clone();
+                    let base_doc = base_doc.clone();
+                    handle.spawn(async move {
+                        let fresh = tokio::task::spawn_blocking(move || (reprobe)()).await;
+                        if let Ok(Ok(mut fresh_config)) = fresh {
+                            // Preserve boot-corroborated device inventory from
+                            // the started host document.
+                            if let Some(inv) = base_doc.get("device_inventory").cloned() {
+                                if let Some(obj) = fresh_config.document.as_object_mut() {
+                                    obj.insert("device_inventory".into(), inv);
+                                }
+                            }
+                            control.publish_reprobed(fresh_config).await;
+                        }
+                    });
+                }
+            }));
+        }
+    }
     let models = keystone_config::model_settings::resolve(
         &config.document,
         &Default::default(),
@@ -2033,8 +2077,8 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                 )?;
                 // Final review I8-bis: `--state-dir` > KEYSTONE_STATE_DIR > the
                 // document, resolved once above.
-                if let Some(dir) = state_override {
-                    host = host.with_state_dir(dir);
+                if let Some(ref dir) = state_override {
+                    host = host.with_state_dir(dir.clone());
                 }
                 // Owner decision 2026-10-20: `engine_logs` holds for every
                 // launch from here on; `--debug-engine-logs` is refused with
@@ -2060,6 +2104,29 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                 // machine without --config (`keystone engine`, `config show`)
                 // finds this host's document.
                 crate::local_role::record_document(root, "host", named.as_deref());
+                let reprobe_after_resume = invocation.hold.then(|| {
+                    let path = path.clone();
+                    let engines = engines.clone();
+                    let model_overrides = invocation.model_overrides.clone();
+                    let engine_overrides = invocation.engine_overrides.clone();
+                    let overrides = overrides.clone();
+                    let state_override = state_override.clone();
+                    Arc::new(move || {
+                        let mut fresh = load_host(
+                            &path,
+                            &engines,
+                            &model_overrides,
+                            &engine_overrides,
+                            &overrides,
+                            false,
+                        )?;
+                        if let Some(dir) = &state_override {
+                            fresh = fresh.with_state_dir(dir.clone());
+                        }
+                        Ok(fresh)
+                    })
+                        as Arc<dyn Fn() -> Result<HostConfig, StructuredError> + Send + Sync>
+                });
                 serve_host(
                     host,
                     path.clone(),
@@ -2068,6 +2135,7 @@ pub async fn execute(invocation: &Invocation, root: &Path) -> Result<Value, Stru
                     identity_created,
                     boot_gpu,
                     invocation.hold,
+                    reprobe_after_resume,
                 )
                 .await
             }

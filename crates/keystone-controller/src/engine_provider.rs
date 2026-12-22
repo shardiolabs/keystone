@@ -228,4 +228,9 @@ pub trait EngineProvider: Send + Sync {
     fn model_source_origin(&self) -> Option<String> {
         None
     }
+
+    /// ADR 0047 §1: bind this boot's [`keystone_domain::hold::HoldGate`] so
+    /// deferred `--version` probes automatically re-enable once the role is
+    /// resumed.
+    fn bind_hold_gate(&self, _gate: std::sync::Arc<keystone_domain::hold::HoldGate>) {}
 }

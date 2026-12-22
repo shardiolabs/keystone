@@ -1266,11 +1266,16 @@ fn installation_unsupported_reaches_only_a_server_that_takes_it() {
     let older = vec![LIVE_PROFILE_UPDATE.to_owned(), LMCACHE.to_owned()];
     for server in [older, Vec::new()] {
         assert!(!server_takes_refusal(&server, EDITABLE), "{server:?}");
+        assert!(
+            !server_takes_refusal(&server, keystone_domain::hold::STARTUP_HELD_CODE),
+            "{server:?}"
+        );
         for reason in POLICY_REFUSALS
             .iter()
             .filter(|reason| **reason != EDITABLE && **reason != FIXED_SHARE_MEMORY_TOTAL_CHANGED)
             .filter(|reason| !reason.starts_with("source_incomplete:"))
             .filter(|reason| !reason.starts_with("draft_incompatible:"))
+            .filter(|reason| **reason != keystone_domain::hold::STARTUP_HELD_CODE)
         {
             assert!(server_takes_refusal(&server, reason), "{reason}");
         }

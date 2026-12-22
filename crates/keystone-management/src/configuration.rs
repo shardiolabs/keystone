@@ -1838,6 +1838,9 @@ async fn accept_inner(
     {
         return Err(Internal);
     }
+    if let Some(actions) = &state.actions {
+        actions.invalidate_hold_seal();
+    }
     Ok(receipt)
 }
 

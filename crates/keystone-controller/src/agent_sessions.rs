@@ -2491,12 +2491,20 @@ impl AgentSessions {
                                     }
                                     let (waiting, surviving) = parse_hold_report_lists(&report);
                                     let became_held = report.held && !s.held;
+                                    let changed_fp = s.held != report.held
+                                        || s.hold_revision != report.hold_revision
+                                        || s.hold_effect_fingerprint.as_deref()
+                                            != (!report.effect_fingerprint.is_empty())
+                                                .then_some(report.effect_fingerprint.as_str());
                                     s.held = report.held;
                                     s.hold_boot_id = (!report.role_boot_id.is_empty()).then_some(report.role_boot_id.clone());
                                     s.hold_revision = report.hold_revision;
                                     s.hold_effect_fingerprint = (!report.effect_fingerprint.is_empty()).then_some(report.effect_fingerprint.clone());
                                     s.hold_waiting_effects = waiting.clone();
                                     s.hold_surviving_work = surviving.clone();
+                                    if changed_fp {
+                                        self.hold.invalidate_seal();
+                                    }
                                     if let Ok(mut known) = self.known_host_holds.lock() {
                                         known.insert(
                                             host.clone(),
@@ -2841,6 +2849,9 @@ impl AgentSessions {
                 s.outgoing.take();
                 // SPEC §13.2: a lost session leaves no current load for its host.
                 self.load.forget_host(&host);
+                // ADR 0047 §3: a host disconnecting invalidates any in-flight
+                // exact-snapshot prepare seal on the server.
+                self.hold.invalidate_seal();
             }
         }
         // ADR 0040 §10: requests outstanding on the lost session end

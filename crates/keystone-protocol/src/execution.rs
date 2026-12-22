@@ -1824,6 +1824,10 @@ pub const POLICY_REFUSALS: &[&str] = &[
     keystone_config::local_source::DRAFT_TOKENIZER_MISMATCH,
     // T68: older hosts can still return the saved-profile refusal.
     keystone_config::registration::RETIRED_ENGINE_CODE,
+    // ADR 0047: host started with `--hold` refuses fresh effectful commands
+    // before any side effect (sent only toward servers advertising
+    // `held_start_v1`; downgraded to `unauthorized` otherwise).
+    keystone_domain::hold::STARTUP_HELD_CODE,
 ];
 
 /// Whether `reason` is one of the closed [`POLICY_REFUSALS`].
@@ -1858,6 +1862,7 @@ pub const PREPARE_REFUSALS: &[&str] = &[
     "peer_address_not_local",
     "host_tuning_missing:memlock",
     "host_tuning_missing:infiniband",
+    keystone_domain::hold::STARTUP_HELD_CODE,
 ];
 
 /// Whether `reason` is a closed Prepare refusal: one of [`PREPARE_REFUSALS`],

@@ -162,6 +162,10 @@ pub trait ActionSource: Send + Sync + 'static {
         command: ActionCommand,
     ) -> Result<ActionReceipt, ConfigurationFailure>;
 
+    /// ADR 0047 §3: invalidate any active exact-snapshot prepare seal after a
+    /// configuration create/replace commits.
+    fn invalidate_hold_seal(&self) {}
+
     /// ADR 0046 / T61: a source must explicitly support grant attribution and
     /// private default windows; falling back to the local principal is unsafe.
     fn accept_desktop_action(
@@ -301,6 +305,10 @@ impl OwnedActionSource {
     }
 }
 impl ActionSource for OwnedActionSource {
+    fn invalidate_hold_seal(&self) {
+        self.commands.hold().invalidate_seal();
+    }
+
     fn switcher(&self) -> Option<Arc<keystone_controller::switching::Switcher>> {
         self.switcher.clone()
     }

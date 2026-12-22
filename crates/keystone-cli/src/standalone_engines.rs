@@ -380,7 +380,10 @@ fn reload(
         _ => return refused("internal", "the embedded host's profiles could not be recorded"),
     }
     match host.replace(named, document, publication) {
-        Ok(()) => json!({"ok": true, "published": "published"}),
+        Ok(()) => {
+            commands.hold().invalidate_seal();
+            json!({"ok": true, "published": "published"})
+        }
         Err(e) => refused("internal", e),
     }
 }
@@ -403,6 +406,13 @@ impl StandaloneControl {
             host_id,
             mutation: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// ADR 0047 §1: re-probe deferred `held:unprobed` engine fingerprints once
+    /// Resume opens this boot's hold gate.
+    pub async fn reprobe_after_resume(&self) -> Value {
+        let _guard = self.mutation.lock().await;
+        self.reload().await
     }
 
     async fn reload(&self) -> Value {

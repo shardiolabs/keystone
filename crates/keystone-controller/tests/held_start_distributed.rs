@@ -530,7 +530,7 @@ async fn host_local_resume_requires_credential_audits_and_is_idempotent() {
     let audits = journal.hold_audits().unwrap();
     assert_eq!(audits.len(), 1);
     assert_eq!(audits[0].request_id, "local-ok-1");
-    assert_eq!(audits[0].principal, "local_host_admin");
+    assert_eq!(audits[0].principal, "local_admin:local_host_admin");
 
     // Second Resume on same boot returns already_resumed cleanly.
     let second = control
@@ -801,4 +801,109 @@ async fn real_agent_session_executes_distributed_prepare_cancel_and_commit_resum
     let _ = shutdown_tx.send(true);
     let _ = agent_task.await;
     h.server.abort();
+}
+
+// T18 T24 T30 (ADR 0047 I5, I6): Reusing the exact same `request_id` across a
+// second host boot records a distinct durable audit row in `host_hold_audits`,
+// and simultaneous concurrent local Resume calls resolve cleanly with one
+// `acknowledged` and one `already_resumed`.
+#[tokio::test]
+async fn host_audit_keys_by_boot_and_handles_concurrent_local_resume() {
+    let dir = directory();
+    let journal_dir = dir.path().join("journal");
+    std::fs::create_dir_all(&journal_dir).unwrap();
+    std::fs::set_permissions(&journal_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let journal = HostJournal::open(&journal_dir, "ctrl-1", "host-1").unwrap();
+    let doc = prepared_document();
+    let config = keystone_config::remote_roles::HostConfig::parse(&doc.to_string()).unwrap();
+
+    // Boot 1: local Resume with request_id "shared-req-1".
+    let hold1 = HoldGate::held(HoldRole::Host);
+    let boot1 = hold1.boot_id().to_owned();
+    let updates1 = ProfileUpdates::new(HostProfiles::new(ProfileSet::new(
+        config.clone(),
+        inventory("host-1"),
+    )));
+    let control1 = HostControl::with_hold(
+        dir.path().join("host.yaml"),
+        dir.path().join("engines.yaml"),
+        config.clone(),
+        updates1,
+        journal.clone(),
+        hold1.clone(),
+        None,
+        Some("tok-1".into()),
+    );
+    let r1 = control1
+        .handle(ControlRequest::Resume {
+            request_id: "shared-req-1".into(),
+            snapshot: None,
+            principal: "op".into(),
+            auth_token: Some("tok-1".into()),
+        })
+        .await;
+    assert_eq!(r1["ok"], true, "r1={r1}");
+    assert_eq!(r1["receipt"]["resumed_by"], "local_admin:op");
+
+    // Boot 2: simulated host restart (new boot_id), reusing "shared-req-1" ->
+    // MUST write a SECOND durable audit row in host_hold_audits!
+    let hold2 = HoldGate::held(HoldRole::Host);
+    let boot2 = hold2.boot_id().to_owned();
+    assert_ne!(boot1, boot2);
+    let updates2 = ProfileUpdates::new(HostProfiles::new(ProfileSet::new(
+        config.clone(),
+        inventory("host-1"),
+    )));
+    let control2 = HostControl::with_hold(
+        dir.path().join("host.yaml"),
+        dir.path().join("engines.yaml"),
+        config.clone(),
+        updates2,
+        journal.clone(),
+        hold2.clone(),
+        None,
+        Some("tok-2".into()),
+    );
+
+    let c2a = control2.clone();
+    let c2b = control2.clone();
+    let (ra, rb) = tokio::join!(
+        c2a.handle(ControlRequest::Resume {
+            request_id: "shared-req-1".into(),
+            snapshot: None,
+            principal: "op".into(),
+            auth_token: Some("tok-2".into()),
+        }),
+        c2b.handle(ControlRequest::Resume {
+            request_id: "concurrent-req-2".into(),
+            snapshot: None,
+            principal: "op2".into(),
+            auth_token: Some("tok-2".into()),
+        })
+    );
+    assert_eq!(ra["ok"], true, "ra={ra}");
+    assert_eq!(rb["ok"], true, "rb={rb}");
+    assert!(!hold2.is_held());
+    let already_flags = [
+        ra["receipt"]["already_resumed"].as_bool().unwrap(),
+        rb["receipt"]["already_resumed"].as_bool().unwrap(),
+    ];
+    assert!(
+        already_flags.contains(&false) && already_flags.contains(&true),
+        "exactly one concurrent resume should transition and the other see already_resumed: {already_flags:?}"
+    );
+
+    let audits = journal.hold_audits().unwrap();
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.boot_id == boot1 && a.request_id == "shared-req-1"),
+        "boot1 audit missing: {audits:?}"
+    );
+    assert!(
+        audits
+            .iter()
+            .any(|a| a.boot_id == boot2 && a.request_id == "shared-req-1"),
+        "boot2 audit reusing request_id must be recorded separately: {audits:?}"
+    );
 }

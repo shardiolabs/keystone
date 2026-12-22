@@ -697,15 +697,22 @@ impl Scheduler {
             shared.changed.notify_waiters();
         }
         // ADR 0047 §§1, 4: while started held (`--hold`), adopt retired planned
-        // Initializes and keep original operation deadlines running so expired
-        // work settles, but never arm, launch, restore, park, or preinitialize.
+        // Initializes and keep original operation deadlines running for both
+        // Initialize and planned Park/Restore runs so expired work settles, but
+        // never arm, launch, restore, park, or preinitialize.
         if role_held {
             let busy = self.busy_lanes(true);
             let expired = shared
                 .read(move |owner, now| {
-                    owner
+                    let init_exp = owner.store().adopt_and_expire_planned_initializes(
+                        owner.session(),
+                        now,
+                        &busy,
+                    )?;
+                    let res_exp = owner
                         .store()
-                        .adopt_and_expire_planned_initializes(owner.session(), now, &busy)
+                        .expire_planned_residency(owner.session(), now)?;
+                    Ok(init_exp || res_exp)
                 })
                 .await
                 .map_err(failed)?;

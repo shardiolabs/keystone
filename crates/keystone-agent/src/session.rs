@@ -209,7 +209,7 @@ fn handle_host_hold_control(
             "host_id mismatch".into(),
         );
     }
-    if !ctrl.host_boot_id.is_empty() && ctrl.host_boot_id != gate.boot_id() {
+    if ctrl.host_boot_id.is_empty() || ctrl.host_boot_id != gate.boot_id() {
         return make_reply(
             "rejected",
             current.role_boot_id,
@@ -217,7 +217,7 @@ fn handle_host_hold_control(
             current.hold_revision,
             current.effect_fingerprint,
             "changed_boot",
-            "host restarted into a new boot".into(),
+            "host boot_id mismatch or missing".into(),
         );
     }
     if ctrl.deadline_unix_ms > 0 && now_ms > ctrl.deadline_unix_ms {
@@ -383,15 +383,28 @@ fn handle_host_hold_control(
                         String::new(),
                     )
                 }
-                Err(err) => make_reply(
-                    "rejected",
-                    current.role_boot_id,
-                    gate.is_held(),
-                    gate.hold_revision(),
-                    current.effect_fingerprint,
-                    err.code(),
-                    err.to_string(),
-                ),
+                Err(err) => {
+                    let after = build_host_hold_report(host_id, execution).unwrap_or_default();
+                    let _ = journal.record_hold_resumed(
+                        &ctrl.request_id,
+                        gate.boot_id(),
+                        &principal,
+                        controller_id,
+                        true,
+                        &after.effect_fingerprint,
+                        "aborted",
+                        keystone_protocol::now_unix_ms(),
+                    );
+                    make_reply(
+                        "rejected",
+                        after.role_boot_id,
+                        gate.is_held(),
+                        gate.hold_revision(),
+                        after.effect_fingerprint,
+                        err.code(),
+                        err.to_string(),
+                    )
+                }
             }
         }
         "resume" => {
@@ -1202,10 +1215,13 @@ async fn connect_once(
     let mut server_body_limits = false;
     let mut server_held_start = false;
     let hold_changed = Arc::new(tokio::sync::Notify::new());
-    if let Some(gate) = execution.as_ref().and_then(|e| e.hold_gate()) {
+    let _hold_guard = execution.as_ref().and_then(|e| e.hold_gate()).map(|gate| {
         let notify = hold_changed.clone();
-        gate.on_change(Arc::new(move || notify.notify_one()));
-    }
+        gate.subscribe_change(Arc::new(move || notify.notify_one()))
+    });
+    let mut last_hold_sent: Option<(bool, u64, String)> =
+        build_host_hold_report(&host, execution.as_deref())
+            .map(|r| (r.held, r.hold_revision, r.effect_fingerprint));
     let mut last_heard = tokio::time::Instant::now();
     let mut beat = tokio::time::interval(Duration::from_secs(1));
     // ADR 0018: requests from the control handler, held for this session.
@@ -1222,7 +1238,11 @@ async fn connect_once(
         let message = tokio::select! {
             _ = hold_changed.notified(), if fence.is_some() && server_held_start => {
                 if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
-                    let _ = reports.try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
+                    let key = (report.held, report.hold_revision, report.effect_fingerprint.clone());
+                    if last_hold_sent.as_ref() != Some(&key) {
+                        last_hold_sent = Some(key);
+                        let _ = reports.try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
+                    }
                 }
                 continue;
             },
@@ -1298,6 +1318,15 @@ async fn connect_once(
                     inventory.tracing = Some(crate::host_tracing::status(&crate::host_tracing::get()));
                     reports.try_send(frame(agent_to_server::Msg::ReportInventory(inventory))).map_err(end("outbound report queue is full"))?;
                 }
+                if server_held_start {
+                    if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
+                        let key = (report.held, report.hold_revision, report.effect_fingerprint.clone());
+                        if last_hold_sent.as_ref() != Some(&key) {
+                            last_hold_sent = Some(key);
+                            let _ = reports.try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
+                        }
+                    }
+                }
                 continue;
             },
             result = effects.join_next(), if !effects.is_empty() => {
@@ -1310,6 +1339,15 @@ async fn connect_once(
                     .await
                     .map_err(end("outbound report queue stalled"))?
                     .map_err(end("outbound stream closed"))?;
+                if fence.is_some() && server_held_start {
+                    if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
+                        let key = (report.held, report.hold_revision, report.effect_fingerprint.clone());
+                        if last_hold_sent.as_ref() != Some(&key) {
+                            last_hold_sent = Some(key);
+                            let _ = reports.try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
+                        }
+                    }
+                }
                 continue;
             }
         };
@@ -1518,6 +1556,20 @@ async fn connect_once(
                         "a profile publication was accepted after the host gave up on it",
                     ));
                 }
+                if server_held_start {
+                    if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
+                        let key = (
+                            report.held,
+                            report.hold_revision,
+                            report.effect_fingerprint.clone(),
+                        );
+                        if last_hold_sent.as_ref() != Some(&key) {
+                            last_hold_sent = Some(key);
+                            let _ = reports
+                                .try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
+                        }
+                    }
+                }
             }
             // ADR 0018 §4: relayed to the waiting handler; `draining` is progress.
             Some(server_to_agent::Msg::ProfileRetirement(answer))
@@ -1595,6 +1647,11 @@ async fn connect_once(
                     .map_err(end("outbound report queue is full"))?;
                 if send_report {
                     if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
+                        last_hold_sent = Some((
+                            report.held,
+                            report.hold_revision,
+                            report.effect_fingerprint.clone(),
+                        ));
                         let _ =
                             reports.try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
                     }

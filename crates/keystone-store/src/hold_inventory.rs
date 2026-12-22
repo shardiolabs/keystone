@@ -64,13 +64,10 @@ fn registration_match_for(
         profile_name.as_deref().map(|_| RegistrationMatch::Missing)
     } else {
         profile_name.as_deref().map(|name| {
-            let key = match host_id {
-                Some(host) => format!("{host}:{name}"),
-                None => name.to_owned(),
+            let current = match host_id {
+                Some(host) => registered_profiles.get(&format!("{host}:{name}")),
+                None => registered_profiles.get(name),
             };
-            let current = registered_profiles
-                .get(&key)
-                .or_else(|| registered_profiles.get(name));
             match (current, executable.as_deref(), build_fp.as_deref()) {
                 (None, _, _) => RegistrationMatch::Missing,
                 (Some(cur), Some(exe), Some(fp))

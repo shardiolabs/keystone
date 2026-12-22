@@ -44,9 +44,22 @@ const MAX_BODY_BYTES: usize = 8 * 1024;
 const PREPARE_TTL_MS: i64 = 30_000;
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Standalone host document provider for computing `registration_match` on
+/// standalone held-start views without crossing into server `AgentSessions`.
+pub type StandaloneDocumentProvider = Arc<dyn Fn() -> serde_json::Value + Send + Sync>;
+
+#[derive(Clone)]
+enum HoldTarget {
+    Standalone {
+        host_id: String,
+        document: StandaloneDocumentProvider,
+    },
+    Server(Arc<AgentSessions>),
+}
+
 struct HoldState {
     actions: Arc<OwnedActionSource>,
-    sessions: Option<Arc<AgentSessions>>,
+    target: HoldTarget,
     resume_lock: tokio::sync::Mutex<()>,
 }
 
@@ -60,8 +73,23 @@ struct ResumeBody {
 }
 
 /// Mount `GET /management/v1/hold` and `POST /management/v1/resume` for
-/// standalone (`sessions: None`) or server (`sessions: Some(...)`).
-pub fn router(actions: Arc<OwnedActionSource>, sessions: Option<Arc<AgentSessions>>) -> Router {
+/// standalone, reading registered profile fingerprints from the embedded host's
+/// current document.
+pub fn standalone_router(
+    actions: Arc<OwnedActionSource>,
+    host_id: String,
+    document: StandaloneDocumentProvider,
+) -> Router {
+    mount_router(actions, HoldTarget::Standalone { host_id, document })
+}
+
+/// Mount `GET /management/v1/hold` and `POST /management/v1/resume` for a
+/// server role with enrolled `AgentSessions`.
+pub fn server_router(actions: Arc<OwnedActionSource>, sessions: Arc<AgentSessions>) -> Router {
+    mount_router(actions, HoldTarget::Server(sessions))
+}
+
+fn mount_router(actions: Arc<OwnedActionSource>, target: HoldTarget) -> Router {
     Router::new()
         .route("/management/v1/hold", get(get_hold).head(method_denied))
         .route("/management/v1/resume", post(post_resume))
@@ -69,7 +97,7 @@ pub fn router(actions: Arc<OwnedActionSource>, sessions: Option<Arc<AgentSession
         .layer(middleware::from_fn(authenticate))
         .with_state(Arc::new(HoldState {
             actions,
-            sessions,
+            target,
             resume_lock: tokio::sync::Mutex::new(()),
         }))
 }
@@ -126,11 +154,15 @@ fn hold_error(status: StatusCode, code: &str, message: impl Into<String>) -> Res
 
 /// Build the canonical [`HoldSnapshot`] without nesting `AgentSessions` inside
 /// `owned_state` lock.
-pub(crate) fn build_snapshot(
+fn build_snapshot(
     actions: &OwnedActionSource,
-    sessions: Option<&AgentSessions>,
+    target: &HoldTarget,
 ) -> Result<HoldSnapshot, Box<Response>> {
     let hold = actions.commands().hold().clone();
+    let standalone_doc = match target {
+        HoldTarget::Standalone { host_id, document } => Some((host_id.as_str(), (document)())),
+        HoldTarget::Server(_) => None,
+    };
     let (waiting, surviving, enrolled_pairs) = {
         let owner = actions.configuration().owned_state().lock().map_err(|_| {
             Box::new(hold_error(
@@ -140,24 +172,32 @@ pub(crate) fn build_snapshot(
             ))
         })?;
         let store = owner.store();
-        let enrolled_pairs: Vec<(String, String)> = if sessions.is_some() {
-            store
-                .enrolled_hosts()
-                .map_err(|_| {
-                    Box::new(hold_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal",
-                        "could not read enrolled hosts",
-                    ))
-                })?
-                .into_iter()
-                .filter(|h| !h.revoked)
-                .map(|h| (h.host_id, h.host_name))
-                .collect()
-        } else {
-            Vec::new()
+        let (enrolled_pairs, registered_profiles) = match target {
+            HoldTarget::Server(_) => {
+                let enrolled_pairs: Vec<(String, String)> = store
+                    .enrolled_hosts()
+                    .map_err(|_| {
+                        Box::new(hold_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal",
+                            "could not read enrolled hosts",
+                        ))
+                    })?
+                    .into_iter()
+                    .filter(|h| !h.revoked)
+                    .map(|h| (h.host_id, h.host_name))
+                    .collect();
+                let profiles = registered_profile_fingerprints(store, &enrolled_pairs);
+                (enrolled_pairs, profiles)
+            }
+            HoldTarget::Standalone { .. } => {
+                let mut profiles = BTreeMap::new();
+                if let Some((host_id, doc)) = &standalone_doc {
+                    collect_document_profiles(&mut profiles, Some(host_id), doc);
+                }
+                (Vec::new(), profiles)
+            }
         };
-        let registered_profiles = registered_profile_fingerprints(store, &enrolled_pairs);
         let (waiting, surviving) = store.hold_inventory(&registered_profiles).map_err(|_| {
             Box::new(hold_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -167,9 +207,10 @@ pub(crate) fn build_snapshot(
         })?;
         (waiting, surviving, enrolled_pairs)
     };
-    let hosts: Vec<HostHoldView> = sessions
-        .map(|s| s.host_hold_views(&enrolled_pairs))
-        .unwrap_or_default();
+    let hosts: Vec<HostHoldView> = match target {
+        HoldTarget::Server(s) => s.host_hold_views(&enrolled_pairs),
+        HoldTarget::Standalone { .. } => Vec::new(),
+    };
     let (resumed_at_ms, resumed_by) = hold.resumed_meta();
     Ok(HoldSnapshot::build(
         hold.role(),
@@ -184,6 +225,52 @@ pub(crate) fn build_snapshot(
     ))
 }
 
+fn collect_document_profiles(
+    map: &mut BTreeMap<String, String>,
+    host_id: Option<&str>,
+    doc: &serde_json::Value,
+) {
+    let Some(profiles) = doc.get("runtime_profiles").and_then(|v| v.as_object()) else {
+        return;
+    };
+    for (name, val) in profiles {
+        let exe = val
+            .get("executable")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let fp = val
+            .get("build_fingerprint")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        let value = match (exe, fp) {
+            (Some(e), Some(f)) => format!("{e}|{f}"),
+            (Some(e), None) => e.to_owned(),
+            (None, Some(f)) => f.to_owned(),
+            (None, None) => continue,
+        };
+        match host_id {
+            Some(host) => {
+                map.insert(format!("{host}:{name}"), value.clone());
+                // Also record under the document's declared host `name` when
+                // standalone/host ids differ from the store's host_id column.
+                if let Some(doc_name) = doc.get("name").and_then(|v| v.as_str()) {
+                    if doc_name != host && !doc_name.is_empty() {
+                        map.insert(format!("{doc_name}:{name}"), value.clone());
+                    }
+                }
+                // Bare profile name is populated only for standalone (single
+                // embedded host) when a row has `host_id = NULL`.
+                if doc.get("name").is_some() {
+                    map.entry(name.clone()).or_insert(value);
+                }
+            }
+            None => {
+                map.insert(name.clone(), value);
+            }
+        }
+    }
+}
+
 fn registered_profile_fingerprints(
     store: &keystone_store::Store,
     enrolled: &[(String, String)],
@@ -192,12 +279,27 @@ fn registered_profile_fingerprints(
     for (host_id, _) in enrolled {
         if let Ok(Some(pub_row)) = store.host_publication(host_id) {
             if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&pub_row.config_json) {
-                if let Some(profiles) = doc.get("runtime_profiles").and_then(|v| v.as_object()) {
-                    for (name, val) in profiles {
-                        if let Some(fp) = val.get("build_fingerprint").and_then(|v| v.as_str()) {
-                            map.insert(name.clone(), fp.to_owned());
-                        }
-                    }
+                let Some(profiles) = doc.get("runtime_profiles").and_then(|v| v.as_object()) else {
+                    continue;
+                };
+                for (name, val) in profiles {
+                    let exe = val
+                        .get("executable")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let fp = val
+                        .get("build_fingerprint")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty());
+                    let value = match (exe, fp) {
+                        (Some(e), Some(f)) => format!("{e}|{f}"),
+                        (Some(e), None) => e.to_owned(),
+                        (None, Some(f)) => f.to_owned(),
+                        (None, None) => continue,
+                    };
+                    // Key strictly by `<host_id>:<profile>` so two hosts with
+                    // the same profile name never overwrite one another.
+                    map.insert(format!("{host_id}:{name}"), value);
                 }
             }
         }
@@ -207,8 +309,8 @@ fn registered_profile_fingerprints(
 
 async fn get_hold(State(state): State<Arc<HoldState>>) -> Response {
     let actions = state.actions.clone();
-    let sessions = state.sessions.clone();
-    match tokio::task::spawn_blocking(move || build_snapshot(&actions, sessions.as_deref())).await {
+    let target = state.target.clone();
+    match tokio::task::spawn_blocking(move || build_snapshot(&actions, &target)).await {
         Ok(Ok(snapshot)) => (StatusCode::OK, Json(snapshot)).into_response(),
         Ok(Err(resp)) => *resp,
         Err(_) => hold_error(
@@ -286,11 +388,9 @@ async fn post_resume(State(state): State<Arc<HoldState>>, request: Request) -> R
     let _guard = state.resume_lock.lock().await;
 
     let actions = state.actions.clone();
-    let sessions = state.sessions.clone();
+    let target = state.target.clone();
     let snapshot =
-        match tokio::task::spawn_blocking(move || build_snapshot(&actions, sessions.as_deref()))
-            .await
-        {
+        match tokio::task::spawn_blocking(move || build_snapshot(&actions, &target)).await {
             Ok(Ok(s)) => s,
             Ok(Err(resp)) => return *resp,
             Err(_) => {
@@ -303,35 +403,37 @@ async fn post_resume(State(state): State<Arc<HoldState>>, request: Request) -> R
         };
 
     let hold = state.actions.commands().hold().clone();
-    let now_ms = state
-        .actions
-        .commands()
-        .now_ms()
-        .unwrap_or_else(|_| keystone_protocol::now_unix_ms());
+    // Use wall-clock unix milliseconds consistently across prepare_seal,
+    // HostHoldControl.deadline_unix_ms, and commit_prepared_resume so remote
+    // hosts and local seals share one monotonic epoch.
+    let now_ms = keystone_protocol::now_unix_ms();
 
-    if let Some(sessions) = &state.sessions {
-        resume_server(
-            &state,
-            sessions,
-            &hold,
-            snapshot,
-            &request_id,
-            body.snapshot.as_deref(),
-            &principal_name,
-            now_ms,
-        )
-        .await
-    } else {
-        resume_standalone(
-            &state,
-            &hold,
-            snapshot,
-            &request_id,
-            body.snapshot.as_deref(),
-            &principal_name,
-            now_ms,
-        )
-        .await
+    match &state.target {
+        HoldTarget::Server(sessions) => {
+            resume_server(
+                &state,
+                sessions,
+                &hold,
+                snapshot,
+                &request_id,
+                body.snapshot.as_deref(),
+                &principal_name,
+                now_ms,
+            )
+            .await
+        }
+        HoldTarget::Standalone { .. } => {
+            resume_standalone(
+                &state,
+                &hold,
+                snapshot,
+                &request_id,
+                body.snapshot.as_deref(),
+                &principal_name,
+                now_ms,
+            )
+            .await
+        }
     }
 }
 
@@ -399,11 +501,181 @@ async fn resume_standalone(
     if let Err(err) = hold.verify_snapshot(expected_snapshot, &snapshot.snapshot_fingerprint) {
         return hold_error(StatusCode::CONFLICT, err.code(), err.to_string());
     }
-    let audit_outcome = if hold.is_held() {
+    let was_held = hold.is_held();
+    let audit_outcome = if was_held {
         "acknowledged"
     } else {
         "already_resumed"
     };
+    if let Some(expected_fp) = expected_snapshot {
+        let deadline = keystone_protocol::now_unix_ms().saturating_add(PREPARE_TTL_MS);
+        if was_held {
+            if let Err(err) = hold.prepare_seal(
+                request_id,
+                hold.boot_id(),
+                snapshot.hold_revision,
+                expected_fp,
+                &snapshot.snapshot_fingerprint,
+                deadline,
+                keystone_protocol::now_unix_ms(),
+            ) {
+                return hold_error(StatusCode::CONFLICT, err.code(), err.to_string());
+            }
+        }
+        if let Err(resp) = write_role_audit(
+            &state.actions,
+            RoleAuditRecord {
+                request_id: request_id.to_owned(),
+                principal: principal.to_owned(),
+                role: hold.role(),
+                boot_id: hold.boot_id().to_owned(),
+                snapshot_checked: true,
+                snapshot_fingerprint: snapshot.snapshot_fingerprint.clone(),
+                outcome: audit_outcome.into(),
+            },
+        )
+        .await
+        {
+            hold.cancel_seal(request_id);
+            return *resp;
+        }
+        // ADR 0047 §3: recompute the snapshot AND commit the prepared release
+        // under the local `owned_state` acceptance lock so no Stop, delete, or
+        // config change can slip between comparison and release.
+        let actions = state.actions.clone();
+        let target = state.target.clone();
+        let hold_c = hold.clone();
+        let req_id = request_id.to_owned();
+        let princ = principal.to_owned();
+        let exp_fp = expected_fp.to_owned();
+        let commit_res = tokio::task::spawn_blocking(move || {
+            let standalone_doc = match &target {
+                HoldTarget::Standalone { host_id, document } => {
+                    Some((host_id.as_str(), (document)()))
+                }
+                HoldTarget::Server(_) => None,
+            };
+            let owner = actions.configuration().owned_state().lock().map_err(|_| {
+                (
+                    "internal",
+                    "state lock unavailable".to_owned(),
+                    String::new(),
+                )
+            })?;
+            let mut profiles = BTreeMap::new();
+            if let Some((host_id, doc)) = &standalone_doc {
+                collect_document_profiles(&mut profiles, Some(host_id), doc);
+            }
+            let (waiting, surviving) = owner.store().hold_inventory(&profiles).map_err(|_| {
+                (
+                    "internal",
+                    "could not read hold inventory".to_owned(),
+                    String::new(),
+                )
+            })?;
+            let (resumed_at_ms, resumed_by) = hold_c.resumed_meta();
+            let rechecked = HoldSnapshot::build(
+                hold_c.role(),
+                hold_c.boot_id().to_owned(),
+                hold_c.is_held(),
+                hold_c.hold_revision(),
+                waiting,
+                surviving,
+                Vec::new(),
+                resumed_at_ms,
+                resumed_by,
+            );
+            let commit_now = keystone_protocol::now_unix_ms();
+            let transition = if was_held {
+                hold_c
+                    .commit_prepared_resume(
+                        &req_id,
+                        &princ,
+                        &rechecked.snapshot_fingerprint,
+                        commit_now,
+                    )
+                    .map_err(|err| {
+                        (
+                            err.code(),
+                            err.to_string(),
+                            rechecked.snapshot_fingerprint.clone(),
+                        )
+                    })?
+            } else {
+                hold_c
+                    .release(
+                        &req_id,
+                        &princ,
+                        Some(&exp_fp),
+                        &rechecked.snapshot_fingerprint,
+                        commit_now,
+                    )
+                    .map_err(|err| {
+                        (
+                            err.code(),
+                            err.to_string(),
+                            rechecked.snapshot_fingerprint.clone(),
+                        )
+                    })?
+            };
+            Ok((transition, rechecked.snapshot_fingerprint))
+        })
+        .await;
+        let (transition, final_fp) = match commit_res {
+            Ok(Ok(ok)) => ok,
+            Ok(Err((code, msg, rechecked_fp))) => {
+                if was_held {
+                    let _ = write_role_audit(
+                        &state.actions,
+                        RoleAuditRecord {
+                            request_id: request_id.to_owned(),
+                            principal: principal.to_owned(),
+                            role: hold.role(),
+                            boot_id: hold.boot_id().to_owned(),
+                            snapshot_checked: true,
+                            snapshot_fingerprint: if rechecked_fp.is_empty() {
+                                snapshot.snapshot_fingerprint.clone()
+                            } else {
+                                rechecked_fp
+                            },
+                            outcome: "aborted".into(),
+                        },
+                    )
+                    .await;
+                }
+                let status = if code == "internal" {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                } else {
+                    StatusCode::CONFLICT
+                };
+                return hold_error(status, code, msg);
+            }
+            Err(_) => {
+                hold.cancel_seal(request_id);
+                return hold_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "resume commit task failed",
+                );
+            }
+        };
+        let receipt = ResumeReceipt {
+            api_version: "1".into(),
+            request_id: request_id.to_owned(),
+            role: hold.role(),
+            boot_id: hold.boot_id().to_owned(),
+            hold_revision: transition.hold_revision,
+            held: hold.is_held(),
+            already_resumed: transition.already_resumed,
+            snapshot_fingerprint: final_fp,
+            snapshot_checked: true,
+            resumed_at_ms: transition.resumed_at_ms,
+            resumed_by: transition.resumed_by,
+            hosts: Vec::new(),
+            all_hosts_acknowledged: true,
+        };
+        return (StatusCode::OK, Json(receipt)).into_response();
+    }
     if let Err(resp) = write_role_audit(
         &state.actions,
         RoleAuditRecord {
@@ -411,7 +683,7 @@ async fn resume_standalone(
             principal: principal.to_owned(),
             role: hold.role(),
             boot_id: hold.boot_id().to_owned(),
-            snapshot_checked: expected_snapshot.is_some(),
+            snapshot_checked: false,
             snapshot_fingerprint: snapshot.snapshot_fingerprint.clone(),
             outcome: audit_outcome.into(),
         },
@@ -423,7 +695,7 @@ async fn resume_standalone(
     let transition = match hold.release(
         request_id,
         principal,
-        expected_snapshot,
+        None,
         &snapshot.snapshot_fingerprint,
         now_ms,
     ) {
@@ -439,7 +711,7 @@ async fn resume_standalone(
         held: hold.is_held(),
         already_resumed: transition.already_resumed,
         snapshot_fingerprint: snapshot.snapshot_fingerprint,
-        snapshot_checked: expected_snapshot.is_some(),
+        snapshot_checked: false,
         resumed_at_ms: transition.resumed_at_ms,
         resumed_by: transition.resumed_by,
         hosts: Vec::new(),
@@ -572,10 +844,9 @@ async fn resume_server(
         }
         // Recheck full snapshot under no DB lock before writing the single audit.
         let actions = state.actions.clone();
-        let sess_clone = state.sessions.clone();
+        let target_clone = state.target.clone();
         let recheck =
-            tokio::task::spawn_blocking(move || build_snapshot(&actions, sess_clone.as_deref()))
-                .await;
+            tokio::task::spawn_blocking(move || build_snapshot(&actions, &target_clone)).await;
         let recheck_ok = matches!(&recheck, Ok(Ok(s)) if s.snapshot_fingerprint == expected_fp)
             && (!server_was_held
                 || hold
@@ -629,15 +900,45 @@ async fn resume_server(
             hold.cancel_seal(request_id);
             return *resp;
         }
+        // Recompute the live snapshot immediately before committing so any
+        // mutation that raced after the audit write is caught before opening
+        // the server gate, and record an `aborted` follow-up audit if commit
+        // is refused.
+        let actions = state.actions.clone();
+        let target_commit = state.target.clone();
+        let live_fp =
+            match tokio::task::spawn_blocking(move || build_snapshot(&actions, &target_commit))
+                .await
+            {
+                Ok(Ok(s)) => s.snapshot_fingerprint,
+                _ => String::new(),
+            };
         let transition = if server_was_held {
             match hold.commit_prepared_resume(
                 request_id,
                 principal,
-                expected_fp,
+                &live_fp,
                 keystone_protocol::now_unix_ms(),
             ) {
                 Ok(t) => t,
                 Err(err) => {
+                    let _ = write_role_audit(
+                        &state.actions,
+                        RoleAuditRecord {
+                            request_id: request_id.to_owned(),
+                            principal: principal.to_owned(),
+                            role: hold.role(),
+                            boot_id: hold.boot_id().to_owned(),
+                            snapshot_checked: true,
+                            snapshot_fingerprint: if live_fp.is_empty() {
+                                expected_fp.to_owned()
+                            } else {
+                                live_fp
+                            },
+                            outcome: "aborted".into(),
+                        },
+                    )
+                    .await;
                     cancel_prepared(
                         sessions,
                         &controller_id,
@@ -651,15 +952,37 @@ async fn resume_server(
                 }
             }
         } else {
-            match hold.release(
-                request_id,
-                principal,
-                Some(expected_fp),
-                expected_fp,
-                now_ms,
-            ) {
+            match hold.release(request_id, principal, Some(expected_fp), &live_fp, now_ms) {
                 Ok(t) => t,
-                Err(err) => return hold_error(StatusCode::CONFLICT, err.code(), err.to_string()),
+                Err(err) => {
+                    let _ = write_role_audit(
+                        &state.actions,
+                        RoleAuditRecord {
+                            request_id: request_id.to_owned(),
+                            principal: principal.to_owned(),
+                            role: hold.role(),
+                            boot_id: hold.boot_id().to_owned(),
+                            snapshot_checked: true,
+                            snapshot_fingerprint: if live_fp.is_empty() {
+                                expected_fp.to_owned()
+                            } else {
+                                live_fp
+                            },
+                            outcome: "aborted".into(),
+                        },
+                    )
+                    .await;
+                    cancel_prepared(
+                        sessions,
+                        &controller_id,
+                        hold.boot_id(),
+                        request_id,
+                        principal,
+                        &prepared_hosts,
+                    )
+                    .await;
+                    return hold_error(StatusCode::CONFLICT, err.code(), err.to_string());
+                }
             }
         };
         let mut entries = Vec::new();
@@ -892,9 +1215,19 @@ async fn dispatch_host_resume(
                     detail: Some("host does not support held_start_v1".into()),
                 }
             } else {
-                // Reply lost or host disconnected mid-flight: queue the same
-                // boot-bound request_id so reconnect delivers it idempotently.
-                sessions.queue_pending_host_resume(&host.host_id, ctrl);
+                // Reply lost or host disconnected mid-flight after server
+                // committed: queue an idempotent boot-bound plain `resume`
+                // (no short prepare seal expiry) with the exact same request_id
+                // and host_boot_id so reconnect finishes the approved boot
+                // without applying to a restarted boot.
+                let mut queued = ctrl;
+                if queued.action == "commit_resume" {
+                    queued.action = "resume".into();
+                    queued.deadline_unix_ms = 0;
+                    queued.expected_hold_revision = 0;
+                    queued.expected_effect_fingerprint.clear();
+                }
+                sessions.queue_pending_host_resume(&host.host_id, queued);
                 HostResumeEntry {
                     host_id: host.host_id.clone(),
                     host_name: host.host_name.clone(),

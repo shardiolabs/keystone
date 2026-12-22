@@ -1080,6 +1080,9 @@ pub struct EnvEngineProvider {
     /// ADR 0047 §1: when started with `--hold`, defer engine executable
     /// `--version` probes so no installation code executes before Resume.
     defer_probes: bool,
+    /// ADR 0047 §1: live hold gate bound by `start_standalone_in`, so probes
+    /// run immediately once Resume opens the gate.
+    hold_gate: std::sync::Mutex<Option<Arc<keystone_domain::hold::HoldGate>>>,
 }
 
 impl EnvEngineProvider {
@@ -1090,6 +1093,7 @@ impl EnvEngineProvider {
             document: Default::default(),
             toolchain: Default::default(),
             defer_probes: false,
+            hold_gate: std::sync::Mutex::new(None),
         }
     }
 
@@ -1097,6 +1101,15 @@ impl EnvEngineProvider {
     pub fn with_deferred_probes(mut self, defer: bool) -> Self {
         self.defer_probes = defer;
         self
+    }
+
+    fn probes_deferred(&self) -> bool {
+        if let Ok(guard) = self.hold_gate.lock() {
+            if let Some(gate) = guard.as_ref() {
+                return gate.is_held();
+            }
+        }
+        self.defer_probes
     }
 
     /// Looks for a TensorFold's build toolchain in `search` (a test's own
@@ -1228,7 +1241,7 @@ impl EnvEngineProvider {
         let build_fingerprint = match (fingerprint, settings.build_fingerprint) {
             (Some(registered), _) => registered.to_owned(),
             (None, Some(declared)) => declared,
-            (None, None) if self.defer_probes => "held:unprobed".to_owned(),
+            (None, None) if self.probes_deferred() => "held:unprobed".to_owned(),
             (None, None) => probe_fingerprint(&executable, engine)?,
         };
         let declared_kv = settings.kv_cache;
@@ -1420,6 +1433,12 @@ impl EngineProvider for EnvEngineProvider {
         Arc::new(|association, policy| {
             Arc::new(DurableProcessLaunch::new(association).with_policy(policy))
         })
+    }
+
+    fn bind_hold_gate(&self, gate: Arc<keystone_domain::hold::HoldGate>) {
+        if let Ok(mut guard) = self.hold_gate.lock() {
+            *guard = Some(gate);
+        }
     }
 }
 
@@ -2363,6 +2382,9 @@ async fn start_standalone_in(
     // Owner rule 2026-09-25: the `host:` block's engine settings are the
     // YAML layer of the installation (flag > environment > YAML > default).
     provider.configure(&stated_host)?;
+    // ADR 0047 §1: bind this boot's hold gate so deferred `--version` probes
+    // automatically re-enable once Resume opens the gate.
+    provider.bind_hold_gate(hold_gate.clone());
     // Role-level settings (runtime directory, ports, model store) are the same
     // for every installation, and a role with none still has them.
     let role = provider.role_settings()?;
@@ -2841,6 +2863,32 @@ async fn start_standalone_in(
             declared_host.name.clone(),
         )
     });
+    // ADR 0047 §1: when started with `--hold`, re-probe any deferred
+    // `held:unprobed` engine build fingerprints once Resume opens the gate.
+    if hold {
+        if let Some(control) = &engine_control {
+            let weak_control = Arc::downgrade(control);
+            let weak_gate = Arc::downgrade(&hold_gate);
+            let handle = tokio::runtime::Handle::current();
+            let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            hold_gate.on_change(Arc::new(move || {
+                let Some(gate) = weak_gate.upgrade() else {
+                    return;
+                };
+                if gate.is_held() {
+                    return;
+                }
+                if triggered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+                if let Some(control) = weak_control.upgrade() {
+                    handle.spawn(async move {
+                        let _ = control.reprobe_after_resume().await;
+                    });
+                }
+            }));
+        }
+    }
     let host_admin = match (&engines, &engine_control) {
         (Some(engines), Some(control)) => {
             let role_document = path.clone();

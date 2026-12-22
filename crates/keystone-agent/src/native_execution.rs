@@ -569,6 +569,19 @@ impl NativeHostExecution {
         }
         match &command.action {
             MemberAction::LaunchSingle(plan) | MemberAction::Launch { member: plan, .. } => {
+                if self
+                    .profiles
+                    .for_fingerprint(&plan.host_policy_fingerprint)
+                    .is_some_and(|set| {
+                        set.config
+                            .profiles
+                            .get(&plan.profile_name)
+                            .and_then(|p| p["build_fingerprint"].as_str())
+                            == Some("held:unprobed")
+                    })
+                {
+                    return Err(LaunchVerdict::Refused("unauthorized"));
+                }
                 self.admit_launch_full(command, plan, GpuReading::Now)?
             }
             MemberAction::Park { owned_handle } | MemberAction::Restore { owned_handle, .. } => {
@@ -2700,31 +2713,27 @@ impl NativeHostExecution {
         command: MemberCommand,
         trace: host_spans::StepTrace,
     ) -> Result<pb::MemberExecutionResult, SessionError> {
-        // ADR 0047 §§3–5: Stop/Terminate, Inspect, log tail and request abort
-        // ALWAYS remain available while held or prepared; Terminate invalidates
-        // any active exact-snapshot prepare seal immediately. Every effectful
-        // action (including replayed model probes, checkpoint hashing, source
-        // downloads, group prepare, launch, park and restore) is refused
-        // before any side effect while the host gate is held or sealed.
-        let is_non_effectful = matches!(
-            command.action,
-            MemberAction::Terminate { .. }
-                | MemberAction::Inspect
-                | MemberAction::EngineLogTail(_)
-                | MemberAction::AbortRequest { .. }
-        );
+        // ADR 0047 §§3–5: Stop/Terminate, Inspect, log tail, request abort and
+        // CloseIngress ALWAYS remain available while held or prepared;
+        // Terminate invalidates any active exact-snapshot prepare seal
+        // immediately.
+        let held_or_sealed =
+            self.hold.is_held() || self.hold.is_sealed(keystone_protocol::now_unix_ms());
         if matches!(command.action, MemberAction::Terminate { .. }) {
             self.hold.invalidate_seal();
         }
-        if !is_non_effectful
-            && (self.hold.is_held() || self.hold.is_sealed(keystone_protocol::now_unix_ms()))
+        // Non-journaled effectful actions refuse cleanly with a typed result
+        // before touching files, network, or ports.
+        if held_or_sealed
+            && matches!(
+                command.action,
+                MemberAction::DigestCheckpoint(_)
+                    | MemberAction::MaterializeSource(_)
+                    | MemberAction::Prepare(_)
+                    | MemberAction::Probe { .. }
+            )
         {
-            return self
-                .refused_launch(
-                    &command,
-                    Some(keystone_domain::hold::STARTUP_HELD_CODE.to_owned()),
-                )
-                .await;
+            return self.refused_held(&command).await;
         }
         if let MemberAction::DigestCheckpoint(plan) = &command.action {
             return self.digest_checkpoint(&command, plan).await;
@@ -2750,11 +2759,27 @@ impl NativeHostExecution {
         // SPEC §13.2: fence and duplicate checks first (cheap), then the slow
         // half of admission outside the journal's locks. A replay or a fenced
         // command never measures anything; a refusal is the terminal answer.
+        // ADR 0047: run `precheck` BEFORE the hold refusal for journaled
+        // Launch/Park/Restore so an exact replay of an already-journaled
+        // surviving launch returns its journaled evidence and never retires its
+        // ingress credentials.
         let journal = self.journal.clone();
         let checked = command.clone();
         let fresh = tokio::task::spawn_blocking(move || journal.precheck(session, &checked))
             .await
             .map_err(|_| SessionError)?;
+        if matches!(fresh, Ok(true))
+            && matches!(
+                command.action,
+                MemberAction::LaunchSingle(_)
+                    | MemberAction::Launch { .. }
+                    | MemberAction::Park { .. }
+                    | MemberAction::Restore { .. }
+            )
+            && (self.hold.is_held() || self.hold.is_sealed(keystone_protocol::now_unix_ms()))
+        {
+            return self.refused_held(&command).await;
+        }
         // ADR 0028 §8 (R7, R33): a fresh group Launch runs its Prepare checks
         // again now, before its admission, against the digest its host's
         // DigestCheckpoint measured. One that fails them is refused with the
@@ -3146,7 +3171,7 @@ impl NativeHostExecution {
             result.model_usable = false;
             result.observed_at_unix_ms = now;
         }
-        if result.model_usable {
+        if result.model_usable && !self.hold.is_held() {
             // Exact, still-fresh replay may recover a lost acknowledgement. An
             // in-memory gate lost on host restart is rebuilt only for this scope.
             let owned = match &command.action {
@@ -3165,6 +3190,9 @@ impl NativeHostExecution {
         // dedicated extraction Probe keeps its answer without moving a gate.
         if command.action.launch_plan().is_some() && !result.model_usable {
             result.probe_extraction = None;
+        }
+        if matches!(command.action, MemberAction::Terminate { .. }) {
+            self.hold.notify_changed();
         }
         Ok(result)
     }
@@ -3653,9 +3681,12 @@ impl SessionExecution for NativeHostExecution {
         Box::pin(async move {
             command.verify_digest().map_err(|_| SessionError)?;
             if host.hold.is_held() || host.hold.is_sealed(keystone_protocol::now_unix_ms()) {
-                return Ok(Provisioned::Refused(
-                    keystone_domain::hold::STARTUP_HELD_CODE,
-                ));
+                let code = if host.server_takes_refusal(keystone_domain::hold::STARTUP_HELD_CODE) {
+                    keystone_domain::hold::STARTUP_HELD_CODE
+                } else {
+                    "unauthorized"
+                };
+                return Ok(Provisioned::Refused(code));
             }
             if command.identity.deadline_ms <= keystone_protocol::now_unix_ms()
                 || command.identity.controller_id != host.controller_id
@@ -9281,6 +9312,215 @@ mod tests {
                 .await
                 .is_ok());
         }
+    }
+
+    // ADR 0047 (B1, B2, I1, I2, I6): every effectful MemberAction on a held
+    // NativeHostExecution returns a wire-valid completed refusal (never ending
+    // the session), replays of already-journaled surviving launches keep their
+    // ingress credentials and return journaled evidence, Terminate invalidates
+    // any prepare seal and notifies hold listeners.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn held_native_execution_gates_all_effectful_actions_and_preserves_replays() {
+        let root = directory();
+        let identity_dir = directory();
+        let (base_executor, deployment, policy) =
+            checkpoint_fixture(root.path(), identity_dir.path());
+        let hold = keystone_domain::hold::HoldGate::held(keystone_domain::hold::HoldRole::Host);
+        let executor = base_executor.with_hold(hold.clone());
+        let session = executor.journal.connect().unwrap();
+        executor.connected(session).unwrap();
+
+        let (mut launch_cmd, _launch_plan) = launch_with(&deployment, &policy, "");
+        launch_cmd.identity.payload_digest = launch_cmd.canonical_digest();
+
+        // 1. Fresh LaunchSingle while held -> refused `startup_held` (with cap),
+        //    downgraded `unauthorized` (without cap), and NEVER ends session.
+        executor.server_ready(&keystone_protocol::capabilities::server_capabilities());
+        let res = executor.execute(session, launch_cmd.clone()).await.expect(
+            "fresh LaunchSingle while held must return a completed refusal, not SessionError",
+        );
+        assert_eq!(res.state, "completed");
+        assert_eq!(res.refused, keystone_domain::hold::STARTUP_HELD_CODE);
+        assert!(!res.claim_retained);
+        assert!(!res.model_usable);
+
+        executor.server_ready(&[]);
+        let legacy_res = executor
+            .execute(session, launch_cmd.clone())
+            .await
+            .expect("legacy LaunchSingle while held must downgrade cleanly");
+        assert_eq!(legacy_res.state, "completed");
+        assert_eq!(legacy_res.refused, "unauthorized");
+
+        // 2. B2: DigestCheckpoint, MaterializeSource, Probe, Park, Restore all
+        //    return wire-valid completed results without ending the session
+        //    (for both supporting and legacy servers).
+        let now = keystone_protocol::now_unix_ms();
+
+        // DigestCheckpoint (no-execution hash sentinel).
+        let digest_cmd = MemberCommand {
+            identity: checkpoint_identity("cmd-digest", "checkpoint"),
+            action: MemberAction::DigestCheckpoint(DigestCheckpointPlan {
+                deployment_config: deployment.to_string(),
+                host_policy_fingerprint: policy.clone(),
+                expected_digest: None,
+                size_only: false,
+            }),
+        };
+        for caps in [
+            keystone_protocol::capabilities::server_capabilities(),
+            Vec::new(),
+        ] {
+            executor.server_ready(&caps);
+            let r = executor
+                .execute(session, digest_cmd.clone())
+                .await
+                .expect("held DigestCheckpoint must not fail session");
+            assert_eq!(r.state, "completed");
+            let cp = r.checkpoint.expect("checkpoint evidence present");
+            assert_eq!(cp.state, "refused");
+            assert_eq!(cp.reason, "unauthorized");
+        }
+
+        // MaterializeSource (no-execution download sentinel).
+        let mat_cmd = MemberCommand {
+            identity: checkpoint_identity("cmd-source", "source"),
+            action: MemberAction::MaterializeSource(
+                keystone_protocol::execution::MaterializeSourcePlan {
+                    source_key: "hf:org/model@rev".into(),
+                    deployment_config: deployment.to_string(),
+                    host_policy_fingerprint: policy.clone(),
+                },
+            ),
+        };
+        for caps in [
+            keystone_protocol::capabilities::server_capabilities(),
+            Vec::new(),
+        ] {
+            executor.server_ready(&caps);
+            let r = executor
+                .execute(session, mat_cmd.clone())
+                .await
+                .expect("held MaterializeSource must not fail session");
+            assert_eq!(r.state, "completed");
+            let src = r.source.expect("source evidence present");
+            assert_eq!(src.state, "failed");
+            assert_eq!(src.reason, crate::sources::reason::DENIED);
+        }
+
+        // Probe (must return model_usable=false without sending any HTTP probe).
+        let probe_cmd = MemberCommand {
+            identity: checkpoint_identity("cmd-probe", "ready"),
+            action: MemberAction::Probe {
+                owned_handle: "surviving-handle".into(),
+                max_tokens: None,
+                decision: false,
+                embedding: false,
+                extraction: false,
+            },
+        };
+        let probe_res = executor
+            .execute(session, probe_cmd)
+            .await
+            .expect("held Probe must not fail session");
+        assert_eq!(probe_res.state, "completed");
+        assert!(!probe_res.model_usable);
+        assert_eq!(probe_res.owned_handle, "surviving-handle");
+
+        // Park & Restore while held -> unchanged residency refusal, no session error.
+        executor.server_ready(&keystone_protocol::capabilities::server_capabilities());
+        for action in [
+            MemberAction::Park {
+                owned_handle: "surviving-handle".into(),
+            },
+            MemberAction::Restore {
+                owned_handle: "surviving-handle".into(),
+                checkpoint_digest: String::new(),
+            },
+        ] {
+            let cmd = MemberCommand {
+                identity: checkpoint_identity("cmd-residency", "ready"),
+                action,
+            };
+            let r = executor
+                .execute(session, cmd)
+                .await
+                .expect("held Park/Restore must not fail session");
+            assert_eq!(r.state, "completed");
+            assert_eq!(r.refused, keystone_domain::hold::STARTUP_HELD_CODE);
+            assert_eq!(r.residency.unwrap().state, "unchanged");
+        }
+
+        // 3. B1: Replay of an ALREADY-JOURNALED surviving LaunchSingle while
+        //    held MUST return its journaled result and MUST NOT retire its
+        //    surviving ingress credentials!
+        let replay_cmd = launch_cmd.clone();
+        let scope = executor.scope(&replay_cmd).unwrap();
+        let _provisioned = executor
+            .identities
+            .provision(&scope, replay_cmd.identity.payload_digest, [9u8; 32])
+            .unwrap();
+        let acceptance = executor
+            .journal
+            .accept(session, &replay_cmd, now, &Admit)
+            .unwrap();
+        assert!(matches!(acceptance, crate::journal::Acceptance::Fresh(_)));
+        executor.server_ready(&[]);
+        let replay_res = executor
+            .execute(session, replay_cmd.clone())
+            .await
+            .expect("replayed LaunchSingle while held must return journaled evidence");
+        assert!(
+            replay_res.refused.is_empty(),
+            "replayed surviving launch must NOT be answered as refused: {replay_res:?}"
+        );
+        assert!(
+            executor
+                .identities
+                .load(&scope, replay_cmd.identity.payload_digest)
+                .is_ok(),
+            "replayed surviving launch credentials must NOT be retired while held"
+        );
+
+        // 4. Terminate while held invalidates active prepare seal and notifies
+        //    hold listeners so session.rs pushes a fresh HostHoldReport.
+        let notified = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let notified_c = notified.clone();
+        let _guard = hold.subscribe_change(Arc::new(move || {
+            notified_c.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        hold.prepare_seal(
+            "prep-term",
+            hold.boot_id(),
+            1,
+            "sha256:a",
+            "sha256:a",
+            i64::MAX,
+            now,
+        )
+        .unwrap();
+        assert!(hold.is_sealed(now));
+        let mut term_cmd = MemberCommand {
+            identity: checkpoint_identity("cmd-term", "initializing"),
+            action: MemberAction::Terminate {
+                owned_handle: replay_cmd.identity.command_id.clone(),
+                recorded: Vec::new(),
+            },
+        };
+        term_cmd.identity.payload_digest = term_cmd.canonical_digest();
+        let term_res = executor
+            .execute(session, term_cmd)
+            .await
+            .expect("Terminate must stay available while held");
+        assert_eq!(term_res.state, "completed");
+        assert!(
+            !hold.is_sealed(now),
+            "Terminate must invalidate active prepare seal"
+        );
+        assert!(
+            notified.load(std::sync::atomic::Ordering::SeqCst),
+            "Terminate must notify hold listeners"
+        );
     }
 }
 

@@ -41,6 +41,9 @@ pub struct HostControl {
     /// ADR 0047 §6: optional local administrator token required for host-local
     /// Resume over the owner-protected control socket.
     local_admin_token: Option<String>,
+    /// Serializes local host Resume attempts so exact-snapshot prepare/commit
+    /// stays atomic against concurrent local callers.
+    resume_lock: tokio::sync::Mutex<()>,
 }
 
 fn refused(code: &str, message: impl Into<String>) -> Value {
@@ -72,6 +75,7 @@ impl HostControl {
             hold: keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Host),
             execution: None,
             local_admin_token: None,
+            resume_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -99,6 +103,7 @@ impl HostControl {
             hold,
             execution,
             local_admin_token,
+            resume_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -146,13 +151,20 @@ impl HostControl {
                 );
             }
         }
+        let _guard = self.resume_lock.lock().await;
+        // Bind local audit principal to the local administrative channel so an
+        // arbitrary client string cannot spoof a server/controller identity.
+        let local_principal = {
+            let trimmed = principal.trim();
+            if trimmed.is_empty() || trimmed == "local" || trimmed == "local_admin" {
+                "local_admin".to_owned()
+            } else if trimmed.starts_with("local_admin:") {
+                trimmed.to_owned()
+            } else {
+                format!("local_admin:{trimmed}")
+            }
+        };
         let current = self.hold_snapshot();
-        if let Err(err) = self
-            .hold
-            .verify_snapshot(snapshot, &current.snapshot_fingerprint)
-        {
-            return refused(err.code(), err.to_string());
-        }
         let now_ms = keystone_protocol::now_unix_ms();
         let was_held = self.hold.is_held();
         let audit_outcome = if was_held {
@@ -160,12 +172,100 @@ impl HostControl {
         } else {
             "already_resumed"
         };
+        if let Some(expected_fp) = snapshot {
+            if was_held {
+                if let Err(err) = self.hold.prepare_seal(
+                    request_id,
+                    self.hold.boot_id(),
+                    current.hold_revision,
+                    expected_fp,
+                    &current.snapshot_fingerprint,
+                    now_ms.saturating_add(30_000),
+                    now_ms,
+                ) {
+                    return refused(err.code(), err.to_string());
+                }
+            } else if let Err(err) = self
+                .hold
+                .verify_snapshot(Some(expected_fp), &current.snapshot_fingerprint)
+            {
+                return refused(err.code(), err.to_string());
+            }
+            if let Err(err) = self.journal.record_hold_resumed(
+                request_id,
+                self.hold.boot_id(),
+                &local_principal,
+                "local",
+                true,
+                &current.snapshot_fingerprint,
+                audit_outcome,
+                now_ms,
+            ) {
+                self.hold.cancel_seal(request_id);
+                return refused(
+                    "audit_failed",
+                    format!("could not write host resume audit record; host remains held ({err})"),
+                );
+            }
+            let rechecked = self.hold_snapshot();
+            let commit_now = keystone_protocol::now_unix_ms();
+            let transition = if was_held {
+                match self.hold.commit_prepared_resume(
+                    request_id,
+                    &local_principal,
+                    &rechecked.snapshot_fingerprint,
+                    commit_now,
+                ) {
+                    Ok(transition) => transition,
+                    Err(err) => {
+                        let _ = self.journal.record_hold_resumed(
+                            request_id,
+                            self.hold.boot_id(),
+                            &local_principal,
+                            "local",
+                            true,
+                            &rechecked.snapshot_fingerprint,
+                            "aborted",
+                            commit_now,
+                        );
+                        return refused(err.code(), err.to_string());
+                    }
+                }
+            } else {
+                match self.hold.release(
+                    request_id,
+                    &local_principal,
+                    Some(expected_fp),
+                    &rechecked.snapshot_fingerprint,
+                    commit_now,
+                ) {
+                    Ok(transition) => transition,
+                    Err(err) => return refused(err.code(), err.to_string()),
+                }
+            };
+            let receipt = keystone_domain::hold::ResumeReceipt {
+                api_version: "1".into(),
+                role: keystone_domain::hold::HoldRole::Host,
+                boot_id: self.hold.boot_id().to_owned(),
+                hold_revision: transition.hold_revision,
+                held: self.hold.is_held(),
+                request_id: request_id.to_owned(),
+                already_resumed: transition.already_resumed,
+                snapshot_checked: true,
+                snapshot_fingerprint: rechecked.snapshot_fingerprint,
+                resumed_at_ms: transition.resumed_at_ms,
+                resumed_by: transition.resumed_by,
+                hosts: Vec::new(),
+                all_hosts_acknowledged: true,
+            };
+            return json!({"ok": true, "receipt": receipt});
+        }
         if let Err(err) = self.journal.record_hold_resumed(
             request_id,
             self.hold.boot_id(),
-            principal,
+            &local_principal,
             "local",
-            snapshot.is_some(),
+            false,
             &current.snapshot_fingerprint,
             audit_outcome,
             now_ms,
@@ -177,8 +277,8 @@ impl HostControl {
         }
         let transition = match self.hold.release(
             request_id,
-            principal,
-            snapshot,
+            &local_principal,
+            None,
             &current.snapshot_fingerprint,
             now_ms,
         ) {
@@ -193,7 +293,7 @@ impl HostControl {
             held: self.hold.is_held(),
             request_id: request_id.to_owned(),
             already_resumed: transition.already_resumed,
-            snapshot_checked: snapshot.is_some(),
+            snapshot_checked: false,
             snapshot_fingerprint: current.snapshot_fingerprint,
             resumed_at_ms: transition.resumed_at_ms,
             resumed_by: transition.resumed_by,
@@ -255,6 +355,34 @@ impl HostControl {
             .map_err(|_| refused("internal", "measuring the profiles failed"))
     }
 
+    /// ADR 0047 §1: publish freshly probed host profiles after Resume replaces
+    /// boot-deferred `held:unprobed` placeholders.
+    pub async fn publish_reprobed(&self, config: HostConfig) {
+        let _guard = self.mutation.lock().await;
+        let accepted = self.updates.profiles().accepted();
+        let base = accepted.inventory.clone();
+        let Ok(set) = tokio::task::spawn_blocking(move || ProfileSet::measure(config, &base)).await
+        else {
+            return;
+        };
+        if set.fingerprint == accepted.fingerprint
+            && set.config.held_out_profiles == accepted.config.held_out_profiles
+        {
+            return;
+        }
+        let dropped = removed_profiles(&accepted.config.document, &set.config.document);
+        match self.updates.publish(set, PUBLISH_BOUND).await {
+            PublishOutcome::Accepted | PublishOutcome::RestartRequired => {
+                self.hold.notify_changed();
+            }
+            PublishOutcome::NotConnected => {
+                let _ = self.hold_for_next_session(&dropped).await;
+                self.hold.notify_changed();
+            }
+            _ => {}
+        }
+    }
+
     /// Re-read the document and publish it if it changed (profiles only).
     async fn reload(&self) -> Value {
         if self.hold.is_sealed(keystone_protocol::now_unix_ms()) {
@@ -275,14 +403,22 @@ impl HostControl {
         }
         let dropped = removed_profiles(&accepted.config.document, &set.config.document);
         match self.updates.publish(set, PUBLISH_BOUND).await {
-            PublishOutcome::Accepted => json!({"ok": true, "published": "published"}),
+            PublishOutcome::Accepted => {
+                self.hold.notify_changed();
+                json!({"ok": true, "published": "published"})
+            }
             PublishOutcome::Rejected(reason) => refused("publish_rejected", reason),
             // ADR 0017: a server without live_profile_update; the next role
             // start publishes the document.
             PublishOutcome::RestartRequired => {
+                self.hold.notify_changed();
                 json!({"ok": true, "published": "restart_required"})
             }
-            PublishOutcome::NotConnected => self.hold_for_next_session(&dropped).await,
+            PublishOutcome::NotConnected => {
+                let res = self.hold_for_next_session(&dropped).await;
+                self.hold.notify_changed();
+                res
+            }
             PublishOutcome::SessionEnded => refused(
                 "agent_unreachable",
                 "the control session ended before the server answered; retry",

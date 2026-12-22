@@ -510,17 +510,21 @@ impl HostJournal {
         tx.execute_batch("CREATE TABLE IF NOT EXISTS launch_profiles(command_id TEXT PRIMARY KEY REFERENCES commands(command_id),config_json TEXT NOT NULL,inventory BLOB NOT NULL);")?;
         // ADR 0047 §6: durable host-side audit trail of Resume approvals
         // (server-driven and local administrative), written before opening the
-        // host hold gate. Additive evidence table at schema version 5.
+        // host hold gate. Additive evidence table at schema version 5. Keyed by
+        // (boot_id, request_id, outcome) so a reused request_id across boots
+        // still records a fresh audit row and aborted commits remain distinct
+        // while exact idempotent retries stay deduplicated.
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS host_hold_audits(\
-                request_id TEXT PRIMARY KEY,\
+                request_id TEXT NOT NULL,\
                 boot_id TEXT NOT NULL,\
                 principal TEXT NOT NULL,\
                 controller_id TEXT NOT NULL,\
                 snapshot_checked INTEGER NOT NULL,\
                 snapshot_fingerprint TEXT NOT NULL,\
                 outcome TEXT NOT NULL,\
-                at_unix_ms INTEGER NOT NULL\
+                at_unix_ms INTEGER NOT NULL,\
+                PRIMARY KEY(boot_id, request_id, outcome)\
             );",
         )?;
         let bound: (String, String) = tx.query_row(

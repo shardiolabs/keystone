@@ -527,6 +527,13 @@ impl EngineBindings for InstalledBindings {
         &self,
         work: &InitializeWork,
     ) -> Result<keystone_adapters::resolve::AdapterSpec, CoordinatorError> {
+        // ADR 0047 §1: a deferred `held:unprobed` placeholder fingerprint must
+        // never launch before post-Resume probing replaces it.
+        if work.effective().profile.build_fingerprint == "held:unprobed" {
+            return Err(CoordinatorError::StartupHeld(
+                "engine build fingerprint has not been probed yet after resume; retry once reload finishes".into(),
+            ));
+        }
         self.inner.spec(work)
     }
 

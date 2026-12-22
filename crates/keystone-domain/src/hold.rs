@@ -403,7 +403,25 @@ struct GateInner {
     resumed_by: Option<String>,
     last_request_id: Option<String>,
     seal: Option<PreparedSeal>,
-    listeners: Vec<Arc<dyn Fn() + Send + Sync>>,
+    next_listener_id: u64,
+    listeners: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
+}
+
+/// RAII handle that unregisters a [`HoldGate::subscribe_change`] callback when
+/// dropped (prevents per-session listener leaks on reconnect).
+pub struct HoldChangeGuard {
+    gate: std::sync::Weak<HoldGate>,
+    id: u64,
+}
+
+impl Drop for HoldChangeGuard {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.upgrade() {
+            if let Ok(mut inner) = gate.inner.lock() {
+                inner.listeners.retain(|(id, _)| *id != self.id);
+            }
+        }
+    }
 }
 
 /// Thread-safe, per-boot, in-memory hold gate shared by one role's scheduler,
@@ -448,6 +466,7 @@ impl HoldGate {
                 resumed_by: None,
                 last_request_id: None,
                 seal: None,
+                next_listener_id: 1,
                 listeners: Vec::new(),
             }),
         })
@@ -476,10 +495,43 @@ impl HoldGate {
         (g.resumed_at_ms, g.resumed_by.clone())
     }
 
-    /// Register a callback fired whenever the gate is released or its revision
-    /// changes, so async scheduler/ingress/session loops wake immediately.
+    /// Register a callback fired whenever the gate is released or its waiting /
+    /// surviving hold report may have changed.
     pub fn on_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
-        self.inner.lock().unwrap().listeners.push(listener);
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner.next_listener_id;
+        inner.next_listener_id = inner.next_listener_id.saturating_add(1);
+        inner.listeners.push((id, listener));
+    }
+
+    /// Register a scoped callback removed automatically when the returned
+    /// [`HoldChangeGuard`] drops (used by per-connection session loops).
+    pub fn subscribe_change(
+        self: &Arc<Self>,
+        listener: Arc<dyn Fn() + Send + Sync>,
+    ) -> HoldChangeGuard {
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner.next_listener_id;
+        inner.next_listener_id = inner.next_listener_id.saturating_add(1);
+        inner.listeners.push((id, listener));
+        HoldChangeGuard {
+            gate: Arc::downgrade(self),
+            id,
+        }
+    }
+
+    /// Notify listeners that hold-report state (e.g. after Terminate or profile
+    /// reload) may have changed without altering `held` or `hold_revision`.
+    pub fn notify_changed(&self) {
+        let listeners: Vec<Arc<dyn Fn() + Send + Sync>> = self
+            .inner
+            .lock()
+            .unwrap()
+            .listeners
+            .iter()
+            .map(|(_, f)| f.clone())
+            .collect();
+        self.notify(listeners);
     }
 
     fn notify(&self, listeners: Vec<Arc<dyn Fn() + Send + Sync>>) {
@@ -621,7 +673,10 @@ impl HoldGate {
             g.resumed_at_ms = Some(now_ms);
             g.resumed_by = Some(principal.to_owned());
             g.last_request_id = Some(request_id.to_owned());
-            g.listeners.clone()
+            g.listeners
+                .iter()
+                .map(|(_, f)| f.clone())
+                .collect::<Vec<_>>()
         };
         self.notify(listeners);
         let g = self.inner.lock().unwrap();
@@ -689,7 +744,10 @@ impl HoldGate {
             g.resumed_at_ms = Some(now_ms);
             g.resumed_by = Some(principal.to_owned());
             g.last_request_id = Some(request_id.to_owned());
-            g.listeners.clone()
+            g.listeners
+                .iter()
+                .map(|(_, f)| f.clone())
+                .collect::<Vec<_>>()
         };
         self.notify(listeners);
         let g = self.inner.lock().unwrap();

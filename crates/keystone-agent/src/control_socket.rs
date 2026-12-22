@@ -106,21 +106,29 @@ impl ControlRequest {
                 let request_id = object
                     .get("request_id")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
                     .ok_or("resume needs a request_id")?;
                 let principal = object
                     .get("principal")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
                     .ok_or("resume needs a principal")?;
                 let snapshot = match object.get("snapshot") {
                     None | Some(Value::Null) => None,
-                    Some(Value::String(s)) if !s.is_empty() && s.len() <= 128 => Some(s.clone()),
+                    Some(Value::String(s))
+                        if !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control) =>
+                    {
+                        Some(s.clone())
+                    }
                     _ => return Err("invalid snapshot".into()),
                 };
                 let auth_token = match object.get("auth_token") {
                     None | Some(Value::Null) => None,
-                    Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 => Some(s.clone()),
+                    Some(Value::String(s))
+                        if !s.is_empty() && s.len() <= 256 && !s.chars().any(char::is_control) =>
+                    {
+                        Some(s.clone())
+                    }
                     _ => return Err("invalid auth_token".into()),
                 };
                 Ok(Self::Resume {

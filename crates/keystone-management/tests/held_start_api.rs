@@ -102,7 +102,9 @@ struct Harness {
     source_calls: Arc<AtomicUsize>,
     engine_calls: Arc<AtomicUsize>,
     owner: SharedCoordinatorState,
+    host_doc: Arc<Mutex<Value>>,
     deployment_id: String,
+    fence: keystone_store::lifecycle::DeploymentFence,
     revision: i64,
 }
 
@@ -147,8 +149,9 @@ async fn held_harness() -> Harness {
     ))
     .unwrap();
     let host = document["input"]["host"].clone();
+    let host_doc = Arc::new(Mutex::new(host.clone()));
     let configuration =
-        Arc::new(SharedConfigurationSource::new(owner.clone(), host.clone(), "owner").unwrap());
+        Arc::new(SharedConfigurationSource::new(owner.clone(), host, "owner").unwrap());
     let switcher = Arc::new(keystone_controller::switching::Switcher::new(
         worker.commands(),
         Default::default(),
@@ -179,7 +182,10 @@ async fn held_harness() -> Harness {
             owner: owner.clone(),
             host: StandaloneHost {
                 host_id: "lab".into(),
-                document: Arc::new(move || host.clone()),
+                document: {
+                    let host_doc = host_doc.clone();
+                    Arc::new(move || host_doc.lock().unwrap().clone())
+                },
                 installations,
                 domains: Arc::new(|| Box::pin(async { Vec::new() })),
                 memory_warnings: Default::default(),
@@ -220,7 +226,9 @@ async fn held_harness() -> Harness {
         source_calls,
         engine_calls,
         owner,
+        host_doc,
         deployment_id: f.fence.deployment_id.clone(),
+        fence: f.fence.clone(),
         revision,
     }
 }
@@ -622,4 +630,62 @@ async fn resume_refuses_desktop_grants_and_inference_keys_but_allows_browser_ses
         .unwrap()
         .starts_with("ui_session:"));
     assert!(!h.hold.is_held());
+}
+
+// T24 (ADR 0047 I3): Standalone GET /management/v1/hold populates
+// registration_match from the embedded host's registered profiles (`mismatch`
+// when registered executable/fingerprint differs, `match` when it matches, and
+// `missing` when the profile is absent — never unconditionally `missing`).
+#[tokio::test]
+async fn standalone_hold_view_computes_registration_match_from_embedded_host() {
+    let h = held_harness().await;
+    // Queue a planned Initialize run so waiting_effects carries a row for the
+    // fixture deployment whose frozen profile is `/bin/true (qualification-fake-v1)`.
+    {
+        let owner = h.owner.lock().unwrap();
+        owner
+            .store()
+            .accept_start(owner.session(), &h.fence, 1_900, 1_900 + 60_000)
+            .expect("planned initialize run accepted");
+    }
+    let query_match = || async {
+        let (st, hold_view) = send_json(
+            &h.router,
+            Method::GET,
+            "/management/v1/hold",
+            Some(ADMIN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "hold_view={hold_view}");
+        hold_view["waiting_effects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|w| w["deployment_id"].as_str() == Some(h.deployment_id.as_str()))
+            .expect("expected waiting_effects row for queued initialize")["registration_match"]
+            .as_str()
+            .map(str::to_owned)
+    };
+
+    // 1. Default golden host doc has a different executable/fingerprint -> `mismatch`.
+    assert_eq!(query_match().await.as_deref(), Some("mismatch"));
+
+    // 2. Matching executable + build_fingerprint on standalone host doc -> `match`.
+    {
+        let mut doc = h.host_doc.lock().unwrap();
+        let profiles = doc["runtime_profiles"].as_object_mut().unwrap();
+        for profile in profiles.values_mut() {
+            profile["executable"] = json!("/bin/true");
+            profile["build_fingerprint"] = json!("qualification-fake-v1");
+        }
+    }
+    assert_eq!(query_match().await.as_deref(), Some("match"));
+
+    // 3. Profile removed from standalone host doc -> `missing`.
+    {
+        let mut doc = h.host_doc.lock().unwrap();
+        doc["runtime_profiles"] = json!({});
+    }
+    assert_eq!(query_match().await.as_deref(), Some("missing"));
 }
