@@ -55,6 +55,16 @@ pub struct EngineGauges {
     pub kv_usage_ppm: u32,
 }
 
+/// ADR 0042 A2: cumulative speculative decoding counters from one successful
+/// loopback `/metrics` scrape. Each field is `None` when the engine did not
+/// export it (unknown, never zero).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct SpeculationView {
+    pub draft_tokens: Option<u64>,
+    pub accepted_tokens: Option<u64>,
+    pub drafts: Option<u64>,
+}
+
 /// The latest load sample for one instance, as the router reads it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct LoadView {
@@ -79,6 +89,10 @@ pub struct LoadView {
     /// the engine reports for this launch, when it reports one. An
     /// observation for status, never an admission bound.
     pub max_running: Option<u32>,
+    /// ADR 0042 A2: cumulative speculative decoding counters reported by the
+    /// engine on loopback `/metrics`, when exported. Read-only status
+    /// telemetry; never routing, readiness, admission or release evidence.
+    pub speculation: Option<SpeculationView>,
 }
 
 impl LoadView {
@@ -96,6 +110,7 @@ struct Entry {
     ingress_in_flight: u32,
     engine: Option<EngineGauges>,
     max_running: Option<u32>,
+    speculation: Option<SpeculationView>,
 }
 
 /// ADR 0033 §12: the latest cache figures of one instance's private LMCache
@@ -215,6 +230,11 @@ impl LoadTable {
                         kv_usage_ppm: e.kv_usage_ppm,
                     }),
                     max_running: sample.max_running,
+                    speculation: sample.speculation.map(|s| SpeculationView {
+                        draft_tokens: s.draft_tokens,
+                        accepted_tokens: s.accepted_tokens,
+                        drafts: s.drafts,
+                    }),
                 },
             );
             outcome.applied += 1;
@@ -397,6 +417,7 @@ fn view(key: &InstanceKey, entry: &Entry, age_ms: i64) -> LoadView {
         ingress_in_flight: entry.ingress_in_flight,
         engine: entry.engine,
         max_running: entry.max_running,
+        speculation: entry.speculation,
     }
 }
 
@@ -421,6 +442,7 @@ mod tests {
             }),
             latency: None,
             max_running: None,
+            speculation: None,
         }
     }
     fn report(host: &str, samples: Vec<LoadSample>) -> LoadReport {
@@ -450,6 +472,7 @@ mod tests {
                 kv_usage_ppm: 0,
             }),
             max_running: None,
+            speculation: None,
         };
         let proves = |view: &LoadView| proves_quiescence(view, "h1", "launch", 2, NOW);
         assert!(proves(&idle));
@@ -830,5 +853,52 @@ mod tests {
         table.forget_host("h1");
         assert!(table.lmcache_at(&key("d", 2), NOW).is_none());
         assert_eq!(table.lmcache_at(&key("e", 1), NOW).unwrap().hits, Some(3));
+    }
+
+    // T51 T34 (ADR 0042 A2): speculation counters travel with their sample
+    // under the same generation-fencing, staleness and retention bounds, and
+    // never alter quiescence checks.
+    #[test]
+    fn speculation_counters_follow_generation_fencing_and_staleness() {
+        use keystone_protocol::reports::SpeculationCounters;
+        let table = LoadTable::new();
+        let mut s = sample("d", 4, NOW, 0);
+        s.ingress_in_flight = 0;
+        s.engine = Some(EngineLoad {
+            running: 0,
+            waiting: 0,
+            kv_usage_ppm: 0,
+        });
+        s.speculation = Some(SpeculationCounters {
+            draft_tokens: Some(120),
+            accepted_tokens: Some(90),
+            drafts: None,
+        });
+        table.accept("h1", report("h1", vec![s]), NOW).unwrap();
+        let fresh = table
+            .sample_at(&InstanceKey::new("d", 4), NOW + 500)
+            .unwrap();
+        assert!(fresh.fresh);
+        assert_eq!(
+            fresh.speculation,
+            Some(SpeculationView {
+                draft_tokens: Some(120),
+                accepted_tokens: Some(90),
+                drafts: None,
+            })
+        );
+        assert!(proves_quiescence(&fresh, "h1", "launch-d-4", 4, NOW));
+        assert!(table
+            .sample_at(&InstanceKey::new("d", 5), NOW + 500)
+            .is_none());
+
+        let stale = table
+            .sample_at(&InstanceKey::new("d", 4), NOW + LOAD_STALE_AFTER_MS + 1)
+            .unwrap();
+        assert!(!stale.fresh);
+        assert_eq!(stale.speculation, fresh.speculation);
+        assert!(table
+            .sample_at(&InstanceKey::new("d", 4), NOW + LOAD_RETAIN_MS + 1)
+            .is_none());
     }
 }

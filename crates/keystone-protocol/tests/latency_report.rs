@@ -17,6 +17,7 @@ fn sample(latency: Option<SampleLatency>) -> LoadSample {
         engine: None,
         latency,
         max_running: None,
+        speculation: None,
     }
 }
 fn wire(latency: Option<SampleLatency>) -> pb::ReportLoad {

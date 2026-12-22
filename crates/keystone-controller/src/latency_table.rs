@@ -157,6 +157,7 @@ mod tests {
                 ingress_in_flight: 0,
                 engine: None,
                 max_running: None,
+                speculation: None,
                 latency: Some(SampleLatency {
                     engine: Some("vllm".into()),
                     histograms: vec![(series.into(), h)],

@@ -326,6 +326,7 @@ async fn many_scopes_split_into_bounded_reports() {
             engine: None,
             latency: None,
             max_running: None,
+            speculation: None,
         })
         .collect();
     let batched = load::batch("host", big);
@@ -1433,4 +1434,245 @@ async fn a_native_tensorfold_sample_reads_idle_without_health() {
         .latency
         .as_ref()
         .is_none_or(|l| l.engine.as_deref() == Some("tensorfold")));
+}
+
+// T51 T17 (ADR 0042 A2): cumulative speculation counters are read strictly from
+// the audited per-engine exposition names, summing across labels without
+// retaining any label, never double-counting TensorFold mirrors, never
+// approximating from SGLang moving-average gauges, and rejecting negative,
+// fractional, non-finite, or overflowing values.
+#[test]
+fn parse_speculation_counters_reads_vllm_llamacpp_and_tensorfold_only() {
+    use keystone_protocol::reports::SpeculationCounters;
+
+    let vllm_multi_core = "\
+vllm:num_requests_running{engine=\"0\",model_name=\"m\"} 1.0
+vllm:num_requests_waiting{engine=\"0\",model_name=\"m\"} 0.0
+vllm:kv_cache_usage_perc{engine=\"0\",model_name=\"m\"} 0.25
+vllm:spec_decode_num_draft_tokens_total{engine=\"0\",model_name=\"m\"} 100.0
+vllm:spec_decode_num_draft_tokens_total{engine=\"1\",model_name=\"m\"} 1.2e+03
+vllm:spec_decode_num_accepted_tokens_total{engine=\"0\",model_name=\"m\"} 75.0
+vllm:spec_decode_num_accepted_tokens_total{engine=\"1\",model_name=\"m\"} 900.0
+vllm:spec_decode_num_drafts_total{engine=\"0\",model_name=\"m\"} 25.0
+vllm:spec_decode_num_drafts_total{engine=\"1\",model_name=\"m\"} 300.0
+";
+    assert_eq!(
+        load::parse_speculation_counters(vllm_multi_core),
+        Some(SpeculationCounters {
+            draft_tokens: Some(1300),
+            accepted_tokens: Some(975),
+            drafts: Some(325),
+        })
+    );
+
+    let vllm_without_spec = "\
+vllm:num_requests_running{model_name=\"m\"} 1.0
+vllm:num_requests_waiting{model_name=\"m\"} 0.0
+vllm:kv_cache_usage_perc{model_name=\"m\"} 0.25
+";
+    assert_eq!(load::parse_speculation_counters(vllm_without_spec), None);
+
+    let llamacpp_zeros = "\
+llamacpp:requests_processing 0
+llamacpp:requests_deferred 0
+llamacpp:spec_decode_num_draft_tokens_total 0
+llamacpp:spec_decode_num_accepted_tokens_total 0
+llamacpp:spec_decode_num_drafts_total 0
+";
+    assert_eq!(
+        load::parse_speculation_counters(llamacpp_zeros),
+        Some(SpeculationCounters {
+            draft_tokens: Some(0),
+            accepted_tokens: Some(0),
+            drafts: Some(0),
+        })
+    );
+
+    // TensorFold native emits `mtp_*_total` AND mirrors `spec_decode_*_total`
+    // (and may also mirror vLLM gauges); primary wins once, never doubled,
+    // and `drafts` stays None.
+    let tensorfold_mirrored = "\
+tensorfold:requests_running 1
+tensorfold:requests_waiting 0
+tensorfold:kv_cache_usage_ratio{pool=\"0\"} 0.1
+tensorfold:mtp_drafted_total 120
+tensorfold:mtp_accepted_total 90
+tensorfold:spec_decode_num_draft_tokens_total 120
+tensorfold:spec_decode_num_accepted_tokens_total 90
+vllm:num_requests_running 1
+vllm:num_requests_waiting 0
+vllm:kv_cache_usage_perc 0.1
+vllm:spec_decode_num_draft_tokens_total 999
+vllm:spec_decode_num_accepted_tokens_total 999
+vllm:spec_decode_num_drafts_total 999
+";
+    assert_eq!(
+        load::parse_speculation_counters(tensorfold_mirrored),
+        Some(SpeculationCounters {
+            draft_tokens: Some(120),
+            accepted_tokens: Some(90),
+            drafts: None,
+        })
+    );
+
+    // Mirror fallback applies only when `mtp_*_total` is completely absent.
+    let tensorfold_mirror_only = "\
+tensorfold:requests_running 0
+tensorfold:requests_waiting 0
+tensorfold:kv_cache_usage_ratio 0.0
+tensorfold:spec_decode_num_draft_tokens_total 40
+tensorfold:spec_decode_num_accepted_tokens_total 30
+";
+    assert_eq!(
+        load::parse_speculation_counters(tensorfold_mirror_only),
+        Some(SpeculationCounters {
+            draft_tokens: Some(40),
+            accepted_tokens: Some(30),
+            drafts: None,
+        })
+    );
+
+    // A malformed primary does not silently switch to the mirror.
+    let tensorfold_bad_primary = "\
+tensorfold:requests_running 0
+tensorfold:requests_waiting 0
+tensorfold:kv_cache_usage_ratio 0.0
+tensorfold:mtp_drafted_total -1
+tensorfold:spec_decode_num_draft_tokens_total 40
+tensorfold:mtp_accepted_total 30
+";
+    assert_eq!(
+        load::parse_speculation_counters(tensorfold_bad_primary),
+        Some(SpeculationCounters {
+            draft_tokens: None,
+            accepted_tokens: Some(30),
+            drafts: None,
+        })
+    );
+
+    // SGLang exports moving-average gauges, never cumulative token counters.
+    let sglang_gauges = "\
+sglang:num_running_reqs 1
+sglang:num_queue_reqs 0
+sglang:token_usage 0.2
+sglang:spec_accept_length 2.7
+sglang:spec_accept_rate 0.68
+";
+    assert_eq!(load::parse_speculation_counters(sglang_gauges), None);
+
+    // Fractional, negative, `-0.0`, non-finite, and oversized values are
+    // rejected as unknown rather than rounded or coerced to zero.
+    for bad in ["-5", "-0.0", "12.5", "NaN", "+Inf", "1e20"] {
+        let body = format!(
+            "vllm:num_requests_running 1\n\
+             vllm:num_requests_waiting 0\n\
+             vllm:kv_cache_usage_perc 0.1\n\
+             vllm:spec_decode_num_draft_tokens_total {bad}\n"
+        );
+        assert_eq!(load::parse_speculation_counters(&body), None, "bad={bad}");
+    }
+}
+
+// T51 T17 (ADR 0042 A2): LoadReporter attaches speculation counters only when
+// the scrape succeeded for a built-in or TensorFold native launch; a failed
+// llama.cpp `/slots` read or a custom engine emits no speculation counters and
+// every produced report passes wire validation.
+#[tokio::test]
+async fn load_reporter_attaches_speculation_counters_for_scraped_engines_only() {
+    use keystone_protocol::reports::SpeculationCounters;
+    use load::LaunchSignal;
+
+    let native = [9; 32];
+    let vllm_body = "\
+vllm:num_requests_running{model_name=\"m\"} 2.0
+vllm:num_requests_waiting{model_name=\"m\"} 0.0
+vllm:kv_cache_usage_perc{model_name=\"m\"} 0.1
+vllm:spec_decode_num_draft_tokens_total{model_name=\"m\"} 80.0
+vllm:spec_decode_num_accepted_tokens_total{model_name=\"m\"} 60.0
+vllm:spec_decode_num_drafts_total{model_name=\"m\"} 20.0
+";
+    let vllm_addr = engine(native, vllm_body, Duration::ZERO).await;
+
+    let tf_body = "\
+tensorfold:requests_running 0
+tensorfold:requests_waiting 0
+tensorfold:kv_cache_usage_ratio 0.0
+tensorfold:mtp_drafted_total 50
+tensorfold:mtp_accepted_total 35
+tensorfold:spec_decode_num_draft_tokens_total 50
+tensorfold:spec_decode_num_accepted_tokens_total 35
+";
+    let (tf_addr, _) = tensorfold_native(tf_body).await;
+
+    let llama_metrics = "\
+llamacpp:requests_processing 1
+llamacpp:requests_deferred 0
+llamacpp:spec_decode_num_draft_tokens_total 40
+llamacpp:spec_decode_num_accepted_tokens_total 28
+llamacpp:spec_decode_num_drafts_total 10
+";
+    let llama_ok_router = Router::new()
+        .route("/metrics", get(move || async move { llama_metrics }))
+        .route(
+            "/slots",
+            get(|| async { r#"[{"n_ctx":4096,"is_processing":true,"n_prompt_tokens":512}]"# }),
+        );
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llama_ok = l1.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l1, llama_ok_router).await.unwrap() });
+
+    let llama_fail_router = Router::new()
+        .route("/metrics", get(move || async move { llama_metrics }))
+        .route(
+            "/slots",
+            get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+    let l2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let llama_fail = l2.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l2, llama_fail_router).await.unwrap() });
+
+    let source = std::sync::Arc::new(Launches(vec![
+        ("a-vllm", vllm_addr, native, LaunchSignal::Builtin),
+        ("b-tf", tf_addr, native, LaunchSignal::TensorfoldNative),
+        ("c-llama-ok", llama_ok, native, LaunchSignal::Builtin),
+        (
+            "d-llama-slots-fail",
+            llama_fail,
+            native,
+            LaunchSignal::Builtin,
+        ),
+        ("e-custom", vllm_addr, native, LaunchSignal::Custom(None)),
+    ]));
+    let reporter = LoadReporter::new(source, "host".into()).unwrap();
+    let all = samples(reporter.reports().await);
+    let by_dep: std::collections::BTreeMap<&str, &LoadSample> =
+        all.iter().map(|s| (s.deployment_id.as_str(), s)).collect();
+    assert_eq!(
+        by_dep["a-vllm"].speculation,
+        Some(SpeculationCounters {
+            draft_tokens: Some(80),
+            accepted_tokens: Some(60),
+            drafts: Some(20),
+        })
+    );
+    assert_eq!(
+        by_dep["b-tf"].speculation,
+        Some(SpeculationCounters {
+            draft_tokens: Some(50),
+            accepted_tokens: Some(35),
+            drafts: None,
+        })
+    );
+    assert_eq!(
+        by_dep["c-llama-ok"].speculation,
+        Some(SpeculationCounters {
+            draft_tokens: Some(40),
+            accepted_tokens: Some(28),
+            drafts: Some(10),
+        })
+    );
+    assert!(by_dep["d-llama-slots-fail"].engine.is_none());
+    assert_eq!(by_dep["d-llama-slots-fail"].speculation, None);
+    assert!(by_dep["e-custom"].engine.is_none());
+    assert_eq!(by_dep["e-custom"].speculation, None);
 }

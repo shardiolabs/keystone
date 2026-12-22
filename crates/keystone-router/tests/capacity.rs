@@ -63,6 +63,7 @@ fn sample(generation: i64, max_running: Option<u32>) -> LoadSample {
         }),
         latency: None,
         max_running,
+        speculation: None,
     }
 }
 
@@ -316,4 +317,76 @@ fn the_load_read_carries_each_instances_lmcache_sample_from_its_own_host() {
     assert!(unread["deployments"][0]["instances"][0]
         .get("lmcache")
         .is_none());
+}
+
+// T51 T19 T34 (ADR 0042 A2): `GET /management/v1/metrics/load` carries
+// engine-reported speculation counters under `sample.speculation` when
+// reported, with `null` for an unexported subfield, and omits `speculation`
+// completely when none were reported.
+#[test]
+fn the_load_read_carries_speculation_counters_only_when_reported() {
+    use keystone_protocol::reports::SpeculationCounters;
+    let inflight = InFlight::default();
+    let loads = LoadTable::new();
+    let mut with_spec = sample(7, None);
+    with_spec.speculation = Some(SpeculationCounters {
+        draft_tokens: Some(120),
+        accepted_tokens: Some(90),
+        drafts: None,
+    });
+    let plain = sample(8, None);
+    loads
+        .accept(
+            "h1",
+            LoadReport {
+                host_id: "h1".into(),
+                samples: vec![with_spec],
+                lmcache: Vec::new(),
+            },
+            NOW,
+        )
+        .unwrap();
+    loads
+        .accept(
+            "h2",
+            LoadReport {
+                host_id: "h2".into(),
+                samples: vec![plain],
+                lmcache: Vec::new(),
+            },
+            NOW,
+        )
+        .unwrap();
+    let deployments = [deployment()];
+    let report = capacity_report(&deployments, &inflight, 32, Some(&loads), NOW + 500);
+    let instances = &report["deployments"][0]["instances"];
+    assert_eq!(
+        instances[0]["sample"]["speculation"],
+        json!({
+            "draft_tokens": 120,
+            "accepted_tokens": 90,
+            "drafts": null,
+        })
+    );
+    assert!(
+        instances[1]["sample"].get("speculation").is_none(),
+        "absent counters stay omitted: {instances}"
+    );
+    assert_eq!(instances[2]["sample"], json!(null));
+
+    let stale = capacity_report(
+        &deployments,
+        &inflight,
+        32,
+        Some(&loads),
+        NOW + LOAD_STALE_AFTER_MS + 1,
+    );
+    assert_eq!(
+        stale["deployments"][0]["instances"][0]["sample"]["fresh"],
+        false
+    );
+    assert_eq!(
+        stale["deployments"][0]["instances"][0]["sample"]["speculation"]["accepted_tokens"],
+        90
+    );
 }

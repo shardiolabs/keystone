@@ -116,7 +116,7 @@ fn instance_report(
 }
 
 fn sample_report(view: &LoadView) -> Value {
-    json!({
+    let mut sample = json!({
         "sampled_at_ms": view.sampled_at_ms,
         "age_ms": view.age_ms,
         "fresh": view.fresh,
@@ -126,5 +126,16 @@ fn sample_report(view: &LoadView) -> Value {
             "waiting": engine.waiting,
             "kv_usage_ppm": engine.kv_usage_ppm,
         })),
-    })
+    });
+    // ADR 0042 A2: read-only cumulative speculation counters, emitted only
+    // when the engine exported at least one; omitted when absent so unknown
+    // never becomes zero.
+    if let Some(speculation) = view.speculation {
+        sample["speculation"] = json!({
+            "draft_tokens": speculation.draft_tokens,
+            "accepted_tokens": speculation.accepted_tokens,
+            "drafts": speculation.drafts,
+        });
+    }
+    sample
 }

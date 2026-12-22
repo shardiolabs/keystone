@@ -33,8 +33,8 @@ use keystone_domain::latency::{Histogram, MAX_BUCKETS};
 use keystone_protocol::{
     pb,
     reports::{
-        EngineLoad, LmcacheSample, LoadReport, LoadSample, SampleLatency, KV_USAGE_PPM_FULL,
-        MAX_LOAD_GAUGE, MAX_LOAD_REPORT_BYTES, MAX_LOAD_SAMPLES,
+        EngineLoad, LmcacheSample, LoadReport, LoadSample, SampleLatency, SpeculationCounters,
+        KV_USAGE_PPM_FULL, MAX_LOAD_GAUGE, MAX_LOAD_REPORT_BYTES, MAX_LOAD_SAMPLES,
     },
 };
 use std::{
@@ -463,6 +463,99 @@ pub fn parse_histogram(text: &str, metric: &str) -> Option<Histogram> {
     }
     let (bounds, cumulative): (Vec<f64>, Vec<u64>) = by_le.into_iter().unzip();
     Histogram::from_cumulative(bounds, &cumulative, total, sum.max(0.0)).ok()
+}
+
+/// ADR 0042 A2: cumulative speculative decoding counter names pinned to the
+/// audited engine sources.
+/// vLLM v0.35.0 `vllm/v1/spec_decode/metrics.py` (absent when speculation is off).
+const VLLM_SPEC_DRAFT_TOKENS: &str = "vllm:spec_decode_num_draft_tokens_total";
+const VLLM_SPEC_ACCEPTED_TOKENS: &str = "vllm:spec_decode_num_accepted_tokens_total";
+const VLLM_SPEC_DRAFTS: &str = "vllm:spec_decode_num_drafts_total";
+/// llama.cpp v1.1.0 (`17152752`) `tools/server/server-task.cpp:1605-1616`.
+const LLAMACPP_SPEC_DRAFT_TOKENS: &str = "llamacpp:spec_decode_num_draft_tokens_total";
+const LLAMACPP_SPEC_ACCEPTED_TOKENS: &str = "llamacpp:spec_decode_num_accepted_tokens_total";
+const LLAMACPP_SPEC_DRAFTS: &str = "llamacpp:spec_decode_num_drafts_total";
+/// TensorFold native v1.3.7 and v1.4.7 `zig/src/server/metrics.zig:153-154,
+/// 228-229, 254-255`: `mtp_*_total` is mirrored under `spec_decode_*_total`
+/// with the same values, so `mtp_*_total` is read first and the mirror is a
+/// fallback only when `mtp_*_total` is absent. TensorFold exports no
+/// draft-round counter.
+const TENSORFOLD_SPEC_DRAFT_TOKENS: &str = "tensorfold:mtp_drafted_total";
+const TENSORFOLD_SPEC_ACCEPTED_TOKENS: &str = "tensorfold:mtp_accepted_total";
+const TENSORFOLD_SPEC_DRAFT_TOKENS_MIRROR: &str = "tensorfold:spec_decode_num_draft_tokens_total";
+const TENSORFOLD_SPEC_ACCEPTED_TOKENS_MIRROR: &str =
+    "tensorfold:spec_decode_num_accepted_tokens_total";
+
+/// An exact integer counter value: finite, non-negative (rejecting `-0.0`),
+/// zero fractional part, and within the exact integer range of `f64`.
+fn exact_counter_value(value: f64) -> Option<u64> {
+    (value.is_finite() && !value.is_sign_negative() && value <= 9.0e15 && value.fract() == 0.0)
+        .then_some(value as u64)
+}
+
+/// Sum of every series of exact metric `name` (summing across labels such as
+/// engine core or model without keeping any label). `None` when absent,
+/// malformed, negative, fractional, non-finite, or overflowing.
+fn exact_counter_sum(text: &str, name: &str) -> Option<u64> {
+    let series = labelled(text, name).ok()?;
+    if series.is_empty() {
+        return None;
+    }
+    series.into_iter().try_fold(0_u64, |sum, (_, value)| {
+        sum.checked_add(exact_counter_value(value)?)
+    })
+}
+
+/// Read `primary` when present in `text`, falling back to `fallback` only when
+/// `primary` is completely absent (so a malformed primary never silently
+/// switches to a mirror, and both are never summed together).
+fn exact_counter_with_fallback(text: &str, primary: &str, fallback: &str) -> Option<u64> {
+    match labelled(text, primary) {
+        Ok(series) if !series.is_empty() => {
+            series.into_iter().try_fold(0_u64, |sum, (_, value)| {
+                sum.checked_add(exact_counter_value(value)?)
+            })
+        }
+        Ok(_) => exact_counter_sum(text, fallback),
+        Err(()) => None,
+    }
+}
+
+/// ADR 0042 A2: cumulative speculative decoding counters from one `/metrics`
+/// body, dispatched by the one engine family whose load gauges parse.
+/// SGLang v1.0.0 exports moving-average gauges rather than cumulative counters
+/// (`python/sglang/srt/observability/metrics_collector.py`) and returns `None`.
+/// Returns `None` whenever no counter is present or parseable: unknown, never
+/// zero.
+pub fn parse_speculation_counters(text: &str) -> Option<SpeculationCounters> {
+    let (family, _, _) = family_of(text)?;
+    let counters = match family {
+        "vllm" => SpeculationCounters {
+            draft_tokens: exact_counter_sum(text, VLLM_SPEC_DRAFT_TOKENS),
+            accepted_tokens: exact_counter_sum(text, VLLM_SPEC_ACCEPTED_TOKENS),
+            drafts: exact_counter_sum(text, VLLM_SPEC_DRAFTS),
+        },
+        "llamacpp" => SpeculationCounters {
+            draft_tokens: exact_counter_sum(text, LLAMACPP_SPEC_DRAFT_TOKENS),
+            accepted_tokens: exact_counter_sum(text, LLAMACPP_SPEC_ACCEPTED_TOKENS),
+            drafts: exact_counter_sum(text, LLAMACPP_SPEC_DRAFTS),
+        },
+        "tensorfold" => SpeculationCounters {
+            draft_tokens: exact_counter_with_fallback(
+                text,
+                TENSORFOLD_SPEC_DRAFT_TOKENS,
+                TENSORFOLD_SPEC_DRAFT_TOKENS_MIRROR,
+            ),
+            accepted_tokens: exact_counter_with_fallback(
+                text,
+                TENSORFOLD_SPEC_ACCEPTED_TOKENS,
+                TENSORFOLD_SPEC_ACCEPTED_TOKENS_MIRROR,
+            ),
+            drafts: None,
+        },
+        _ => return None,
+    };
+    (!counters.is_empty()).then_some(counters)
 }
 
 /// SPEC §17 (M80): the engine family of one `/metrics` body and its latency
@@ -1120,6 +1213,15 @@ impl LoadReporter {
                         }),
                     };
                     let latency = self.latency(&target, body.as_deref(), &mut baselines);
+                    // ADR 0042 A2: read-only cumulative speculation counters
+                    // from the same `/metrics` body when the engine scrape
+                    // succeeded on a built-in or native TensorFold launch.
+                    let speculation = match (signal, engine.is_some()) {
+                        (LaunchSignal::Builtin | LaunchSignal::TensorfoldNative, true) => {
+                            body.as_deref().and_then(parse_speculation_counters)
+                        }
+                        _ => None,
+                    };
                     (
                         target.scope.instance_index,
                         LoadSample {
@@ -1133,6 +1235,7 @@ impl LoadReporter {
                             engine,
                             latency,
                             max_running,
+                            speculation,
                         },
                     )
                 },
@@ -1151,6 +1254,9 @@ impl LoadReporter {
                 return false;
             }
             merge_latency(&mut b.1.latency, a.1.latency.take());
+            if b.1.engine.is_some() && b.1.speculation.is_none() {
+                b.1.speculation = a.1.speculation.take();
+            }
             true
         });
         let mut reports = batch(&self.host_id, samples.into_iter().map(|(_, s)| s).collect());

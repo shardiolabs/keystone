@@ -206,6 +206,7 @@ impl Authority {
                     kv_usage_ppm: 0,
                 }),
                 max_running: None,
+                speculation: None,
             })
         });
     }

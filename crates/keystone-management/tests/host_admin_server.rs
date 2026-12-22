@@ -806,6 +806,7 @@ impl SessionExecution for Loaded {
                 engine: None,
                 latency: None,
                 max_running: None,
+                speculation: None,
             }],
             lmcache: vec![],
         }
