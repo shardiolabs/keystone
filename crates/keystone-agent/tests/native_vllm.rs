@@ -412,6 +412,7 @@ impl Fixture {
                 checkpoint_tables: None,
                 checkpoint_gguf: None,
                 vllm_device_request_no_floor: false,
+                kernel_build_policy: None,
                 unified_total_bytes: None,
                 startup_bytes: None,
                 startup_host_bytes: None,
@@ -1129,6 +1130,7 @@ impl Fixture {
             action: MemberAction::Restore {
                 owned_handle: "launch".into(),
                 checkpoint_digest: String::new(),
+                kernel_build_policy: None,
             },
         })
     }
@@ -1733,6 +1735,7 @@ async fn a_restore_naming_another_digest_is_not_woken() {
         command.action = MemberAction::Restore {
             owned_handle: "launch".into(),
             checkpoint_digest: digest,
+            kernel_build_policy: None,
         };
         sign(command)
     };

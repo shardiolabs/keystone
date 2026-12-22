@@ -143,6 +143,15 @@ async fn resolve_held(
         timing.queued(std::time::Duration::ZERO, None);
         return Ok((deployment_id, Resolution::Now(view)));
     }
+    // ADR 0049 §3: a request for a model actively building kernels is answered
+    // promptly before forwarding with HTTP 503 `model_building_kernels`,
+    // `retryable: true`, `Retry-After: 5`. The accepted start keeps running.
+    if deps.controller.is_building_kernels(&deployment_id) {
+        return Err(err(
+            keystone_domain::diagnostics::MODEL_BUILDING_KERNELS,
+            keystone_domain::kernel_build::BUILDING_HTTP_MESSAGE,
+        ));
+    }
     // SPEC §10 (owner decision 2026-10-08): with no waiting allowed the request
     // is refused at once, but it still starts (or joins) the one activation a
     // waiting request would have joined, so a retry finds the deployment
@@ -184,7 +193,38 @@ async fn resolve_held(
     let (joined, wait) = join_activation(deps, &deployment_id);
     link_activation(&mut activation_wait, joined);
     let joined_at = std::time::Instant::now();
-    let refused = match tokio::time::timeout_at(deadline, wait.outcome()).await {
+    // ADR 0049 §3: a request already waiting for activation receives HTTP 503
+    // `model_building_kernels` at the next phase notification, bounded by its
+    // own request deadline, without cancelling the accepted start.
+    let mut phase_rx = deps.controller.subscribe_startup_phase();
+    let outcome = tokio::time::timeout_at(deadline, async {
+        let wait_fut = wait.outcome();
+        tokio::pin!(wait_fut);
+        loop {
+            if deps.controller.is_building_kernels(&deployment_id) {
+                return Err(err(
+                    keystone_domain::diagnostics::MODEL_BUILDING_KERNELS,
+                    keystone_domain::kernel_build::BUILDING_HTTP_MESSAGE,
+                ));
+            }
+            tokio::select! {
+                biased;
+                res = &mut wait_fut => return res,
+                changed = async {
+                    match phase_rx.as_mut() {
+                        Some(rx) => rx.changed().await.is_ok(),
+                        None => std::future::pending::<bool>().await,
+                    }
+                } => {
+                    if !changed {
+                        phase_rx = None;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    let refused = match outcome {
         Ok(Ok(_)) => {
             timing.queued(waited.elapsed(), Some(joined_at.elapsed()));
             activation_wait.set(keystone_trace::Attr::Outcome(keystone_trace::Outcome::Completed));
@@ -1107,6 +1147,8 @@ fn err(code: &str, message: &str) -> (StatusCode, Json<serde_json::Value>) {
             keystone_domain::hold::STARTUP_HELD_CODE => StatusCode::CONFLICT,
             // Still in progress as far as anyone can tell: not a failure the client
             // should read as "nothing happened".
+            // ADR 0049 §3: active kernel compilation answers retryable 503 with Retry-After: 5.
+            keystone_domain::diagnostics::MODEL_BUILDING_KERNELS => StatusCode::SERVICE_UNAVAILABLE,
             "activation_uncertain" => StatusCode::SERVICE_UNAVAILABLE,
             "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
             "shutting_down" => StatusCode::SERVICE_UNAVAILABLE,
@@ -1115,7 +1157,11 @@ fn err(code: &str, message: &str) -> (StatusCode, Json<serde_json::Value>) {
         // SPEC §4.3: every 503 here means "not now", and says so, so a client
         // can tell a restart or a closed gate from a failure.
         Json(match code {
-            "activation_uncertain" | "unavailable" | "shutting_down" | "queue_full" => {
+            keystone_domain::diagnostics::MODEL_BUILDING_KERNELS
+            | "activation_uncertain"
+            | "unavailable"
+            | "shutting_down"
+            | "queue_full" => {
                 serde_json::json!({ "code": code, "message": message, "retryable": true })
             }
             keystone_domain::hold::STARTUP_HELD_CODE => {

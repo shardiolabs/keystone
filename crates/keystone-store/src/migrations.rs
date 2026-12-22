@@ -140,6 +140,8 @@ pub const MIGRATIONS: &[&str] = &[
      );",
     // ADR 0053 §§5–7: durable asynchronous video jobs, artifact reservations, and callbacks.
     crate::video_jobs::SCHEMA,
+    // ADR 0049 §§5–6: physical compiler-memory build slots and timing checkpoints.
+    crate::kernel_build::SCHEMA,
 ];
 
 /// The newest schema version this binary knows how to read and write.

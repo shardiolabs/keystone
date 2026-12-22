@@ -362,13 +362,14 @@ async fn a_start_command_is_placed_and_queued_behind_a_loading_peak() {
     w.shutdown().await.unwrap();
 }
 
-/// T26 T27: with room for both startup peaks, two starts on one host load at
-/// the same time; the gate holds nothing.
+/// T26 T27: with room for both startup peaks, two starts on one host that do
+/// not contend for the physical build pool (vLLM + llama.cpp, ADR 0049 §5) load
+/// at the same time; the gate holds nothing.
 // T26 T27
 #[tokio::test]
 async fn two_starts_whose_startup_peaks_fit_together_run_concurrently() {
     let (_dir, owner, fence, observations) = setup().await;
-    let other = fixture::owned_source().await.other.clone();
+    let other = deploy_llamacpp_concurrent(&owner, "concurrent-llama");
     managed_limit(&owner, &observations, 21 * GIB);
     let (a, b) = (Gate::new(false), Gate::new(false));
     let w = startup_worker(
@@ -393,6 +394,52 @@ async fn two_starts_whose_startup_peaks_fit_together_run_concurrently() {
     }
     a.release.add_permits(1);
     b.release.add_permits(1);
+    for start in [first, second] {
+        assert_eq!(
+            start.wait(Duration::from_secs(10)).await.unwrap(),
+            InitializeStatus::Completed
+        );
+    }
+    w.shutdown().await.unwrap();
+}
+
+/// T55 (ADR 0049 §5): even when both startup peaks fit together on one host,
+/// two vLLM starts serialize on the host's physical build-pool slot; the second
+/// queues as `waiting_for_build_slot` without arming until the first reaches
+/// Ready and releases its build slot.
+// T55 T26
+#[tokio::test]
+async fn two_vllm_starts_on_one_host_serialize_on_build_slot() {
+    let (_dir, owner, fence, observations) = setup().await;
+    let other = fixture::owned_source().await.other.clone();
+    managed_limit(&owner, &observations, 21 * GIB);
+    let (a, b) = (Gate::new(false), Gate::new(false));
+    b.release.add_permits(1);
+    let w = startup_worker(
+        owner.clone(),
+        Arc::new(Observations(observations)),
+        BTreeMap::from([
+            (fence.deployment_id.clone(), a.clone()),
+            (other.deployment_id.clone(), b.clone()),
+        ]),
+        CoordinatorOptions::default(),
+    );
+    let first = w.start(&fence, 60_000).unwrap();
+    a.entered().await;
+    let second = w.start(&other, 60_000).unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        b.calls.lock().unwrap().is_empty(),
+        "second vLLM start must wait behind the first's physical build-pool slot"
+    );
+    assert_eq!(
+        w.commands()
+            .startup_observations()
+            .for_instance(&other.deployment_id, 0)
+            .map(|o| o.phase),
+        Some(keystone_domain::kernel_build::StartupPhase::WaitingForBuildSlot)
+    );
+    a.release.add_permits(1);
     for start in [first, second] {
         assert_eq!(
             start.wait(Duration::from_secs(10)).await.unwrap(),
@@ -844,7 +891,9 @@ fn measured_deployment(owner: &SharedCoordinatorState, name: &str) -> Deployment
 #[tokio::test]
 async fn a_contended_startup_records_no_peak() {
     let (dir, owner, fence, observations) = setup().await;
-    let other = fixture::owned_source().await.other.clone();
+    // ADR 0049 §5: pair vLLM with llama.cpp so both launches start concurrently
+    // on the same host, creating a real contended startup window.
+    let other = deploy_llamacpp_concurrent(&owner, "contended-llama");
     let baseline = observations[0].available_bytes;
     let available = Arc::new(AtomicI64::new(baseline));
     let (a, b) = (Gate::new(false), Gate::new(false));

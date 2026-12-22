@@ -142,6 +142,14 @@ impl Fixture {
     fn open(&self) -> Store {
         Store::open(&self.path).unwrap()
     }
+    /// ADR 0049 §5: simulate a reserved group completing Ready (releasing its
+    /// physical build-pool slots while retaining its memory, rendezvous port
+    /// and worker endpoint leases).
+    fn release_build_slots(&self, name: &str) {
+        self.open()
+            .release_build_slots_for_operation(&format!("op-{name}"))
+            .unwrap();
+    }
     fn id(&self, name: &str) -> String {
         self.ids[name].clone()
     }
@@ -499,10 +507,15 @@ fn concurrent_groups_do_not_deadlock_or_leak() {
         (h1.join().unwrap(), h2.join().unwrap())
     });
     assert!(x.is_ok() ^ y.is_ok(), "exactly one fits on host B");
-    let loser = if x.is_ok() { "g2" } else { "g1" };
+    let (winner, loser) = if x.is_ok() {
+        ("g1", "g2")
+    } else {
+        ("g2", "g1")
+    };
     assert_eq!(store.owner_bytes(&member_owner_id(loser, 0, 0)), 0);
-    // The loser's share of host B is not held either, and a retry against the
-    // committed ledger is refused as not fitting, not as a lost race.
+    // The loser's share of host B is not held either, and a retry while the
+    // winner is still building is refused `BuildSlotBusy` without leaking any
+    // bytes or build slots on the loser's other host.
     assert_eq!(store.owner_bytes(&member_owner_id(loser, 0, 1)), 0);
     let retry = if loser == "g1" { &one } else { &two };
     let loser_plan = if loser == "g1" {
@@ -512,6 +525,20 @@ fn concurrent_groups_do_not_deadlock_or_leak() {
     };
     assert!(matches!(
         store.reserve_group(retry, loser_plan, ctx()),
+        Err(GroupStoreError::BuildSlotBusy { .. })
+    ));
+    assert_eq!(store.owner_bytes(&member_owner_id(loser, 0, 0)), 0);
+    // Once the winner reaches Ready (releasing its build slots while keeping
+    // its 80 GiB reservation on host B), a retry against the committed ledger
+    // is refused as not fitting, not as a lost race.
+    store.release_build_slots(winner);
+    let loser_plan_again = if loser == "g1" {
+        plan_for("g1")
+    } else {
+        plan_for("g2")
+    };
+    assert!(matches!(
+        store.reserve_group(retry, loser_plan_again, ctx()),
         Err(GroupStoreError::Admission(ResourceStoreError::Admission(
             ResourceError::Insufficient
         )))
@@ -529,6 +556,7 @@ fn rendezvous_ports_are_allocated_and_held_until_complete() {
         .reserve_group(&r, plan_for("g1"), ctx())
         .unwrap()
         .rendezvous_port();
+    store.release_build_slots("g1");
     let r2 = GroupReservation {
         deployment_id: "g2".into(),
         ..r.clone()
@@ -537,6 +565,7 @@ fn rendezvous_ports_are_allocated_and_held_until_complete() {
         .reserve_group(&r2, plan_for("g2"), ctx())
         .unwrap()
         .rendezvous_port();
+    store.release_build_slots("g2");
     assert_ne!(p1, p2);
     let r3 = GroupReservation {
         deployment_id: "g3".into(),
@@ -585,6 +614,7 @@ fn externally_held_rendezvous_port_is_skipped_until_it_expires() {
             .rendezvous_port(),
         25001
     );
+    store.release_build_slots("g1");
     let r2 = GroupReservation {
         deployment_id: "g2".into(),
         ..r.clone()
@@ -968,6 +998,7 @@ fn max_parked_is_judged_on_each_member_host() {
             one_each(),
         )
         .unwrap();
+    store.release_build_slots("g");
     // A second parked owner on host-c puts that host over its own limit.
     store.park_owner("host-c", 2);
     store.park_owner("host-c", 3);
@@ -997,6 +1028,7 @@ fn rendezvous_ports_and_endpoint_leases_never_share_a_host_port() {
     store
         .reserve_group(&one, sglang_plan_for("g1"), ctx())
         .unwrap();
+    store.release_build_slots("g1");
     assert!(store.endpoint_leased("host-a", 25000));
     // g2, headed by host-a, draws past that lease.
     let mut two = reservation("g2", &[("host-a", gib(10)), ("host-c", gib(10))]);
@@ -1008,6 +1040,7 @@ fn rendezvous_ports_and_endpoint_leases_never_share_a_host_port() {
             .rendezvous_port(),
         25001
     );
+    store.release_build_slots("g2");
     // g3's SGLang worker on host-a leases past g2's rendezvous port.
     let mut three = reservation("g3", &[("host-c", gib(10)), ("host-a", gib(10))]);
     three.worker_ports = BTreeMap::from([("host-a".into(), 25001..=25002)]);

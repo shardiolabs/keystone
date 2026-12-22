@@ -20,7 +20,8 @@
     ],
     "desktop_grants": true,
     "credential_kind": "admin",
-    "grant_scope": null
+    "grant_scope": null,
+    "kernel_build_phase": true
   },
   "hosts": [
     {

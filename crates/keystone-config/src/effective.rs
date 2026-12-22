@@ -619,6 +619,30 @@ pub struct LogPolicy {
     pub retained_files: u32,
 }
 
+/// ADR 0049 §3: host-level ceilings for deployment kernel build timeouts
+/// (`resource_policy.kernel_build`). Omitted at defaults so existing host
+/// policy digests stay unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelBuildHostPolicy {
+    pub max_duration_ms: i64,
+    pub max_no_progress_ms: i64,
+}
+
+impl Default for KernelBuildHostPolicy {
+    fn default() -> Self {
+        Self {
+            max_duration_ms: keystone_domain::kernel_build::DEFAULT_HOST_MAX_DURATION_MS,
+            max_no_progress_ms: keystone_domain::kernel_build::DEFAULT_HOST_MAX_NO_PROGRESS_MS,
+        }
+    }
+}
+
+impl KernelBuildHostPolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HostPolicy {
     pub name: String,
@@ -654,6 +678,10 @@ pub struct HostPolicy {
     /// it keeps every digest.
     #[serde(skip_serializing_if = "ParkedGrowthLimit::is_auto")]
     pub parked_growth_limit: ParkedGrowthLimit,
+    /// ADR 0049 §3: host ceilings on deployment `timeouts.kernel_build*`.
+    /// Encoded only when away from default so older host digests are preserved.
+    #[serde(default, skip_serializing_if = "KernelBuildHostPolicy::is_default")]
+    pub kernel_build: KernelBuildHostPolicy,
     /// ADR 0033 §9, §13: the host's `lmcache`, published so placement can
     /// refuse `lmcache: required` on a host that turned it off. Encoded only
     /// when `off`.
@@ -1275,6 +1303,17 @@ struct RawHostPolicy {
     /// the first measured parked charge, or a size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parked_growth_limit: Option<String>,
+    /// ADR 0049 §3: host ceilings on deployment `timeouts.kernel_build*`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kernel_build: Option<RawKernelBuildPolicy>,
+}
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawKernelBuildPolicy {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_duration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_no_progress: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1377,6 +1416,10 @@ pub fn compose_resource_policy(
         labels: None,
         groups: None,
         parked_growth_limit: controls.parked_growth_limit.stated(),
+        kernel_build: (!controls.kernel_build.is_default()).then(|| RawKernelBuildPolicy {
+            max_duration: Some(format!("{}ms", controls.kernel_build.max_duration_ms)),
+            max_no_progress: Some(format!("{}ms", controls.kernel_build.max_no_progress_ms)),
+        }),
     };
     serde_json::to_value(&raw).expect("Raw* composition types always encode to JSON")
 }
@@ -2344,6 +2387,7 @@ fn resolve_with(
     let timeouts = timeouts::resolve_timeouts(
         d.timeouts.as_ref(),
         request_deadline_ms,
+        Some(&host.kernel_build),
         facts,
         raw_profile.engine,
         raw_profile.line,
@@ -2604,6 +2648,16 @@ pub(crate) fn normalize_queue(value: &serde_json::Value) -> Result<QueuePolicy, 
     let queue = core::normalize_queue(Some(decode(value, "resource_policy.queue")?))?;
     crate::resource_controls::validate_queue(&queue)?;
     Ok(queue)
+}
+
+/// ADR 0049 §3: check a standalone or host document's `resource_policy.kernel_build`.
+pub(crate) fn normalize_kernel_build(
+    value: &serde_json::Value,
+) -> Result<KernelBuildHostPolicy, ConfigError> {
+    let policy =
+        core::normalize_kernel_build_policy(Some(decode(value, "resource_policy.kernel_build")?))?;
+    crate::resource_controls::validate_kernel_build_policy(&policy)?;
+    Ok(policy)
 }
 
 /// Validate a host document's stated queue before role state is initialized.

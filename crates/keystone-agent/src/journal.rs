@@ -2329,6 +2329,7 @@ impl HostJournal {
             probe_embedding: None,
             probe_extraction: None,
             cache_salt_supported: false,
+            build_terminal_cause: String::new(),
             // ADR 0033 §§8, 9: a LaunchSingle's or a Restore's own LMCache
             // report, as journaled when its Initialize ended.
             lmcache: match command.action {

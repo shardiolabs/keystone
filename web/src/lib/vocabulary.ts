@@ -805,6 +805,22 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
     reason: 'Keystone could not reach the role on the host, so the outcome is unknown.',
     action: 'Check the host’s engines list before trying again.',
   },
+  kernel_build_stalled: {
+    reason: 'The model’s kernel build stopped making observable progress.',
+    action: 'Check the host’s compiler log, cache permissions and available memory, then start the model again after it shows stopped.',
+  },
+  kernel_build_timeout: {
+    reason: 'The model’s kernel build reached its maximum allowed build time.',
+    action: 'Check the host’s compiler log and available memory, or raise timeouts.kernel_build within the host limit, then start the model again after it shows stopped.',
+  },
+  kernel_build_pool_busy: {
+    reason: 'Another kernel build or engine installation is currently using this host’s build slot.',
+    action: 'Wait for the active build or installation on this host to finish, then try again.',
+  },
+  'host_capability_missing:kernel_build_phase_v1': {
+    reason: 'This host runs an older Keystone that does not support separate kernel-build timing.',
+    action: 'Update Keystone on the host and reconnect it, or remove timeouts.kernel_build settings from this deployment.',
+  },
 };
 
 // Every code the router envelope carries today
@@ -812,6 +828,10 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
 export const ROUTER_REFUSALS: Record<string, Refusal> = {
   'engine_unavailable_in_release:tensorrt_llm': MANAGEMENT_REFUSALS['engine_unavailable_in_release:tensorrt_llm'],
   startup_held: MANAGEMENT_REFUSALS.startup_held,
+  model_building_kernels: {
+    reason: 'The model is building kernels and is not serving yet.',
+    action: 'Wait for the build to finish and send the request again; check status for progress.',
+  },
   deadline_exceeded: {
     reason: 'The request passed its deadline before the answer finished.',
     action: 'The engine may still be working; check the model’s status before deciding whether to send another request.',

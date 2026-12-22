@@ -370,6 +370,7 @@ async fn launch(
 
     // The tool is synchronous on purpose (keystone-launchers has no runtime), so every
     // call into it leaves the async threads free.
+    let launch_env = cmd.env.clone();
     let incarnation = context.incarnation.clone();
     let wake = context.token.step_id.clone();
     let spawn_tools = tools.clone();
@@ -386,8 +387,9 @@ async fn launch(
     let failed = |error: RuntimeError| {
         crate::lmcache::engine_failed(connector.as_ref(), adapter.engine_log(), error)
     };
-    // ADR 0014 amendment A12: note any kernel build until the step ends.
-    let builds = crate::kernel_builds::BuildWatch::start(tools.clone(), api.clone());
+    // ADR 0014 amendment A12 & ADR 0049: note any kernel build until the step ends.
+    let builds =
+        crate::kernel_builds::BuildWatch::start_for_launch(tools.clone(), api.clone(), &launch_env);
 
     // ADR 0028 §9: readiness is the head's. A worker's health server always
     // passes and is never probed; its step ends once its tree, its ranks'
@@ -418,22 +420,32 @@ async fn launch(
         member_id: context.binding_id.clone(),
     };
     loop {
-        // Each poll is bounded by the smaller of the model list's own timeout
-        // and the builder's remaining budget: one stalled answer must become a
-        // reported poll failure, never a hang past the coordinator's bound.
-        let remaining_ms = (stop_at - now_ms()?).max(0) as u64;
-        let poll_budget = Duration::from_millis(remaining_ms).min(super::http::MODELS_TIMEOUT);
+        if let Some(err) = builds.check_budget_or_deadline(
+            stop_at,
+            now_ms()?,
+            "readiness deadline reached with the engine alive",
+        ) {
+            return Err(failed(err));
+        }
+        let poll_budget = builds
+            .poll_budget(stop_at, now_ms()?)
+            .min(super::http::MODELS_TIMEOUT);
         match tokio::time::timeout(poll_budget, adapter.check_readiness(&member)).await {
             // Spec §4: the builder's own bound ends first, so its reason, not a
             // bare coordinator timeout, is what gets recorded.
             Err(_elapsed) => {
-                return Err(failed(if now_ms()? >= stop_at {
-                    builds.deadline_error("readiness poll deadline reached with the engine alive")
-                } else {
-                    RuntimeError::Uncertain(
+                if let Some(err) = builds.check_budget_or_deadline(
+                    stop_at,
+                    now_ms()?,
+                    "readiness poll deadline reached with the engine alive",
+                ) {
+                    return Err(failed(err));
+                }
+                if !builds.phase_aware() {
+                    return Err(failed(RuntimeError::Uncertain(
                         "readiness poll deadline reached with the engine alive".into(),
-                    )
-                }))
+                    )));
+                }
             }
             Ok(Ok(Readiness::Ready)) => break,
             Ok(Ok(Readiness::Initializing)) => {}
@@ -472,59 +484,60 @@ async fn launch(
                 return Err(failed(connector.server_exited(adapter.engine_log())));
             }
         }
-        if now_ms()? >= stop_at {
-            return Err(failed(builds.deadline_error(
-                "readiness deadline reached with the engine alive",
-            )));
+        if let Some(err) = builds.check_budget_or_deadline(
+            stop_at,
+            now_ms()?,
+            "readiness deadline reached with the engine alive",
+        ) {
+            return Err(failed(err));
         }
         tokio::time::sleep(READINESS_POLL).await;
     }
 
-    // SPEC §6.1: the served model in the list is not a model that answers. One
-    // probe, through the same authenticated path inference will use.
-    // Spec §4: every wait is bounded by the context deadline, and the builder's own
-    // waits end first so its reason, not a bare coordinator timeout, is what gets
-    // recorded. The probe is bounded by the remaining budget alone, never by the
-    // transport's shorter read bound (a slow first completion is still startup).
-    let probe_budget = Duration::from_millis(u64::try_from(stop_at - now_ms()?).unwrap_or(0));
+    // SPEC §6.1 & ADR 0049 §§1, 3: protected model-readiness probe with
+    // dual-clock build-phase tracking when active.
     if adapter.decisions() {
-        // ADR 0030 §3, SPEC §6.1: a decision model generates nothing; it is
-        // ready when it answers the fixed decision completely and
-        // well-formed. Never a chat probe in its place.
-        tokio::time::timeout(
-            probe_budget,
-            crate::traits::ChatForward::decision_probe(
-                adapter,
-                adapter.served_name(),
-                probe_budget,
-            ),
-        )
-        .await
-        .map_err(|_| failed(builds.deadline_error("probe deadline reached with the engine alive")))?
-        .map_err(|e| {
-            RuntimeError::Uncertain(redact_text(&format!(
-                "engine listed the model but did not answer the decision probe: {e}"
-            )))
-        })?;
+        builds
+            .run_probe(
+                stop_at,
+                now_ms()?,
+                "probe deadline reached with the engine alive",
+                |probe_budget| {
+                    crate::traits::ChatForward::decision_probe(
+                        adapter,
+                        adapter.served_name(),
+                        probe_budget,
+                    )
+                },
+            )
+            .await
+            .map_err(failed)?
+            .map_err(|e| {
+                RuntimeError::Uncertain(redact_text(&format!(
+                    "engine listed the model but did not answer the decision probe: {e}"
+                )))
+            })?;
     } else if adapter.embeddings() {
-        // ADR 0036 §5, SPEC §6.1: an embedding server is ready when it
-        // answers the fixed embedding with one finite vector whose norm is
-        // above 1e-6. Never a chat probe in its place.
-        tokio::time::timeout(
-            probe_budget,
-            crate::traits::ChatForward::embedding_probe(
-                adapter,
-                adapter.served_name(),
-                probe_budget,
-            ),
-        )
-        .await
-        .map_err(|_| failed(builds.deadline_error("probe deadline reached with the engine alive")))?
-        .map_err(|e| {
-            RuntimeError::Uncertain(redact_text(&format!(
-                "engine listed the model but did not answer the embedding probe: {e}"
-            )))
-        })?;
+        builds
+            .run_probe(
+                stop_at,
+                now_ms()?,
+                "probe deadline reached with the engine alive",
+                |probe_budget| {
+                    crate::traits::ChatForward::embedding_probe(
+                        adapter,
+                        adapter.served_name(),
+                        probe_budget,
+                    )
+                },
+            )
+            .await
+            .map_err(failed)?
+            .map_err(|e| {
+                RuntimeError::Uncertain(redact_text(&format!(
+                    "engine listed the model but did not answer the embedding probe: {e}"
+                )))
+            })?;
     } else {
         let mut body = json!({
             "model": adapter.served_name(),
@@ -537,8 +550,16 @@ async fn launch(
         if adapter.http.as_ref().is_some_and(|http| http.is_inkling()) {
             body["chat_template_kwargs"] = json!({"reasoning_effort": "none"});
         }
-        let answer = crate::forward::startup_probe(adapter, &body.into(), probe_budget)
+        let request = body.into();
+        let answer = builds
+            .run_probe(
+                stop_at,
+                now_ms()?,
+                "probe deadline reached with the engine alive",
+                |probe_budget| crate::forward::startup_probe(adapter, &request, probe_budget),
+            )
             .await
+            .map_err(failed)?
             .ok_or_else(|| {
                 failed(builds.deadline_error("probe deadline reached with the engine alive"))
             })?

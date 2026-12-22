@@ -301,6 +301,8 @@ struct Shared {
     /// ADR 0037 §4: the activation traces the worker's steps hang under, and
     /// the role's tracing (off until the lifecycle authority sets it).
     traces: crate::activation_trace::ActivationTraces,
+    /// ADR 0049 §§6–7: controller-owned live startup phase and build progress cache.
+    startup_observations: Arc<crate::startup_observations::StartupObservationCache>,
     // Drop retained adapters and queues before releasing process ownership.
     owner: SharedCoordinatorState,
 }
@@ -341,6 +343,13 @@ enum StopDeadline {
 }
 
 impl CoordinatorCommands {
+    /// ADR 0049 §§6–7: shared live startup phase and kernel-build progress cache.
+    pub fn startup_observations(
+        &self,
+    ) -> Arc<crate::startup_observations::StartupObservationCache> {
+        self.shared.startup_observations.clone()
+    }
+
     /// Answer a read against the owned store.
     ///
     /// The coordinator owns its store exclusively behind the controller lock, so
@@ -2056,6 +2065,7 @@ impl OwnedCoordinator {
             groups,
             stalls: Default::default(),
             traces: Default::default(),
+            startup_observations: crate::startup_observations::StartupObservationCache::new(),
         });
         // ADR 0047: wake the scheduler immediately when the role hold is released.
         // Hold a Weak reference so the listener never forms an Arc cycle with
@@ -2906,6 +2916,96 @@ pub(super) fn step_code(error: &CoordinatorError) -> &'static str {
     }
 }
 
+/// ADR 0049 §§3, 6: await an Initialize execution while pausing the non-build
+/// timeout whenever `StartupObservationCache` reports `BuildingKernels` for
+/// `(deployment_id, instance_index)`, bounded by the finite `total_envelope`.
+/// When no build phase is active (or for non-build-phase engines / FakeEngine),
+/// expires promptly at `non_build_budget`.
+async fn await_with_build_pause<F, T>(
+    fut: F,
+    non_build_budget: Duration,
+    total_envelope: Duration,
+    build_watch: Option<(
+        Arc<crate::startup_observations::StartupObservationCache>,
+        String,
+        u32,
+    )>,
+) -> Result<T, tokio::time::error::Elapsed>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some((cache, deployment_id, instance_index)) = build_watch else {
+        return tokio::time::timeout(non_build_budget, fut).await;
+    };
+    tokio::pin!(fut);
+    let mut non_build_used = Duration::ZERO;
+    let mut total_used = Duration::ZERO;
+    let mut last_tick = tokio::time::Instant::now();
+    let mut phase_rx = cache.subscribe_phase_changes();
+    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        let is_building = cache
+            .for_instance(&deployment_id, instance_index)
+            .is_some_and(|obs| {
+                obs.phase == keystone_domain::kernel_build::StartupPhase::BuildingKernels
+            });
+        let remaining_total = total_envelope.saturating_sub(total_used);
+        if remaining_total.is_zero() {
+            return tokio::time::timeout(Duration::ZERO, std::future::pending::<T>()).await;
+        }
+        let step_budget = if is_building {
+            remaining_total
+        } else {
+            let remaining_non_build = non_build_budget.saturating_sub(non_build_used);
+            if remaining_non_build.is_zero() {
+                return tokio::time::timeout(Duration::ZERO, std::future::pending::<T>()).await;
+            }
+            remaining_non_build.min(remaining_total)
+        };
+        let sleep = tokio::time::sleep(step_budget);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            output = &mut fut => return Ok(output),
+            _ = &mut sleep => {
+                let now = tokio::time::Instant::now();
+                let delta = now.saturating_duration_since(last_tick);
+                last_tick = now;
+                total_used = total_used.saturating_add(delta);
+                if !is_building {
+                    non_build_used = non_build_used.saturating_add(delta);
+                }
+                if total_used >= total_envelope || (!is_building && non_build_used >= non_build_budget) {
+                    return tokio::time::timeout(Duration::ZERO, std::future::pending::<T>()).await;
+                }
+            }
+            _ = ticker.tick() => {
+                let now = tokio::time::Instant::now();
+                let delta = now.saturating_duration_since(last_tick);
+                last_tick = now;
+                total_used = total_used.saturating_add(delta);
+                if !is_building {
+                    non_build_used = non_build_used.saturating_add(delta);
+                }
+            }
+            changed = phase_rx.changed() => {
+                let now = tokio::time::Instant::now();
+                let delta = now.saturating_duration_since(last_tick);
+                last_tick = now;
+                total_used = total_used.saturating_add(delta);
+                if !is_building {
+                    non_build_used = non_build_used.saturating_add(delta);
+                }
+                if changed.is_err() {
+                    // Sender dropped; fall back to finite remaining budget.
+                }
+            }
+        }
+    }
+}
+
 async fn drive(
     shared: &Arc<Shared>,
     work: &InitializeWork,
@@ -3000,7 +3100,7 @@ async fn drive(
         return Err(CoordinatorError::Stopped("shutdown before arm".into()));
     }
     remaining(shared, work.deadline_ms())?;
-    let (result, context) = shared
+    let (result, context) = match shared
         .read(move |owner, now| {
             owner.store().arm_initialize_with_residents(
                 owner.session(),
@@ -3015,7 +3115,40 @@ async fn drive(
                 &residents,
             )
         })
-        .await?;
+        .await
+    {
+        Ok(armed) => armed,
+        Err(CoordinatorError::Service(ref msg)) if msg.contains("kernel_build_pool_busy") => {
+            let now_ms = (shared.clock)().unwrap_or(0);
+            let slot_holder = shared
+                .owner
+                .lock()
+                .ok()
+                .and_then(|o| o.store().active_build_slots().ok())
+                .and_then(|slots| {
+                    slots
+                        .into_iter()
+                        .find(|s| s.host_id == work.effective().host.name)
+                });
+            let (holder_op, elapsed) = slot_holder
+                .map(|s| (s.operation_id, now_ms.saturating_sub(s.acquired_at_ms)))
+                .unwrap_or_else(|| ("active_build".into(), 0));
+            shared.startup_observations.record(
+                keystone_domain::kernel_build::StartupObservation::waiting_for_build_slot(
+                    work.operation_id().to_owned(),
+                    work.fence().deployment_id.clone(),
+                    work.instance_index(),
+                    work.fence().generation,
+                    holder_op,
+                    elapsed,
+                    now_ms,
+                ),
+            );
+            reserve.fail("deferred");
+            return Err(CoordinatorError::Deferred("kernel_build_pool_busy".into()));
+        }
+        Err(err) => return Err(err),
+    };
     if !permits_send(&result) {
         return Err(CoordinatorError::Service(
             "recorded arm is not replay permission".into(),
@@ -3067,11 +3200,66 @@ async fn drive(
             "pre-send deadline, observation, or shutdown fence".into(),
         ));
     }
-    // Spec §4: Initialize is bounded by its own timeout. `protocol_timeout` bounds a
-    // control call to a running engine; a cold start is not one, and giving up on a
-    // loading engine after thirty seconds would kill a healthy one.
-    let bound = Duration::from_millis((work.deadline_ms() - now) as u64)
-        .min(shared.options.initialize_timeout);
+    // Spec §4 & ADR 0049 §3: Initialize is bounded by its own timeout; for
+    // build-phase-capable engines (vLLM, SGLang, Python TensorFold), wrap the
+    // execution in ADR 0049's dual-clock BuildPhaseConfig and use the finite
+    // envelope (`non_build_budget + build_safety_bound`) so active compilation
+    // is never cut off at the legacy request deadline.
+    let non_build_budget_ms = (work.deadline_ms() - now)
+        .max(1)
+        .min(i64::try_from(shared.options.initialize_timeout.as_millis()).unwrap_or(i64::MAX));
+    let build_phase_cfg = keystone_store::kernel_build::engine_supports_build_phase(
+        work.effective().profile.engine,
+        work.effective().profile.line,
+    )
+    .then(|| {
+        let host_kb = &work.effective().host.kernel_build;
+        let timeouts = &work.effective().timeouts;
+        let policy = keystone_domain::kernel_build::KernelBuildPolicy {
+            non_build_budget_ms,
+            no_progress_limit_ms: timeouts.effective_kernel_build_no_progress_ms(host_kb),
+            build_safety_bound_ms: timeouts.effective_kernel_build_ms(host_kb),
+            pool_lease_id: work.operation_id().to_owned(),
+            group_local_rank_share: 1,
+            unresident_pool_committed_bytes: 0,
+            explicit_settings: timeouts.has_explicit_kernel_build(),
+        };
+        let obs_cache = shared.startup_observations.clone();
+        let cp_owner = shared.owner.clone();
+        let recovered_checkpoint = shared.owner.lock().ok().and_then(|o| {
+            o.store()
+                .kernel_build_checkpoint(work.operation_id(), work.instance_index(), "")
+                .ok()
+                .flatten()
+        });
+        keystone_adapters::kernel_builds::BuildPhaseConfig {
+            operation_id: work.operation_id().to_owned(),
+            deployment_id: work.fence().deployment_id.clone(),
+            instance_index: work.instance_index(),
+            member_name: String::new(),
+            generation: work.fence().generation,
+            binding_id: work.binding_id().to_owned(),
+            policy,
+            recovered_checkpoint,
+            on_observation: Some(Arc::new(move |obs| {
+                obs_cache.record(obs);
+            })),
+            on_checkpoint: Some(Arc::new(move |cp| {
+                if let Ok(owner) = cp_owner.lock() {
+                    let _ = owner.store().upsert_kernel_build_checkpoint(&cp);
+                }
+            })),
+            explicit_max_jobs: work.effective().engine_env.vars.contains_key("MAX_JOBS"),
+        }
+    });
+    let non_build_timeout = Duration::from_millis(u64::try_from(non_build_budget_ms).unwrap_or(1));
+    let total_envelope = match &build_phase_cfg {
+        Some(cfg) => {
+            Duration::from_millis(u64::try_from(cfg.policy.total_envelope_ms()).unwrap_or(0))
+                .max(non_build_timeout)
+        }
+        None => non_build_timeout,
+    };
     let command = RuntimeCommand {
         action: RuntimeAction::Initialize,
         context,
@@ -3114,13 +3302,52 @@ async fn drive(
     // ADR 0037 §4, §6: `keystone.launch` is the engine's start; a remote
     // host's launch command carries its context.
     let launch = trace.step(keystone_trace::Name::Launch);
-    let observation = tokio::select! {
+    let has_build_phase = build_phase_cfg.is_some();
+    let exec_fut = async {
+        match build_phase_cfg {
+            Some(cfg) => {
+                keystone_adapters::kernel_builds::scope_build_phase(
+                    cfg,
+                    driver.engine.execute_persisted(&command),
+                )
+                .await
+            }
+            None => driver.engine.execute_persisted(&command).await,
+        }
+    };
+    let timed_exec = await_with_build_pause(
+        exec_fut,
+        non_build_timeout,
+        total_envelope,
+        has_build_phase.then_some((
+            shared.startup_observations.clone(),
+            work.fence().deployment_id.clone(),
+            work.instance_index(),
+        )),
+    );
+    let observation_res = tokio::select! {
         biased;
-        _ = stop.changed() => return Err(CoordinatorError::Stopped("shutdown during Initialize".into())),
-        _ = loading_stop(shared, work, &driver) => return Err(CoordinatorError::Stopped("administrative stop during Initialize".into())),
-        result = crate::activation_trace::within(launch.cx(), tokio::time::timeout(bound, driver.engine.execute_persisted(&command))) => result.map_err(|_| CoordinatorError::Service("Initialize timeout".into()))?.map_err(|e| CoordinatorError::Service(e.to_string()))?,
+        _ = stop.changed() => Err(CoordinatorError::Stopped("shutdown during Initialize".into())),
+        _ = loading_stop(shared, work, &driver) => Err(CoordinatorError::Stopped("administrative stop during Initialize".into())),
+        result = crate::activation_trace::within(launch.cx(), timed_exec) => {
+            result
+                .map_err(|_| CoordinatorError::Service("Initialize timeout".into()))
+                .and_then(|inner| inner.map_err(|e| CoordinatorError::Service(e.to_string())))
+        }
         _ = sampling => unreachable!("sampling never ends"),
     };
+    let observation = match observation_res {
+        Ok(obs) => obs,
+        Err(err) => {
+            shared
+                .startup_observations
+                .clear_instance(&work.fence().deployment_id, work.instance_index());
+            return Err(err);
+        }
+    };
+    shared
+        .startup_observations
+        .clear_instance(&work.fence().deployment_id, work.instance_index());
     launch.completed();
     // ADR 0037 §4: `keystone.readiness` is the launch's readiness proved and
     // recorded: its ranks and listeners checked, the owned launch and the

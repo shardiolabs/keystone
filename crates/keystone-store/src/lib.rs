@@ -25,6 +25,8 @@ pub mod host_versions;
 pub mod inference_keys;
 // ADR 0013 §5: deployment instances.
 pub mod instances;
+// ADR 0049 §§5–6: physical build-pool slot leases and timing checkpoints.
+pub mod kernel_build;
 pub mod lifecycle;
 // ADR 0014 amendment A1: default Initialize and Stop windows.
 pub mod lifecycle_windows;

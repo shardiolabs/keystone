@@ -1033,8 +1033,8 @@ impl crate::Store {
         // claims, leases, and reservations are gone; the guards below remain.
         // ADR 0013 §5: the instance, not its siblings, must hold nothing.
         // ADR 0033 §§8, 9: a launch that failed `lmcache_unavailable:<reason>`
-        // or `kernel_build_timeout` is a verified failed launch too.
-        let stopped: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM instance_runtime WHERE id=?1 AND revision=?2 AND current_generation=?3 AND instance_index=?5 AND name=?4 AND kind='model' AND lifecycle='active' AND (desired_state='stopped' OR (desired_state='ready' AND EXISTS(SELECT 1 FROM operations o JOIN lifecycle_runs r ON r.operation_id=o.id WHERE o.deployment_id=?1 AND r.instance_index=?5 AND o.kind='initialize' AND o.state='failed' AND (o.error_code IN ('launch_failed','kernel_build_timeout') OR o.error_code LIKE 'lmcache_unavailable:%')))) AND observed_state='stopped' AND admission_enabled=0 AND dispatch_enabled=0 AND suspended=0) AND NOT EXISTS(SELECT 1 FROM runtime_bindings WHERE deployment_id=?1 AND instance_index=?5 AND state!='released') AND NOT EXISTS(SELECT 1 FROM lifecycle_claims WHERE deployment_id=?1 AND instance_index=?5) AND NOT EXISTS(SELECT 1 FROM request_leases WHERE deployment_id=?1 AND instance_index=?5) AND NOT EXISTS(SELECT 1 FROM resource_owners WHERE deployment_id=?1 AND instance_index=?5) AND NOT EXISTS(SELECT 1 FROM lifecycle_runs WHERE deployment_id=?1 AND instance_index=?5 AND state NOT IN ('succeeded','failed'))", params![f.deployment_id,f.revision,f.generation,e.name,instance],|r|r.get(0))?;
+        // or `kernel_build_timeout` / `kernel_build_stalled` is a verified failed launch too.
+        let stopped: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM instance_runtime WHERE id=?1 AND revision=?2 AND current_generation=?3 AND instance_index=?5 AND name=?4 AND kind='model' AND lifecycle='active' AND (desired_state='stopped' OR (desired_state='ready' AND EXISTS(SELECT 1 FROM operations o JOIN lifecycle_runs r ON r.operation_id=o.id WHERE o.deployment_id=?1 AND r.instance_index=?5 AND o.kind='initialize' AND o.state='failed' AND (o.error_code IN ('launch_failed','kernel_build_timeout','kernel_build_stalled') OR o.error_code LIKE 'lmcache_unavailable:%')))) AND observed_state='stopped' AND admission_enabled=0 AND dispatch_enabled=0 AND suspended=0) AND NOT EXISTS(SELECT 1 FROM runtime_bindings WHERE deployment_id=?1 AND instance_index=?5 AND state!='released') AND NOT EXISTS(SELECT 1 FROM lifecycle_claims WHERE deployment_id=?1 AND instance_index=?5) AND NOT EXISTS(SELECT 1 FROM request_leases WHERE deployment_id=?1 AND instance_index=?5) AND NOT EXISTS(SELECT 1 FROM resource_owners WHERE deployment_id=?1 AND instance_index=?5) AND NOT EXISTS(SELECT 1 FROM lifecycle_runs WHERE deployment_id=?1 AND instance_index=?5 AND state NOT IN ('succeeded','failed'))", params![f.deployment_id,f.revision,f.generation,e.name,instance],|r|r.get(0))?;
         if !stopped {
             if detailed {
                 let retained: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runtime_bindings WHERE deployment_id=?1 AND instance_index=?2 AND state!='released') OR EXISTS(SELECT 1 FROM resource_owners WHERE deployment_id=?1 AND instance_index=?2) OR EXISTS(SELECT 1 FROM request_leases WHERE deployment_id=?1 AND instance_index=?2)", params![f.deployment_id, instance], |r| r.get(0))?;
@@ -1296,6 +1296,39 @@ pub(crate) fn arm_with_context(
         policy_revision: policy.revision,
         group: false,
     };
+    // ADR 0049 §5: acquire the physical compiler-memory pool build slot
+    // atomically before reserving startup memory for JIT/custom engine families.
+    if crate::kernel_build::engine_requires_build_slot(e.profile.engine, e.profile.line) {
+        let pool_key =
+            crate::kernel_build::pool_key_for_domains(&e.host.name, &policy.controls.domains);
+        crate::kernel_build::acquire_build_slots_tx(
+            tx,
+            &[crate::kernel_build::BuildSlotRequest {
+                host_id: e.host.name.clone(),
+                pool_key,
+                owner_kind: crate::kernel_build::BuildSlotOwnerKind::Start,
+                operation_id: p.operation_id.clone(),
+                deployment_id: Some(p.deployment_id.clone()),
+                instance_index: Some(p.instance_index),
+                acquired_at_ms: context.now_ms,
+            }],
+        )
+        .map_err(|err| match err {
+            crate::kernel_build::BuildSlotError::Busy {
+                host_id,
+                pool_key,
+                holder_operation_id,
+                acquired_at_ms,
+                ..
+            } => LifecycleError::BuildSlotBusy {
+                host_id,
+                pool_key,
+                holder_operation_id,
+                acquired_at_ms,
+            },
+            crate::kernel_build::BuildSlotError::Sql(sql) => LifecycleError::Sql(sql),
+        })?;
+    }
     reserve_increase_in_transaction(
         tx,
         &GrantRequest {
@@ -1610,6 +1643,17 @@ pub(crate) fn complete(
         "DELETE FROM lifecycle_claims WHERE operation_id=?1",
         [&p.operation_id],
     )?)?;
+    // ADR 0049 §5: verified Ready releases the build-slot lease and clears
+    // persisted timing checkpoints.
+    crate::kernel_build::release_build_slots_for_instance_tx(
+        tx,
+        &p.deployment_id,
+        p.instance_index,
+    )?;
+    tx.execute(
+        "DELETE FROM kernel_build_checkpoints WHERE operation_id=?1",
+        [&p.operation_id],
+    )?;
     event(tx, s, &p, Transition::Ready, Some(epoch))
 }
 

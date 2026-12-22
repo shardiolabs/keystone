@@ -52,6 +52,7 @@ fn decode(action: pb::execute_member::Action) -> Result<MemberCommand, ()> {
             probe_embedding: false,
             probe_extraction: false,
             trace_parent: String::new(),
+            kernel_build_policy: None,
         })),
     })
     .map_err(|_| ())

@@ -2328,6 +2328,40 @@ fn arm(
             });
         }
     }
+    // ADR 0049 §§5, 8: a `restart_only` wake respawns the engine and may
+    // rebuild kernels after cache loss or a toolchain change, so it takes the
+    // host's physical build pool slot before reserving memory. Ordinary deep /
+    // host-backed restores keep the engine alive and need no build slot.
+    let restart_only_wake = p.kind == ResidencyKind::Restore
+        && !identities.iter().any(|id| id.is_engine())
+        && crate::kernel_build::engine_requires_build_slot(e.profile.engine, e.profile.line);
+    if restart_only_wake {
+        let pool_key = crate::kernel_build::pool_key_for_domains(&e.host.name, &e.host.domains);
+        let req = crate::kernel_build::BuildSlotRequest {
+            host_id: e.host.name.clone(),
+            pool_key,
+            owner_kind: crate::kernel_build::BuildSlotOwnerKind::Start,
+            operation_id: p.operation_id.clone(),
+            deployment_id: Some(p.deployment_id.clone()),
+            instance_index: Some(p.instance_index),
+            acquired_at_ms: context.now_ms,
+        };
+        match crate::kernel_build::acquire_build_slots_tx(tx, &[req]) {
+            Ok(_) => {}
+            Err(crate::kernel_build::BuildSlotError::Busy {
+                pool_key,
+                holder_operation_id,
+                holder_kind,
+                ..
+            }) => {
+                return Ok(ResidencyArm::Blocked(format!(
+                    "kernel_build_pool_busy: pool {pool_key} is held by {} {holder_operation_id}",
+                    holder_kind.as_str()
+                )));
+            }
+            Err(crate::kernel_build::BuildSlotError::Sql(err)) => return Err(err.into()),
+        }
+    }
     let execution = ResidencyExecution {
         issued_at_ms: context.now_ms,
         grant_id: ulid::Ulid::new().to_string(),
@@ -2573,6 +2607,13 @@ fn complete(
         "DELETE FROM lifecycle_claims WHERE operation_id=?1",
         [&p.operation_id],
     )?)?;
+    // ADR 0049 §§5, 8: release any build slot / checkpoints held by a
+    // `restart_only` wake once readiness is proven.
+    crate::kernel_build::release_build_slots_for_operation_tx(tx, &p.operation_id)?;
+    tx.execute(
+        "DELETE FROM kernel_build_checkpoints WHERE operation_id=?1",
+        [&p.operation_id],
+    )?;
     journal(
         tx,
         &p.operation_id,
@@ -2645,6 +2686,13 @@ fn refuse(
         "DELETE FROM lifecycle_claims WHERE operation_id=?1",
         [&p.operation_id],
     )?)?;
+    // ADR 0049 §§5, 8: refused before effect; release any build slot acquired
+    // for a `restart_only` wake.
+    crate::kernel_build::release_build_slots_for_operation_tx(tx, &p.operation_id)?;
+    tx.execute(
+        "DELETE FROM kernel_build_checkpoints WHERE operation_id=?1",
+        [&p.operation_id],
+    )?;
     let gate = if p.kind == ResidencyKind::Park && !remote(tx, &p.binding_id)? {
         if p.reopens_dispatch {
             reopen(tx, &p)?;

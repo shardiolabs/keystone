@@ -527,6 +527,28 @@ pub trait OwnedProcessLaunch: Send + Sync {
     fn building(&self, _api: &keystone_domain::completion::ProcessIdentity) -> bool {
         false
     }
+    /// ADR 0049 §§1, 2: structured compiler-worker + build-driver observation
+    /// for the kernel-build phase tracker. Default delegates to `building()`
+    /// for synthetic test tools; native launchers inspect `/proc` for per-worker
+    /// own CPU ticks and compiler RSS.
+    fn observe_compiler_group(
+        &self,
+        api: &keystone_domain::completion::ProcessIdentity,
+    ) -> keystone_domain::kernel_build::ProcessPollSample {
+        if self.building(api) {
+            keystone_domain::kernel_build::ProcessPollSample::Observed {
+                workers: vec![],
+                driver_present: true,
+                compiler_rss_bytes: 0,
+            }
+        } else {
+            keystone_domain::kernel_build::ProcessPollSample::Observed {
+                workers: vec![],
+                driver_present: false,
+                compiler_rss_bytes: 0,
+            }
+        }
+    }
     /// SIGTERM the owned group, wait `grace`, SIGKILL, then prove every identity gone
     /// and the group itself empty. Refuses to signal a pid whose start identity
     /// differs from the recorded one (SPEC §13.2: never kill a process you cannot

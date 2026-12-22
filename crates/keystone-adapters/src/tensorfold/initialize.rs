@@ -152,15 +152,17 @@ pub(super) async fn initialize(
         &toolchain,
         crate::engine_telemetry::host_setting(),
     );
+    let launch_env = cmd.env.clone();
     let incarnation = context.incarnation.clone();
     let spawn_tools = tools.clone();
     let api = tokio::task::spawn_blocking(move || spawn_tools.spawn_durable(&incarnation, &cmd))
         .await
         .map_err(|_| RuntimeError::Uncertain("spawn task failed".into()))??;
-    // ADR 0014 amendment A12: note any kernel build until the step ends. The
-    // native line builds nothing (ADR 0039 §2).
-    let mut builds =
-        (!native).then(|| crate::kernel_builds::BuildWatch::start(tools.clone(), api.clone()));
+    // ADR 0014 amendment A12 & ADR 0049: note any kernel build until the step
+    // ends. The native line builds nothing (ADR 0039 §2, ADR 0049 §1).
+    let mut builds = (!native).then(|| {
+        crate::kernel_builds::BuildWatch::start_for_launch(tools.clone(), api.clone(), &launch_env)
+    });
     // ADR 0028 §9, §10: rank 1 serves nothing and follows rank 0; readiness
     // is the head's, so it is never polled or probed. Its step ends once its
     // process is recorded and present: a follower serves from that one
@@ -239,11 +241,20 @@ pub(super) async fn initialize(
                 ))
             }
         }
-        if now_ms()? >= stop_at {
-            let reason: String = if native {
+        let exceeded = match &builds {
+            Some(b) => b.check_budget_or_deadline(
+                stop_at,
+                now_ms()?,
+                if warm && stop_at < deadline {
+                    "the ordinary startup bound passed with the engine alive"
+                } else {
+                    "readiness deadline reached with the engine alive (the first start builds CUDA kernels)"
+                },
+            ),
+            None if now_ms()? >= stop_at => {
                 // ADR 0039 §9: a 503 that lasts to the start bound fails the
                 // launch with its body.
-                match &unavailable {
+                let reason = match &unavailable {
                     Some(body) => redact_text(&format!(
                         "the startup bound passed with the engine alive; /health answered 503: \
                          {body}"
@@ -251,16 +262,13 @@ pub(super) async fn initialize(
                     None => "the startup bound passed with the engine alive (TensorFold native \
                              was not listening or did not list the served name)"
                         .into(),
-                }
-            } else if warm && stop_at < deadline {
-                "the ordinary startup bound passed with the engine alive".into()
-            } else {
-                "readiness deadline reached with the engine alive (the first start builds CUDA kernels)".into()
-            };
-            return Err(match &builds {
-                Some(builds) => builds.deadline_error(&reason),
-                None => RuntimeError::Uncertain(reason),
-            });
+                };
+                Some(RuntimeError::Uncertain(reason))
+            }
+            None => None,
+        };
+        if let Some(err) = exceeded {
+            return Err(err);
         }
         tokio::time::sleep(READINESS_POLL).await;
     }
@@ -273,23 +281,34 @@ pub(super) async fn initialize(
         "max_tokens": 8,
         "temperature": 0,
     });
-    // ADR 0023 §4: the probe is part of startup, so the startup bound (the warm
-    // bound, or the whole deadline on a first build) is its only bound.
-    let budget = Duration::from_millis(u64::try_from(stop_at - now_ms()?).unwrap_or(0));
-    let answer = crate::forward::startup_probe(adapter, &body.into(), budget)
-        .await
-        .ok_or_else(|| {
-            let reason = "probe deadline reached with the engine alive";
-            builds.as_ref().map_or_else(
-                || RuntimeError::Uncertain(reason.into()),
-                |builds| builds.deadline_error(reason),
+    // ADR 0023 §4 & ADR 0049 §1: Python TensorFold can compile CUDA extensions
+    // during its canary probe; `run_probe` pauses non-build time if it re-enters
+    // `building_kernels`. Native TensorFold keeps the fixed startup bound.
+    let request = body.into();
+    let answer = match &builds {
+        Some(b) => b
+            .run_probe(
+                stop_at,
+                now_ms()?,
+                "probe deadline reached with the engine alive",
+                |budget| crate::forward::startup_probe(adapter, &request, budget),
             )
-        })?
-        .map_err(|e| {
-            RuntimeError::Uncertain(redact_text(&format!(
-                "engine listed the model but did not answer: {e}"
-            )))
-        })?;
+            .await?
+            .ok_or_else(|| b.deadline_error("probe deadline reached with the engine alive"))?,
+        None => {
+            let budget = Duration::from_millis(u64::try_from(stop_at - now_ms()?).unwrap_or(0));
+            crate::forward::startup_probe(adapter, &request, budget)
+                .await
+                .ok_or_else(|| {
+                    RuntimeError::Uncertain("probe deadline reached with the engine alive".into())
+                })?
+        }
+    }
+    .map_err(|e| {
+        RuntimeError::Uncertain(redact_text(&format!(
+            "engine listed the model but did not answer: {e}"
+        )))
+    })?;
     if !crate::forward::probe_answered(&answer) {
         return Err(RuntimeError::Uncertain(
             "engine answered with empty content".into(),

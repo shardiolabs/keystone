@@ -203,7 +203,12 @@ pub(super) fn snapshot_inputs(
     // ADR 0014 amendment A1: only declared timeouts are restated; derived ones
     // are derived again, and the exact-equality check proves the claim.
     let mut timeouts = serde_json::Map::new();
-    for (field, key) in [("initialize", "initialize_ms"), ("wake", "wake_ms")] {
+    for (field, key) in [
+        ("initialize", "initialize_ms"),
+        ("wake", "wake_ms"),
+        ("kernel_build", "kernel_build_ms"),
+        ("kernel_build_no_progress", "kernel_build_no_progress_ms"),
+    ] {
         if value["timeouts"]["provenance"][field] == "declared" {
             timeouts.insert(
                 field.into(),
@@ -287,6 +292,19 @@ pub(super) fn snapshot_inputs(
     // ADR 0014 amendment A19: encoded only when stated, in its written form.
     if !h["parked_growth_limit"].is_null() {
         host["resource_policy"]["parked_growth_limit"] = h["parked_growth_limit"].clone();
+    }
+    // ADR 0049 §3: encoded only when away from default.
+    if let Some(kb) = h.get("kernel_build").and_then(Value::as_object) {
+        let mut raw_kb = serde_json::Map::new();
+        if let Some(v) = kb.get("max_duration_ms") {
+            raw_kb.insert("max_duration".into(), json!(quantity(v, "ms")?));
+        }
+        if let Some(v) = kb.get("max_no_progress_ms") {
+            raw_kb.insert("max_no_progress".into(), json!(quantity(v, "ms")?));
+        }
+        if !raw_kb.is_empty() {
+            host["resource_policy"]["kernel_build"] = Value::Object(raw_kb);
+        }
     }
     // ADR 0033 §9, §10: the host's LMCache settings, encoded only away from
     // their defaults.

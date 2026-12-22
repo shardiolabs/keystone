@@ -50,6 +50,7 @@ fn setup() -> crate::Store {
         },
         model_sources: Default::default(),
         parked_growth_limit: Default::default(),
+        kernel_build: Default::default(),
         lmcache: Default::default(),
         retention: Default::default(),
     };

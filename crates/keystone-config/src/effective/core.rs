@@ -504,6 +504,8 @@ pub(super) fn normalize_host(h: HostInput) -> Result<HostPolicy, ConfigError> {
         .transpose()
         .map_err(|detail| invalid("resource_policy.parked_growth_limit", detail))?
         .unwrap_or_default();
+    // ADR 0049 §3: host kernel-build ceilings (default 24h / 1h).
+    let kernel_build = normalize_kernel_build_policy(h.resource_policy.kernel_build)?;
     // A published physical UUID is placement evidence the launcher sets the
     // child's CUDA namespace from, so it must be the exact shape the inventory
     // collector validates (`runtime/sglang_device.py`), not any opaque token.
@@ -544,6 +546,7 @@ pub(super) fn normalize_host(h: HostInput) -> Result<HostPolicy, ConfigError> {
         queue,
         model_sources,
         parked_growth_limit,
+        kernel_build,
         lmcache: h.lmcache,
         retention: h.retention,
     };
@@ -1165,5 +1168,38 @@ pub(super) fn normalize_queue(raw_queue: Option<RawQueue>) -> Result<QueuePolicy
                 error
             })?
             .unwrap_or(DEFAULT_STREAM_IDLE_MS),
+    })
+}
+
+pub(super) fn normalize_kernel_build_policy(
+    raw: Option<RawKernelBuildPolicy>,
+) -> Result<KernelBuildHostPolicy, ConfigError> {
+    let default = KernelBuildHostPolicy::default();
+    let Some(raw) = raw else {
+        return Ok(default);
+    };
+    let max_duration_ms = raw
+        .max_duration
+        .as_deref()
+        .map(parse_duration_ms)
+        .transpose()
+        .map_err(|mut error| {
+            error.path = "resource_policy.kernel_build.max_duration".into();
+            error
+        })?
+        .unwrap_or(default.max_duration_ms);
+    let max_no_progress_ms = raw
+        .max_no_progress
+        .as_deref()
+        .map(parse_duration_ms)
+        .transpose()
+        .map_err(|mut error| {
+            error.path = "resource_policy.kernel_build.max_no_progress".into();
+            error
+        })?
+        .unwrap_or(default.max_no_progress_ms);
+    Ok(KernelBuildHostPolicy {
+        max_duration_ms,
+        max_no_progress_ms,
     })
 }

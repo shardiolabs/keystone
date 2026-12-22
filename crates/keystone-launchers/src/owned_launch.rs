@@ -265,6 +265,14 @@ impl OwnedProcessLaunch for DurableProcessLaunch {
         crate::group_observation::group_building(api)
     }
 
+    fn observe_compiler_group(
+        &self,
+        api: &ProcessIdentity,
+    ) -> keystone_domain::kernel_build::ProcessPollSample {
+        crate::group_observation::observe_compiler_group(api)
+            .unwrap_or(keystone_domain::kernel_build::ProcessPollSample::Unknown)
+    }
+
     fn observe_group(&self, api: &ProcessIdentity) -> Result<Vec<ProcessIdentity>, RuntimeError> {
         let facts = self.group_facts(api)?;
         let (leader, others) = split_leader(api, &facts);

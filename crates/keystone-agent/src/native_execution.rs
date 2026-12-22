@@ -182,6 +182,10 @@ pub struct NativeHostExecution {
     /// begin, while Stop/Terminate, Inspect, log tail and request abort stay
     /// available.
     hold: Arc<keystone_domain::hold::HoldGate>,
+    /// ADR 0049 §6: outbound live startup phase & kernel-build observation
+    /// channel for the active control session (set only when `SessionReady`
+    /// advertises `kernel_build_phase_v1`).
+    startup_obs_tx: Arc<Mutex<Option<tokio::sync::mpsc::Sender<pb::HostStartupObservation>>>>,
 }
 
 /// A GPU sample taken for one command before the journal was locked, and when.
@@ -353,6 +357,7 @@ impl NativeHostExecution {
                 crate::memory::read_host_memory().map_err(|error| error.to_string())
             }),
             hold: keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Host),
+            startup_obs_tx: Arc::new(Mutex::new(None)),
         });
         this.prime_gpu();
         this
@@ -581,6 +586,28 @@ impl NativeHostExecution {
                     })
                 {
                     return Err(LaunchVerdict::Refused("unauthorized"));
+                }
+                // ADR 0049 §3: host ceilings on kernel-build timeouts are
+                // checked again at launch, like other host policy.
+                if let Some(kb_policy) = &plan.kernel_build_policy {
+                    if let Some(set) = self.profiles.for_fingerprint(&plan.host_policy_fingerprint)
+                    {
+                        if let Ok(host_doc) = keystone_config::remote_resources::local_host_document(
+                            &set.config.document,
+                        ) {
+                            if let Ok(host_policy) =
+                                keystone_config::effective::normalize_host_policy(&host_doc)
+                            {
+                                if kb_policy.build_safety_bound_ms
+                                    > host_policy.kernel_build.max_duration_ms
+                                    || kb_policy.no_progress_limit_ms
+                                        > host_policy.kernel_build.max_no_progress_ms
+                                {
+                                    return Err(LaunchVerdict::Refused("unauthorized"));
+                                }
+                            }
+                        }
+                    }
                 }
                 self.admit_launch_full(command, plan, GpuReading::Now)?
             }
@@ -2149,6 +2176,7 @@ impl NativeHostExecution {
                 .map_err(|_| SessionError)?
                 .map_err(|code| LaunchError {
                     engine: Some(code.into()),
+                    build_terminal_cause: None,
                 })?;
         let host = self.clone();
         let approved = command.clone();
@@ -2210,9 +2238,57 @@ impl NativeHostExecution {
         // cache is given back before the engine starts.
         self.drop_page_cache(&effective, &command.identity.deployment_id)
             .await;
-        let initialized = adapter
-            .execute_persisted(&initialize_command(command, plan, &effective))
-            .await;
+        let init_cmd = initialize_command(command, plan, &effective);
+        // ADR 0049 §§1, 3, 6: when the server negotiated a kernel-build phase
+        // policy for a build-phase-capable engine, scope dual-clock tracking
+        // and forward live HostStartupObservation frames to the active session.
+        let build_phase_cfg = plan.kernel_build_policy.clone().and_then(|policy| {
+            let supports = matches!(
+                effective.profile.engine,
+                keystone_config::engine_policy::Engine::Vllm
+                    | keystone_config::engine_policy::Engine::Sglang
+            ) || (effective.profile.engine
+                == keystone_config::engine_policy::Engine::Tensorfold
+                && effective.profile.line.is_python());
+            if !supports {
+                return None;
+            }
+            let host_id = self.host_id.clone();
+            let obs_tx = self.startup_obs_tx.clone();
+            let member_name = command.identity.member.member_id.clone();
+            Some(keystone_adapters::kernel_builds::BuildPhaseConfig {
+                operation_id: command.identity.operation_id.clone(),
+                deployment_id: command.identity.deployment_id.clone(),
+                instance_index: command.identity.instance_index,
+                member_name,
+                generation: command.identity.generation,
+                binding_id: plan.binding_id.clone(),
+                policy,
+                recovered_checkpoint: None,
+                on_observation: Some(Arc::new(move |obs| {
+                    if let Ok(guard) = obs_tx.lock() {
+                        if let Some(tx) = guard.as_ref() {
+                            let wire = keystone_protocol::execution::startup_observation_to_wire(
+                                &host_id, &obs,
+                            );
+                            let _ = tx.try_send(wire);
+                        }
+                    }
+                })),
+                on_checkpoint: None,
+                explicit_max_jobs: effective.engine_env.vars.contains_key("MAX_JOBS"),
+            })
+        });
+        let initialized = match build_phase_cfg {
+            Some(cfg) => {
+                keystone_adapters::kernel_builds::scope_build_phase(
+                    cfg,
+                    adapter.execute_persisted(&init_cmd),
+                )
+                .await
+            }
+            None => adapter.execute_persisted(&init_cmd).await,
+        };
         // ADR 0033 §§8, 9: what became of the launch's LMCache is journaled
         // with the launch, Ready or failed, before its result is sent: an
         // engine that failed with the connector reaches the server as
@@ -2251,9 +2327,30 @@ impl NativeHostExecution {
                     })
                     .await;
                 }
-                return Err(LaunchError { engine: Some(text) });
+                return Err(LaunchError {
+                    engine: Some(text),
+                    build_terminal_cause: None,
+                });
             }
-            Err(_) => return Err(LaunchError { engine: None }),
+            Err(keystone_adapters::traits::RuntimeError::Uncertain(reason)) => {
+                let cause = if keystone_domain::diagnostics::is_kernel_build_stalled(&reason) {
+                    Some(keystone_domain::diagnostics::KERNEL_BUILD_STALLED)
+                } else if keystone_domain::diagnostics::is_kernel_build_timeout(&reason) {
+                    Some(keystone_domain::diagnostics::KERNEL_BUILD_TIMEOUT)
+                } else {
+                    None
+                };
+                return Err(LaunchError {
+                    engine: None,
+                    build_terminal_cause: cause,
+                });
+            }
+            Err(_) => {
+                return Err(LaunchError {
+                    engine: None,
+                    build_terminal_cause: None,
+                });
+            }
         };
         if !serves {
             // ADR 0028 §9: a worker's readiness is the head's; its spawned
@@ -2329,7 +2426,10 @@ impl NativeHostExecution {
                     let journal = self.journal.clone();
                     let owner = id.clone();
                     let _ = tokio::task::spawn_blocking(move || stop_launch(journal, owner)).await;
-                    return Err(LaunchError { engine: Some(text) });
+                    return Err(LaunchError {
+                        engine: Some(text),
+                        build_terminal_cause: None,
+                    });
                 }
             };
             let journal = self.journal.clone();
@@ -2366,7 +2466,10 @@ impl NativeHostExecution {
             })
             .await
             .map_err(|_| SessionError)?;
-        verdict.map_err(|engine| LaunchError { engine })?;
+        verdict.map_err(|engine| LaunchError {
+            engine,
+            build_terminal_cause: None,
+        })?;
         observation.receipt = format!(
             "{}; every owned listener is on loopback",
             observation.receipt
@@ -2885,6 +2988,9 @@ impl NativeHostExecution {
         // SPEC §§6.4, 13.2: the engine's own account of a launch that exited
         // before readiness; only its bounded summary leaves the host.
         let mut launch_failed: Option<String> = None;
+        // ADR 0049 §§4, 6: typed alive build-phase failure (`kernel_build_stalled`
+        // or `kernel_build_timeout`), carried when cleanup is still owed.
+        let mut build_terminal_cause: Option<&'static str> = None;
         // ADR 0028 §9 (decided 2026-10-06): what a completion probe generated.
         let mut probe = keystone_adapters::completion_probe::ProbeAnswer::default();
         // ADR 0030 §4: what a decision probe answered.
@@ -2979,6 +3085,7 @@ impl NativeHostExecution {
                     // that cannot answer still ends the session there.
                     if let Err(error) = self.launch_native(session, ticket, &command, plan).await {
                         launch_failed = error.engine;
+                        build_terminal_cause = error.build_terminal_cause;
                     }
                 }
                 // Gated before acceptance, above.
@@ -3108,6 +3215,13 @@ impl NativeHostExecution {
             // the engine refused, never a value or other engine output.
             result.launch_failure = launch_failure(&result, launch_failed.as_deref());
         }
+        // ADR 0049 §§4, 6: report typed alive build-phase termination when
+        // cleanup is still owed (never on gone-only exits or usable launches).
+        if let Some(cause) = build_terminal_cause {
+            if result.claim_retained && !result.model_usable && result.refused.is_empty() {
+                result.build_terminal_cause = cause.to_owned();
+            }
+        }
         if let MemberAction::Terminate { owned_handle, .. } = &command.action {
             // SPEC §§6, 13.3 (U5 recovery live run): the terminated launch's
             // ingress entry outlived it, so the next launch of the same member
@@ -3203,10 +3317,14 @@ impl NativeHostExecution {
 /// ([`launch_failure`]) before anything leaves the host.
 struct LaunchError {
     engine: Option<String>,
+    build_terminal_cause: Option<&'static str>,
 }
 impl From<SessionError> for LaunchError {
     fn from(_: SessionError) -> Self {
-        Self { engine: None }
+        Self {
+            engine: None,
+            build_terminal_cause: None,
+        }
     }
 }
 
@@ -3755,6 +3873,14 @@ impl SessionExecution for NativeHostExecution {
             .server_capabilities
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = capabilities.to_vec();
+    }
+    fn set_startup_observation_sender(
+        &self,
+        sender: Option<tokio::sync::mpsc::Sender<pb::HostStartupObservation>>,
+    ) {
+        if let Ok(mut guard) = self.startup_obs_tx.lock() {
+            *guard = sender;
+        }
     }
     fn hold_gate(&self) -> Option<Arc<keystone_domain::hold::HoldGate>> {
         Some(self.hold.clone())
@@ -4451,6 +4577,7 @@ mod tests {
                 checkpoint_tables: None,
                 checkpoint_gguf: None,
                 vllm_device_request_no_floor: false,
+                kernel_build_policy: None,
                 unified_total_bytes: None,
                 startup_bytes: None,
                 startup_host_bytes: None,
@@ -4606,6 +4733,7 @@ mod tests {
             checkpoint_tables: None,
             checkpoint_gguf: None,
             vllm_device_request_no_floor: false,
+            kernel_build_policy: None,
             unified_total_bytes: None,
             startup_bytes: None,
             startup_host_bytes: None,
@@ -9522,6 +9650,7 @@ mod tests {
             MemberAction::Restore {
                 owned_handle: "surviving-handle".into(),
                 checkpoint_digest: String::new(),
+                kernel_build_policy: None,
             },
         ] {
             let cmd = MemberCommand {

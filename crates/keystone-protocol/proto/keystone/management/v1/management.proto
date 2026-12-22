@@ -75,6 +75,9 @@ message AgentToServer {
     // ADR 0047 (capability `held_start_v1`, additive): acknowledgement for a
     // server-sent HostHoldControl (prepare_resume, commit_resume, cancel_prepare, resume).
     HostHoldControlReply host_hold_control_reply = 16;
+    // ADR 0049 §6 (capability `kernel_build_phase_v1`, additive): live startup
+    // phase and kernel-build progress observation from the owning host.
+    HostStartupObservation startup_observation = 17;
   }
 }
 // Owner decision 2026-09-23 (additive): application-level liveness on the
@@ -847,6 +850,60 @@ message ExecuteMember {
   // ADR 0041 §4: extraction only; mutually exclusive with all other probe flags.
   // False preserves old command bytes. Requires the extractions capability.
   bool probe_extraction = 22;
+  // ADR 0049 §6 (additive, requires `kernel_build_phase_v1` and
+  // `stop_during_initialize`): LaunchSingle, Launch and respawning Restore
+  // only. Absent preserves exact legacy command bytes and digests.
+  KernelBuildLaunchPolicy kernel_build_policy = 23;
+}
+
+// ADR 0049 §§3, 6: accepted kernel-build phase budgets and pool lease identity
+// for one launch or respawning restore attempt.
+message KernelBuildLaunchPolicy {
+  int64 non_build_budget_ms = 1;
+  int64 no_progress_limit_ms = 2;
+  int64 build_safety_bound_ms = 3;
+  string pool_lease_id = 4;
+  uint32 group_local_rank_share = 5;
+  uint64 unresident_pool_committed_bytes = 6;
+  bool explicit_settings = 7;
+}
+
+// ADR 0049 §6 (capability `kernel_build_phase_v1`): live host startup phase
+// and kernel-build progress observation. Freshness is measured by server
+// receipt age, never by subtracting host and server wall clocks.
+message HostStartupObservation {
+  string host_id = 1;
+  string operation_id = 2;
+  string deployment_id = 3;
+  uint32 instance_index = 4;
+  string member_name = 5;
+  int64 generation = 6;
+  string binding_id = 7;
+  RecordedProcess engine_process = 8;
+  uint64 sequence = 9;
+  int64 host_observed_unix_ms = 10;
+  string phase = 11; // initializing | building_kernels | checking_readiness | waiting_for_build_slot
+  int64 build_elapsed_ms = 12;
+  int64 non_build_elapsed_ms = 13;
+  int64 non_build_budget_ms = 14;
+  int64 no_progress_limit_ms = 15;
+  int64 build_safety_bound_ms = 16;
+  optional int64 last_output_age_ms = 17;
+  optional int64 last_cpu_progress_age_ms = 18;
+  optional int64 last_progress_age_ms = 19;
+  optional uint64 outputs_completed = 20;
+  optional uint64 outputs_reused = 21;
+  optional uint64 outputs_expected = 22;
+  string unit_kind = 23; // "" | compile_target | linked_extension | cubin | object
+  string scope = 24;     // "" | current_graph
+  optional uint32 jobs = 25;
+  string jobs_source = 26; // "" | automatic | explicit
+  optional uint64 cache_bytes = 27;
+  optional int64 cache_delta_bytes = 28;
+  string cache_reuse = 29; // verified | unverified | unavailable
+  optional uint64 compiler_peak_bytes = 30;
+  string observation_status = 31; // available | partial | unavailable | stale
+  string problem_code = 32;       // "" | kernel_build_stalled | kernel_build_timeout | kernel_build_pool_busy
 }
 // ADR 0030 §4 (additive): one option's probability in a decision probe's answer.
 message DecisionProbability {
@@ -999,6 +1056,11 @@ message MemberExecutionResult {
   // (e.g. llama-server reporting `"cache_salt": true` in `/props`). False
   // otherwise and from an older host, preserving exact legacy wire bytes.
   bool cache_salt_supported = 25;
+  // ADR 0049 §§4, 6 (additive): typed alive build-phase terminal failure
+  // (`kernel_build_stalled` or `kernel_build_timeout`) on an unsettled launch
+  // or respawning restore where cleanup is still owed (`claim_retained = true`,
+  // `model_usable = false`). Empty otherwise, preserving legacy wire bytes.
+  string build_terminal_cause = 26;
 }
 // ADR 0033 §§3, 8, 9: `on` names the server's ports and pool; `off` names a
 // closed reason and its detail (at most 2048 bytes: the redacted engine log

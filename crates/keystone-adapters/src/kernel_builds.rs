@@ -1,27 +1,83 @@
-//! ADR 0014 amendment A12: the kernel builds an engine runs while it starts.
+//! ADR 0014 amendment A12/A27 & ADR 0049: kernel compilation as a phase of
+//! Start (`building_kernels`).
 //!
-//! A first start with an empty JIT cache compiles kernels (FlashInfer and
-//! SGLang's own JIT kernels, PyTorch extensions, TensorFold's CUDA build). On
-//! a unified-memory host the compilers' memory is taken from the same pool the
-//! startup peak is measured in, so a sample taken during a build measures the
-//! build, not the engine. The watcher polls the engine's process group for a
-//! compiler and reports when one ran, in the host's clock; the coordinator
-//! leaves those samples out of the startup peak.
+//! - Watches the engine's owned process group every 500 ms for compiler
+//!   workers and build drivers, recording build spans (used to exclude
+//!   build-contaminated startup peak samples under A12).
+//! - When an ADR 0049 [`BuildPhaseConfig`] is scoped via [`scope_build_phase`],
+//!   runs the deterministic dual-clock [`KernelBuildTracker`] alongside the
+//!   bounded 5 s [`BuildCacheObserver`]: pauses the non-build Initialize/Wake
+//!   clock during observed compilation (including the 30 s settle interval),
+//!   enforces `no_progress_limit_ms` (`kernel_build_stalled`) and
+//!   `build_safety_bound_ms` (`kernel_build_timeout`), emits live
+//!   [`StartupObservation`] updates (immediate on phase change, coalesced ≤1/s
+//!   on scalar progress), and invokes periodic 30 s / phase-change checkpoints.
+//! - Without a scoped [`BuildPhaseConfig`] (legacy hosts/commands or native
+//!   compiled engines), preserves exact legacy single-deadline behavior.
 
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keystone_domain::completion::{KernelBuild, ProcessIdentity};
 use keystone_domain::diagnostics::KERNEL_BUILD_TIMEOUT;
+use keystone_domain::kernel_build::{
+    BudgetExhausted, JobsSource, KernelBuildCheckpoint, KernelBuildPolicy, KernelBuildTracker,
+    ProcessPollSample, StartupObservation, StartupPhase, CACHE_SCAN_INTERVAL_MS,
+};
+use tokio::sync::watch;
 
-use crate::traits::OwnedProcessLaunch;
+use crate::build_cache::{approved_cache_roots, BuildCacheObserver};
+use crate::traits::{OwnedProcessLaunch, RuntimeError};
 
-/// How often the group is checked for a compiler. A build of several
-/// minutes is what matters; a build shorter than a poll may go unseen.
+/// How often the group is checked for a compiler (ADR 0049 §1: 500 ms).
 pub const BUILD_POLL: Duration = Duration::from_millis(500);
 
 /// The most spans one start reports; later ones extend the last.
 const MAX_BUILDS: usize = 64;
+
+/// Minimum interval between coalesced scalar progress observations (ADR 0049 §6).
+const SCALAR_EMIT_INTERVAL_MS: i64 = 1_000;
+
+/// Callback receiving live [`StartupObservation`] updates (immediate on phase
+/// change, at most once per second on scalar progress).
+pub type ObservationSink = Arc<dyn Fn(StartupObservation) + Send + Sync>;
+
+/// Callback persisting 30 s / phase-change [`KernelBuildCheckpoint`] records.
+pub type CheckpointSink = Arc<dyn Fn(KernelBuildCheckpoint) + Send + Sync>;
+
+/// ADR 0049 launch-scoped configuration carried into build-aware adapters via
+/// [`scope_build_phase`].
+#[derive(Clone)]
+pub struct BuildPhaseConfig {
+    pub operation_id: String,
+    pub deployment_id: String,
+    pub instance_index: u32,
+    pub member_name: String,
+    pub generation: i64,
+    pub binding_id: String,
+    pub policy: KernelBuildPolicy,
+    pub recovered_checkpoint: Option<KernelBuildCheckpoint>,
+    pub on_observation: Option<ObservationSink>,
+    pub on_checkpoint: Option<CheckpointSink>,
+    /// Optional explicit compile-job override keys (from deployment/profile env).
+    pub explicit_max_jobs: bool,
+}
+
+tokio::task_local! {
+    static BUILD_PHASE_SCOPE: BuildPhaseConfig;
+}
+
+/// Run `fut` with `config` visible to build-aware engine adapters on this task.
+pub async fn scope_build_phase<F: Future>(config: BuildPhaseConfig, fut: F) -> F::Output {
+    BUILD_PHASE_SCOPE.scope(config, fut).await
+}
+
+/// Current task's scoped [`BuildPhaseConfig`], if negotiated for this launch.
+pub fn current_build_phase() -> Option<BuildPhaseConfig> {
+    BUILD_PHASE_SCOPE.try_with(Clone::clone).ok()
+}
 
 /// What the polls saw. A span opens at the last poll that saw no compiler,
 /// so it covers a build from before it was first seen, and closes at the
@@ -64,21 +120,257 @@ impl Spans {
     }
 }
 
+struct PhaseState {
+    config: BuildPhaseConfig,
+    tracker: KernelBuildTracker,
+    last_emit_boottime_ms: i64,
+    exhausted_tx: watch::Sender<Option<BudgetExhausted>>,
+}
+
 /// Watches one launch's process group from its spawn until its step ends.
 /// Dropping it (a step that failed) stops the polling.
 pub struct BuildWatch {
     spans: Arc<Mutex<Spans>>,
+    phase: Option<Arc<Mutex<PhaseState>>>,
+    exhausted_rx: Option<watch::Receiver<Option<BudgetExhausted>>>,
     task: tokio::task::JoinHandle<()>,
     api: Arc<ProcessIdentity>,
 }
 
 impl BuildWatch {
     /// Start watching the group `api` leads, polling every [`BUILD_POLL`].
+    /// Legacy entrypoint (no ADR 0049 dual-clock phase tracking unless scoped).
     pub fn start(tools: Arc<dyn OwnedProcessLaunch>, api: ProcessIdentity) -> Self {
         Self::every(BUILD_POLL, tools, api)
     }
 
-    /// As [`Self::start`], polling every `poll`.
+    /// ADR 0049 entrypoint for vLLM, SGLang, and Python TensorFold launches:
+    /// activates dual-clock phase tracking and bounded cache observation when
+    /// [`scope_build_phase`] is active on the current task; otherwise preserves
+    /// exact legacy behavior.
+    pub fn start_for_launch(
+        tools: Arc<dyn OwnedProcessLaunch>,
+        api: ProcessIdentity,
+        rendered_env: &BTreeMap<String, String>,
+    ) -> Self {
+        match current_build_phase() {
+            Some(config) => {
+                let jobs = rendered_env
+                    .get("MAX_JOBS")
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .filter(|j| *j > 0);
+                let jobs_source = jobs.map(|_| {
+                    if config.explicit_max_jobs {
+                        JobsSource::Explicit
+                    } else {
+                        JobsSource::Automatic
+                    }
+                });
+                let cache_roots = approved_cache_roots(rendered_env);
+                Self::start_with_policy(
+                    BUILD_POLL,
+                    tools,
+                    api,
+                    config,
+                    jobs,
+                    jobs_source,
+                    cache_roots,
+                )
+            }
+            None => Self::start(tools, api),
+        }
+    }
+
+    /// Explicitly start a dual-clock ADR 0049 watcher with `config` and `poll`
+    /// cadence (also used directly by deterministic tests).
+    pub fn start_with_policy(
+        poll: Duration,
+        tools: Arc<dyn OwnedProcessLaunch>,
+        api: ProcessIdentity,
+        config: BuildPhaseConfig,
+        jobs: Option<u32>,
+        jobs_source: Option<JobsSource>,
+        cache_roots: Vec<std::path::PathBuf>,
+    ) -> Self {
+        let now_boot = read_boottime_ms();
+        let tracker = match config.recovered_checkpoint.as_ref() {
+            Some(cp) => KernelBuildTracker::recover_from_checkpoint(
+                cp,
+                &api.boot_id,
+                now_boot,
+                jobs,
+                jobs_source,
+            )
+            .unwrap_or_else(|_| {
+                KernelBuildTracker::new(
+                    config.policy.clone(),
+                    api.boot_id.clone(),
+                    now_boot,
+                    jobs,
+                    jobs_source,
+                )
+            }),
+            None => KernelBuildTracker::new(
+                config.policy.clone(),
+                api.boot_id.clone(),
+                now_boot,
+                jobs,
+                jobs_source,
+            ),
+        };
+        let initial_exhausted = tracker.exhausted().cloned();
+        let (exhausted_tx, exhausted_rx) = watch::channel(initial_exhausted);
+        let spans = Arc::new(Mutex::new(Spans {
+            last_clear_ms: now_ms(),
+            ..Spans::default()
+        }));
+        let phase_state = Arc::new(Mutex::new(PhaseState {
+            config: config.clone(),
+            tracker,
+            last_emit_boottime_ms: now_boot.saturating_sub(SCALAR_EMIT_INTERVAL_MS),
+            exhausted_tx,
+        }));
+        // Emit initial observation immediately so status reflects `initializing`.
+        if let Ok(state) = phase_state.lock() {
+            if let Some(sink) = &state.config.on_observation {
+                sink(state.tracker.observation(
+                    state.config.operation_id.clone(),
+                    state.config.deployment_id.clone(),
+                    state.config.instance_index,
+                    state.config.member_name.clone(),
+                    state.config.generation,
+                    state.config.binding_id.clone(),
+                    Some(api.clone()),
+                    now_boot,
+                    now_ms(),
+                ));
+            }
+        }
+        let shared_spans = spans.clone();
+        let shared_phase = phase_state.clone();
+        let watched_api = Arc::new(api);
+        let api_for_task = watched_api.clone();
+        let task = tokio::spawn(async move {
+            let cache_observer = if cache_roots.is_empty() {
+                None
+            } else {
+                let roots = cache_roots;
+                tokio::task::spawn_blocking(move || BuildCacheObserver::new(roots))
+                    .await
+                    .ok()
+            };
+            let mut last_cache_scan_ms = read_boottime_ms().saturating_sub(CACHE_SCAN_INTERVAL_MS);
+            loop {
+                tokio::time::sleep(poll).await;
+                let poll_tools = tools.clone();
+                let poll_api = api_for_task.clone();
+                let proc_sample = tokio::task::spawn_blocking(move || {
+                    poll_tools.observe_compiler_group(&poll_api)
+                })
+                .await
+                .unwrap_or(ProcessPollSample::Unknown);
+                let now_boot = read_boottime_ms();
+                let wall = now_ms();
+                let building_now = matches!(
+                    &proc_sample,
+                    ProcessPollSample::Observed {
+                        workers,
+                        driver_present,
+                        ..
+                    } if !workers.is_empty() || *driver_present
+                );
+                if let Ok(mut spans) = shared_spans.lock() {
+                    spans.observe(wall, building_now);
+                }
+                let need_cache = cache_observer.is_some()
+                    && (building_now
+                        || shared_phase
+                            .lock()
+                            .ok()
+                            .is_some_and(|s| s.tracker.phase() == StartupPhase::BuildingKernels))
+                    && now_boot.saturating_sub(last_cache_scan_ms) >= CACHE_SCAN_INTERVAL_MS;
+                let cache_sample = if need_cache {
+                    last_cache_scan_ms = now_boot;
+                    if let Some(obs) = cache_observer.clone() {
+                        tokio::task::spawn_blocking(move || obs.observe())
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let mut emit_obs = None;
+                let mut emit_cp = None;
+                let mut sink_obs = None;
+                let mut sink_cp = None;
+                if let Ok(mut state) = shared_phase.lock() {
+                    let phase_changed =
+                        state
+                            .tracker
+                            .observe(now_boot, &proc_sample, cache_sample.as_ref());
+                    if let Some(exhausted) = state.tracker.exhausted().cloned() {
+                        let _ = state.exhausted_tx.send(Some(exhausted));
+                    }
+                    let should_emit = phase_changed
+                        || state.tracker.exhausted().is_some()
+                        || now_boot.saturating_sub(state.last_emit_boottime_ms)
+                            >= SCALAR_EMIT_INTERVAL_MS;
+                    if should_emit {
+                        state.last_emit_boottime_ms = now_boot;
+                        if let Some(sink) = &state.config.on_observation {
+                            sink_obs = Some(sink.clone());
+                            emit_obs = Some(state.tracker.observation(
+                                state.config.operation_id.clone(),
+                                state.config.deployment_id.clone(),
+                                state.config.instance_index,
+                                state.config.member_name.clone(),
+                                state.config.generation,
+                                state.config.binding_id.clone(),
+                                Some((*api_for_task).clone()),
+                                now_boot,
+                                wall,
+                            ));
+                        }
+                    }
+                    if state.tracker.should_checkpoint(now_boot, phase_changed)
+                        || state.tracker.exhausted().is_some()
+                    {
+                        state.tracker.mark_checkpointed(now_boot);
+                        if let Some(sink) = &state.config.on_checkpoint {
+                            sink_cp = Some(sink.clone());
+                            emit_cp = Some(state.tracker.checkpoint(
+                                state.config.operation_id.clone(),
+                                state.config.deployment_id.clone(),
+                                state.config.instance_index,
+                                state.config.member_name.clone(),
+                                state.config.binding_id.clone(),
+                                now_boot,
+                                wall,
+                            ));
+                        }
+                    }
+                }
+                if let (Some(sink), Some(obs)) = (sink_obs, emit_obs) {
+                    sink(obs);
+                }
+                if let (Some(sink), Some(cp)) = (sink_cp, emit_cp) {
+                    sink(cp);
+                }
+            }
+        });
+        Self {
+            spans,
+            phase: Some(phase_state),
+            exhausted_rx: Some(exhausted_rx),
+            task,
+            api: watched_api,
+        }
+    }
+
+    /// As [`Self::start`], polling every `poll` (legacy single-deadline mode).
     pub fn every(poll: Duration, tools: Arc<dyn OwnedProcessLaunch>, api: ProcessIdentity) -> Self {
         let spans = Arc::new(Mutex::new(Spans {
             last_clear_ms: now_ms(),
@@ -103,15 +395,198 @@ impl BuildWatch {
         });
         Self {
             spans,
+            phase: None,
+            exhausted_rx: None,
             task,
             api: watched_api,
+        }
+    }
+
+    /// True when ADR 0049 dual-clock phase tracking is active.
+    pub fn phase_aware(&self) -> bool {
+        self.phase.is_some()
+    }
+
+    /// Current startup phase (defaults to `Initializing` in legacy mode).
+    pub fn phase(&self) -> StartupPhase {
+        self.phase
+            .as_ref()
+            .and_then(|p| p.lock().ok().map(|s| s.tracker.phase()))
+            .unwrap_or(StartupPhase::Initializing)
+    }
+
+    /// Notify tracker that the adapter is entering its protected model-readiness
+    /// probe (ADR 0049 §1).
+    pub fn enter_checking_readiness(&self) {
+        let Some(phase) = &self.phase else {
+            return;
+        };
+        let now_boot = read_boottime_ms();
+        let wall = now_ms();
+        let mut emit_obs = None;
+        let mut sink_obs = None;
+        if let Ok(mut state) = phase.lock() {
+            let changed = state.tracker.enter_checking_readiness(now_boot);
+            if changed {
+                if let Some(sink) = &state.config.on_observation {
+                    sink_obs = Some(sink.clone());
+                    emit_obs = Some(state.tracker.observation(
+                        state.config.operation_id.clone(),
+                        state.config.deployment_id.clone(),
+                        state.config.instance_index,
+                        state.config.member_name.clone(),
+                        state.config.generation,
+                        state.config.binding_id.clone(),
+                        Some((*self.api).clone()),
+                        now_boot,
+                        wall,
+                    ));
+                }
+            }
+        }
+        if let (Some(sink), Some(obs)) = (sink_obs, emit_obs) {
+            sink(obs);
+        }
+    }
+
+    /// Bound for a single readiness HTTP poll. In phase-aware mode, returns a
+    /// healthy slice while `building_kernels` (so non-build time stays paused),
+    /// or the remaining non-build budget outside compilation. In legacy mode,
+    /// returns `stop_at - now_ms`.
+    pub fn poll_budget(&self, legacy_stop_at: i64, now_wall_ms: i64) -> Duration {
+        let Some(phase) = &self.phase else {
+            return Duration::from_millis(
+                u64::try_from(legacy_stop_at.saturating_sub(now_wall_ms)).unwrap_or(0),
+            );
+        };
+        let Ok(state) = phase.lock() else {
+            return Duration::from_secs(5);
+        };
+        if state.tracker.exhausted().is_some() {
+            return Duration::ZERO;
+        }
+        if state.tracker.phase() == StartupPhase::BuildingKernels {
+            // While building kernels, cap each HTTP readiness poll cleanly
+            // without consuming or clipping at the legacy stop_at deadline.
+            let remaining_safety = state
+                .tracker
+                .policy()
+                .build_safety_bound_ms
+                .saturating_sub(state.tracker.build_elapsed_ms())
+                .max(0);
+            Duration::from_millis(u64::try_from(remaining_safety.min(30_000)).unwrap_or(0))
+        } else {
+            Duration::from_millis(
+                u64::try_from(state.tracker.remaining_non_build_ms()).unwrap_or(0),
+            )
+        }
+    }
+
+    /// Check whether the startup attempt has exhausted its budget (phase-aware
+    /// dual-clock budgets, or legacy `now_wall_ms >= legacy_stop_at`).
+    pub fn check_budget_or_deadline(
+        &self,
+        legacy_stop_at: i64,
+        now_wall_ms: i64,
+        otherwise: &str,
+    ) -> Option<RuntimeError> {
+        if let Some(phase) = &self.phase {
+            let exhausted = phase
+                .lock()
+                .ok()
+                .and_then(|s| s.tracker.exhausted().cloned());
+            return exhausted.map(|ex| self.exhausted_error(&ex, otherwise));
+        }
+        if now_wall_ms >= legacy_stop_at {
+            Some(self.deadline_error(otherwise))
+        } else {
+            None
+        }
+    }
+
+    /// Run a model-readiness probe future bounded by either the dual-clock
+    /// ADR 0049 budget tracker (which pauses non-build time if the probe
+    /// triggers compilation, e.g. TensorFold's canary) or the legacy
+    /// `stop_at - now_ms` deadline.
+    pub async fn run_probe<T, F, Fut>(
+        &self,
+        legacy_stop_at: i64,
+        now_wall_ms: i64,
+        otherwise: &str,
+        make_probe: F,
+    ) -> Result<T, RuntimeError>
+    where
+        F: FnOnce(Duration) -> Fut,
+        Fut: Future<Output = T>,
+    {
+        self.enter_checking_readiness();
+        if let Some(mut rx) = self.exhausted_rx.clone() {
+            let max_probe_budget = self
+                .phase
+                .as_ref()
+                .and_then(|p| {
+                    p.lock()
+                        .ok()
+                        .map(|s| s.tracker.policy().total_envelope_ms())
+                })
+                .map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+                .unwrap_or_else(|| Duration::from_secs(600));
+            let probe = make_probe(max_probe_budget);
+            tokio::pin!(probe);
+            loop {
+                if let Some(exhausted) = rx.borrow().clone() {
+                    return Err(self.exhausted_error(&exhausted, otherwise));
+                }
+                tokio::select! {
+                    biased;
+                    answer = &mut probe => return Ok(answer),
+                    changed = rx.changed() => {
+                        if changed.is_err() {
+                            return Err(self.deadline_error(otherwise));
+                        }
+                    }
+                }
+            }
+        } else {
+            let budget = Duration::from_millis(
+                u64::try_from(legacy_stop_at.saturating_sub(now_wall_ms)).unwrap_or(0),
+            );
+            tokio::time::timeout(budget, make_probe(budget))
+                .await
+                .map_err(|_| self.deadline_error(otherwise))
+        }
+    }
+
+    fn exhausted_error(&self, exhausted: &BudgetExhausted, otherwise: &str) -> RuntimeError {
+        match exhausted {
+            BudgetExhausted::NonBuildTimeout { .. } => {
+                RuntimeError::Uncertain(otherwise.to_owned())
+            }
+            BudgetExhausted::BuildStalled { .. } | BudgetExhausted::BuildSafetyBound { .. } => {
+                let reason = exhausted.diagnostic_reason();
+                keystone_domain::role_log::notice(
+                    keystone_domain::role_log::Level::Warning,
+                    &format!(
+                        "{reason} (engine pid {}, boot {}, start ticks {})",
+                        self.api.pid, self.api.boot_id, self.api.start_ticks
+                    ),
+                );
+                RuntimeError::Uncertain(reason)
+            }
         }
     }
 
     /// SPEC §8.1.1: distinguish a deadline during an observed
     /// build without treating compilation as readiness or releasing ownership.
     /// The watcher sees compiler presence, not completed compilation units.
-    pub fn deadline_error(&self, otherwise: &str) -> crate::traits::RuntimeError {
+    pub fn deadline_error(&self, otherwise: &str) -> RuntimeError {
+        if let Some(phase) = &self.phase {
+            if let Ok(state) = phase.lock() {
+                if let Some(exhausted) = state.tracker.exhausted() {
+                    return self.exhausted_error(exhausted, otherwise);
+                }
+            }
+        }
         let building_since = self.spans.lock().ok().and_then(|spans| spans.open);
         let reason = match building_since {
             Some(since) => format!(
@@ -119,10 +594,8 @@ impl BuildWatch {
                  (observed interval {}s); Keystone does not remove the engine's kernel cache",
                 now_ms().saturating_sub(since) / 1000
             ),
-            None => return crate::traits::RuntimeError::Uncertain(otherwise.to_owned()),
+            None => return RuntimeError::Uncertain(otherwise.to_owned()),
         };
-        // An enrolled host cannot send alive-build detail in the current
-        // protocol's gone-only launch_failure field. Keep it in the host log.
         keystone_domain::role_log::notice(
             keystone_domain::role_log::Level::Warning,
             &format!(
@@ -130,7 +603,7 @@ impl BuildWatch {
                 self.api.pid, self.api.boot_id, self.api.start_ticks
             ),
         );
-        crate::traits::RuntimeError::Uncertain(reason)
+        RuntimeError::Uncertain(reason)
     }
 
     /// Stop watching and report the builds seen. A build still running is
@@ -159,9 +632,31 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+/// Monotonic `CLOCK_BOOTTIME` in milliseconds (falls back to Unix wall ms only
+/// if the syscall fails).
+fn read_boottime_ms() -> i64 {
+    let mut ts = nix::libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_BOOTTIME, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        let secs: i64 = ts.tv_sec as _;
+        let nanos: i64 = ts.tv_nsec as _;
+        if let Some(ms) = secs
+            .checked_mul(1_000)
+            .and_then(|s| s.checked_add(nanos / 1_000_000))
+        {
+            return ms;
+        }
+    }
+    now_ms()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use keystone_domain::kernel_build::{CompilerWorkerSample, WorkerKey};
 
     fn spans(at: i64) -> Spans {
         Spans {
@@ -178,8 +673,6 @@ mod tests {
         s.observe(1600, true);
         s.observe(2100, false);
         s.observe(2600, true);
-        // The second build begins at the poll that closed the first, so the
-        // two touch and merge.
         assert_eq!(
             s.finish(2800),
             [KernelBuild {
@@ -264,8 +757,6 @@ mod tests {
         let before = now_ms();
         let watch = BuildWatch::every(Duration::from_millis(5), tool.clone(), api.clone());
         tokio::time::sleep(Duration::from_millis(50)).await;
-        // T14 T29 T55: only an actively observed compiler explains a build timeout;
-        // ending the wait does not claim any completed unit or release resources.
         let message = watch.deadline_error("ordinary deadline").to_string();
         assert!(
             keystone_domain::diagnostics::is_kernel_build_timeout(&message),
@@ -292,5 +783,98 @@ mod tests {
             crate::traits::RuntimeError::Uncertain("ordinary deadline".into())
         );
         assert!(idle.finish().is_empty());
+    }
+
+    struct AdvancingCompiler(std::sync::atomic::AtomicU64);
+    impl OwnedProcessLaunch for AdvancingCompiler {
+        fn spawn_durable(
+            &self,
+            _: &str,
+            _: &crate::traits::RenderedCommand,
+        ) -> Result<ProcessIdentity, RuntimeError> {
+            Err(RuntimeError::Unsupported)
+        }
+        fn present(&self, _: &ProcessIdentity) -> keystone_domain::completion::Presence {
+            keystone_domain::completion::Presence::Alive
+        }
+        fn observe_group(&self, _: &ProcessIdentity) -> Result<Vec<ProcessIdentity>, RuntimeError> {
+            Ok(Vec::new())
+        }
+        fn terminate_owned(&self, _: &[ProcessIdentity], _: Duration) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        fn observe_compiler_group(&self, _: &ProcessIdentity) -> ProcessPollSample {
+            let ticks = self.0.fetch_add(10, std::sync::atomic::Ordering::SeqCst) + 10;
+            ProcessPollSample::Observed {
+                workers: vec![CompilerWorkerSample {
+                    key: WorkerKey {
+                        boot_id: "boot".into(),
+                        pid: 99,
+                        start_ticks: 10,
+                    },
+                    cpu_ticks: ticks,
+                }],
+                driver_present: true,
+                compiler_rss_bytes: 2 << 30,
+            }
+        }
+    }
+
+    // T55 (ADR 0049 §§1, 3): phase-aware BuildWatch pauses non-build time
+    // while compiler CPU advances, emits live BuildingKernels observations,
+    // and does NOT expire at the short legacy non-build deadline.
+    #[tokio::test]
+    async fn phase_aware_watch_pauses_non_build_clock_and_emits_observations() {
+        let api = ProcessIdentity {
+            role: "api".into(),
+            pid: 42,
+            boot_id: "boot".into(),
+            start_ticks: 1,
+        };
+        let seen = Arc::new(Mutex::new(Vec::<StartupObservation>::new()));
+        let seen_cb = seen.clone();
+        let config = BuildPhaseConfig {
+            operation_id: "op-1".into(),
+            deployment_id: "dep-1".into(),
+            instance_index: 0,
+            member_name: String::new(),
+            generation: 1,
+            binding_id: "bind-1".into(),
+            policy: KernelBuildPolicy {
+                non_build_budget_ms: 80,
+                no_progress_limit_ms: 30_000,
+                build_safety_bound_ms: 60_000,
+                pool_lease_id: "bl-1".into(),
+                group_local_rank_share: 1,
+                unresident_pool_committed_bytes: 0,
+                explicit_settings: false,
+            },
+            recovered_checkpoint: None,
+            on_observation: Some(Arc::new(move |obs| {
+                seen_cb.lock().unwrap().push(obs);
+            })),
+            on_checkpoint: None,
+            explicit_max_jobs: false,
+        };
+        let watch = BuildWatch::start_with_policy(
+            Duration::from_millis(10),
+            Arc::new(AdvancingCompiler(0.into())),
+            api,
+            config,
+            Some(5),
+            Some(JobsSource::Automatic),
+            vec![],
+        );
+        // Sleep 150ms > non_build_budget_ms (80ms) while compiler CPU advances.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(watch.phase(), StartupPhase::BuildingKernels);
+        assert!(watch
+            .check_budget_or_deadline(0, now_ms(), "should stay paused")
+            .is_none());
+        let recorded = seen.lock().unwrap();
+        assert!(recorded
+            .iter()
+            .any(|o| o.phase == StartupPhase::BuildingKernels && o.jobs == Some(5)));
+        let _ = watch.finish();
     }
 }

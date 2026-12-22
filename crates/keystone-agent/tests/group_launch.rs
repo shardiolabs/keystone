@@ -979,6 +979,7 @@ impl FakeHost {
                     checkpoint_tables: None,
                     checkpoint_gguf: None,
                     vllm_device_request_no_floor: false,
+                    kernel_build_policy: None,
                     unified_total_bytes: None,
                     startup_bytes: None,
                     startup_host_bytes: None,
@@ -1203,6 +1204,7 @@ impl FakeHost {
                 MemberAction::Restore {
                     owned_handle: owned_handle.into(),
                     checkpoint_digest: self.digest(),
+                    kernel_build_policy: None,
                 }
             },
         };
@@ -1461,6 +1463,7 @@ fn launch(plan: GroupPlan) -> MemberAction {
             checkpoint_tables: None,
             checkpoint_gguf: None,
             vllm_device_request_no_floor: false,
+            kernel_build_policy: None,
             unified_total_bytes: None,
             startup_bytes: None,
             startup_host_bytes: None,

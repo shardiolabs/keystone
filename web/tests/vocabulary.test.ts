@@ -75,6 +75,11 @@ const MANAGEMENT_CODES = [...new Set([
   'startup_held',
   'resume_snapshot_changed',
   'host_capability_missing:held_start_v1',
+  // ADR 0049: kernel compilation as a phase of Start.
+  'kernel_build_stalled',
+  'kernel_build_timeout',
+  'kernel_build_pool_busy',
+  'host_capability_missing:kernel_build_phase_v1',
 ])].sort();
 
 // Every code the router envelope carries (crates/keystone-router/src/chat.rs).
@@ -97,6 +102,7 @@ const ROUTER_CODES = [
   'activation_uncertain',
   'activation_failed',
   'startup_held',
+  'model_building_kernels',
   'unavailable',
   'shutting_down',
   'engine_rejected',

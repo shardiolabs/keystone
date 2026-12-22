@@ -1022,6 +1022,17 @@ async fn reserve(
                     format!("a member does not fit on its host: {error}"),
                 ))
             }
+            Err(GroupStoreError::BuildSlotBusy {
+                pool_key,
+                holder_summary,
+            }) => {
+                return Err(GroupActivationError::refused(
+                    "kernel_build_pool_busy",
+                    format!(
+                        "physical build pool {pool_key} is held by {holder_summary}; waiting for it to finish"
+                    ),
+                ))
+            }
             // An interrupted activation of this instance left a plan no member
             // of which was dispatched: it holds charges nothing uses. Activation
             // is single per instance, so it is released and the reservation
@@ -1238,6 +1249,37 @@ fn launch_commands(
                     &effective.engine_config,
                     LaunchSettings::Vllm(settings) if settings.device_request_floor_pct == Some(0)
                 ),
+                // ADR 0049 §§3, 6: attach build-phase policy per member when
+                // supported by both the engine family and the member host.
+                kernel_build_policy: (keystone_store::kernel_build::engine_supports_build_phase(
+                    effective.profile.engine,
+                    effective.profile.line,
+                ) && ctx.hosts.supports(
+                    &member.resolution.host_id,
+                    capabilities::KERNEL_BUILD_PHASE_V1,
+                ) && ctx.hosts.supports(
+                    &member.resolution.host_id,
+                    capabilities::STOP_DURING_INITIALIZE,
+                ))
+                .then(|| {
+                    let host_kb = &effective.host.kernel_build;
+                    let timeouts = &effective.timeouts;
+                    let local_rank_share = members
+                        .iter()
+                        .filter(|other| other.resolution.host_id == member.resolution.host_id)
+                        .count()
+                        .max(1) as u32;
+                    keystone_domain::kernel_build::KernelBuildPolicy {
+                        non_build_budget_ms: timeouts.initialize_ms.max(1),
+                        no_progress_limit_ms: timeouts
+                            .effective_kernel_build_no_progress_ms(host_kb),
+                        build_safety_bound_ms: timeouts.effective_kernel_build_ms(host_kb),
+                        pool_lease_id: work.operation_id().to_owned(),
+                        group_local_rank_share: local_rank_share,
+                        unresident_pool_committed_bytes: 0,
+                        explicit_settings: timeouts.has_explicit_kernel_build(),
+                    }
+                }),
                 // ADR 0033 §2: a group runs no LMCache (`group_unsupported`).
                 lmcache: None,
                 // ADR 0035 §12: a group keeps one device per host.

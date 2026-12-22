@@ -325,7 +325,7 @@ impl Management {
         } else {
             LEGACY_WINDOW_MS + WAIT_MARGIN_MS
         };
-        let until = tokio::time::Instant::now()
+        let mut until = tokio::time::Instant::now()
             + Duration::from_millis(u64::try_from(remaining).unwrap_or(0));
         let mut view = first["deployment"].clone();
         loop {
@@ -335,6 +335,15 @@ impl Management {
                 }
                 Replicas::Failed(failure) => return Err(failure),
                 Replicas::Pending => {}
+            }
+            // ADR 0049 §3: while any active instance is in an observed kernel
+            // build phase, extend the local wait deadline within the build's
+            // own safety bound so `--wait` observes the whole build without
+            // falsely timing out on the legacy non-build window.
+            if let Some(extra) = kernel_build_wait_until(&view) {
+                if extra > until {
+                    until = extra;
+                }
             }
             if tokio::time::Instant::now() >= until {
                 let queued: Vec<String> = view["instances"]
@@ -509,7 +518,7 @@ impl Management {
         } else {
             LEGACY_WINDOW_MS + WAIT_MARGIN_MS
         };
-        let deadline = tokio::time::Instant::now()
+        let mut deadline = tokio::time::Instant::now()
             + Duration::from_millis(u64::try_from(remaining).unwrap_or(0));
         let mut backoff = FIRST_BACKOFF;
         loop {
@@ -569,6 +578,18 @@ impl Management {
             if gave_up(&snapshot, operation) {
                 let message = failure_message(&snapshot, operation);
                 return Err(error(failure_code(&message), message));
+            }
+            // ADR 0049 §3: while the deployment reports an active kernel-build
+            // phase, extend the observer's wait deadline within the operation's
+            // build safety bound (capped at 24h) so `--wait` follows the build.
+            if let Some(dep_id) = receipt["deployment_id"].as_str() {
+                if let Ok(dep) = deployment(&snapshot, dep_id) {
+                    if let Some(extra) = kernel_build_wait_until(dep) {
+                        if extra > deadline {
+                            deadline = extra;
+                        }
+                    }
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(error("activation_timeout", format!("Wait expired for operation {operation}; the accepted operation was not cancelled")));
@@ -817,6 +838,11 @@ pub(crate) fn refusal(status: reqwest::StatusCode, value: &Value) -> StructuredE
         "startup_held" => "startup_held",
         "resume_snapshot_changed" => "resume_snapshot_changed",
         "host_capability_missing:held_start_v1" => "host_capability_missing:held_start_v1",
+        // ADR 0049: kernel-build phase capability and pool-busy refusals.
+        "host_capability_missing:kernel_build_phase_v1" => {
+            "host_capability_missing:kernel_build_phase_v1"
+        }
+        "kernel_build_pool_busy" => "kernel_build_pool_busy",
         "unsupported_capability" => "unsupported",
         "server_capability_missing:engine_install_v1" => {
             "server_capability_missing:engine_install_v1"
@@ -855,6 +881,41 @@ pub(crate) fn refusal(status: reqwest::StatusCode, value: &Value) -> StructuredE
     } else {
         error(code, format!("{server}: {message}"))
     }
+}
+
+/// ADR 0049 §3: when a deployment (or any active instance) is in an observed
+/// kernel-build phase, compute the local observer wait deadline from its
+/// remaining build safety bound plus non-build budget, capped at the host
+/// ceiling (24h). Detaching or timing out never cancels the operation.
+fn kernel_build_wait_until(dep: &Value) -> Option<tokio::time::Instant> {
+    let mut best_ms: Option<i64> = None;
+    let consider = |startup: &Value, best: &mut Option<i64>| {
+        let phase = startup["phase"].as_str()?;
+        if !matches!(
+            phase,
+            "building_kernels" | "checking_readiness" | "initializing"
+        ) {
+            return None;
+        }
+        let safety = startup["build_safety_bound_ms"].as_i64()?;
+        let elapsed = startup["build_elapsed_ms"].as_i64().unwrap_or(0).max(0);
+        let non_build = startup["non_build_budget_ms"].as_i64().unwrap_or(0).max(0);
+        let remaining = safety
+            .saturating_sub(elapsed)
+            .max(0)
+            .saturating_add(non_build)
+            .saturating_add(WAIT_MARGIN_MS)
+            .min(keystone_domain::kernel_build::DEFAULT_HOST_MAX_DURATION_MS);
+        *best = Some(best.map_or(remaining, |cur| cur.max(remaining)));
+        Some(())
+    };
+    consider(&dep["startup"], &mut best_ms);
+    if let Some(instances) = dep["instances"].as_array() {
+        for instance in instances {
+            consider(&instance["startup"], &mut best_ms);
+        }
+    }
+    best_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms.max(0) as u64))
 }
 
 /// ADR 0008: whether activation still waits for a declared remote source: no

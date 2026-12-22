@@ -196,6 +196,7 @@ fn launch(digest: bool, startup: bool) -> MemberAction {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        kernel_build_policy: None,
     })
 }
 
@@ -282,6 +283,7 @@ fn every_post_baseline_field_names_its_capability() {
                 MemberAction::Restore {
                     owned_handle: handle(),
                     checkpoint_digest: String::new(),
+                    kernel_build_policy: None,
                 },
                 0,
             ),
@@ -355,6 +357,7 @@ fn every_post_baseline_field_names_its_capability() {
                 MemberAction::Restore {
                     owned_handle: handle(),
                     checkpoint_digest: format!("sha256:{}", "c".repeat(64)),
+                    kernel_build_policy: None,
                 },
                 0,
             ),
@@ -430,6 +433,8 @@ fn every_post_baseline_field_names_its_capability() {
             VIDEOS,
             // T18 / ADR 0047: held starts and boot-bound explicit resume.
             HELD_START_V1,
+            // T55 / ADR 0049: kernel compilation as a phase of Start.
+            KERNEL_BUILD_PHASE_V1,
         ]
         .contains(name)
         {
@@ -602,6 +607,7 @@ fn live_profile_update_is_declared_both_ways() {
             STOP_DURING_INITIALIZE.to_owned(),
             INFERENCE_BODY_LIMITS.to_owned(),
             HELD_START_V1.to_owned(),
+            KERNEL_BUILD_PHASE_V1.to_owned(),
         ]
     );
     let before = pb::SessionReady {
@@ -1733,4 +1739,170 @@ fn outside_diagnostics_are_omitted_only_when_no_row_fits() {
     let original = baseline.encode_to_vec();
     bound_outside_processes(&mut baseline);
     assert_eq!(baseline.encode_to_vec(), original);
+}
+
+// T55 T18 (ADR 0049 §6): kernel_build_phase_v1 requires stop_during_initialize,
+// preserves legacy command digests when absent, validates explicit build-phase
+// timeouts, validates alive build_terminal_cause, and round-trips
+// HostStartupObservation with server-side freshness timestamps.
+#[test]
+fn kernel_build_phase_policy_and_observation_are_gated_and_round_trip() {
+    use keystone_domain::kernel_build::{
+        BuildUnitKind, CacheReuseStatus, JobsSource, KernelBuildPolicy, ObservationStatus,
+        StartupObservation, StartupPhase,
+    };
+    use keystone_protocol::capabilities::{
+        agent_capabilities, required, server_capabilities, KERNEL_BUILD_PHASE_V1,
+        STOP_DURING_INITIALIZE,
+    };
+    use keystone_protocol::execution::{
+        startup_observation_from_wire, startup_observation_to_wire, validate_result,
+    };
+    use prost::Message;
+
+    assert!(server_capabilities()
+        .iter()
+        .any(|c| c == KERNEL_BUILD_PHASE_V1));
+    assert!(agent_capabilities()
+        .iter()
+        .any(|c| c == KERNEL_BUILD_PHASE_V1));
+
+    // 1. Policy on LaunchSingle requires BOTH stop_during_initialize and kernel_build_phase_v1.
+    let mut plan = match launch(false, false) {
+        MemberAction::LaunchSingle(p) => p,
+        _ => unreachable!(),
+    };
+    plan.deployment_config = serde_json::json!({
+        "schema_version": 1,
+        "kind": "deployment",
+        "name": "demo",
+        "model": {"path": "/models/demo", "content_fingerprint": "cp", "revision": "1"},
+        "runtime_profile": "local",
+        "runtime_profile_revision": 1,
+        "recipe": "r",
+        "residency": "deep",
+        "recovery": "cold",
+        "devices": [{"id": "gpu0", "sharing": "shared"}],
+        "resources": {
+            "cold": {"allocations": [], "devices": []},
+            "ready": {"allocations": [], "devices": []},
+            "parking": {"allocations": [], "devices": []},
+            "parked": {"allocations": [], "devices": []},
+            "wake": {"allocations": [], "devices": []}
+        }
+    })
+    .to_string();
+    let legacy_wire = wire(MemberAction::LaunchSingle(plan.clone()), 0);
+    assert!(!required(&legacy_wire).contains(&KERNEL_BUILD_PHASE_V1));
+
+    let policy = KernelBuildPolicy {
+        non_build_budget_ms: 120_000,
+        no_progress_limit_ms: 600_000,
+        build_safety_bound_ms: 28_800_000,
+        pool_lease_id: "bl-test".into(),
+        group_local_rank_share: 1,
+        unresident_pool_committed_bytes: 0,
+        explicit_settings: true,
+    };
+    plan.kernel_build_policy = Some(policy.clone());
+    let encoded_wire = wire(MemberAction::LaunchSingle(plan.clone()), 0);
+    let reqs = required(&encoded_wire);
+    assert!(reqs.contains(&STOP_DURING_INITIALIZE), "{reqs:?}");
+    assert!(reqs.contains(&KERNEL_BUILD_PHASE_V1), "{reqs:?}");
+
+    // Round-trip via protobuf preserves policy and digest.
+    let frame = pb::ServerToAgent {
+        msg: Some(pb::server_to_agent::Msg::ExecuteMember(encoded_wire)),
+    };
+    let cmd = MemberCommand::try_from(
+        pb::ServerToAgent::decode(frame.encode_to_vec().as_slice()).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cmd.kernel_build_policy(), Some(&policy));
+    cmd.verify_digest().unwrap();
+
+    // 2. Explicit timeouts.kernel_build in deployment_config requires capability even without policy field.
+    let mut explicit_plan = plan.clone();
+    explicit_plan.kernel_build_policy = None;
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&explicit_plan.deployment_config).unwrap();
+    cfg["timeouts"] = serde_json::json!({"kernel_build": "12h"});
+    explicit_plan.deployment_config = cfg.to_string();
+    let explicit_wire = wire(MemberAction::LaunchSingle(explicit_plan), 0);
+    let explicit_reqs = required(&explicit_wire);
+    assert!(
+        explicit_reqs.contains(&KERNEL_BUILD_PHASE_V1),
+        "{explicit_reqs:?}"
+    );
+    assert!(
+        explicit_reqs.contains(&STOP_DURING_INITIALIZE),
+        "{explicit_reqs:?}"
+    );
+
+    // 3. Alive build_terminal_cause (`kernel_build_stalled`) validates on unsettled claim-retaining launch,
+    // and is rejected on usable launch or unknown cause.
+    let mut result = pb::MemberExecutionResult {
+        identity: cmd.to_wire().identity,
+        state: "launched".into(),
+        owned_handle: "h1".into(),
+        observed_at_unix_ms: 1000,
+        claim_retained: true,
+        model_usable: false,
+        binding_id: "b1".into(),
+        incarnation: "inc1".into(),
+        build_terminal_cause: keystone_domain::diagnostics::KERNEL_BUILD_STALLED.into(),
+        ..Default::default()
+    };
+    validate_result(&cmd, &result).unwrap();
+    result.model_usable = true;
+    assert!(validate_result(&cmd, &result).is_err());
+    result.model_usable = false;
+    result.build_terminal_cause = "bogus_cause".into();
+    assert!(validate_result(&cmd, &result).is_err());
+
+    // 4. HostStartupObservation round-trips and stamps server_received_ms independently.
+    let obs = StartupObservation {
+        operation_id: "op-1".into(),
+        deployment_id: "dep-1".into(),
+        instance_index: 0,
+        member_name: String::new(),
+        generation: 3,
+        binding_id: "bind-1".into(),
+        engine_process: Some(process()),
+        sequence: 7,
+        host_observed_ms: 123_456,
+        server_received_ms: 123_456,
+        phase: StartupPhase::BuildingKernels,
+        build_elapsed_ms: 740_000,
+        non_build_elapsed_ms: 35_000,
+        non_build_budget_ms: 740_000,
+        no_progress_limit_ms: 600_000,
+        build_safety_bound_ms: 28_800_000,
+        last_output_age_ms: Some(18_000),
+        last_cpu_progress_age_ms: Some(1_000),
+        last_progress_age_ms: Some(1_000),
+        outputs_completed: Some(79),
+        outputs_reused: Some(0),
+        outputs_expected: Some(97),
+        unit_kind: Some(BuildUnitKind::CompileTarget),
+        scope: Some("current_graph".into()),
+        jobs: Some(5),
+        jobs_source: Some(JobsSource::Automatic),
+        cache_bytes: Some(128 << 20),
+        cache_delta_bytes: Some(64 << 20),
+        cache_reuse: CacheReuseStatus::Unverified,
+        compiler_peak_bytes: Some(12 << 30),
+        observation_status: ObservationStatus::Available,
+        pool_busy_operation: None,
+        pool_busy_elapsed_ms: None,
+        problem_code: None,
+        legacy_host_fallback: false,
+    };
+    let wire_obs = startup_observation_to_wire("host-a", &obs);
+    let parsed = startup_observation_from_wire("host-a", &wire_obs, 999_000).unwrap();
+    assert_eq!(parsed.server_received_ms, 999_000);
+    assert_eq!(parsed.phase, StartupPhase::BuildingKernels);
+    assert_eq!(parsed.outputs_completed, Some(79));
+    assert_eq!(parsed.outputs_expected, Some(97));
+    assert!(startup_observation_from_wire("host-b", &wire_obs, 999_000).is_err());
 }

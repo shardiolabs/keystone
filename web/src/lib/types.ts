@@ -79,7 +79,37 @@ export interface LifecycleWindows {
 
 export type StartupProvenance = 'declared' | 'measured' | 'default' | 'resources' | 'request' | 'whole_host';
 
-export interface StartupReservation {
+export type StartupPhase =
+  | 'waiting_for_build_slot'
+  | 'initializing'
+  | 'building_kernels'
+  | 'checking_readiness';
+
+export interface StartupBuildProgress {
+  phase?: StartupPhase;
+  build_elapsed_ms?: number;
+  non_build_elapsed_ms?: number;
+  non_build_budget_ms?: number;
+  no_progress_limit_ms?: number;
+  build_safety_bound_ms?: number;
+  outputs_completed?: number | null;
+  outputs_expected?: number | null;
+  unit_kind?: string | null;
+  scope?: string | null;
+  jobs?: number | null;
+  jobs_source?: 'automatic' | 'explicit_env' | 'unavailable';
+  last_output_age_ms?: number | null;
+  last_cpu_progress_age_ms?: number | null;
+  observation?: {
+    status: 'available' | 'partial' | 'stale' | 'unavailable';
+    age_ms: number;
+  };
+  cache_reuse?: 'unverified' | 'partial' | 'verified' | 'unavailable';
+  pool_busy_operation?: string | null;
+  pool_busy_elapsed_ms?: number | null;
+}
+
+export interface StartupReservation extends StartupBuildProgress {
   bytes: number;
   provenance: StartupProvenance;
   device_bytes?: number;

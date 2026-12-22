@@ -20,7 +20,8 @@
     ],
     "desktop_grants": true,
     "credential_kind": "admin",
-    "grant_scope": null
+    "grant_scope": null,
+    "kernel_build_phase": true
   },
   "hosts": [
     {
@@ -65,7 +66,7 @@
         "kind": "failure",
         "code": "internal",
         "reason": "Keystone hit an internal error.",
-        "action": "Try again. If it keeps happening, check the role’s log on the box."
+        "action": "Try again. If it keeps happening, check the role\u2019s log on the box."
       },
       "actions": [
         {
@@ -79,7 +80,7 @@
           "refusal": {
             "kind": "refusal",
             "code": "lifecycle_conflict",
-            "reason": "The model’s current state does not allow that action.",
+            "reason": "The model\u2019s current state does not allow that action.",
             "action": "Wait for the model to settle, then try again."
           }
         },
@@ -106,7 +107,7 @@
             "kind": "failure",
             "code": "internal",
             "reason": "Keystone hit an internal error.",
-            "action": "Try again. If it keeps happening, check the role’s log on the box."
+            "action": "Try again. If it keeps happening, check the role\u2019s log on the box."
           },
           "actions": [
             {

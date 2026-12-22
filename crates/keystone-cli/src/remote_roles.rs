@@ -865,6 +865,10 @@ async fn serve_server(
             bindings,
         )
         .map_err(|_| unavailable())?;
+    // ADR 0049 §6: deliver enrolled-host `HostStartupObservation` frames into
+    // the coordinator's zero-I/O observation cache so the router, management
+    // snapshot and desktop status see live build progress.
+    sessions.attach_startup_observations(coordinator.commands().startup_observations());
     // SPEC §§6.1, 13.2 (G2, D8): a Ready remote engine dispatches only while the
     // host session that proved it is current; a new session must re-prove it.
     let supervisor = keystone_controller::remote_readiness::RemoteReadiness::with_hold(

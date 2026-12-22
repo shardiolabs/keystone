@@ -353,6 +353,16 @@ pub enum LifecycleError {
     CapacityBeyondLimit(String),
     #[error("lifecycle command queue full")]
     QueueFull,
+    /// ADR 0049 §5: another start or engine installation currently holds this
+    /// host's physical compiler-memory pool build slot; the caller queues
+    /// before arm without reserving startup memory or evicting victims.
+    #[error("kernel_build_pool_busy: build pool {pool_key} on host {host_id} is held by {holder_operation_id}")]
+    BuildSlotBusy {
+        host_id: String,
+        pool_key: String,
+        holder_operation_id: String,
+        acquired_at_ms: i64,
+    },
     #[error("resource policy requires reconciliation")]
     ReconciliationRequired,
     #[error("unsupported lifecycle step or backend validation")]

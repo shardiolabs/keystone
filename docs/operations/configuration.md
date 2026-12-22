@@ -765,22 +765,48 @@ ephemeral or read-only cache. Check the engine's cache location and permissions.
 After owned cleanup completes, use `keystone start deployment <name>` again;
 the failed operation itself never relaunches automatically.
 
-`kernel_build_timeout` means the last 500 ms poll observed a compiler in the
-owned process group at expiry, not readiness or build progress. A build ending
-before the deadline gets the generic diagnostic; in-process Triton/NVRTC and
-compilers outside the group are missed. Unreadable `/proc` entries and
-boot-identity mismatches can hide builds. The observed interval is only the
-current contiguous compiler-present span, not total build duration. Generic
-tool names or a stuck compiler within the group count; an unrelated external
-compiler cannot match.
-LMCache `auto` does not retry an observed build timeout without its connector;
+`kernel_build_timeout` and `kernel_build_stalled` govern observed kernel
+compilation on vLLM, SGLang, and Python TensorFold (ADR 0049). When an owned
+compiler process is observed in the process group during startup (or a
+`restart_only` wake), Keystone enters the `building_kernels` startup phase and
+pauses the non-build start clock (`timeouts.initialize` or `timeouts.wake`)
+while advancing two separate build clocks:
+
+- **No-progress inactivity limit** (`timeouts.kernel_build_no_progress`,
+  default 10 minutes, minimum 30 seconds; host ceiling
+  `resource_policy.kernel_build.max_no_progress`, default 1 hour): reset only
+  by real owned compiler-worker CPU progress or newly completed build outputs
+  in approved cache roots. Exhaustion fails the start with
+  `kernel_build_stalled`.
+- **Absolute build safety bound** (`timeouts.kernel_build`, default 8 hours;
+  host ceiling `resource_policy.kernel_build.max_duration`, default 24 hours):
+  caps cumulative build time across the whole attempt, decoupled from
+  `resource_policy.queue.request_deadline`. Exhaustion fails the start with
+  `kernel_build_timeout`.
+
+Both host ceilings are enforced before arm; explicit deployment values above
+the host ceiling are refused rather than silently clamped. Only one startup
+build or engine installation runs per physical compiler-memory pool at a time;
+concurrent starts queue before arm as `waiting_for_build_slot`
+(`kernel_build_pool_busy`). Inference requests targeting a building model
+receive HTTP 503 `model_building_kernels` with `Retry-After: 5` promptly
+without cancelling the start. On enrolled hosts, `kernel_build_phase_v1` (with
+`stop_during_initialize`) is negotiated; older hosts without it retain legacy
+request-bounded startup timing for default deployments and refuse explicit
+`timeouts.kernel_build*` settings with
+`host_capability_missing:kernel_build_phase_v1`.
+
+In-process Triton/NVRTC and compilers outside the owned process group remain
+unobservable and keep ordinary non-build timing. Unreadable `/proc` entries and
+boot-identity mismatches fail closed to `unknown` observation without granting
+progress or unbounded clock pauses. LMCache `auto` does not retry either
+`kernel_build_timeout` or `kernel_build_stalled` without its connector;
 ordinary startup failures retain their once-only fallback.
 
-No deadline or release rule changes: resources stay charged until owned
-processes are proven gone. Stop during Initialize uses the #300 ownership
-checks; peers without `stop_during_initialize` (before 0.2.0-rc.2) may defer
-Stop until Initialize settles. Enrolled-server diagnostics remain generic
-until a separate wire change. See [error recovery](../guide/errors.md).
+No release rule changes: resources and build-slot leases stay held until owned
+processes are proven gone, and Stop during Initialize uses owned-group
+termination without waiting for either build bound. See
+[error recovery](../guide/errors.md).
 
 ## Custom engines
 

@@ -49,6 +49,7 @@ fn wire(incarnation: &str, max_bytes: u32) -> pb::ExecuteMember {
         probe_embedding: false,
         probe_extraction: false,
         trace_parent: String::new(),
+        kernel_build_policy: None,
     }
 }
 

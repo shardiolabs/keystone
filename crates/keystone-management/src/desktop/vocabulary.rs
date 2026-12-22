@@ -99,4 +99,8 @@ refusal_vocabulary! {
         "outcome_unknown" => ("The host did not return a confirmed answer, so the change may or may not have happened.", "Check the host’s current configuration and engines before trying again."),
         "confirmation_stale" => ("The host’s details changed after you reviewed the change.", "Request a new preview, review it, and confirm again."),
         "agent_unreachable" => ("Keystone could not reach the role on the host, so the outcome is unknown.", "Check the host’s engines list before trying again."),
+        "kernel_build_stalled" => ("The model’s kernel build stopped making observable progress.", "Check the host’s compiler log, cache permissions and available memory, then start the model again after it shows stopped."),
+        "kernel_build_timeout" => ("The model’s kernel build reached its maximum allowed build time.", "Check the host’s compiler log and available memory, or raise timeouts.kernel_build within the host limit, then start the model again after it shows stopped."),
+        "kernel_build_pool_busy" => ("Another kernel build or engine installation is currently using this host’s build slot.", "Wait for the active build or installation on this host to finish, then try again."),
+        "host_capability_missing:kernel_build_phase_v1" => ("This host runs an older Keystone that does not support separate kernel-build timing.", "Update Keystone on the host and reconnect it, or remove timeouts.kernel_build settings from this deployment."),
 }

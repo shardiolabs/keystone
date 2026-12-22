@@ -167,6 +167,7 @@ fn launch(id: &str) -> MemberCommand {
             checkpoint_tables: None,
             checkpoint_gguf: None,
             vllm_device_request_no_floor: false,
+            kernel_build_policy: None,
             unified_total_bytes: None,
             startup_bytes: None,
             startup_host_bytes: None,
@@ -752,6 +753,7 @@ async fn native_result_replay_retains_probe_timestamp_and_rejects_forged_identit
         checkpoint_tables: None,
         checkpoint_gguf: None,
         vllm_device_request_no_floor: false,
+        kernel_build_policy: None,
         unified_total_bytes: None,
         startup_bytes: None,
         startup_host_bytes: None,
@@ -1081,6 +1083,7 @@ fn residency_commands_need_an_owned_launch_and_explicit_policy() {
         MemberAction::Restore {
             owned_handle: "never-launched".into(),
             checkpoint_digest: String::new(),
+            kernel_build_policy: None,
         },
     ] {
         let mut c = command("residency");
@@ -1646,6 +1649,7 @@ fn launch_single(id: &str) -> MemberCommand {
         checkpoint_tables: None,
         checkpoint_gguf: None,
         vllm_device_request_no_floor: false,
+        kernel_build_policy: None,
         unified_total_bytes: None,
         startup_bytes: None,
         startup_host_bytes: None,

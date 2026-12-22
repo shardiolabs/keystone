@@ -953,6 +953,9 @@ pub struct AgentSessions {
     pending_host_resumes: Arc<Mutex<BTreeMap<String, pb::HostHoldControl>>>,
     /// ADR 0047: in-flight `HostHoldControl` requests awaiting `HostHoldControlReply`.
     hold_waiters: Arc<HoldWaiterMap>,
+    /// ADR 0049 §§6–7: shared live startup phase and kernel-build observation
+    /// cache fed by `HostStartupObservation` frames.
+    startup_observations: Arc<Mutex<Arc<crate::startup_observations::StartupObservationCache>>>,
 }
 type HoldWaiterMap =
     Mutex<BTreeMap<(String, String), tokio::sync::oneshot::Sender<pb::HostHoldControlReply>>>;
@@ -1043,7 +1046,51 @@ impl AgentSessions {
             known_host_holds: Default::default(),
             pending_host_resumes: Default::default(),
             hold_waiters: Default::default(),
+            startup_observations: Arc::new(Mutex::new(
+                crate::startup_observations::StartupObservationCache::new(),
+            )),
         })
+    }
+
+    /// ADR 0049 §§6–7: share the coordinator's live startup observation cache
+    /// with enrolled host sessions.
+    pub fn attach_startup_observations(
+        &self,
+        cache: Arc<crate::startup_observations::StartupObservationCache>,
+    ) {
+        if let Ok(mut guard) = self.startup_observations.lock() {
+            *guard = cache;
+        }
+    }
+
+    /// ADR 0049 §§6–7: current live startup observation cache.
+    pub fn startup_observations(
+        &self,
+    ) -> Arc<crate::startup_observations::StartupObservationCache> {
+        self.startup_observations
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| crate::startup_observations::StartupObservationCache::new())
+    }
+
+    /// ADR 0049 §6: true when `host` is online and declared BOTH
+    /// `kernel_build_phase_v1` and `stop_during_initialize`.
+    pub fn host_supports_kernel_build_phase(&self, host: &str) -> bool {
+        self.sessions
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.get(host).map(|sess| {
+                    sess.view.online
+                        && sess
+                            .capabilities
+                            .contains(capabilities::KERNEL_BUILD_PHASE_V1)
+                        && sess
+                            .capabilities
+                            .contains(capabilities::STOP_DURING_INITIALIZE)
+                })
+            })
+            .unwrap_or(false)
     }
 
     /// ADR 0047: server role's hold gate.
@@ -2477,6 +2524,25 @@ impl AgentSessions {
                                     let current = self.body_limits.borrow();
                                     if applied == *current {
                                         s.inference_body_limit = applied.max_buffered_bytes_total;
+                                    }
+                                    false
+                                }
+                                // ADR 0049 §6 (capability `kernel_build_phase_v1`): live
+                                // host startup phase & build progress observation.
+                                Some(agent_to_server::Msg::StartupObservation(wire_obs))
+                                    if s.view.reconciled
+                                        && s.capabilities
+                                            .contains(capabilities::KERNEL_BUILD_PHASE_V1) =>
+                                {
+                                    let received_ms = keystone_protocol::now_unix_ms();
+                                    if let Ok(obs) =
+                                        keystone_protocol::execution::startup_observation_from_wire(
+                                            &host,
+                                            &wire_obs,
+                                            received_ms,
+                                        )
+                                    {
+                                        self.startup_observations().record(obs);
                                     }
                                     false
                                 }

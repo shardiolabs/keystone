@@ -77,6 +77,14 @@ pub trait SessionExecution: Send + Sync {
     /// ADR 0017 / #235: called on each SessionReady before its commands,
     /// so a host reports only refusal codes the connected server accepts.
     fn server_ready(&self, _capabilities: &[String]) {}
+    /// ADR 0049 §6: install or clear the outbound channel for live
+    /// `HostStartupObservation` frames when `SessionReady` advertises
+    /// `kernel_build_phase_v1`.
+    fn set_startup_observation_sender(
+        &self,
+        _sender: Option<mpsc::Sender<pb::HostStartupObservation>>,
+    ) {
+    }
     /// ADR 0036 §10: apply a control-session body budget before acknowledging
     /// it. The default executor has no ingress; native execution overrides it.
     fn inference_body_limit(&self, _limit: u64) -> Result<(), SessionError> {
@@ -1214,6 +1222,17 @@ async fn connect_once(
     let mut lost_after: Option<Duration> = None;
     let mut server_body_limits = false;
     let mut server_held_start = false;
+    let mut server_kernel_build_phase = false;
+    let (startup_obs_tx, mut startup_obs_rx) = mpsc::channel::<pb::HostStartupObservation>(64);
+    struct ClearStartupObs(Option<Arc<dyn SessionExecution>>);
+    impl Drop for ClearStartupObs {
+        fn drop(&mut self) {
+            if let Some(exec) = &self.0 {
+                exec.set_startup_observation_sender(None);
+            }
+        }
+    }
+    let _clear_startup_obs = ClearStartupObs(execution.clone());
     let hold_changed = Arc::new(tokio::sync::Notify::new());
     let _hold_guard = execution.as_ref().and_then(|e| e.hold_gate()).map(|gate| {
         let notify = hold_changed.clone();
@@ -1236,6 +1255,12 @@ async fn connect_once(
     let _disconnected = Disconnected(updates.clone());
     loop {
         let message = tokio::select! {
+            obs = startup_obs_rx.recv(), if fence.is_some() && server_kernel_build_phase => {
+                if let Some(obs) = obs {
+                    let _ = reports.try_send(frame(agent_to_server::Msg::StartupObservation(obs)));
+                }
+                continue;
+            },
             _ = hold_changed.notified(), if fence.is_some() && server_held_start => {
                 if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
                     let key = (report.held, report.hold_revision, report.effect_fingerprint.clone());
@@ -1409,6 +1434,15 @@ async fn connect_once(
                     .capabilities
                     .iter()
                     .any(|name| name == keystone_protocol::capabilities::HELD_START_V1);
+                server_kernel_build_phase = ready
+                    .capabilities
+                    .iter()
+                    .any(|name| name == keystone_protocol::capabilities::KERNEL_BUILD_PHASE_V1);
+                if let Some(exec) = &execution {
+                    exec.set_startup_observation_sender(
+                        server_kernel_build_phase.then(|| startup_obs_tx.clone()),
+                    );
+                }
                 let _ = load_ready.send(true);
                 if let Some(drain) = &drain {
                     drain.connected.send_replace(true);

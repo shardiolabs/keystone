@@ -72,6 +72,10 @@ pub struct SingleLaunchPlan {
     /// preserves pre-0.2.0 derivation and encodes no new field or digest bytes.
     /// True is sent only to a host declaring `vllm_device_request_no_floor`.
     pub vllm_device_request_no_floor: bool,
+    /// ADR 0049 §§3, 6 (capability `kernel_build_phase_v1`): accepted
+    /// non-build / inactivity / cumulative-build budgets and pool lease
+    /// identity. `None` preserves exact legacy wire bytes and digests.
+    pub kernel_build_policy: Option<keystone_domain::kernel_build::KernelBuildPolicy>,
 }
 
 /// ADR 0033 §§3, 6, 7: one launch's LMCache server as the store planned it:
@@ -372,6 +376,7 @@ impl SingleLaunchPlan {
                 .and_then(|grant| LmcacheGrant::from_wire(grant, plan.service_port)),
             devices: plan.devices,
             vllm_device_request_no_floor: plan.vllm_device_request_no_floor,
+            kernel_build_policy: None,
         })
     }
     fn to_wire(&self) -> pb::SingleLaunchPlan {
@@ -714,6 +719,10 @@ pub enum MemberAction {
     Restore {
         owned_handle: String,
         checkpoint_digest: String,
+        /// ADR 0049 §§3, 8: present only on a respawning wake (`restart_only`)
+        /// negotiated with `kernel_build_phase_v1`; `None` for ordinary
+        /// deep/host_backed restores and legacy hosts.
+        kernel_build_policy: Option<keystone_domain::kernel_build::KernelBuildPolicy>,
     },
     /// ADR 0014 §7 (WE3, protocol version 2, additive): measure one
     /// deployment's checkpoint. Read-only: it never launches, releases or
@@ -976,16 +985,40 @@ impl TryFrom<pb::ServerToAgent> for MemberCommand {
             return Err(GroupIdentityError);
         }
         let probe_extraction = command.probe_extraction;
+        // ADR 0049 §6: kernel_build_policy is valid only on LaunchSingle,
+        // Launch, and Restore; any invalid bounds or other action fails closed.
+        let kernel_build_policy = match command.kernel_build_policy {
+            Some(ref wire) => {
+                if !matches!(
+                    command.action,
+                    Some(
+                        Action::LaunchSingle(_) | Action::Launch(_) | Action::RestoreOwnedHandle(_)
+                    )
+                ) {
+                    return Err(GroupIdentityError);
+                }
+                Some(kernel_build_policy_from_wire(wire)?)
+            }
+            None => None,
+        };
         let action = match command.action.ok_or(GroupIdentityError)? {
             Action::Prepare(plan) => MemberAction::Prepare(plan.try_into()?),
-            Action::Launch(plan) => MemberAction::Launch {
-                plan: plan.try_into()?,
-                member: SingleLaunchPlan::decode(
+            Action::Launch(plan) => {
+                let mut member = SingleLaunchPlan::decode(
                     member_launch.take().ok_or(GroupIdentityError)?,
                     true,
-                )?,
-            },
-            Action::LaunchSingle(plan) => MemberAction::LaunchSingle(plan.try_into()?),
+                )?;
+                member.kernel_build_policy = kernel_build_policy;
+                MemberAction::Launch {
+                    plan: plan.try_into()?,
+                    member,
+                }
+            }
+            Action::LaunchSingle(plan) => {
+                let mut decoded: SingleLaunchPlan = plan.try_into()?;
+                decoded.kernel_build_policy = kernel_build_policy;
+                MemberAction::LaunchSingle(decoded)
+            }
             Action::Inspect(true) => MemberAction::Inspect,
             Action::TerminateOwnedHandle(owned_handle) if owned_handle_ok(&owned_handle) => {
                 MemberAction::Terminate {
@@ -1010,6 +1043,7 @@ impl TryFrom<pb::ServerToAgent> for MemberCommand {
                 MemberAction::Restore {
                     owned_handle,
                     checkpoint_digest: restore_digest,
+                    kernel_build_policy,
                 }
             }
             Action::DigestCheckpoint(plan) => MemberAction::DigestCheckpoint(plan.try_into()?),
@@ -1151,6 +1185,23 @@ impl MemberCommand {
             // ADR 0037 §6: the trace context is envelope, never command: the
             // typed command (journaled and digested) never carries one.
             trace_parent: String::new(),
+            // ADR 0049 §6: absent on legacy commands, preserving exact digests.
+            kernel_build_policy: self.kernel_build_policy().map(kernel_build_policy_to_wire),
+        }
+    }
+
+    /// ADR 0049 §6: the accepted kernel-build phase policy carried by this
+    /// launch or respawning restore, if negotiated.
+    pub fn kernel_build_policy(&self) -> Option<&keystone_domain::kernel_build::KernelBuildPolicy> {
+        match &self.action {
+            MemberAction::LaunchSingle(plan) | MemberAction::Launch { member: plan, .. } => {
+                plan.kernel_build_policy.as_ref()
+            }
+            MemberAction::Restore {
+                kernel_build_policy,
+                ..
+            } => kernel_build_policy.as_ref(),
+            _ => None,
         }
     }
 
@@ -1536,6 +1587,31 @@ pub fn validate_result(
             && result.refused.is_empty())
     {
         return Err(GroupIdentityError);
+    }
+    // ADR 0049 §§4, 6: `build_terminal_cause` carries a typed alive build-phase
+    // failure (`kernel_build_stalled` or `kernel_build_timeout`) on an unsettled
+    // LaunchSingle, Launch or Restore where cleanup is still owed (`claim_retained`,
+    // `!model_usable`, no pre-effect refusal).
+    if !result.build_terminal_cause.is_empty() {
+        let cause_ok = matches!(
+            result.build_terminal_cause.as_str(),
+            keystone_domain::diagnostics::KERNEL_BUILD_STALLED
+                | keystone_domain::diagnostics::KERNEL_BUILD_TIMEOUT
+        );
+        let action_ok = matches!(
+            command.action,
+            MemberAction::LaunchSingle(_)
+                | MemberAction::Launch { .. }
+                | MemberAction::Restore { .. }
+        );
+        if !(cause_ok
+            && action_ok
+            && result.claim_retained
+            && !result.model_usable
+            && result.refused.is_empty())
+        {
+            return Err(GroupIdentityError);
+        }
     }
     // A probe, park, restore or abort reports on exactly the launch it names,
     // whatever the outcome.
@@ -2371,4 +2447,225 @@ fn validate_residency(
         return Err(GroupIdentityError);
     }
     Ok(claim)
+}
+
+/// ADR 0049 §6: convert a [`keystone_domain::kernel_build::KernelBuildPolicy`]
+/// into its protobuf wire form.
+pub fn kernel_build_policy_to_wire(
+    policy: &keystone_domain::kernel_build::KernelBuildPolicy,
+) -> pb::KernelBuildLaunchPolicy {
+    pb::KernelBuildLaunchPolicy {
+        non_build_budget_ms: policy.non_build_budget_ms,
+        no_progress_limit_ms: policy.no_progress_limit_ms,
+        build_safety_bound_ms: policy.build_safety_bound_ms,
+        pool_lease_id: policy.pool_lease_id.clone(),
+        group_local_rank_share: policy.group_local_rank_share,
+        unresident_pool_committed_bytes: policy.unresident_pool_committed_bytes,
+        explicit_settings: policy.explicit_settings,
+    }
+}
+
+/// ADR 0049 §6: decode and validate a wire [`pb::KernelBuildLaunchPolicy`].
+pub fn kernel_build_policy_from_wire(
+    wire: &pb::KernelBuildLaunchPolicy,
+) -> Result<keystone_domain::kernel_build::KernelBuildPolicy, GroupIdentityError> {
+    if wire.pool_lease_id.len() > 128
+        || wire
+            .pool_lease_id
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(GroupIdentityError);
+    }
+    let policy = keystone_domain::kernel_build::KernelBuildPolicy {
+        non_build_budget_ms: wire.non_build_budget_ms,
+        no_progress_limit_ms: wire.no_progress_limit_ms,
+        build_safety_bound_ms: wire.build_safety_bound_ms,
+        pool_lease_id: wire.pool_lease_id.clone(),
+        group_local_rank_share: wire.group_local_rank_share,
+        unresident_pool_committed_bytes: wire.unresident_pool_committed_bytes,
+        explicit_settings: wire.explicit_settings,
+    };
+    policy.validate().map_err(|_| GroupIdentityError)?;
+    Ok(policy)
+}
+
+/// ADR 0049 §6: encode a [`keystone_domain::kernel_build::StartupObservation`]
+/// for host-to-server reporting over `AgentToServer::StartupObservation`.
+pub fn startup_observation_to_wire(
+    host_id: &str,
+    obs: &keystone_domain::kernel_build::StartupObservation,
+) -> pb::HostStartupObservation {
+    pb::HostStartupObservation {
+        host_id: host_id.to_owned(),
+        operation_id: obs.operation_id.clone(),
+        deployment_id: obs.deployment_id.clone(),
+        instance_index: obs.instance_index,
+        member_name: obs.member_name.clone(),
+        generation: obs.generation,
+        binding_id: obs.binding_id.clone(),
+        engine_process: obs.engine_process.as_ref().map(|p| pb::RecordedProcess {
+            role: p.role.clone(),
+            pid: p.pid,
+            boot_id: p.boot_id.clone(),
+            start_ticks: p.start_ticks,
+        }),
+        sequence: obs.sequence,
+        host_observed_unix_ms: obs.host_observed_ms,
+        phase: obs.phase.as_str().to_owned(),
+        build_elapsed_ms: obs.build_elapsed_ms,
+        non_build_elapsed_ms: obs.non_build_elapsed_ms,
+        non_build_budget_ms: obs.non_build_budget_ms,
+        no_progress_limit_ms: obs.no_progress_limit_ms,
+        build_safety_bound_ms: obs.build_safety_bound_ms,
+        last_output_age_ms: obs.last_output_age_ms,
+        last_cpu_progress_age_ms: obs.last_cpu_progress_age_ms,
+        last_progress_age_ms: obs.last_progress_age_ms,
+        outputs_completed: obs.outputs_completed,
+        outputs_reused: obs.outputs_reused,
+        outputs_expected: obs.outputs_expected,
+        unit_kind: obs
+            .unit_kind
+            .map(|u| u.as_str().to_owned())
+            .unwrap_or_default(),
+        scope: obs.scope.clone().unwrap_or_default(),
+        jobs: obs.jobs,
+        jobs_source: obs
+            .jobs_source
+            .map(|s| s.as_str().to_owned())
+            .unwrap_or_default(),
+        cache_bytes: obs.cache_bytes,
+        cache_delta_bytes: obs.cache_delta_bytes,
+        cache_reuse: obs.cache_reuse.as_str().to_owned(),
+        compiler_peak_bytes: obs.compiler_peak_bytes,
+        observation_status: obs.observation_status.as_str().to_owned(),
+        problem_code: obs.problem_code.clone().unwrap_or_default(),
+    }
+}
+
+/// ADR 0049 §6: decode and validate a host-sent [`pb::HostStartupObservation`],
+/// stamping `server_received_ms` on the server's clock for freshness.
+pub fn startup_observation_from_wire(
+    expected_host_id: &str,
+    wire: &pb::HostStartupObservation,
+    server_received_ms: i64,
+) -> Result<keystone_domain::kernel_build::StartupObservation, GroupIdentityError> {
+    use keystone_domain::kernel_build::{
+        BuildUnitKind, CacheReuseStatus, JobsSource, ObservationStatus, StartupObservation,
+        StartupPhase,
+    };
+    let bounded_id = |s: &str, allow_empty: bool| {
+        (allow_empty || !s.is_empty()) && s.len() <= 128 && !s.bytes().any(|b| b.is_ascii_control())
+    };
+    if wire.host_id != expected_host_id
+        || !bounded_id(&wire.operation_id, false)
+        || !bounded_id(&wire.deployment_id, false)
+        || !bounded_id(&wire.member_name, true)
+        || !bounded_id(&wire.binding_id, true)
+        || wire.generation < 0
+        || wire.host_observed_unix_ms < 0
+        || wire.build_elapsed_ms < 0
+        || wire.non_build_elapsed_ms < 0
+        || wire.non_build_budget_ms < 0
+        || wire.no_progress_limit_ms < 0
+        || wire.build_safety_bound_ms < 0
+    {
+        return Err(GroupIdentityError);
+    }
+    let phase = StartupPhase::parse(&wire.phase).ok_or(GroupIdentityError)?;
+    let observation_status =
+        ObservationStatus::parse(&wire.observation_status).ok_or(GroupIdentityError)?;
+    let cache_reuse = if wire.cache_reuse.is_empty() {
+        CacheReuseStatus::Unverified
+    } else {
+        CacheReuseStatus::parse(&wire.cache_reuse).ok_or(GroupIdentityError)?
+    };
+    let unit_kind = if wire.unit_kind.is_empty() {
+        None
+    } else {
+        Some(BuildUnitKind::parse(&wire.unit_kind).ok_or(GroupIdentityError)?)
+    };
+    let jobs_source = if wire.jobs_source.is_empty() {
+        None
+    } else {
+        Some(JobsSource::parse(&wire.jobs_source).ok_or(GroupIdentityError)?)
+    };
+    let scope = match wire.scope.as_str() {
+        "" => None,
+        "current_graph" => Some("current_graph".to_owned()),
+        _ => return Err(GroupIdentityError),
+    };
+    let problem_code = if wire.problem_code.is_empty() {
+        None
+    } else if keystone_domain::diagnostics::is_closed_code(&wire.problem_code) {
+        Some(wire.problem_code.clone())
+    } else {
+        return Err(GroupIdentityError);
+    };
+    let engine_process = match &wire.engine_process {
+        Some(p) => {
+            if p.pid == 0
+                || p.start_ticks == 0
+                || p.role.is_empty()
+                || p.role.len() > 64
+                || p.boot_id.is_empty()
+                || p.boot_id.len() > 64
+            {
+                return Err(GroupIdentityError);
+            }
+            Some(keystone_domain::completion::ProcessIdentity {
+                role: p.role.clone(),
+                pid: p.pid,
+                boot_id: p.boot_id.clone(),
+                start_ticks: p.start_ticks,
+            })
+        }
+        None => None,
+    };
+    for age in [
+        wire.last_output_age_ms,
+        wire.last_cpu_progress_age_ms,
+        wire.last_progress_age_ms,
+    ] {
+        if age.is_some_and(|a| a < 0) {
+            return Err(GroupIdentityError);
+        }
+    }
+    Ok(StartupObservation {
+        operation_id: wire.operation_id.clone(),
+        deployment_id: wire.deployment_id.clone(),
+        instance_index: wire.instance_index,
+        member_name: wire.member_name.clone(),
+        generation: wire.generation,
+        binding_id: wire.binding_id.clone(),
+        engine_process,
+        sequence: wire.sequence,
+        host_observed_ms: wire.host_observed_unix_ms,
+        server_received_ms,
+        phase,
+        build_elapsed_ms: wire.build_elapsed_ms,
+        non_build_elapsed_ms: wire.non_build_elapsed_ms,
+        non_build_budget_ms: wire.non_build_budget_ms,
+        no_progress_limit_ms: wire.no_progress_limit_ms,
+        build_safety_bound_ms: wire.build_safety_bound_ms,
+        last_output_age_ms: wire.last_output_age_ms,
+        last_cpu_progress_age_ms: wire.last_cpu_progress_age_ms,
+        last_progress_age_ms: wire.last_progress_age_ms,
+        outputs_completed: wire.outputs_completed,
+        outputs_reused: wire.outputs_reused,
+        outputs_expected: wire.outputs_expected,
+        unit_kind,
+        scope,
+        jobs: wire.jobs,
+        jobs_source,
+        cache_bytes: wire.cache_bytes,
+        cache_delta_bytes: wire.cache_delta_bytes,
+        cache_reuse,
+        compiler_peak_bytes: wire.compiler_peak_bytes,
+        observation_status,
+        pool_busy_operation: None,
+        pool_busy_elapsed_ms: None,
+        problem_code,
+        legacy_host_fallback: false,
+    })
 }

@@ -287,6 +287,29 @@ impl crate::Store {
             }],
             devices: Vec::new(),
         };
+        // ADR 0049 §5: serialize first-start builds and engine installations on
+        // the same physical compiler-memory pool atomically with admission.
+        let pool_key = crate::kernel_build::pool_key_for_domains(host_id, &policy.controls.domains);
+        crate::kernel_build::acquire_build_slots_tx(
+            &tx,
+            &[crate::kernel_build::BuildSlotRequest {
+                host_id: host_id.to_owned(),
+                pool_key,
+                owner_kind: crate::kernel_build::BuildSlotOwnerKind::EngineInstall,
+                operation_id: operation_id.to_owned(),
+                deployment_id: None,
+                instance_index: None,
+                acquired_at_ms: now,
+            }],
+        )
+        .map_err(|err| match err {
+            crate::kernel_build::BuildSlotError::Busy {
+                holder_kind: crate::kernel_build::BuildSlotOwnerKind::Start,
+                ..
+            } => EngineInstallStoreError::Initializing,
+            crate::kernel_build::BuildSlotError::Busy { .. } => EngineInstallStoreError::Busy,
+            crate::kernel_build::BuildSlotError::Sql(e) => EngineInstallStoreError::Sql(e),
+        })?;
         tx.execute("INSERT INTO engine_install_charges(host_id,operation_id,memory,disk,retained_disk) VALUES(?1,?2,?3,?4,?4)", params![host_id,operation_id,memory,disk])?;
         tx.execute("INSERT INTO resource_owners(owner_id,footprint_json,install_host_id,install_operation_id) VALUES(?1,?2,?3,?4)", params![owner,encode(&footprint)?,host_id,operation_id])?;
         advance(&tx)?;
@@ -311,6 +334,7 @@ impl crate::Store {
         {
             return Err(EngineInstallStoreError::Conflict);
         }
+        crate::kernel_build::release_build_slots_for_operation_tx(&tx, operation_id)?;
         advance(&tx)?;
         tx.commit()?;
         Ok(())
@@ -351,6 +375,7 @@ impl crate::Store {
         };
         if verified_end && !ended {
             tx.execute("DELETE FROM resource_owners WHERE owner_id=?1", [&owner])?;
+            crate::kernel_build::release_build_slots_for_operation_tx(&tx, operation_id)?;
             advance(&tx)?;
         }
         tx.execute("UPDATE engine_install_charges SET verified_end=?3,retained_disk=?4 WHERE host_id=?1 AND operation_id=?2", params![host_id,operation_id,ended || verified_end,next])?;

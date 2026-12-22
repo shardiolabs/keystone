@@ -219,6 +219,7 @@ pub(super) fn release_with_code(
     let stopped = error_code == "stopped";
     if error_code != "launch_failed"
         && error_code != keystone_domain::diagnostics::KERNEL_BUILD_TIMEOUT
+        && error_code != keystone_domain::diagnostics::KERNEL_BUILD_STALLED
         && !stopped
         && error_code != crate::wake_canary::WAKE_MISMATCH
         && !lmcache_code
@@ -319,6 +320,17 @@ pub(super) fn release_with_code(
     // nothing can hold any more. Dropping it keeps the fence clean for the next
     // attempt; there is ordinarily nothing to drop.
     tx.execute("DELETE FROM request_leases WHERE deployment_id=?1 AND revision=?2 AND generation=?3 AND session_id=?4",params![p.deployment_id,p.revision,p.generation,p.session_id])?;
+    // ADR 0049 §§4, 5: verified gone-proof cleanup releases the build slot
+    // lease and timing checkpoints (never released while cleanup is uncertain).
+    crate::kernel_build::release_build_slots_for_instance_tx(
+        tx,
+        &p.deployment_id,
+        p.instance_index,
+    )?;
+    tx.execute(
+        "DELETE FROM kernel_build_checkpoints WHERE operation_id=?1",
+        [&p.operation_id],
+    )?;
     // The epoch advances because a grant was released, which is what it counts.
     let epoch = resource_ledger::advance_completion_epoch(tx)?;
     tx.execute(
