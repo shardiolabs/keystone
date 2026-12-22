@@ -3418,8 +3418,9 @@ impl NativeHostExecution {
     fn isolation_cache_plan(
         &self,
         effective: &EffectiveDeployment,
-    ) -> keystone_adapters::isolation_manifest::SharedCachePlan {
-        let mut plan = keystone_adapters::isolation_manifest::default_kernel_cache_plan(effective);
+    ) -> Result<keystone_adapters::isolation_manifest::SharedCachePlan, (&'static str, String)>
+    {
+        let mut plan = keystone_adapters::isolation_manifest::default_kernel_cache_plan(effective)?;
         if let Some(cache) = &self.engine_cache {
             let dir = cache.dir().to_path_buf();
             if !plan.roots.contains(&dir) {
@@ -3432,7 +3433,7 @@ impl NativeHostExecution {
                 plan.roots.push(dir);
             }
         }
-        plan
+        Ok(plan)
     }
 
     fn isolation_forbidden_roots(&self) -> Vec<PathBuf> {
@@ -3465,7 +3466,9 @@ impl NativeHostExecution {
             .join("isolation")
             .join(format!("check-{}", effective.name));
         let forbidden = self.isolation_forbidden_roots();
-        let cache_plan = self.isolation_cache_plan(effective);
+        let cache_plan = self
+            .isolation_cache_plan(effective)
+            .map_err(|(code, _)| LaunchVerdict::Refused(code))?;
         let lmcache_active = self.lmcache_plan(effective, false).is_on();
         let policy = keystone_adapters::isolation_manifest::build_isolation_policy(
             &keystone_adapters::isolation_manifest::IsolationManifestInputs {
@@ -3512,9 +3515,14 @@ impl NativeHostExecution {
         let target_program =
             keystone_adapters::isolation_manifest::resolved_target_program(effective)
                 .map_err(|(code, detail)| keystone_launchers::IsolationError::new(code, detail))?;
-        let private_root = self.log_dir.join("isolation").join(incarnation);
+        let safe_inc =
+            keystone_adapters::isolation_manifest::safe_incarnation_component(incarnation)
+                .map_err(|(code, detail)| keystone_launchers::IsolationError::new(code, detail))?;
+        let private_root = self.log_dir.join("isolation").join(safe_inc);
         let forbidden = self.isolation_forbidden_roots();
-        let cache_plan = self.isolation_cache_plan(effective);
+        let cache_plan = self
+            .isolation_cache_plan(effective)
+            .map_err(|(code, detail)| keystone_launchers::IsolationError::new(code, detail))?;
         let lmcache_active = self.lmcache_plan(effective, false).is_on();
         let iso_policy = keystone_adapters::isolation_manifest::build_isolation_policy(
             &keystone_adapters::isolation_manifest::IsolationManifestInputs {
@@ -3534,12 +3542,20 @@ impl NativeHostExecution {
                 dry_run: false,
             },
         )
-        .map_err(|(code, detail)| keystone_launchers::IsolationError::new(code, detail))?;
-        let spec = Arc::new(keystone_launchers::IsolationLaunchSpec::new(
-            iso_policy,
-            shim_program,
-            shim_prefix_args,
-        )?);
+        .map_err(|(code, detail)| {
+            let _ = std::fs::remove_dir_all(&private_root);
+            keystone_launchers::IsolationError::new(code, detail)
+        })?;
+        let spec = Arc::new(
+            keystone_launchers::IsolationLaunchSpec::new(
+                iso_policy,
+                shim_program,
+                shim_prefix_args,
+            )
+            .inspect_err(|_| {
+                let _ = std::fs::remove_dir_all(&private_root);
+            })?,
+        );
         policy.isolation = Some(spec.clone());
         Ok((policy, Some(spec)))
     }

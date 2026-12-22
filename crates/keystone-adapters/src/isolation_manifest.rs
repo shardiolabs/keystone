@@ -64,36 +64,64 @@ pub fn resolved_target_program(
     }
 }
 
+/// Validate that a launch incarnation string is safe to join as a single
+/// directory component under `<state>/isolation/<incarnation>`.
+pub fn safe_incarnation_component(incarnation: &str) -> Result<&str, (&'static str, String)> {
+    if incarnation.is_empty()
+        || incarnation == "."
+        || incarnation == ".."
+        || incarnation.contains('/')
+        || incarnation.contains('\\')
+        || incarnation.contains('\0')
+        || incarnation.contains("..")
+    {
+        return Err((
+            ENGINE_ISOLATION_POLICY_INVALID,
+            "invalid launch incarnation path component".into(),
+        ));
+    }
+    Ok(incarnation)
+}
+
 /// Sensitive subdirectories and credential/state files under a Keystone role's
 /// state directory that no isolation rule (including custom `isolation_paths`
 /// or engine install roots) may ever overlap (ADR 0051 §§1, 3, 6).
 pub fn role_state_forbidden_roots(state_dir: &Path) -> Vec<PathBuf> {
+    let canon_state = canonicalize_or_nearest(state_dir);
     let mut forbidden = Vec::new();
     for sub in [
         "identity",
         "identities",
+        "ingress-identity",
         "journal",
         "credentials",
         "secrets",
         "keys",
+        "controller.lock",
+        "srv.sqlite3",
+        "srv.sqlite3-wal",
+        "srv.sqlite3-shm",
+        "srv.sqlite3-journal",
     ] {
-        // Record unconditionally even if not yet created, so pre-launch checks
-        // still forbid paths targeting them.
-        forbidden.push(state_dir.join(sub));
+        // Record unconditionally against the canonicalized state dir so
+        // non-existent targets under a symlinked state dir stay forbidden.
+        forbidden.push(canon_state.join(sub));
     }
-    if let Ok(entries) = std::fs::read_dir(state_dir) {
+    if let Ok(entries) = std::fs::read_dir(&canon_state) {
         for entry in entries.flatten() {
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.ends_with(".sqlite3")
+                let sensitive = name.ends_with(".sqlite3")
                     || name.ends_with(".sqlite3-wal")
                     || name.ends_with(".sqlite3-shm")
+                    || name.ends_with(".sqlite3-journal")
                     || name.ends_with(".db")
+                    || name.ends_with(".lock")
                     || name.ends_with(".key")
                     || name.ends_with(".pem")
                     || name.contains("credential")
-                    || name.contains("secret")
-                {
+                    || name.contains("secret");
+                if sensitive && !forbidden.contains(&path) {
                     forbidden.push(path);
                 }
             }
@@ -151,11 +179,14 @@ pub struct SharedCachePlan {
 /// matching environment bindings for `effective` (never granting all of `$HOME`).
 ///
 /// Precedence per cache variable:
-/// 1. Explicit override in `effective.engine_env.vars`;
+/// 1. Explicit override in `effective.engine_env.vars` (refused if relative or
+///    pointing at a broad/home root rather than silently dropped);
 /// 2. Role's current process environment variable (if set and clean absolute);
 /// 3. Standard shared cache directory under `$XDG_CACHE_HOME` / `$HOME/.cache`
 ///    (and `$HOME/.triton` for Triton).
-pub fn default_kernel_cache_plan(effective: &EffectiveDeployment) -> SharedCachePlan {
+pub fn default_kernel_cache_plan(
+    effective: &EffectiveDeployment,
+) -> Result<SharedCachePlan, (&'static str, String)> {
     let mut plan = SharedCachePlan::default();
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
@@ -165,31 +196,41 @@ pub fn default_kernel_cache_plan(effective: &EffectiveDeployment) -> SharedCache
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|h| h.join(".cache")));
 
-    let resolve_var = |var: &str, default_path: Option<PathBuf>| -> Option<PathBuf> {
+    let resolve_var = |var: &str,
+                       default_path: Option<PathBuf>|
+     -> Result<Option<PathBuf>, (&'static str, String)> {
         if let Some((val, _)) = effective.engine_env.vars.get(var) {
             let p = PathBuf::from(val);
-            if p.is_absolute() && !is_broad_or_home_root(&p, home.as_deref()) {
-                return Some(p);
+            if !p.is_absolute() || is_broad_or_home_root(&p, home.as_deref()) {
+                return Err((
+                    ENGINE_ISOLATION_POLICY_INVALID,
+                    format!(
+                        "engine_env cache override `{var}` points at a relative or broad root path"
+                    ),
+                ));
             }
+            return Ok(Some(p));
         }
         if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
             let p = PathBuf::from(val);
             if p.is_absolute() && !is_broad_or_home_root(&p, home.as_deref()) {
-                return Some(p);
+                return Ok(Some(p));
             }
         }
-        default_path.filter(|p| p.is_absolute() && !is_broad_or_home_root(p, home.as_deref()))
+        Ok(default_path.filter(|p| p.is_absolute() && !is_broad_or_home_root(p, home.as_deref())))
     };
 
-    let mut bind = |var: &str, default_path: Option<PathBuf>| {
-        if let Some(p) = resolve_var(var, default_path) {
-            if !plan.roots.contains(&p) {
-                plan.roots.push(p.clone());
+    let mut bind =
+        |var: &str, default_path: Option<PathBuf>| -> Result<(), (&'static str, String)> {
+            if let Some(p) = resolve_var(var, default_path)? {
+                if !plan.roots.contains(&p) {
+                    plan.roots.push(p.clone());
+                }
+                plan.env
+                    .insert(var.to_owned(), p.to_string_lossy().into_owned());
             }
-            plan.env
-                .insert(var.to_owned(), p.to_string_lossy().into_owned());
-        }
-    };
+            Ok(())
+        };
 
     let cache_sub = |sub: &str| xdg_cache.as_ref().map(|c| c.join(sub));
     let triton_default = home.as_ref().map(|h| h.join(".triton"));
@@ -198,50 +239,35 @@ pub fn default_kernel_cache_plan(effective: &EffectiveDeployment) -> SharedCache
 
     match (effective.profile.engine, effective.profile.line) {
         (Engine::Vllm, _) => {
-            bind("VLLM_CACHE_ROOT", cache_sub("vllm"));
-            bind("TORCH_EXTENSIONS_DIR", torch_ext_default);
-            bind("TRITON_CACHE_DIR", triton_default);
-            bind("FLASHINFER_WORKSPACE_DIR", cache_sub("flashinfer"));
-            bind("CUDA_CACHE_PATH", nv_default);
-            if let Some(torch_cache) = cache_sub("torch") {
-                if !plan.roots.contains(&torch_cache) {
-                    plan.roots.push(torch_cache);
-                }
-            }
+            bind("VLLM_CACHE_ROOT", cache_sub("vllm"))?;
+            bind("TORCH_EXTENSIONS_DIR", torch_ext_default)?;
+            bind("TRITON_CACHE_DIR", triton_default)?;
+            bind("FLASHINFER_WORKSPACE_DIR", cache_sub("flashinfer"))?;
+            bind("CUDA_CACHE_PATH", nv_default)?;
         }
         (Engine::Sglang, _) => {
-            bind("SGLANG_CACHE_DIR", cache_sub("sglang"));
-            bind("TORCH_EXTENSIONS_DIR", torch_ext_default);
-            bind("TRITON_CACHE_DIR", triton_default);
-            bind("FLASHINFER_WORKSPACE_DIR", cache_sub("flashinfer"));
-            bind("CUDA_CACHE_PATH", nv_default);
-            if let Some(torch_cache) = cache_sub("torch") {
-                if !plan.roots.contains(&torch_cache) {
-                    plan.roots.push(torch_cache);
-                }
-            }
+            bind("SGLANG_CACHE_DIR", cache_sub("sglang"))?;
+            bind("TORCH_EXTENSIONS_DIR", torch_ext_default)?;
+            bind("TRITON_CACHE_DIR", triton_default)?;
+            bind("FLASHINFER_WORKSPACE_DIR", cache_sub("flashinfer"))?;
+            bind("CUDA_CACHE_PATH", nv_default)?;
         }
         (Engine::Tensorfold, TensorfoldLine::Python) => {
-            bind("TORCH_EXTENSIONS_DIR", torch_ext_default);
-            bind("TRITON_CACHE_DIR", triton_default);
-            bind("CUDA_CACHE_PATH", nv_default);
-            if let Some(torch_cache) = cache_sub("torch") {
-                if !plan.roots.contains(&torch_cache) {
-                    plan.roots.push(torch_cache);
-                }
-            }
+            bind("TORCH_EXTENSIONS_DIR", torch_ext_default)?;
+            bind("TRITON_CACHE_DIR", triton_default)?;
+            bind("CUDA_CACHE_PATH", nv_default)?;
         }
         (Engine::Tensorfold, TensorfoldLine::Native) | (Engine::Llamacpp, _) => {
-            bind("CUDA_CACHE_PATH", nv_default);
+            bind("CUDA_CACHE_PATH", nv_default)?;
         }
         (Engine::Custom, _) => {
-            bind("TORCH_EXTENSIONS_DIR", torch_ext_default);
-            bind("TRITON_CACHE_DIR", triton_default);
-            bind("CUDA_CACHE_PATH", nv_default);
+            bind("TORCH_EXTENSIONS_DIR", torch_ext_default)?;
+            bind("TRITON_CACHE_DIR", triton_default)?;
+            bind("CUDA_CACHE_PATH", nv_default)?;
         }
     }
 
-    plan
+    Ok(plan)
 }
 
 fn is_broad_or_home_root(path: &Path, home: Option<&Path>) -> bool {
@@ -328,10 +354,34 @@ fn create_private_dir(path: &Path) -> Result<PathBuf, (&'static str, String)> {
     })
 }
 
+/// Canonicalize `path`, or if `path` does not exist yet, canonicalize its
+/// nearest existing ancestor and append the remaining components so symlinks
+/// above non-existent targets cannot bypass overlap checks.
+fn canonicalize_or_nearest(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut cur = path;
+    let mut tail = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for comp in tail.into_iter().rev() {
+                canon.push(comp);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 fn overlaps_forbidden(candidate: &Path, forbidden: &[PathBuf]) -> bool {
-    let cand = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let cand = canonicalize_or_nearest(candidate);
     for root in forbidden {
-        let forb = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        let forb = canonicalize_or_nearest(root);
         if cand.starts_with(&forb) || forb.starts_with(&cand) {
             return true;
         }
@@ -455,20 +505,38 @@ fn grant_model_tree_readonly(
     let mut extra_targets = BTreeSet::new();
     while let Some((dir, depth)) = stack.pop() {
         if depth > MAX_MODEL_WALK_DEPTH {
-            continue;
+            return Err((
+                ENGINE_ISOLATION_SOURCE_INCOMPLETE,
+                format!("{label} directory depth exceeds {MAX_MODEL_WALK_DEPTH} levels"),
+            ));
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            (
+                ENGINE_ISOLATION_SOURCE_INCOMPLETE,
+                format!("{label} directory unreadable ({}): {e}", dir.display()),
+            )
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                (
+                    ENGINE_ISOLATION_SOURCE_INCOMPLETE,
+                    format!("{label} entry unreadable: {e}"),
+                )
+            })?;
             visited += 1;
             if visited > MAX_MODEL_WALK_ENTRIES {
-                break;
+                return Err((
+                    ENGINE_ISOLATION_SOURCE_INCOMPLETE,
+                    format!("{label} exceeds {MAX_MODEL_WALK_ENTRIES} entries"),
+                ));
             }
             let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                (
+                    ENGINE_ISOLATION_SOURCE_INCOMPLETE,
+                    format!("{label} metadata unreadable: {e}"),
+                )
+            })?;
             if meta.file_type().is_symlink() {
                 let Ok(target) = std::fs::canonicalize(&path) else {
                     return Err((
@@ -492,6 +560,14 @@ fn grant_model_tree_readonly(
                     ));
                 }
                 if !target.starts_with(&canon_root) {
+                    if !target.is_file() {
+                        return Err((
+                            ENGINE_ISOLATION_POLICY_INVALID,
+                            format!(
+                                "{label} symlink outside model root must target a regular file"
+                            ),
+                        ));
+                    }
                     extra_targets.insert(target);
                 }
             } else if meta.is_dir() {

@@ -1646,7 +1646,8 @@ async fn ready(
     // (or explicit `off` receipt) before Ready so status never stays
     // `not_recorded` for a confined group.
     let head_iso_receipt = if members
-        .first()
+        .iter()
+        .find(|m| m.rank == 0)
         .is_some_and(|m| m.resolution.effective.engine_isolation.is_files())
     {
         match head_reply

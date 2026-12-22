@@ -20,7 +20,7 @@ Implements [ADR 0051](../design/adr/0051-engine-isolation.md) (owner decisions 2
 - `scripts/ci-local.sh --deep`: all 11 steps passed (`fmt`, `name`, `clippy`, `unit`, `runtime`, `shellcheck`, `installer`, `changes`, `web`, `core`, `workspace`):
   - `unit`: 2,667 passed, 0 failed, 5 ignored
   - `core`: 2,586 distinct passed (excluding the 1 nested `owned_state` child summary), 0 failed, 0 ignored
-  - `workspace`: 3,167 passed, 0 failed, 5 ignored (including live Linux Landlock ABI 8 in-place shim confinement and negative-access tests in `keystone-launchers --test engine_isolation`)
+  - `workspace`: 3,168 passed, 0 failed, 5 ignored (including live Linux Landlock ABI 8 in-place shim confinement and negative-access tests in `keystone-launchers --test engine_isolation`, and journal serving + group-worker isolation receipt tests in `keystone-agent --test journal`)
   - `web`: 363 passed, `svelte-check` 0 errors / 0 warnings, `eslint` clean, `vite build` clean
 - CPU, SQLite, Landlock process-boundary, and Fake-engine tests are **not qualification**. Real-GPU qualification of `off` vs `files` across each supported engine/driver tuple (with inside-process negative checks, park/wake, and role restart) remains owed per ADR 0051 §7.
 

@@ -1624,6 +1624,12 @@ pub trait EngineBindings: Send + Sync {
         None
     }
 
+    /// ADR 0051 §§3, 4: per-role writable engine cache and rendezvous roots
+    /// (`<state>/engines`, `<state>/rendezvous`) used by standalone adapters.
+    fn extra_isolation_cache_roots(&self) -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
+
     /// SPEC §8.2 / T21: called once the launch `incarnation`'s recorded
     /// processes are proved gone, so per-launch host state (its rendezvous
     /// directory) can be removed on verified evidence only.
@@ -2010,17 +2016,42 @@ impl OwnedCoordinator {
                                 ),
                             )
                         })?;
-                    let private_root = isolation_root.join(work.incarnation());
+                    let incarnation =
+                        keystone_adapters::isolation_manifest::safe_incarnation_component(
+                            work.incarnation(),
+                        )
+                        .map_err(|(code, detail)| {
+                            CoordinatorError::Service(
+                                keystone_domain::engine_isolation::refusal_message(
+                                    code,
+                                    Some(&detail),
+                                ),
+                            )
+                        })?;
+                    let private_root = isolation_root.join(incarnation);
                     let forbidden =
                         keystone_adapters::isolation_manifest::role_state_forbidden_roots(
                             &state_dir,
                         );
-                    let cache_plan =
+                    let mut cache_plan =
                         keystone_adapters::isolation_manifest::default_kernel_cache_plan(
                             work.effective(),
-                        );
+                        )
+                        .map_err(|(code, detail)| {
+                            CoordinatorError::Service(
+                                keystone_domain::engine_isolation::refusal_message(
+                                    code,
+                                    Some(&detail),
+                                ),
+                            )
+                        })?;
+                    for extra in bindings.extra_isolation_cache_roots() {
+                        if !cache_plan.roots.contains(&extra) {
+                            cache_plan.roots.push(extra);
+                        }
+                    }
                     let lmcache_active = work.lmcache().is_some_and(|plan| plan.grant().is_some());
-                    let policy = keystone_adapters::isolation_manifest::build_isolation_policy(
+                    let built = keystone_adapters::isolation_manifest::build_isolation_policy(
                         &keystone_adapters::isolation_manifest::IsolationManifestInputs {
                             effective: work.effective(),
                             target_program: &target_program,
@@ -2040,18 +2071,21 @@ impl OwnedCoordinator {
                         },
                     )
                     .map_err(|(code, detail)| {
+                        let _ = std::fs::remove_dir_all(&private_root);
                         CoordinatorError::Service(
                             keystone_domain::engine_isolation::refusal_message(code, Some(&detail)),
                         )
                     })?;
-                    Some(Arc::new(
-                        keystone_launchers::IsolationLaunchSpec::new(
-                            policy,
-                            shim_program,
-                            shim_prefix_args,
-                        )
-                        .map_err(|e| CoordinatorError::Service(e.message()))?,
-                    ))
+                    let spec = keystone_launchers::IsolationLaunchSpec::new(
+                        built,
+                        shim_program,
+                        shim_prefix_args,
+                    )
+                    .map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&private_root);
+                        CoordinatorError::Service(e.message())
+                    })?;
+                    Some(Arc::new(spec))
                 } else {
                     None
                 };
