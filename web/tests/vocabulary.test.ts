@@ -80,6 +80,18 @@ const MANAGEMENT_CODES = [...new Set([
   'kernel_build_timeout',
   'kernel_build_pool_busy',
   'host_capability_missing:kernel_build_phase_v1',
+  // ADR 0051: required, opt-in engine filesystem isolation refusals.
+  'engine_isolation_value_invalid',
+  'host_capability_missing:engine_isolation_v1',
+  'engine_isolation_landlock_unavailable',
+  'engine_isolation_landlock_abi_too_old',
+  'engine_isolation_no_new_privs_unavailable',
+  'engine_isolation_policy_invalid',
+  'engine_isolation_gpu_unavailable',
+  'engine_isolation_source_incomplete',
+  'engine_isolation_ipc_unsupported',
+  'engine_isolation_sidecar_unsupported',
+  'engine_isolation_setup_failed',
 ])].sort();
 
 // Every code the router envelope carries (crates/keystone-router/src/chat.rs).

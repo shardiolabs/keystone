@@ -777,6 +777,10 @@ pub(super) struct EngineInputs<'a> {
     pub(super) api: DeploymentApi,
     /// ADR 0039 §1: the TensorFold line (`Python` for every other engine).
     pub(super) line: crate::tensorfold_native::TensorfoldLine,
+    /// ADR 0039 amendment A5: whether a native TensorFold profile advertises
+    /// `--drafter` (from `NativeRegistration.drafter_supported` or version
+    /// `>= 1.1.5`).
+    pub(super) native_drafter_supported: bool,
     pub(super) residency: Residency,
     pub(super) security: &'a Security,
     pub(super) profile_args: &'a [String],
@@ -1841,11 +1845,11 @@ pub(super) fn normalize_engine_config(
             )?;
         }
     }
-    // ADR 0023 §5: drafts off and a named drafter contradict each other,
-    // whether the host-fixed or the extra arguments say either. ADR 0039 §6:
-    // the native line refuses `--drafter` itself, so there is nothing to
-    // contradict there.
-    if engine == Engine::Tensorfold && !native {
+    // ADR 0023 §5, ADR 0039 amendment A5: drafts off and a named drafter
+    // contradict each other, whether the host-fixed or the extra arguments say
+    // either, on both Python and native TensorFold lines; on native builds
+    // without `--drafter` (1.0.0), refuse `--drafter` with capability_missing.
+    if engine == Engine::Tensorfold {
         let all: Vec<String> = inputs
             .profile_args
             .iter()
@@ -1854,6 +1858,12 @@ pub(super) fn normalize_engine_config(
             .collect();
         let drafts = crate::engine_policy::tensorfold_drafts(&all)
             .map_err(|error| invalid("engine_config.extra_args", error.to_string()))?;
+        if native && drafts.names_drafter && !inputs.native_drafter_supported {
+            return Err(invalid(
+                "engine_config.extra_args",
+                crate::tensorfold_native::DRAFTER_UNSUPPORTED_REFUSAL,
+            ));
+        }
         if drafts.names_drafter && drafts.drafts_off {
             return Err(invalid(
                 "engine_config.extra_args",
@@ -1861,15 +1871,15 @@ pub(super) fn normalize_engine_config(
             ));
         }
     }
-    // ADR 0008 amendment 2026-10-08: a declared drafter's path is Keystone's
-    // to render, so the arguments may name no other draft model, and they
-    // turn speculation on where the engine needs it (host-fixed or extra).
+    // ADR 0008 amendment 2026-10-08, ADR 0039 amendment A5: a declared
+    // drafter's path is Keystone's to render, so the arguments may name no
+    // other draft model, and they turn speculation on where the engine needs
+    // it (host-fixed or extra). Native builds without `--drafter` refuse it.
     if inputs.draft_declared {
-        // ADR 0039 §6: Keystone renders no drafter on the native line.
-        if native {
+        if native && !inputs.native_drafter_supported {
             return Err(invalid(
                 "model.draft",
-                crate::tensorfold_native::DRAFTER_REFUSAL,
+                crate::tensorfold_native::DRAFTER_UNSUPPORTED_REFUSAL,
             ));
         }
         let all: Vec<String> = inputs

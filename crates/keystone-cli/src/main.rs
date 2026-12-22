@@ -9,6 +9,15 @@ use keystone_cli::table::{self, HostNames};
 
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
+    // ADR 0051 §2: single-threaded isolation shim executing the engine in
+    // place after descriptor sweep, private directories, PR_SET_NO_NEW_PRIVS,
+    // and Linux Landlock ABI 3+ confinement. Must run before any threads or
+    // Tokio runtime are created.
+    if args.get(1).and_then(|a| a.to_str())
+        == Some(keystone_launchers::isolation_shim::SHIM_SUBCOMMAND)
+    {
+        keystone_launchers::isolation_shim::main_from_env_args();
+    }
     // SPEC §13.3 / T21: this binary is also the redacting writer between an
     // engine and its log; launchers re-execute it with this one argument.
     if args.len() == 2 && args[1] == keystone_launchers::engine_log_relay::RELAY_ARG {
@@ -237,6 +246,27 @@ fn main() -> ExitCode {
             &overrides,
             format,
         );
+    }
+    // ADR 0045: owner-added local/Git registries and distributable model bundles.
+    if keystone_cli::bundles::is_bundle_or_registry_command(&invocation.command) {
+        let runtime = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime,
+            Err(_) => return ExitCode::from(output::ExitCode::INTERNAL.0 as u8),
+        };
+        return match runtime.block_on(keystone_cli::bundles::execute(
+            &invocation.command,
+            invocation.config.as_deref(),
+            &state_root,
+        )) {
+            Ok(value) => {
+                emit(&invocation.command, &value, format, &context);
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                output::print_error(&error, format);
+                ExitCode::from(error.exit_code().0 as u8)
+            }
+        };
     }
     // ADR 0018 / ADR 0044: local registration or read-only installation preview.
     if keystone_cli::engine::is_engine_command(&invocation.command) {

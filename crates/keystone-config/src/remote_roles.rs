@@ -364,6 +364,8 @@ pub struct HostConfig {
     pub lmcache: crate::lmcache::HostLmcache,
     /// ADR 0033 §10: the host's `retention` ([`host_retention`]).
     pub retention: crate::lmcache::Retention,
+    /// ADR 0051 §1: the host's default `engine_isolation` ([`host_engine_isolation`]).
+    pub engine_isolation: keystone_domain::engine_isolation::EngineIsolationMode,
     /// Owner decision 2026-10-22: `engine_telemetry`, whether the engines'
     /// own usage reporting keeps its defaults ([`engine_telemetry`]).
     pub engine_telemetry: EngineTelemetry,
@@ -499,6 +501,28 @@ pub fn host_retention(document: &Value) -> Result<crate::lmcache::Retention, Con
                 "retention",
                 format!(
                     "given {}; allowed range: standard or zero",
+                    crate::setting_overrides::display(value)
+                ),
+            )),
+        },
+    }
+}
+/// ADR 0051 §1: the `engine_isolation` of a host document (or standalone
+/// document's `host:` block). Omitted is `off`; any value other than `off` or
+/// `files` is refused with `engine_isolation_value_invalid`.
+pub fn host_engine_isolation(
+    document: &Value,
+) -> Result<keystone_domain::engine_isolation::EngineIsolationMode, ConfigError> {
+    use keystone_domain::engine_isolation::{EngineIsolationMode, ENGINE_ISOLATION_VALUE_INVALID};
+    match document.get("engine_isolation") {
+        None => Ok(EngineIsolationMode::Off),
+        Some(value) => match value.as_str().map(EngineIsolationMode::parse_strict) {
+            Some(Ok(mode)) => Ok(mode),
+            _ => Err(ConfigError::new(
+                ConfigErrorCode::InvalidValue,
+                "engine_isolation",
+                format!(
+                    "{ENGINE_ISOLATION_VALUE_INVALID}: given {}; Choose `off` or `files`.",
                     crate::setting_overrides::display(value)
                 ),
             )),
@@ -931,6 +955,7 @@ impl HostConfig {
             engine_logs: engine_logs(&document)?,
             lmcache: host_lmcache(&document)?,
             retention: host_retention(&document)?,
+            engine_isolation: host_engine_isolation(&document)?,
             engine_telemetry: engine_telemetry(&document)?,
             tracing: crate::tracing::host_tracing(&document)?,
             document,

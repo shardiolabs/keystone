@@ -652,14 +652,10 @@ impl Entry {
                     let config = config_value.as_object().ok_or_else(|| {
                         invalid("entry.method", "speculative config must be an object")
                     })?;
-                    for key in config.keys() {
-                        if key == "model"
-                            || !crate::engine_policy::SPECULATIVE_CONFIG_KEYS
-                                .contains(&key.as_str())
-                            || config[key].is_array()
-                            || config[key].is_object()
-                            || config[key].is_null()
-                        {
+                    for (key, value) in config {
+                        if !crate::engine_policy::speculative_config_non_model_value_admitted(
+                            key, value,
+                        ) {
                             return Err(invalid("entry.method", "speculative config contains undeclared source or unsupported tuning"));
                         }
                     }

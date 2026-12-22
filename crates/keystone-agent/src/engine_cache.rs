@@ -61,6 +61,11 @@ impl EngineCacheRoot {
         Self { dir }
     }
 
+    /// Root directory holding per-engine private cache trees.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// `<root>/tensorfold/<fingerprint>/torch_extensions`, created private.
     pub fn torch_extensions(&self, fingerprint: &str) -> Result<PathBuf, EngineCacheError> {
         if !component(fingerprint) {

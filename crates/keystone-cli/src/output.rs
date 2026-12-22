@@ -459,6 +459,62 @@ const GROUP_CODES: &[(&str, Named, Option<ExitCode>)] = &[
         Named::Bare,
         Some(ExitCode::UNSUPPORTED),
     ),
+    // ADR 0051 §5: required, opt-in engine filesystem isolation refusals.
+    (
+        "engine_isolation_value_invalid",
+        Named::Bare,
+        Some(ExitCode::INVALID_CONFIG),
+    ),
+    (
+        "host_capability_missing:engine_isolation_v1",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
+    (
+        "engine_isolation_landlock_unavailable",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
+    (
+        "engine_isolation_landlock_abi_too_old",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
+    (
+        "engine_isolation_no_new_privs_unavailable",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
+    (
+        "engine_isolation_policy_invalid",
+        Named::Bare,
+        Some(ExitCode::INVALID_CONFIG),
+    ),
+    (
+        "engine_isolation_gpu_unavailable",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
+    (
+        "engine_isolation_source_incomplete",
+        Named::Bare,
+        Some(ExitCode::INVALID_CONFIG),
+    ),
+    (
+        "engine_isolation_ipc_unsupported",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
+    (
+        "engine_isolation_sidecar_unsupported",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
+    (
+        "engine_isolation_setup_failed",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
     (
         "retention_zero:compaction",
         Named::Bare,
@@ -686,9 +742,21 @@ impl StructuredError {
             "not_interactive" => ExitCode::NOT_INTERACTIVE,
             "profile_not_published" => ExitCode::PROFILE_NOT_PUBLISHED,
             "still_stopping" => ExitCode::STILL_STOPPING,
-            "startup_held" | "resume_snapshot_changed" => ExitCode::INVALID_CONFIG,
+            "startup_held"
+            | "resume_snapshot_changed"
+            | "engine_isolation_value_invalid"
+            | "engine_isolation_policy_invalid"
+            | "engine_isolation_source_incomplete" => ExitCode::INVALID_CONFIG,
             "host_capability_missing:held_start_v1"
-            | "host_capability_missing:kernel_build_phase_v1" => ExitCode::UNSUPPORTED,
+            | "host_capability_missing:kernel_build_phase_v1"
+            | "host_capability_missing:engine_isolation_v1"
+            | "engine_isolation_landlock_unavailable"
+            | "engine_isolation_landlock_abi_too_old"
+            | "engine_isolation_no_new_privs_unavailable"
+            | "engine_isolation_gpu_unavailable"
+            | "engine_isolation_ipc_unsupported"
+            | "engine_isolation_sidecar_unsupported"
+            | "engine_isolation_setup_failed" => ExitCode::UNSUPPORTED,
             "kernel_build_pool_busy" => ExitCode::INSUFFICIENT_RESOURCES,
             "toolchain_missing" => ExitCode::TOOLCHAIN_MISSING,
             // ADR 0031 §8: the operator answered no at `engine add --custom`.

@@ -20,6 +20,7 @@ engine import. Refusals name the destination class, never a value.
 """
 
 import json
+import math
 import os
 
 ENV = "KEYSTONE_EXTRA_APPROVALS"
@@ -36,7 +37,11 @@ SPECULATIVE = "speculative_config"
 SPECULATIVE_KEYS = frozenset(("method", "model", "num_speculative_tokens",
                               "draft_tensor_parallel_size", "prompt_lookup_max",
                               "prompt_lookup_min", "draft_sample_method", "moe_backend",
-                              "draft_lm_head_quantization"))
+                              "draft_lm_head_quantization",
+                              "num_speculative_tokens_per_batch_size",
+                              "suffix_decoding_max_tree_depth",
+                              "suffix_decoding_max_cached_requests",
+                              "suffix_decoding_corpus_tokens"))
 
 # The same shapes the deploy-time check applies to option spellings, here on
 # parsed destinations (ADR 0014 open issue 5).
@@ -204,6 +209,10 @@ def _paths_of(value):
     raise Refused()
 
 
+def _is_nonneg_int(value):
+    return type(value) is int and value >= 0
+
+
 def _check_speculative(value, roots):
     if type(value) is str:
         try:
@@ -218,7 +227,22 @@ def _check_speculative(value, roots):
         if key == "model":
             if not any(_within(field, root) for root in roots):
                 raise Refused()
-        elif field is not None and type(field) not in (str, int, float, bool):
+        elif key == "num_speculative_tokens_per_batch_size":
+            if (type(field) is not list or not field or not all(
+                type(entry) in (list, tuple) and len(entry) == 3
+                and all(_is_nonneg_int(x) for x in entry)
+                for entry in field
+            )):
+                raise Refused()
+        elif key == "suffix_decoding_max_tree_depth":
+            if not (_is_nonneg_int(field) and field >= 1):
+                raise Refused()
+        elif key in ("suffix_decoding_max_cached_requests", "suffix_decoding_corpus_tokens"):
+            if not _is_nonneg_int(field):
+                raise Refused()
+        elif type(field) not in (str, int, float, bool):
+            raise Refused()
+        elif type(field) is float and not math.isfinite(field):
             raise Refused()
 
 

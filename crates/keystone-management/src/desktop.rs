@@ -64,6 +64,12 @@ pub struct Capabilities {
     /// and `Operation` from the controller's in-memory cache.
     #[serde(default)]
     pub kernel_build_phase: bool,
+    /// ADR 0051 §5 (amendment to ADR 0046): this role reports allowlisted
+    /// engine filesystem isolation summaries (`requested`, `source`,
+    /// `effective`, `landlock_abi`, `handled_rights`, `policy_digest`,
+    /// `restart_required`, and fixed `summary`) on `Deployment` and `Instance`.
+    #[serde(default)]
+    pub engine_isolation: bool,
 }
 fn legacy_credential_kind() -> String {
     "unknown".into()
@@ -163,6 +169,10 @@ pub struct Deployment {
     /// PIDs/paths/argv/env/raw diagnostics. Absent when idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<keystone_domain::kernel_build::DesktopStartupSummary>,
+    /// ADR 0051 §5: allowlisted engine filesystem isolation summary; zero
+    /// paths, keys, full environment or raw diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<keystone_domain::engine_isolation::IsolationStatusView>,
     pub instances: Vec<Instance>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +188,9 @@ pub struct Instance {
     /// ADR 0049 §7: allowlisted live startup-phase summary for this instance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<keystone_domain::kernel_build::DesktopStartupSummary>,
+    /// ADR 0051 §5: allowlisted engine filesystem isolation summary for this instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<keystone_domain::engine_isolation::IsolationStatusView>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
@@ -849,6 +862,7 @@ fn project_with_startup(
             credential_kind: credential.kind().into(),
             grant_scope: credential.scope().map(str::to_owned),
             kernel_build_phase: true,
+            engine_isolation: true,
         },
         deployments: snapshot
             .deployments
@@ -890,6 +904,7 @@ fn project_with_startup(
                                 Parking::Parks,
                             ),
                             startup: inst_startup,
+                            isolation: i.isolation.clone(),
                         }
                     })
                     .collect();
@@ -941,6 +956,7 @@ fn project_with_startup(
                         parking(d),
                     ),
                     startup: deployment_startup,
+                    isolation: d.isolation.clone(),
                     instances,
                 }
             })

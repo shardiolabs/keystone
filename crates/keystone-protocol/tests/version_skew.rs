@@ -435,6 +435,8 @@ fn every_post_baseline_field_names_its_capability() {
             HELD_START_V1,
             // T55 / ADR 0049: kernel compilation as a phase of Start.
             KERNEL_BUILD_PHASE_V1,
+            // ADR 0051: required opt-in Landlock filesystem confinement.
+            ENGINE_ISOLATION_V1,
         ]
         .contains(name)
         {
@@ -608,6 +610,7 @@ fn live_profile_update_is_declared_both_ways() {
             INFERENCE_BODY_LIMITS.to_owned(),
             HELD_START_V1.to_owned(),
             KERNEL_BUILD_PHASE_V1.to_owned(),
+            ENGINE_ISOLATION_V1.to_owned(),
         ]
     );
     let before = pb::SessionReady {
@@ -1280,6 +1283,9 @@ fn installation_unsupported_reaches_only_a_server_that_takes_it() {
             !server_takes_refusal(&server, "kernel_build_ceiling_exceeded"),
             "{server:?}"
         );
+        for &iso_refusal in keystone_domain::engine_isolation::ENGINE_ISOLATION_RUNTIME_REFUSALS {
+            assert!(!server_takes_refusal(&server, iso_refusal), "{server:?}");
+        }
         for reason in POLICY_REFUSALS
             .iter()
             .filter(|reason| **reason != EDITABLE && **reason != FIXED_SHARE_MEMORY_TOTAL_CHANGED)
@@ -1287,6 +1293,9 @@ fn installation_unsupported_reaches_only_a_server_that_takes_it() {
             .filter(|reason| !reason.starts_with("draft_incompatible:"))
             .filter(|reason| **reason != keystone_domain::hold::STARTUP_HELD_CODE)
             .filter(|reason| **reason != "kernel_build_ceiling_exceeded")
+            .filter(|reason| {
+                !keystone_domain::engine_isolation::is_engine_isolation_refusal(reason)
+            })
         {
             assert!(server_takes_refusal(&server, reason), "{reason}");
         }
@@ -1856,6 +1865,7 @@ fn kernel_build_phase_policy_and_observation_are_gated_and_round_trip() {
         binding_id: "b1".into(),
         incarnation: "inc1".into(),
         build_terminal_cause: keystone_domain::diagnostics::KERNEL_BUILD_STALLED.into(),
+        isolation_receipt: None,
         ..Default::default()
     };
     validate_result(&cmd, &result).unwrap();
@@ -1910,4 +1920,74 @@ fn kernel_build_phase_policy_and_observation_are_gated_and_round_trip() {
     assert_eq!(parsed.outputs_completed, Some(79));
     assert_eq!(parsed.outputs_expected, Some(97));
     assert!(startup_observation_from_wire("host-b", &wire_obs, 999_000).is_err());
+}
+
+// ADR 0051 §5 / ADR 0017: `engine_isolation: files` requires `engine_isolation_v1`,
+// refusal codes are gated on `engine_isolation_v1`, and `IsolationReceipt`
+// round-trips strictly over wire evidence.
+#[test]
+fn engine_isolation_v1_capability_refusal_and_receipt_round_trip() {
+    use keystone_domain::engine_isolation::{
+        EngineIsolationMode, IsolationReceipt, ENGINE_ISOLATION_RUNTIME_REFUSALS,
+        LANDLOCK_HANDLED_ACCESS_FS_ABI3,
+    };
+    use keystone_protocol::capabilities::{
+        agent_capabilities, engine_isolation_refusal, refusal, required, server_capabilities,
+        server_takes_refusal, Direction, CATALOGUE, CHECKPOINT_DIGEST, ENGINE_ISOLATION_V1,
+    };
+    use keystone_protocol::execution::{
+        is_policy_refusal, isolation_receipt_from_wire, isolation_receipt_to_wire,
+    };
+
+    assert_eq!(ENGINE_ISOLATION_V1, "engine_isolation_v1");
+    assert!(CATALOGUE.contains(&(ENGINE_ISOLATION_V1, Direction::ServerToHost)));
+    assert!(agent_capabilities().contains(&ENGINE_ISOLATION_V1.to_owned()));
+    assert!(server_capabilities().contains(&ENGINE_ISOLATION_V1.to_owned()));
+
+    // Baseline launch without `engine_isolation: files` does NOT require `engine_isolation_v1`.
+    let MemberAction::LaunchSingle(base_plan) = launch(true, false) else {
+        unreachable!()
+    };
+    let base_cmd = wire(MemberAction::LaunchSingle(base_plan.clone()), 0);
+    assert!(!required(&base_cmd).contains(&ENGINE_ISOLATION_V1));
+
+    // Launch with `engine_isolation: files` requires `engine_isolation_v1` and
+    // refuses an older host with `host_capability_missing:engine_isolation_v1`.
+    let mut iso_plan = base_plan;
+    let mut cfg: serde_json::Value = serde_json::from_str(&iso_plan.deployment_config).unwrap();
+    cfg["engine_isolation"] = serde_json::json!("files");
+    iso_plan.deployment_config = cfg.to_string();
+    let iso_cmd = wire(MemberAction::LaunchSingle(iso_plan), 0);
+    assert!(required(&iso_cmd).contains(&ENGINE_ISOLATION_V1));
+    let older_caps = BTreeSet::from([CHECKPOINT_DIGEST.to_owned()]);
+    assert_eq!(
+        refusal(false, &older_caps, &iso_cmd).as_deref(),
+        Some("host_capability_missing:engine_isolation_v1")
+    );
+    assert_eq!(
+        engine_isolation_refusal(&older_caps).as_deref(),
+        Some("host_capability_missing:engine_isolation_v1")
+    );
+    let current_caps: BTreeSet<String> = agent_capabilities().into_iter().collect();
+    assert_eq!(engine_isolation_refusal(&current_caps), None);
+
+    // All 9 runtime isolation refusals are closed policy refusals gated on `engine_isolation_v1`.
+    for &code in ENGINE_ISOLATION_RUNTIME_REFUSALS {
+        assert!(is_policy_refusal(code), "{code}");
+        assert!(server_takes_refusal(&server_capabilities(), code), "{code}");
+        assert!(!server_takes_refusal(&[], code), "{code}");
+    }
+
+    // IsolationReceipt wire round-trip and validation.
+    let receipt = IsolationReceipt {
+        mode: EngineIsolationMode::Files,
+        landlock_abi: Some(4),
+        handled_access_fs: Some(LANDLOCK_HANDLED_ACCESS_FS_ABI3),
+        policy_digest: Some(format!("sha256:{}", "e".repeat(64))),
+    };
+    let encoded = isolation_receipt_to_wire(&receipt);
+    assert_eq!(isolation_receipt_from_wire(&encoded), Some(receipt));
+    let mut bad = encoded;
+    bad.landlock_abi = 2;
+    assert!(isolation_receipt_from_wire(&bad).is_none());
 }

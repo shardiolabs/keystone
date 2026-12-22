@@ -5,9 +5,9 @@
 //! serve is refused by the binary at start (`crate::launch_failure`).
 use std::collections::BTreeMap;
 
-use keystone_config::engine_policy::{parse_options, ProfileArgError};
+use keystone_config::engine_policy::{parse_options, tensorfold_drafts, ProfileArgError};
 use keystone_config::tensorfold_native::{
-    self, DRAFTER_REFUSAL, KV_CACHE_DTYPE_REFUSAL, MEMORY_RESERVE_GIB, PARALLEL,
+    self, KV_CACHE_DTYPE_REFUSAL, MEMORY_RESERVE_GIB, PARALLEL,
 };
 
 use super::args::{gib_text, PlanInputTensorfold, TensorfoldArgsError, PASS_THROUGH};
@@ -54,10 +54,6 @@ fn args_error(error: ProfileArgError) -> TensorfoldArgsError {
             TensorfoldArgsError::Reserved(name)
         }
         ProfileArgError::Duplicate(name) => TensorfoldArgsError::Duplicate(name),
-        // ADR 0039 §6: `--drafter` in any arguments.
-        ProfileArgError::NativeDrafter(_) => {
-            TensorfoldArgsError::NativeRefused(DRAFTER_REFUSAL.to_owned())
-        }
         other => TensorfoldArgsError::Malformed(other.to_string()),
     }
 }
@@ -141,8 +137,12 @@ pub(super) fn render_command(
         .cloned()
         .collect();
     // ADR 0039 §4, §6: the reserved names (every native version, certified
-    // or not), `--drafter` and duplicates, by exact name.
+    // or not), `--drafter` value presence, and duplicates, by exact name.
     tensorfold_native::validate_args(&pass_through, None).map_err(args_error)?;
+    let drafts = tensorfold_drafts(&pass_through).map_err(args_error)?;
+    if drafts.names_drafter && drafts.drafts_off {
+        return Err(TensorfoldArgsError::DraftsConflict);
+    }
     check_typed(input)?;
     // ADR 0023 §4 (amended 2026-10-03), unchanged on this line: a rendered
     // `--parallel` and a passed one never both reach the engine.

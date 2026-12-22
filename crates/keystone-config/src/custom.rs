@@ -41,6 +41,26 @@ const MAX_ARG_BYTES: usize = 4096;
 const MAX_VERSION_BYTES: usize = 128;
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_IDLE_NAMES: usize = 16;
+const MAX_ISOLATION_PATHS: usize = 64;
+
+/// ADR 0051 §§3, 6: access level for a custom engine's declared extra path
+/// under `engine_isolation: files`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IsolationPathAccess {
+    Read,
+    Execute,
+    ReadWrite,
+}
+
+/// ADR 0051 §§3, 6: one typed extra filesystem path declared in a custom
+/// engine manifest.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IsolationPathEntry {
+    pub path: String,
+    pub access: IsolationPathAccess,
+}
 
 /// Display fingerprints are not identifiers. New manifests use printable ASCII;
 /// readers also accept visible Unicode from registrations made by older hosts.
@@ -302,6 +322,11 @@ pub struct CustomManifest {
     pub max_concurrent_jobs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle: Option<IdleSignal>,
+    /// ADR 0051 §§3, 6: optional typed extra paths (`read`, `execute`,
+    /// `read_write`) for `engine_isolation: files`. Omitted when empty so
+    /// existing manifest digests are unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolation_paths: Vec<IsolationPathEntry>,
 }
 
 /// Why a manifest was refused: [`MANIFEST_INVALID`], or
@@ -584,6 +609,29 @@ impl CustomManifest {
             if !absolute_clean(root) {
                 return Err(ManifestError::invalid(format!(
                     "`environment` must be an absolute directory without `.` or `..` parts, not `{root}`"
+                )));
+            }
+        }
+        if self.isolation_paths.len() > MAX_ISOLATION_PATHS {
+            return Err(ManifestError::invalid(format!(
+                "`isolation_paths` holds {} entries; at most {MAX_ISOLATION_PATHS}",
+                self.isolation_paths.len()
+            )));
+        }
+        for (index, entry) in self.isolation_paths.iter().enumerate() {
+            if !absolute_clean(&entry.path) {
+                return Err(ManifestError::invalid(format!(
+                    "`isolation_paths[{index}].path` must be an absolute path without `.` or `..` parts, not `{}`",
+                    entry.path
+                )));
+            }
+            if matches!(
+                entry.path.as_str(),
+                "/" | "/home" | "/root" | "/etc" | "/dev" | "/dev/shm" | "/proc" | "/sys" | "/var"
+            ) {
+                return Err(ManifestError::invalid(format!(
+                    "`isolation_paths[{index}].path` cannot grant broad root `{}`",
+                    entry.path
                 )));
             }
         }

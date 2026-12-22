@@ -284,12 +284,71 @@ impl DurableSpawn {
         }
         let incarnation = key.as_str();
         let server = matches!(role, SpawnRole::Lmcache);
+        let isolation_spec = policy.isolation.clone();
+        if isolation_spec.is_some() && server {
+            return Err(DurableSpawnError::Spawn(
+                keystone_domain::engine_isolation::refusal_message(
+                    keystone_domain::engine_isolation::ENGINE_ISOLATION_SIDECAR_UNSUPPORTED,
+                    Some("LMCache server helper cannot run under engine_isolation: files"),
+                ),
+            ));
+        }
         let (read_gate, write_gate) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
             .map_err(|error| DurableSpawnError::Spawn(error.to_string()))?;
         let (program, args) = cmd
             .argv
             .split_first()
             .ok_or_else(|| DurableSpawnError::Spawn("empty argv".into()))?;
+        let inherited = descriptors.map(ProtectedLaunchDescriptors::numbers);
+
+        // ADR 0051 §2: prepare sealed policy memfd and status/receipt pipe when
+        // `engine_isolation: files` is active, lifting internal FDs above 20 so
+        // `pre_exec` dup2 onto fixed shim slots (9, 10, 11) cannot collide.
+        let mut isolation_pipes: Option<(
+            std::sync::Arc<crate::isolation::IsolationLaunchSpec>,
+            OwnedFd,
+            OwnedFd,
+            OwnedFd,
+            String,
+        )> = None;
+        if let Some(spec) = isolation_spec {
+            if let Some(nums) = &inherited {
+                if nums.iter().any(|&fd| {
+                    fd == 9
+                        || fd == crate::isolation_shim::SHIM_POLICY_FD
+                        || fd == crate::isolation_shim::SHIM_STATUS_FD
+                }) {
+                    return Err(DurableSpawnError::Spawn(
+                        keystone_domain::engine_isolation::refusal_message(
+                            keystone_domain::engine_isolation::ENGINE_ISOLATION_POLICY_INVALID,
+                            Some("protected descriptor collides with reserved shim descriptor"),
+                        ),
+                    ));
+                }
+            }
+            let mut sealed_policy = spec.policy.clone();
+            if let Some(nums) = &inherited {
+                sealed_policy.keep_fds.extend(nums.iter().copied());
+            }
+            sealed_policy
+                .finalize_and_validate()
+                .map_err(|(code, detail)| {
+                    DurableSpawnError::Spawn(keystone_domain::engine_isolation::refusal_message(
+                        code,
+                        Some(&detail),
+                    ))
+                })?;
+            let expected_digest = sealed_policy.policy_digest.clone();
+            let raw_policy_fd = crate::isolation::create_sealed_policy_fd(&sealed_policy)
+                .map_err(|e| DurableSpawnError::Spawn(e.message()))?;
+            let policy_fd = lift_fd_cloexec(raw_policy_fd)?;
+            let (status_read, raw_status_write) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+                .map_err(|error| DurableSpawnError::Spawn(error.to_string()))?;
+            let status_write = lift_fd_cloexec(raw_status_write)?;
+            isolation_pipes = Some((spec, policy_fd, status_read, status_write, expected_digest));
+        }
+
+        let read_gate = lift_fd_cloexec(read_gate)?;
         let log = engine_log(cmd)?;
         let read_fd = read_gate.as_raw_fd();
         let write_fd = write_gate.as_raw_fd();
@@ -299,7 +358,7 @@ impl DurableSpawn {
         // sees only what its rendered command names (the adapter's closed
         // allowlist); nothing of the agent's own environment is inherited.
         command.env_clear();
-        if descriptors.is_some() || server {
+        if descriptors.is_some() || server || isolation_pipes.is_some() {
             command.stdin(std::process::Stdio::null());
         }
         // ADR 0033 §3: the gate shell exports `PWD` itself (dash does); the
@@ -311,9 +370,18 @@ impl DurableSpawn {
             .arg(format!(
                 "ack=$(dd bs=1 count=1 <&{CHILD_GATE_FD} 2>/dev/null); [ \"$ack\" = x ] || exit 125; {unset}exec \"$@\""
             ))
-            .arg("keystone-init-gate")
-            .arg(program)
-            .args(args)
+            .arg("keystone-init-gate");
+        if let Some((ref spec, ..)) = isolation_pipes {
+            command
+                .arg(&spec.shim_program)
+                .args(&spec.shim_prefix_args)
+                .arg("--")
+                .arg(program)
+                .args(args);
+        } else {
+            command.arg(program).args(args);
+        }
+        command
             // ADR 0031 §7: the log writer's metadata (the values it owns by
             // value) is the writer's alone; the engine never sees it. ADR 0033
             // §3: the LMCache server sees exactly its closed environment, not
@@ -348,8 +416,10 @@ impl DurableSpawn {
                     .stderr(std::process::Stdio::null());
             }
         }
-        let inherited = descriptors.map(ProtectedLaunchDescriptors::numbers);
         let no_core_dumps = policy.no_core_dumps;
+        let shim_fds = isolation_pipes
+            .as_ref()
+            .map(|(_, pfd, _, swfd, _)| (pfd.as_raw_fd(), swfd.as_raw_fd()));
         unsafe {
             command.pre_exec(move || {
                 nix::unistd::setpgid(nix::unistd::Pid::from_raw(0), nix::unistd::Pid::from_raw(0))
@@ -370,6 +440,30 @@ impl DurableSpawn {
                     nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
                 )
                 .map_err(std::io::Error::other)?;
+                if let Some((policy_fd, status_write_fd)) = shim_fds {
+                    let target_policy = crate::isolation_shim::SHIM_POLICY_FD;
+                    let target_status = crate::isolation_shim::SHIM_STATUS_FD;
+                    if policy_fd != target_policy {
+                        nix::unistd::dup2(policy_fd, target_policy)
+                            .map_err(std::io::Error::other)?;
+                        nix::unistd::close(policy_fd).map_err(std::io::Error::other)?;
+                    }
+                    nix::fcntl::fcntl(
+                        target_policy,
+                        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+                    )
+                    .map_err(std::io::Error::other)?;
+                    if status_write_fd != target_status {
+                        nix::unistd::dup2(status_write_fd, target_status)
+                            .map_err(std::io::Error::other)?;
+                        nix::unistd::close(status_write_fd).map_err(std::io::Error::other)?;
+                    }
+                    nix::fcntl::fcntl(
+                        target_status,
+                        nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::empty()),
+                    )
+                    .map_err(std::io::Error::other)?;
+                }
                 if let Some(numbers) = &inherited {
                     for &fd in numbers {
                         nix::fcntl::fcntl(
@@ -388,6 +482,15 @@ impl DurableSpawn {
             .map_err(|error| DurableSpawnError::Spawn(error.to_string()))?;
         let pid = child.id();
         drop(read_gate);
+        // Drop parent's copy of child-side shim FDs so EOF on `status_read`
+        // reflects ONLY the child's status pipe close on exec or exit.
+        let isolation_wait = isolation_pipes.map(
+            |(spec, policy_fd, status_read, status_write, expected_digest)| {
+                drop(policy_fd);
+                drop(status_write);
+                (spec, status_read, expected_digest)
+            },
+        );
         let identity = (self.identity_collector)(pid, role.leader_role());
         let handle = OwnedHandle {
             pid,
@@ -444,6 +547,12 @@ impl DurableSpawn {
                     )));
                 }
                 detach_reaper(retained);
+                if let Some((spec, status_read, expected_digest)) = isolation_wait {
+                    let receipt = read_shim_receipt(status_read, &expected_digest)?;
+                    if let Ok(mut slot) = spec.receipt.lock() {
+                        *slot = Some(receipt);
+                    }
+                }
                 Ok(DurableSpawnOutcome::Uncertain {
                     handle,
                     api_identity: Some(identity),
@@ -522,6 +631,139 @@ pub fn open_private_log(path: &std::path::Path) -> std::io::Result<std::fs::File
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
+}
+
+/// Lift an internal descriptor to `>= 20` with `O_CLOEXEC` so `pre_exec` can
+/// safely `dup2` onto fixed shim slots `{9, 10, 11}` without clobbering.
+fn lift_fd_cloexec(fd: OwnedFd) -> Result<OwnedFd, DurableSpawnError> {
+    use std::os::fd::FromRawFd;
+    let raw = fd.as_raw_fd();
+    if raw >= 20 {
+        return Ok(fd);
+    }
+    let lifted = unsafe { nix::libc::fcntl(raw, nix::libc::F_DUPFD_CLOEXEC, 20) };
+    if lifted < 0 {
+        return Err(DurableSpawnError::Spawn(format!(
+            "fcntl(F_DUPFD_CLOEXEC) failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    drop(fd);
+    Ok(unsafe { OwnedFd::from_raw_fd(lifted) })
+}
+
+/// Read the isolation shim's status/receipt pipe until EOF (closed atomically
+/// on successful `execv` via `FD_CLOEXEC`) within a 10-second bound.
+fn read_shim_receipt(
+    status_read: OwnedFd,
+    expected_digest: &str,
+) -> Result<keystone_domain::engine_isolation::IsolationReceipt, DurableSpawnError> {
+    use keystone_domain::engine_isolation::{
+        refusal_message, IsolationReceipt, CONFINED_START_FAILED_PHRASE,
+        ENGINE_ISOLATION_POLICY_INVALID, ENGINE_ISOLATION_SETUP_FAILED,
+    };
+    let raw_fd = status_read.as_raw_fd();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(DurableSpawnError::Spawn(format!(
+                "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (timed out waiting for isolation shim receipt)"
+            )));
+        }
+        let mut pfd = nix::libc::pollfd {
+            fd: raw_fd,
+            events: nix::libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = i32::try_from(remaining.as_millis())
+            .unwrap_or(10_000)
+            .max(1);
+        let ready = unsafe { nix::libc::poll(&mut pfd, 1, timeout_ms) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(DurableSpawnError::Spawn(format!(
+                "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (poll on shim status pipe failed: {err})"
+            )));
+        }
+        if ready == 0 {
+            continue;
+        }
+        let n = unsafe { nix::libc::read(raw_fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(DurableSpawnError::Spawn(format!(
+                "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (read from shim status pipe failed: {err})"
+            )));
+        }
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n as usize]);
+        if buf.len() > 8192 {
+            return Err(DurableSpawnError::Spawn(format!(
+                "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (shim status payload exceeded 8 KiB bound)"
+            )));
+        }
+    }
+    let text = String::from_utf8(buf).map_err(|_| {
+        DurableSpawnError::Spawn(format!(
+            "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (shim status output was not UTF-8)"
+        ))
+    })?;
+    let lines: Vec<&str> = text.lines().filter(|l| !l.is_empty()).collect();
+    if let Some(err_line) = lines.iter().find(|l| l.starts_with("ERR:")) {
+        let rest = &err_line[4..];
+        let (code, detail) = rest.split_once(':').unwrap_or((rest, ""));
+        return Err(DurableSpawnError::Spawn(refusal_message(
+            code,
+            Some(detail),
+        )));
+    }
+    if let Some(exec_err) = lines.iter().find(|l| l.starts_with("EXEC_ERR:")) {
+        let errno = &exec_err["EXEC_ERR:".len()..];
+        return Err(DurableSpawnError::Spawn(format!(
+            "{ENGINE_ISOLATION_SETUP_FAILED}: {CONFINED_START_FAILED_PHRASE} (exec errno {errno})"
+        )));
+    }
+    let Some(ok_line) = lines
+        .first()
+        .copied()
+        .and_then(|l| l.strip_prefix("OK:"))
+        .filter(|_| lines.len() == 1)
+    else {
+        return Err(DurableSpawnError::Spawn(refusal_message(
+            ENGINE_ISOLATION_SETUP_FAILED,
+            Some("isolation shim exited without a valid receipt"),
+        )));
+    };
+    let receipt: IsolationReceipt = serde_json::from_str(ok_line).map_err(|e| {
+        DurableSpawnError::Spawn(refusal_message(
+            ENGINE_ISOLATION_SETUP_FAILED,
+            Some(&format!("malformed isolation receipt JSON: {e}")),
+        ))
+    })?;
+    receipt.validate().map_err(|code| {
+        DurableSpawnError::Spawn(refusal_message(
+            code,
+            Some("isolation receipt failed validation"),
+        ))
+    })?;
+    if receipt.policy_digest.as_deref() != Some(expected_digest) {
+        return Err(DurableSpawnError::Spawn(refusal_message(
+            ENGINE_ISOLATION_POLICY_INVALID,
+            Some("isolation receipt policy digest mismatch"),
+        )));
+    }
+    Ok(receipt)
 }
 
 fn detach_reaper(mut retained: RetainedChild) {

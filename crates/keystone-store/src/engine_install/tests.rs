@@ -53,6 +53,7 @@ fn setup() -> crate::Store {
         kernel_build: Default::default(),
         lmcache: Default::default(),
         retention: Default::default(),
+        engine_isolation: Default::default(),
     };
     let now = now_ms().unwrap();
     let observations = [MemoryObservation {

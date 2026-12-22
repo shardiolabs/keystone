@@ -1729,3 +1729,138 @@ fn a_launchs_lmcache_report_is_journaled_bounded_and_replayed() {
     assert!(j.record_launch_lmcache("never-accepted", &on).is_err());
     assert_eq!(j.execution_result("inspect", 40).unwrap().lmcache, None);
 }
+
+// T37 (ADR 0051 §§2, 5, 6): verified isolation receipts are persisted apart
+// from `native_results`, so:
+// 1. A serving launch records its receipt BEFORE `record_launch_ready` without
+//    marking the command ready early, and both `record_launch_ready` and
+//    reopened `execution_result` return the verified receipt;
+// 2. A non-serving group worker (which never calls `record_launch_ready`)
+//    records its receipt and returns it from `execution_result` while keeping
+//    `model_usable == false`.
+#[test]
+fn isolation_receipt_persists_for_serving_and_group_worker_launches() {
+    use keystone_domain::engine_isolation::{
+        EngineIsolationMode, IsolationReceipt, LANDLOCK_HANDLED_ACCESS_FS_ABI3,
+    };
+
+    let receipt = IsolationReceipt {
+        mode: EngineIsolationMode::Files,
+        landlock_abi: Some(5),
+        handled_access_fs: Some(LANDLOCK_HANDLED_ACCESS_FS_ABI3),
+        policy_digest: Some(format!("sha256:{}", "b".repeat(64))),
+    };
+
+    // 1. Group worker launch (never calls `record_launch_ready`).
+    let d1 = directory();
+    let policy1 = std::sync::Arc::new(ChildPolicy {
+        marker: d1.path().join("worker-spawned"),
+    });
+    let j1 = HostJournal::open(d1.path(), "controller", "host").unwrap();
+    let s1 = j1.connect().unwrap();
+    let worker_cmd = launch("group-worker");
+    let ticket1 = fresh(j1.accept(s1, &worker_cmd, 10, policy1.as_ref()).unwrap());
+    let tools1 = j1
+        .launch_tools(ticket1, 10, policy1.clone(), Default::default())
+        .unwrap();
+    let rendered1 = policy1.render_launch(&worker_cmd).unwrap();
+    let _worker_id = tools1
+        .spawn_durable(
+            &worker_cmd.action.launch_plan().unwrap().incarnation,
+            &rendered1.command,
+        )
+        .unwrap();
+    j1.record_isolation_receipt(s1, "group-worker", &receipt)
+        .unwrap();
+    let worker_res = j1.execution_result("group-worker", 20).unwrap();
+    assert!(!worker_res.model_usable, "receipt must not imply readiness");
+    let worker_wire = worker_res
+        .isolation_receipt
+        .as_ref()
+        .expect("worker execution_result carries isolation_receipt");
+    assert_eq!(
+        keystone_protocol::execution::isolation_receipt_from_wire(worker_wire),
+        Some(receipt.clone())
+    );
+    keystone_protocol::execution::validate_result(&worker_cmd, &worker_res).unwrap();
+    drop(tools1);
+    drop(j1);
+    let j1_reopened = HostJournal::open(d1.path(), "controller", "host").unwrap();
+    let s1_re = j1_reopened.connect().unwrap();
+    let worker_replayed = j1_reopened.execution_result("group-worker", 30).unwrap();
+    assert_eq!(
+        worker_replayed
+            .isolation_receipt
+            .as_ref()
+            .and_then(keystone_protocol::execution::isolation_receipt_from_wire),
+        Some(receipt.clone())
+    );
+    stop(&j1_reopened, s1_re, "group-worker", policy1.as_ref());
+
+    // 2. Serving launch: `record_isolation_receipt` runs BEFORE `record_launch_ready`.
+    let d2 = directory();
+    let policy2 = std::sync::Arc::new(ChildPolicy {
+        marker: d2.path().join("serving-spawned"),
+    });
+    let j2 = HostJournal::open(d2.path(), "controller", "host").unwrap();
+    let s2 = j2.connect().unwrap();
+    let serve_cmd = launch("serving-launch");
+    let ticket2 = fresh(j2.accept(s2, &serve_cmd, 10, policy2.as_ref()).unwrap());
+    let tools2 = j2
+        .launch_tools(ticket2, 10, policy2.clone(), Default::default())
+        .unwrap();
+    let rendered2 = policy2.render_launch(&serve_cmd).unwrap();
+    let plan2 = serve_cmd.action.launch_plan().unwrap();
+    let api_id = tools2
+        .spawn_durable(&plan2.incarnation, &rendered2.command)
+        .unwrap();
+    j2.record_isolation_receipt(s2, "serving-launch", &receipt)
+        .unwrap();
+    // Before `record_launch_ready`, command is NOT yet ready (`model_usable == false`).
+    let pre_ready = j2.execution_result("serving-launch", 15).unwrap();
+    assert!(!pre_ready.model_usable);
+    assert_eq!(
+        pre_ready
+            .isolation_receipt
+            .as_ref()
+            .and_then(keystone_protocol::execution::isolation_receipt_from_wire),
+        Some(receipt.clone())
+    );
+    let observation = keystone_domain::completion::EffectObservation {
+        token: keystone_domain::completion::TransitionToken {
+            deployment_id: serve_cmd.identity.deployment_id.clone(),
+            revision: serve_cmd.identity.revision,
+            generation: serve_cmd.identity.generation,
+            operation_id: serve_cmd.identity.operation_id.clone(),
+            step_id: serve_cmd.identity.step_id.clone(),
+        },
+        binding_id: plan2.binding_id.clone(),
+        incarnation: plan2.incarnation.clone(),
+        identities: vec![api_id],
+        observed_at_ms: 20,
+        receipt: "ready".into(),
+        facts: vec![
+            keystone_domain::completion::Milestone::AllocationsRestored,
+            keystone_domain::completion::Milestone::WeightsUsable,
+            keystone_domain::completion::Milestone::CacheValid,
+            keystone_domain::completion::Milestone::ModelUsable,
+        ],
+        kernel_builds: Vec::new(),
+        extraction_probe: None,
+        cache_salt_supported: false,
+    };
+    j2.record_launch_ready(s2, "serving-launch", &observation)
+        .unwrap();
+    let ready_res = j2.execution_result("serving-launch", 25).unwrap();
+    assert!(ready_res.model_usable);
+    assert_eq!(
+        ready_res
+            .isolation_receipt
+            .as_ref()
+            .and_then(keystone_protocol::execution::isolation_receipt_from_wire),
+        Some(receipt)
+    );
+    keystone_protocol::execution::validate_result(&serve_cmd, &ready_res).unwrap();
+    drop(tools2);
+    stop(&j2, s2, "serving-launch", policy2.as_ref());
+}

@@ -3,6 +3,8 @@
 //! idempotency, and owner-only file permissions.
 
 pub mod attempts;
+// ADR 0045: owner-added local/Git registries and imported bundle snapshots.
+pub mod bundles;
 // ADR 0014 §7 (WE3): recorded checkpoint digests.
 pub mod checkpoint_digests;
 pub mod deployments;
@@ -14,6 +16,8 @@ pub mod enrollment;
 pub mod engine_tracing;
 // ADR 0044 §§4–5: separate installer owners and authoritative uninstall usage.
 pub mod engine_install;
+// ADR 0051 §§2, 5: durable per-launch Landlock isolation receipts and status projection.
+pub mod engine_isolation;
 pub mod events;
 // ADR 0028 §5, §11: multi-node group plans, member owners and settlement.
 pub mod groups;

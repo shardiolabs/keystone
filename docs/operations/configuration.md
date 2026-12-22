@@ -251,7 +251,7 @@ entry is needed for it:
 |---|---|---|
 | SGLang | `--speculative-draft-model-path <dir>` | `--speculative-algorithm` (required); no draft path of their own |
 | vLLM | `model: <dir>` merged into the deployment's `--speculative-config` | a `--speculative-config` with `num_speculative_tokens` (and the method), approved as before; no `model` of its own |
-| TensorFold | `--drafter <dir>` instead of `--drafter none` | neither `--drafter` nor `--no-drafts` |
+| TensorFold | `--drafter <dir>` (replacing `--drafter none` on Python 0.6; rendered explicitly on native 1.1.5+, while native launches without a drafter omit `--drafter`) | neither `--drafter` nor `--no-drafts` |
 | llama.cpp | `--model-draft <gguf-file>` (selected automatically when a single GGUF or split set exists, or via `engine_config.llamacpp.draft_gguf_file`) | no `-md`, `--model-draft`, or `--spec-draft-model` of their own |
 
 ```yaml
@@ -270,8 +270,10 @@ TensorFold renders `--no-drafts`. A fixed TensorFold
 `--drafter none` conflicts with off because it does not disable checkpoint MTP.
 When the field is absent, the Python line still renders `--drafter none` only
 when neither `--drafter` nor `--no-drafts` is supplied; the native
-line renders no draft option and leaves checkpoint MTP enabled unless explicitly
-disabled, and refuses `--drafter`.
+line renders no draft option when no drafter is declared (leaving checkpoint
+MTP enabled unless explicitly disabled), admits `model.draft` and approved
+`--drafter <dir>` on builds advertising `--drafter` (1.1.5+), and refuses them
+on 1.0.0.
 Unsupported engine paths refuse the guarantee.
 
 An advisory `drafters.yaml` in the recipes repository can record compatible
@@ -807,6 +809,42 @@ No release rule changes: resources and build-slot leases stay held until owned
 processes are proven gone, and Stop during Initialize uses owned-group
 termination without waiting for either build bound. See
 [error recovery](../guide/errors.md).
+
+## Engine filesystem isolation (`engine_isolation`)
+
+[ADR 0051](../design/adr/0051-engine-isolation.md) adds optional, required-when-requested
+Landlock ABI 3+ filesystem confinement for engine processes.
+
+| Setting | YAML | Default |
+|---|---|---|
+| Host / standalone default | `engine_isolation: off\|files` | `off` |
+| Deployment override | `engine_isolation: off\|files` | inherits host default |
+| Custom engine extra paths | `custom.manifest.isolation_paths` (`path`, `access: read\|execute\|read_write`) | `[]` |
+
+- **`off` (default):** ordinary launch, no confinement claim.
+- **`files`:** every launch (including custom engines and `restart_only` wakes) runs
+  through Keystone's single-threaded in-place isolation shim (same PID and process
+  group), closes unapproved file descriptors, binds private 0700 `HOME`,
+  `XDG_CONFIG_HOME` and `TMPDIR`, sets `PR_SET_NO_NEW_PRIVS`, and applies Landlock
+  ABI 3+ (Linux 6.2+, denying writes, creations, removals, renames and truncation
+  outside the resolved allowlist).
+- **Required semantics:** if Landlock ABI 3+, `PR_SET_NO_NEW_PRIVS`, the shim, a
+  selected GPU node, the pinned model source or a helper (such as LMCache) cannot
+  satisfy `files`, the launch is refused with a closed ADR 0051 code and
+  `"The engine was not started."` — never silently retried with `off`. When
+  LMCache is registered and eligible under `lmcache: auto` (or `lmcache: required`),
+  `engine_isolation: files` refuses the launch with
+  `engine_isolation_sidecar_unsupported` rather than leaving the sidecar
+  unconfined; set `lmcache: off` explicitly or use `engine_isolation: off`.
+- **Shared kernel cache (ADR 0051 §4):** engine compiler and JIT caches remain
+  writable and shared so builds are reused across starts. Status and the web UI
+  always label confined launches `"Files confined; network allowed; kernel cache shared"`.
+- **Policy changes apply at the next launch** (or `restart_only` wake); running
+  engines are never relabelled in place (`restart_required: true` is shown in
+  status). A launch recovered without a stored receipt reports `effective: not_recorded`.
+- **Remote hosts:** placing a deployment requiring `files` on an older host that
+  does not advertise `engine_isolation_v1` is refused before any download or launch
+  with `host_capability_missing:engine_isolation_v1`.
 
 ## Custom engines
 

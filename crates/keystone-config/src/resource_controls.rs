@@ -375,6 +375,7 @@ mod tests {
             kernel_build: controls.kernel_build,
             lmcache: Default::default(),
             retention: Default::default(),
+            engine_isolation: Default::default(),
         }
     }
 

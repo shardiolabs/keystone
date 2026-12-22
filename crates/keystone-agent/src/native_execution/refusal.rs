@@ -409,6 +409,10 @@ impl NativeHostExecution {
         // here, before the launch is accepted, journaled or started.
         keystone_config::local_source::check_effective(&effective)
             .map_err(|code| refused(self.source_refusal(code)))?;
+        // ADR 0051 §§3, 5: when `engine_isolation: files` is requested, re-check
+        // Landlock ABI >= 3, shim availability, sidecar/GPU rules, and manifest
+        // fail-closed on every launch before accepting or spawning anything.
+        self.check_engine_isolation(&effective)?;
         self.admit_memory(&effective, command, reading)
     }
 
@@ -508,6 +512,19 @@ impl NativeHostExecution {
             keystone_domain::role_log::notice(
                 keystone_domain::role_log::Level::Warning,
                 "kernel_build_ceiling_exceeded: launch kernel-build policy exceeded this host's ceilings; upgrade the server to report this reason; server_capability_missing:kernel_build_phase_v1",
+            );
+            "unauthorized".to_owned()
+        } else if keystone_domain::engine_isolation::is_engine_isolation_refusal(&reason)
+            && !self.server_takes_refusal(&reason)
+        {
+            // ADR 0051 / ADR 0017: an older server without `engine_isolation_v1`
+            // cannot decode runtime isolation refusal codes; downgrade to
+            // `unauthorized` and log the exact refusal code.
+            keystone_domain::role_log::notice(
+                keystone_domain::role_log::Level::Warning,
+                &format!(
+                    "{reason}: engine_isolation: files could not be enforced; upgrade the server to report this reason; server_capability_missing:engine_isolation_v1"
+                ),
             );
             "unauthorized".to_owned()
         } else {

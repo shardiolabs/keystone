@@ -22,6 +22,9 @@ pub use engine_config::{
     UNIFIED_MARGIN_HOST_BYTES, UNIFIED_MARGIN_WEIGHTS_PERCENT, VLLM_EAGER_STARTUP_EXTRA_CAP_BYTES,
     VLLM_EAGER_STARTUP_WEIGHTS_FACTOR, VLLM_OVERHEAD_MARGIN_BYTES,
 };
+use keystone_domain::engine_isolation::{
+    EngineIsolationMode, EngineIsolationSource, ENGINE_ISOLATION_VALUE_INVALID,
+};
 pub use legacy::{
     is_legacy_effective, legacy_engine_config, legacy_retained_deployment,
     migrate_legacy_effective, strip_legacy_launch_settings, LegacyEffectiveMigration,
@@ -220,6 +223,15 @@ pub struct EffectiveDeployment {
     /// ADR 0033 §10: the declared `retention`, omitted while `standard`.
     #[serde(skip_serializing_if = "Retention::is_standard")]
     pub retention: Retention,
+    /// ADR 0051 §1: resolved filesystem confinement mode (`off` | `files`),
+    /// omitted when `off` with default source so existing revisions keep
+    /// byte-identical encodings and fingerprints.
+    #[serde(skip_serializing_if = "EngineIsolationMode::is_off")]
+    pub engine_isolation: EngineIsolationMode,
+    /// ADR 0051 §1, §5: where `engine_isolation` came from (`default`, `host`,
+    /// or `deployment`), omitted when `default`.
+    #[serde(skip_serializing_if = "is_default_isolation_source")]
+    pub engine_isolation_source: EngineIsolationSource,
     pub model: ModelIdentity,
     pub routes: Vec<String>,
     pub recipe: String,
@@ -690,6 +702,9 @@ pub struct HostPolicy {
     /// ADR 0033 §10: the host's `retention`. Encoded only when `zero`.
     #[serde(skip_serializing_if = "Retention::is_standard")]
     pub retention: Retention,
+    /// ADR 0051 §1: the host's default `engine_isolation`. Encoded only when `files`.
+    #[serde(default, skip_serializing_if = "EngineIsolationMode::is_off")]
+    pub engine_isolation: EngineIsolationMode,
 }
 
 /// Whether a domain's device memory and host memory are one physical pool.
@@ -1152,6 +1167,9 @@ struct DeploymentInput {
     /// ADR 0033 §10: optional; `standard` when omitted.
     #[serde(default)]
     retention: Retention,
+    /// ADR 0051 §1: optional; overrides `host.engine_isolation` (`off` | `files`).
+    #[serde(default)]
+    engine_isolation: Option<String>,
     model: RawModel,
     routes: Vec<String>,
     runtime_profile: String,
@@ -1278,6 +1296,9 @@ struct HostInput {
     lmcache: HostLmcache,
     #[serde(default)]
     retention: Retention,
+    /// ADR 0051 §1: optional host default `engine_isolation` (`off` | `files`).
+    #[serde(default)]
+    engine_isolation: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -2423,6 +2444,10 @@ fn resolve_with(
             engine: profile.engine,
             api: d.api,
             line: profile.line,
+            native_drafter_supported: crate::tensorfold_native::supports_drafter(
+                profile.native.as_ref(),
+                &profile.build_fingerprint,
+            ),
             residency,
             security: &profile.security,
             profile_args: &profile.args,
@@ -2551,12 +2576,25 @@ fn resolve_with(
             derived
         }
     };
+    let deployment_isolation = d
+        .engine_isolation
+        .as_deref()
+        .map(|raw| parse_engine_isolation("deployment.engine_isolation", raw))
+        .transpose()?;
+    let (engine_isolation, engine_isolation_source) = match deployment_isolation {
+        Some(mode) => (mode, EngineIsolationSource::Deployment),
+        None if !host.engine_isolation.is_off() => {
+            (host.engine_isolation, EngineIsolationSource::Host)
+        }
+        None => (EngineIsolationMode::Off, EngineIsolationSource::Default),
+    };
     let recipe = core::NormalizedRecipe {
         api: d.api,
         speculation: d.speculation,
         lmcache: d.lmcache,
         lmcache_pool_bytes,
         retention: d.retention,
+        engine_isolation,
         model,
         recipe: d.recipe,
         residency,
@@ -2579,6 +2617,8 @@ fn resolve_with(
         lmcache: recipe.lmcache,
         lmcache_pool_bytes: recipe.lmcache_pool_bytes,
         retention: recipe.retention,
+        engine_isolation,
+        engine_isolation_source,
         model: recipe.model,
         routes: d.routes,
         recipe: recipe.recipe,
@@ -2639,6 +2679,23 @@ pub fn validate_host_runtime_profiles(host: &serde_json::Value) -> Result<(), Co
 }
 
 /// SPEC §7: normalize a declared host policy without selecting or launching a model.
+fn is_default_isolation_source(source: &EngineIsolationSource) -> bool {
+    *source == EngineIsolationSource::Default
+}
+
+pub(crate) fn parse_engine_isolation(
+    path: &str,
+    raw: &str,
+) -> Result<EngineIsolationMode, ConfigError> {
+    EngineIsolationMode::parse_strict(raw).map_err(|_| {
+        ConfigError::new(
+            ConfigErrorCode::InvalidValue,
+            path,
+            format!("{ENGINE_ISOLATION_VALUE_INVALID}: given {raw:?}; Choose `off` or `files`."),
+        )
+    })
+}
+
 pub fn normalize_host_policy(host: &serde_json::Value) -> Result<HostPolicy, ConfigError> {
     core::normalize_host(decode_host(host)?)
 }

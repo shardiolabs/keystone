@@ -165,8 +165,12 @@ offline, by domain with `--host`.
 
 ### 5. Drafter
 
-*TensorFold native 1.x:* CapyCTL renders no drafter on the native line
-([ADR 0039](0039-tensorfold-1.md) §6).
+*TensorFold native 1.x:* native builds without `--drafter` in `serve.flags`
+(1.0.0) refuse `model.draft` and `--drafter` (`capability_missing`). Builds
+advertising `--drafter` (1.1.5+) admit `model.draft` (rendered as
+`--drafter <dir>`) and approval-gated `--drafter <dir>` in `extra_args`, while
+omitting `--drafter` when no drafter is declared ([ADR 0039](0039-tensorfold-1.md)
+§6 and Amendment A5).
 
 A drafter is handled as vLLM's and SGLang's draft models are (ADR 0014 §8 and
 Amendment A3): `--drafter <dir>` is an extra argument the host approves by name,

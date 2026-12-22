@@ -813,6 +813,7 @@ mod host_scoped {
             kernel_build: Default::default(),
             lmcache: Default::default(),
             retention: Default::default(),
+            engine_isolation: Default::default(),
         }
     }
 

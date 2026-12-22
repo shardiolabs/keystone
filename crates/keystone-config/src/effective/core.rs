@@ -30,6 +30,9 @@ pub(super) struct NormalizedRecipe {
     pub(super) lmcache: LmcacheMode,
     pub(super) lmcache_pool_bytes: Option<u64>,
     pub(super) retention: Retention,
+    /// ADR 0051 §1: resolved filesystem confinement mode (`off` | `files`),
+    /// part of the recipe identity when `files`.
+    pub(super) engine_isolation: EngineIsolationMode,
     pub(super) model: ModelIdentity,
     pub(super) recipe: String,
     pub(super) residency: Residency,
@@ -283,6 +286,22 @@ pub(super) fn normalize_profile(
         return Err(invalid(
             "runtime_profiles.native",
             "only a TensorFold profile of `line: native` carries a native registration",
+        ));
+    }
+    // ADR 0039 amendment A5: refuse host-fixed `--drafter` on native builds
+    // that do not advertise `--drafter` in serve.flags (e.g. 1.0.0).
+    if raw_profile.engine == Engine::Tensorfold
+        && raw_profile.line.is_native()
+        && !crate::tensorfold_native::supports_drafter(
+            raw_profile.native.as_ref(),
+            &raw_profile.build_fingerprint,
+        )
+        && crate::engine_policy::tensorfold_drafts(&raw_profile.args)
+            .is_ok_and(|drafts| drafts.names_drafter)
+    {
+        return Err(invalid(
+            "runtime_profiles.args",
+            crate::tensorfold_native::DRAFTER_UNSUPPORTED_REFUSAL,
         ));
     }
     let profile = NormalizedProfile {
@@ -549,6 +568,12 @@ pub(super) fn normalize_host(h: HostInput) -> Result<HostPolicy, ConfigError> {
         kernel_build,
         lmcache: h.lmcache,
         retention: h.retention,
+        engine_isolation: h
+            .engine_isolation
+            .as_deref()
+            .map(|raw| super::parse_engine_isolation("host.engine_isolation", raw))
+            .transpose()?
+            .unwrap_or(EngineIsolationMode::Off),
     };
     ResourceControls::from_host(&host).validate(&ResourceContext::from_host(&host))?;
     Ok(host)
@@ -1019,6 +1044,8 @@ pub(super) fn recipe_fingerprint(
         lmcache_pool_bytes: Option<u64>,
         #[serde(skip_serializing_if = "Retention::is_standard")]
         retention: Retention,
+        #[serde(skip_serializing_if = "EngineIsolationMode::is_off")]
+        engine_isolation: EngineIsolationMode,
         recipe: &'a str,
         residency: Residency,
         recovery: Recovery,
@@ -1069,6 +1096,7 @@ pub(super) fn recipe_fingerprint(
         lmcache: d.lmcache,
         lmcache_pool_bytes: d.lmcache_pool_bytes,
         retention: d.retention,
+        engine_isolation: d.engine_isolation,
         model: &d.model,
         recipe: &d.recipe,
         residency: d.residency,

@@ -213,6 +213,12 @@ pub struct DeploymentSnapshot {
     /// when there is none or the revision does not decode.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// ADR 0051 §5: filesystem confinement status (`requested`, `source`,
+    /// `effective`, `landlock_abi`, `handled_rights`, `policy_digest`,
+    /// `restart_required`, and fixed summary when confined). Additive; omitted
+    /// when default `off` with no confined launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<keystone_domain::engine_isolation::IsolationStatusView>,
     /// ADR 0040 §8: each lifecycle action the management API takes on this
     /// deployment, whether the current state lets it through and, when not,
     /// why ([`deployment_actions`]). Additive; absent for a kind the
@@ -571,6 +577,10 @@ pub struct InstanceSnapshot {
     /// unauthenticated there. Absent otherwise. Additive.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collectives: Option<&'static str>,
+    /// ADR 0051 §5: filesystem confinement status for this instance. Additive;
+    /// omitted when default `off` with no confined launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<keystone_domain::engine_isolation::IsolationStatusView>,
     /// ADR 0040 §8: `start` and `stop` of this instance, as for its
     /// deployment ([`instance_actions`]). Additive.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1152,6 +1162,7 @@ impl Store {
                 revision_parks: None,
                 topology: None,
                 notes: Vec::new(),
+                isolation: None,
                 actions: Vec::new(),
             })
         })?;
@@ -1319,12 +1330,18 @@ impl Store {
                     engine_tracing: None,
                     topology: None,
                     collectives: None,
+                    isolation: None,
                     actions: Vec::new(),
                 },
             ))
         })?;
+        let mut instance_isolation = crate::engine_isolation::read_instance_isolation_views(&tx)?;
+        let mut deployment_isolation =
+            crate::engine_isolation::read_deployment_isolation_defaults(&tx)?;
         for (deployment, mut instance) in instances {
             if let Some(entry) = deployments.iter_mut().find(|d| d.id == deployment) {
+                instance.isolation =
+                    instance_isolation.remove(&(deployment.clone(), instance.index));
                 instance.latest_operation = latest_operation(
                     &tx,
                     // ADR 0013 §7: only the current incarnation's runs; the
@@ -1417,6 +1434,11 @@ impl Store {
                 },
             );
         for entry in &mut deployments {
+            entry.isolation = entry
+                .instances
+                .iter()
+                .find_map(|i| i.isolation.clone())
+                .or_else(|| deployment_isolation.remove(&entry.id));
             if entry.desired_instances == 0 {
                 entry.desired_instances =
                     u32::try_from(entry.instances.len()).map_err(|_| SnapshotError::CorruptData)?;

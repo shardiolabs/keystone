@@ -488,10 +488,11 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
     // found in the registered environment, with its ADR 0008 digest.
     const LMCACHE_REGISTRATION: FieldSpec =
         FieldSpec::Struct(&[("version", SCALAR), ("digest", SCALAR)]);
-    // ADR 0039 §2, §7: what `engine add` recorded from a native release.
+    // ADR 0039 §2, §7, A5: what `engine add` recorded from a native release.
     const NATIVE_REGISTRATION: FieldSpec = FieldSpec::Struct(&[
         ("families", FieldSpec::MapOf(&FieldSpec::Seq(&SCALAR))),
         ("checksums_verified", SCALAR),
+        ("drafter_supported", SCALAR),
     ]);
     // ADR 0031 §2: the manifest as a profile carries it; its own validation
     // (placeholders, paths, the idle signal) runs at resolution.
@@ -677,6 +678,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
         // ADR 0033 §9, §10: LMCache and zero retention, as on a host.
         ("lmcache", SCALAR),
         ("retention", SCALAR),
+        // ADR 0051 §1: opt-in required filesystem confinement (`off` | `files`).
+        ("engine_isolation", SCALAR),
         // Owner decision 2026-10-22: the engines' own usage reporting, as on
         // a host.
         ("engine_telemetry", SCALAR),
@@ -777,6 +780,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 // Published with the document: placement reads them.
                 ("lmcache", SCALAR),
                 ("retention", SCALAR),
+                // ADR 0051 §1: opt-in required filesystem confinement (`off` | `files`).
+                ("engine_isolation", SCALAR),
                 // Role-local (owner decision 2026-10-22): `off` or `allow`,
                 // whether the engines' own usage reporting keeps its defaults.
                 ("engine_telemetry", SCALAR),
@@ -802,6 +807,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 ("lmcache_pool", SCALAR),
                 ("speculation", SCALAR),
                 ("retention", SCALAR),
+                // ADR 0051 §1: opt-in required filesystem confinement (`off` | `files`).
+                ("engine_isolation", SCALAR),
                 // ADR 0013 §2: `host` is shorthand for `placement.hosts: [host]`.
                 ("host", SCALAR),
                 ("instances", SCALAR),

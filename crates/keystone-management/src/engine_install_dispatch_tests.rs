@@ -66,6 +66,7 @@ fn policy(owner: &SharedCoordinatorState) {
         kernel_build: Default::default(),
         lmcache: Default::default(),
         retention: Default::default(),
+        engine_isolation: Default::default(),
     };
     let guard = owner.lock().unwrap();
     let now = keystone_protocol::now_unix_ms();

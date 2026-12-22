@@ -1311,7 +1311,12 @@ fn registry_targets(
                 && published(name)["line"].as_str()
                     == Some(keystone_config::tensorfold_native::TensorfoldLine::Native.name())
         });
-        if decisions || embeddings || extractions || videos || custom || native {
+        let isolation_files = match config.get("engine_isolation").and_then(Value::as_str) {
+            Some("files") => true,
+            Some("off") => false,
+            _ => original.get("engine_isolation").and_then(Value::as_str) == Some("files"),
+        };
+        if decisions || embeddings || extractions || videos || custom || native || isolation_files {
             let declared: std::collections::BTreeSet<String> = store
                 .host_version(&publication.host_id)
                 .map_err(|_| ConfigurationFailure::Internal)?
@@ -1378,6 +1383,18 @@ fn registry_targets(
                                  upgrade its agent"
                             );
                             (code, "runtime_profile", detail)
+                        })
+                })
+                .or_else(|| {
+                    isolation_files
+                        .then(|| keystone_protocol::capabilities::engine_isolation_refusal(&declared))
+                        .flatten()
+                        .map(|code| {
+                            let detail = format!(
+                                "{code}: host `{selector}` cannot enforce the isolation launch contract; \
+                                 upgrade the host before placing this deployment there"
+                            );
+                            (code, "engine_isolation", detail)
                         })
                 });
             if let Some((code, path, detail)) = refusal {

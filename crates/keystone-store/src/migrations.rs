@@ -142,6 +142,10 @@ pub const MIGRATIONS: &[&str] = &[
     crate::video_jobs::SCHEMA,
     // ADR 0049 §§5–6: physical compiler-memory build slots and timing checkpoints.
     crate::kernel_build::SCHEMA,
+    // ADR 0051 §§2, 5: durable per-launch Landlock isolation receipts.
+    crate::engine_isolation::SCHEMA,
+    // ADR 0045 §§1–3: local/Git registries and immutable imported bundle metadata.
+    crate::bundles::SCHEMA,
 ];
 
 /// The newest schema version this binary knows how to read and write.

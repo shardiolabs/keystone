@@ -6,6 +6,9 @@
 //! tests that drove it now inject the Fake through the engine provider
 //! (`keystone-testkit`).
 
+// ADR 0045 / T80–T81: safe local/Git bundle importer, directory-tree registry
+// scanner, and immutable owner-protected snapshot storage.
+pub mod bundles;
 // ADR 0014 §7 (WE3): checkpoint digest measured on the host.
 pub mod checkpoint;
 pub mod doctor;

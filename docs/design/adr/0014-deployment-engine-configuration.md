@@ -384,8 +384,15 @@ approved, its value must be a JSON object that meets three conditions:
 
 - every key is on a closed list: `method`, `model`, `num_speculative_tokens`,
   `draft_tensor_parallel_size`, `prompt_lookup_max`, `prompt_lookup_min`,
-  `draft_sample_method`, `moe_backend`;
-- every value is a string, number or boolean (no nested object or list);
+  `draft_sample_method`, `moe_backend` (extended by
+  [ADR 0018](0018-engine-registration.md) Amendments A5 and A10 with
+  `draft_lm_head_quantization`, `num_speculative_tokens_per_batch_size`,
+  `suffix_decoding_max_tree_depth`, `suffix_decoding_max_cached_requests`, and
+  `suffix_decoding_corpus_tokens`);
+- every value satisfies its key's closed type rule (string, number or boolean
+  for ordinary scalar keys; a non-empty list of 3-integer tuples for
+  `num_speculative_tokens_per_batch_size`; a non-negative integer for
+  `suffix_decoding_*`; no nested object, `null`, `NaN` or `Infinity`);
 - the draft `model`, when named, is an absolute path inside
   `security.approved_paths`, checked lexically at deploy time and, at launch,
   through every existing symlink (as for path options).

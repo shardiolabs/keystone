@@ -245,6 +245,9 @@ pub const HELD_START_V1: &str = keystone_domain::hold::HELD_START_CAPABILITY;
 /// startup progress observations. Requires `stop_during_initialize`.
 pub const KERNEL_BUILD_PHASE_V1: &str =
     keystone_domain::kernel_build::KERNEL_BUILD_PHASE_CAPABILITY;
+/// ADR 0051 §5: required, opt-in Linux Landlock ABI 3+ filesystem confinement
+/// (`engine_isolation: files`) via the single-threaded launcher shim.
+pub const ENGINE_ISOLATION_V1: &str = "engine_isolation_v1";
 
 /// ADR 0018: bounds on the new messages' strings and lists.
 pub const MAX_REQUEST_ID: usize = 64;
@@ -266,6 +269,7 @@ pub fn server_capabilities() -> Vec<String> {
         INFERENCE_BODY_LIMITS.to_owned(),
         HELD_START_V1.to_owned(),
         KERNEL_BUILD_PHASE_V1.to_owned(),
+        ENGINE_ISOLATION_V1.to_owned(),
     ]
 }
 
@@ -282,6 +286,9 @@ pub fn server_takes_refusal(server: &[String], reason: &str) -> bool {
     }
     if reason == "kernel_build_ceiling_exceeded" {
         return server.iter().any(|name| name == KERNEL_BUILD_PHASE_V1);
+    }
+    if keystone_domain::engine_isolation::is_engine_isolation_refusal(reason) {
+        return server.iter().any(|name| name == ENGINE_ISOLATION_V1);
     }
     if reason.starts_with("source_incomplete:") {
         return server.iter().any(|name| name == SOURCE_INCOMPLETE);
@@ -352,6 +359,7 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (INFERENCE_BODY_LIMITS, Direction::ServerToHost),
     (HELD_START_V1, Direction::ServerToHost),
     (KERNEL_BUILD_PHASE_V1, Direction::ServerToHost),
+    (ENGINE_ISOLATION_V1, Direction::ServerToHost),
 ];
 
 /// What this build's agent declares: it implements every feature it knows.
@@ -545,6 +553,26 @@ fn launch_feature_needs(plan: &pb::SingleLaunchPlan, needs: &mut Vec<&'static st
         needs.push(STOP_DURING_INITIALIZE);
         needs.push(KERNEL_BUILD_PHASE_V1);
     }
+    // ADR 0051 §5: `engine_isolation: files` requires `engine_isolation_v1`;
+    // older hosts refuse before any download or launch.
+    if engine_isolation_files_required(&plan.deployment_config) {
+        needs.push(ENGINE_ISOLATION_V1);
+    }
+}
+
+/// ADR 0051 §5: true when a deployment JSON explicitly requests
+/// `engine_isolation: files`.
+pub fn engine_isolation_files_required(deployment_config: &str) -> bool {
+    if !deployment_config.contains("engine_isolation") {
+        return false;
+    }
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(deployment_config) else {
+        return false;
+    };
+    document
+        .get("engine_isolation")
+        .and_then(serde_json::Value::as_str)
+        == Some("files")
 }
 
 /// ADR 0049 §6: true when a deployment JSON explicitly sets
@@ -680,6 +708,13 @@ pub fn is_gate_refusal(reason: &str) -> bool {
 /// `held_start_v1`.
 pub fn held_start_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
     (!host_capabilities.contains(HELD_START_V1)).then(|| missing(HELD_START_V1))
+}
+
+/// ADR 0051 §5: placement of a deployment requiring `engine_isolation: files`
+/// on a host that does not advertise `engine_isolation_v1` refuses before any
+/// download or launch.
+pub fn engine_isolation_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
+    (!host_capabilities.contains(ENGINE_ISOLATION_V1)).then(|| missing(ENGINE_ISOLATION_V1))
 }
 
 /// ADR 0028 §14: the typed refusal for placing a group member on a host that

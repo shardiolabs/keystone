@@ -208,6 +208,17 @@ export interface InstanceRequests {
   settle_at_stop: string;
 }
 
+export interface IsolationStatus {
+  requested: 'off' | 'files';
+  source: 'default' | 'host' | 'deployment';
+  effective?: 'off' | 'files' | 'not_recorded' | null;
+  landlock_abi?: number | null;
+  handled_rights?: string[];
+  policy_digest?: string | null;
+  restart_required: boolean;
+  summary?: string | null;
+}
+
 export interface InstanceLmcache {
   state: 'on' | 'off';
   reason?: string;
@@ -271,6 +282,7 @@ export interface InstanceSnapshot {
   members?: GroupMember[];
   requests: InstanceRequests;
   lmcache?: InstanceLmcache;
+  isolation?: IsolationStatus;
   topology?: InstanceTopology | { tensor_parallel: number; pipeline_parallel: number };
   collectives?: 'loopback';
   // ADR 0040 §8: `start` and `stop` of this instance.
@@ -301,6 +313,7 @@ export interface DeploymentSnapshot {
   hosts: HostResolutionSnapshot[];
   timeouts?: LifecycleWindows;
   startup?: StartupStatus;
+  isolation?: IsolationStatus;
   parked?: ParkedStatus;
   switch?: SwitchStatus;
   warm?: true;

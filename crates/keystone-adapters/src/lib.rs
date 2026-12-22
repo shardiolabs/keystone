@@ -25,6 +25,8 @@ pub mod engine_tracing;
 pub mod forward;
 // ADR 0028 §10: the engine-neutral arguments of a multi-node group member.
 pub mod group;
+// ADR 0051 §§3, 4, 6: qualified Landlock filesystem confinement manifest builder.
+pub mod isolation_manifest;
 pub mod kernel_builds;
 // Container cgroup v2 CPU quota observation for bounding llama-server threads.
 pub mod host_cpu;

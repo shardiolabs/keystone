@@ -347,6 +347,79 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
     reason: 'The host’s details changed after you reviewed the change.',
     action: 'Request a new preview, review it, and confirm again.',
   },
+  // ADR 0045: model bundle and registry refusals.
+  activation_refused: {
+    reason: 'The deployment was created stopped, but starting it was refused.',
+    action: 'Inspect the deployment status and host capacity, then start it separately.',
+  },
+  bundle_already_imported: {
+    reason: 'A bundle with this ID is already imported.',
+    action: 'Inspect the imported bundle, or re-import explicitly with replace enabled.',
+  },
+  confirmation_phrase_mismatch: {
+    reason: 'The typed confirmation phrase did not match the required bundle and engine identity.',
+    action: 'Review the installation disclosure and enter the exact confirmation phrase shown in the preview.',
+  },
+  bundle_no_engine_spec: {
+    reason: 'This bundle variant does not include a declarative engine specification.',
+    action: 'Choose a managed variant that declares an engine specification, or register an engine manually.',
+  },
+  bundle_not_found: {
+    reason: 'No matching bundle was found.',
+    action: 'Check the bundle ID and registry name, or import the bundle before planning or deploying it.',
+  },
+  bundle_outside_keystone: {
+    reason: 'This variant is marked outside Keystone and cannot be deployed through Keystone.',
+    action: 'Read the bundle documentation for manual instructions, or choose a managed variant.',
+  },
+  bundle_payload_too_large: {
+    reason: 'The bundle payload exceeds the maximum size allowed.',
+    action: 'Remove large or weight files from the bundle payload and keep only declarative recipes, patches, and documentation.',
+  },
+  bundle_payload_too_many_files: {
+    reason: 'The bundle exceeds the maximum number of payload files allowed.',
+    action: 'Reduce the bundle payload to within the allowed file count and try again.',
+  },
+  bundle_snapshot_corrupt: {
+    reason: 'The retained bundle snapshot failed its integrity check.',
+    action: 'Remove and re-import the bundle to build a fresh verified snapshot.',
+  },
+  git_timeout: {
+    reason: 'Reading the Git repository took longer than allowed.',
+    action: 'Check network reachability and repository size, then try again.',
+  },
+  git_unavailable: {
+    reason: 'Git is not available on this machine to read the repository.',
+    action: 'Install Git 2.37 or newer on the host, then try again.',
+  },
+  invalid_bundle_deployment: {
+    reason: 'The bundle’s deployment file is not a valid portable Keystone deployment.',
+    action: 'Review the deployment YAML in the bundle and correct the field named in the details.',
+  },
+  local_source_staging_required: {
+    reason: 'Local directories must be read under the invoking user’s permissions and staged by the CLI.',
+    action: 'Run the command from the Keystone CLI on the machine holding that directory.',
+  },
+  registry_duplicate_bundle_id: {
+    reason: 'Two bundles in the same registry share the same bundle ID.',
+    action: 'Give each bundle in the registry a unique ID before adding or refreshing it.',
+  },
+  registry_exists: {
+    reason: 'A registry with this name is already configured.',
+    action: 'Choose another name, or remove the existing registry first.',
+  },
+  registry_unpinned: {
+    reason: 'This Git registry does not have a pinned commit.',
+    action: 'Refresh the registry to pin an explicit commit before importing from it.',
+  },
+  variant_not_found: {
+    reason: 'The bundle does not define a variant with that ID.',
+    action: 'Inspect the bundle to see its available variant IDs, then try again.',
+  },
+  variant_required: {
+    reason: 'This bundle defines more than one variant.',
+    action: 'Specify which variant you want explicitly; Keystone never substitutes another variant.',
+  },
   // ADR 0044: engine installation refusals.
   'host_capability_missing:engine_install_v1': {
     reason: 'This host cannot prepare engines through Keystone.',
@@ -824,6 +897,51 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
   video_not_found: {
     reason: 'That video job was not found.',
     action: 'Check the job ID or start a new video request.',
+  },
+  // ADR 0051: required, opt-in engine filesystem isolation refusals.
+  engine_isolation_value_invalid: {
+    reason: 'The isolation value is not supported.',
+    action: 'Choose `off` or `files`.',
+  },
+  'host_capability_missing:engine_isolation_v1': {
+    reason: 'This host cannot enforce the isolation launch contract.',
+    action: 'Upgrade the host before placing this deployment there.',
+  },
+  engine_isolation_landlock_unavailable: {
+    reason: 'Landlock is missing, disabled or blocked by host policy. The engine was not started.',
+    action: 'Ask the administrator to enable Landlock, or set engine_isolation to off.',
+  },
+  engine_isolation_landlock_abi_too_old: {
+    reason: 'The host kernel’s Landlock ABI lacks required truncation protection; files needs ABI 3. The engine was not started.',
+    action: 'Use a supporting kernel (Linux 6.2+), or set engine_isolation to off.',
+  },
+  engine_isolation_no_new_privs_unavailable: {
+    reason: 'No-new-privileges could not be set for this launch. The engine was not started.',
+    action: 'Correct the host launcher policy and try again.',
+  },
+  engine_isolation_policy_invalid: {
+    reason: 'A path, descriptor or policy fingerprint is undeclared, unsafe or changed. The engine was not started.',
+    action: 'Re-resolve the approved path manifest and try again.',
+  },
+  engine_isolation_gpu_unavailable: {
+    reason: 'The selected GPU devices or matching driver files are not available under this isolation policy. The engine was not started.',
+    action: 'Correct the selected GPU manifest; do not expose all devices.',
+  },
+  engine_isolation_source_incomplete: {
+    reason: 'The local model source lacks a required artifact. The engine was not started.',
+    action: 'Materialize the complete pinned source first.',
+  },
+  engine_isolation_ipc_unsupported: {
+    reason: 'Unrelated host paths or shared-memory locations cannot be excluded for this recipe. The engine was not started.',
+    action: 'Use a recipe with a qualified private path, or set engine_isolation to off.',
+  },
+  engine_isolation_sidecar_unsupported: {
+    reason: 'A helper or retained server cannot go through the isolation shim. The engine was not started.',
+    action: 'Disable that feature or set engine_isolation to off.',
+  },
+  engine_isolation_setup_failed: {
+    reason: 'Confinement setup or its receipt failed before exec. The engine was not started.',
+    action: 'Correct the named setup step and try again; no unconfined retry is made.',
   },
 };
 
