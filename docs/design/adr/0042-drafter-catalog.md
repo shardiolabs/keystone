@@ -102,17 +102,19 @@ activity without inferring counters or altering routing policy:
     primary `mtp_*_total` metric is absent (never double-counted). TensorFold
     exports no draft-round counter (`drafts` stays absent).
   - SGLang (`v1.0.0`, `python/sglang/srt/observability/metrics_collector.py`)
-    exports only moving-average gauges (`sglang:spec_accept_length`,
-    `sglang:spec_accept_rate`), never cumulative token counters, so it reports
-    none. Custom engines and failed scrapes report none.
+    exports no cumulative draft/accepted token counters (only gauges and
+    verify-call counts), so it reports none. TensorFold 0.6 (Python line),
+    custom engines, and failed scrapes report none.
   - Non-finite, negative, fractional, or out-of-range values are rejected as
     unknown rather than rounded or coerced to zero.
 - **Additive wire contract (`load_speculation`).** `LoadSample` field 12 carries
   optional `SpeculationCounters` (`draft_tokens`, `accepted_tokens`, `drafts`),
   declared as host-to-server capability `load_speculation` in
-  [ADR 0017](0017-version-skew-and-capability-gating.md). An empty
-  `SpeculationCounters` message or any counter on a failed scrape is refused on
-  the wire; `accepted_tokens > draft_tokens` is tolerated on the wire so
+  [ADR 0017](0017-version-skew-and-capability-gating.md). Any counter on a
+  failed scrape (`!scrape_ok`) is refused on the wire; a `SpeculationCounters`
+  message with fields 1–3 absent decodes to `None` (forward-compatible with
+  future additive fields on `SpeculationCounters` without ending a host
+  session), and `accepted_tokens > draft_tokens` is tolerated on the wire so
   concurrent un-locked counter scrapes across cores never terminate a host
   session. Older servers ignore field 12; older hosts omit it.
 - **Read-only status telemetry.** `LoadTable` retains `speculation` per
@@ -123,8 +125,10 @@ activity without inferring counters or altering routing policy:
   `sample.speculation` (`draft_tokens`, `accepted_tokens`, `drafts`, each
   integer or `null`) only when the engine reported at least one counter, and
   omits `sample.speculation` otherwise. `keystone status deployment <name>`
-  attaches reported counters (and sample `fresh`) per matching instance and
-  renders `Speculation  instance <idx>: ...` beneath `LMCache` only when
-  present, printing `(rate unknown)` when `draft_tokens == 0`, suppressing the
-  acceptance percentage if `accepted_tokens > draft_tokens`, and appending
-  ` (stale)` when `fresh` is `false`. Absent counters stay absent.
+  attaches `instance.speculation` in JSON with only the reported integer fields
+  plus sample `fresh` (omitting unexported keys and omitting `speculation` when
+  none were reported), and renders `Speculation  instance <idx>: ...` beneath
+  `LMCache` only when present, printing `(rate unknown)` when
+  `draft_tokens == 0`, suppressing the acceptance percentage if
+  `accepted_tokens > draft_tokens`, and appending ` (stale)` when `fresh` is
+  `false`. Absent counters stay absent.

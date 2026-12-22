@@ -523,7 +523,7 @@ fn exact_counter_with_fallback(text: &str, primary: &str, fallback: &str) -> Opt
 
 /// ADR 0042 A2: cumulative speculative decoding counters from one `/metrics`
 /// body, dispatched by the one engine family whose load gauges parse.
-/// SGLang v1.0.0 exports moving-average gauges rather than cumulative counters
+/// SGLang v1.0.0 exports no cumulative draft/accepted token counters
 /// (`python/sglang/srt/observability/metrics_collector.py`) and returns `None`.
 /// Returns `None` whenever no counter is present or parseable: unknown, never
 /// zero.
@@ -1215,11 +1215,17 @@ impl LoadReporter {
                     let latency = self.latency(&target, body.as_deref(), &mut baselines);
                     // ADR 0042 A2: read-only cumulative speculation counters
                     // from the same `/metrics` body when the engine scrape
-                    // succeeded on a built-in or native TensorFold launch.
+                    // succeeded on vLLM, llama.cpp, or native TensorFold
+                    // (excluding TensorFold 0.6 `Builtin` launches, SGLang,
+                    // custom engines, and failed scrapes).
                     let speculation = match (signal, engine.is_some()) {
-                        (LaunchSignal::Builtin | LaunchSignal::TensorfoldNative, true) => {
+                        (LaunchSignal::TensorfoldNative, true) => {
                             body.as_deref().and_then(parse_speculation_counters)
                         }
+                        (LaunchSignal::Builtin, true) => body
+                            .as_deref()
+                            .filter(|b| family_of(b).is_some_and(|(name, ..)| name != "tensorfold"))
+                            .and_then(parse_speculation_counters),
                         _ => None,
                     };
                     (
@@ -1254,6 +1260,8 @@ impl LoadReporter {
                 return false;
             }
             merge_latency(&mut b.1.latency, a.1.latency.take());
+            // Both entries represent the same engine launch: never sum
+            // duplicate scrapes, and never attach counters to a failed scrape.
             if b.1.engine.is_some() && b.1.speculation.is_none() {
                 b.1.speculation = a.1.speculation.take();
             }

@@ -546,14 +546,16 @@ fn load_report_speculation_counters_roundtrip_and_validate() {
     let decoded = pb::ReportLoad::decode(bytes.as_slice()).unwrap();
     assert_eq!(LoadReport::try_from(decoded).unwrap(), report);
 
-    // An empty SpeculationCounters message is refused so absent stays unknown.
-    let mut empty = sample("bad-empty", 1);
+    // An empty SpeculationCounters message (e.g. a future host sending only an
+    // unknown additive field 4) decodes to None so it never kills a session.
+    let mut empty = sample("future-field", 1);
     empty.speculation = Some(pb::SpeculationCounters {
         draft_tokens: None,
         accepted_tokens: None,
         drafts: None,
     });
-    assert!(LoadReport::try_from(load(vec![empty])).is_err());
+    let empty_report = LoadReport::try_from(load(vec![empty])).unwrap();
+    assert_eq!(empty_report.samples[0].speculation, None);
 
     // A failed scrape cannot carry speculation counters.
     let mut failed = sample("bad-failed", 1);

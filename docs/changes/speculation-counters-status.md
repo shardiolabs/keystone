@@ -17,9 +17,10 @@ What changed:
   `crates/keystone-protocol/src/reports.rs`, and declared host-to-server
   capability `load_speculation` in `crates/keystone-protocol/src/capabilities.rs`
   (never required for placement or server-to-host commands; older servers
-  ignore field 12, older hosts omit it). Wire validation rejects empty
-  `SpeculationCounters` and any counters on a failed scrape (`!scrape_ok`),
-  while tolerating `accepted_tokens > draft_tokens` so concurrent un-locked
+  ignore field 12, older hosts omit it). Wire validation refuses counters on a
+  failed scrape (`!scrape_ok`), decodes a `SpeculationCounters` message with
+  fields 1–3 absent as `None` (forward-compatible with future additive fields),
+  and tolerates `accepted_tokens > draft_tokens` so concurrent un-locked
   multi-core counter scrapes never terminate a host control session.
 - Added strict integer Prometheus counter parsing
   (`parse_speculation_counters`) in `crates/keystone-agent/src/load.rs` for
@@ -39,11 +40,13 @@ What changed:
     mirror fallback (`tensorfold:spec_decode_num_*_total`) only when the
     primary metric is absent (never double-counted); `drafts` remains `None`.
   - SGLang (`v1.0.0`, `python/sglang/srt/observability/metrics_collector.py`)
-    exports moving-average gauges only, never cumulative counters, so it
-    returns `None`. Custom engines and failed scrapes return `None`.
+    exports no cumulative draft/accepted token counters (only gauges and
+    verify-call counts), so it returns `None`. TensorFold 0.6 (Python line),
+    custom engines, and failed scrapes return `None`.
   - Wired into `LoadReporter::reports` (shared by remote hosts and standalone
-    `EmbeddedLoad`) and guarded multi-member deduplication so a failed scrape
-    never inherits another member's counters.
+    `EmbeddedLoad`); multi-member deduplication keeps one member's counters
+    without summing duplicate scrapes of one engine and never attaches counters
+    to a failed scrape.
 - Carried `SpeculationView` through `LoadTable`
   (`crates/keystone-controller/src/load_table.rs`) under the existing
   generation-fencing, host-ownership, freshness (`3 s`), and retention (`30 s`)
@@ -69,18 +72,18 @@ What changed:
   counters; all new tests pass on this branch.
 
 Verification (CPU and Fake-engine tests only; not qualification):
-- `scripts/ci-local.sh --deep` passed all 11 steps with zero failures:
-  - Fast CI gate (9 steps): `fmt`, `name`, `clippy`, `unit` (2,622 passed, 0
-    failed, 5 ignored), `runtime`, `shellcheck`, `installer`, `changes`, `web`.
-  - Deep suites (2 steps): `core` (2,522 passed, 0 failed, 0 ignored) and
-    `workspace` (3,125 passed, 0 failed, 5 ignored) — 5,647 passed, 0 failed,
-    5 ignored across the full workspace.
-- Targeted suites covering the new T51 tests: `keystone-protocol`
-  (`protocol_v2`, 28 passed; `version_skew`, 32 passed; `latency_report`, 3
-  passed), `keystone-agent` (`load`, 26 passed), `keystone-controller`
-  (`load_table`, 9 passed; `version_skew`, 21 passed), `keystone-router`
-  (`balance`, 9 passed; `capacity`, 5 passed), `keystone-cli` (`client` and
-  `table` speculation tests, 2 passed; `wording_gate`, 5 passed).
+- `scripts/ci-local.sh --deep` passed all 11 steps with zero failures on
+  `e2d1d510`: fast CI gate (9 steps, `unit`: 2,622 passed, 0 failed, 5
+  ignored), `core` (2,522 passed, 0 failed, 0 ignored), and `workspace`
+  (3,125 passed, 0 failed, 5 ignored) — 5,647 passed, 0 failed, 5 ignored
+  across the full workspace.
+- After applying the review fixes (forward-compatible empty
+  `SpeculationCounters` decode and TensorFold 0.6 exclusion),
+  `scripts/ci-local.sh` passed all 9 steps and every touched integration suite
+  re-ran cleanly: `keystone-protocol` (`protocol_v2` 28, `version_skew` 32),
+  `keystone-agent` (`load` 26), `keystone-controller` (`agent_sessions` 27,
+  `version_skew` 21), `keystone-router` (`capacity` 5), and `keystone-cli`
+  (`wording_gate` 5).
 - CPU and Fake-engine tests are not qualification. Live checks remain owed on
   real GPU hosts running speculative vLLM (`v0.35.0`), llama.cpp (`v1.1.0`),
   and native TensorFold (`v1.4.7`) deployments to confirm live `/metrics`

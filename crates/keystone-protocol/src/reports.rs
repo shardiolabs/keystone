@@ -218,16 +218,13 @@ impl SpeculationCounters {
         self.draft_tokens.is_none() && self.accepted_tokens.is_none() && self.drafts.is_none()
     }
 
-    fn try_from_wire(wire: pb::SpeculationCounters) -> Result<Self, GroupIdentityError> {
+    fn from_wire(wire: pb::SpeculationCounters) -> Option<Self> {
         let counters = Self {
             draft_tokens: wire.draft_tokens,
             accepted_tokens: wire.accepted_tokens,
             drafts: wire.drafts,
         };
-        if counters.is_empty() {
-            return Err(GroupIdentityError);
-        }
-        Ok(counters)
+        (!counters.is_empty()).then_some(counters)
     }
 
     pub fn to_wire(&self) -> pb::SpeculationCounters {
@@ -424,13 +421,11 @@ impl TryFrom<pb::ReportLoad> for LoadReport {
                 None => None,
             };
             // ADR 0042 A2: do not reject `accepted_tokens > draft_tokens` on
-            // the wire; two un-locked Prometheus counters across cores can
-            // transiently race, and refusing `ReportLoad` ends the host
-            // session. Empty messages are refused so absent means unknown.
-            let speculation = match sample.speculation {
-                Some(speculation) => Some(SpeculationCounters::try_from_wire(speculation)?),
-                None => None,
-            };
+            // the wire (two un-locked Prometheus counters across cores can
+            // transiently race), and decode a message with fields 1..=3 absent
+            // as `None` so a future additive field on `SpeculationCounters`
+            // never terminates a host session.
+            let speculation = sample.speculation.and_then(SpeculationCounters::from_wire);
             samples.push(LoadSample {
                 latency,
                 max_running: sample.max_running,

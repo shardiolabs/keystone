@@ -1633,15 +1633,21 @@ llamacpp:spec_decode_num_drafts_total 10
 
     let source = std::sync::Arc::new(Launches(vec![
         ("a-vllm", vllm_addr, native, LaunchSignal::Builtin),
-        ("b-tf", tf_addr, native, LaunchSignal::TensorfoldNative),
-        ("c-llama-ok", llama_ok, native, LaunchSignal::Builtin),
         (
-            "d-llama-slots-fail",
+            "b-tf-native",
+            tf_addr,
+            native,
+            LaunchSignal::TensorfoldNative,
+        ),
+        ("c-tf-python", tf_addr, native, LaunchSignal::Builtin),
+        ("d-llama-ok", llama_ok, native, LaunchSignal::Builtin),
+        (
+            "e-llama-slots-fail",
             llama_fail,
             native,
             LaunchSignal::Builtin,
         ),
-        ("e-custom", vllm_addr, native, LaunchSignal::Custom(None)),
+        ("f-custom", vllm_addr, native, LaunchSignal::Custom(None)),
     ]));
     let reporter = LoadReporter::new(source, "host".into()).unwrap();
     let all = samples(reporter.reports().await);
@@ -1656,23 +1662,26 @@ llamacpp:spec_decode_num_drafts_total 10
         })
     );
     assert_eq!(
-        by_dep["b-tf"].speculation,
+        by_dep["b-tf-native"].speculation,
         Some(SpeculationCounters {
             draft_tokens: Some(50),
             accepted_tokens: Some(35),
             drafts: None,
         })
     );
+    // TensorFold 0.6 (`Builtin`) is not native TensorFold and reports none.
+    assert!(by_dep["c-tf-python"].engine.is_some());
+    assert_eq!(by_dep["c-tf-python"].speculation, None);
     assert_eq!(
-        by_dep["c-llama-ok"].speculation,
+        by_dep["d-llama-ok"].speculation,
         Some(SpeculationCounters {
             draft_tokens: Some(40),
             accepted_tokens: Some(28),
             drafts: Some(10),
         })
     );
-    assert!(by_dep["d-llama-slots-fail"].engine.is_none());
-    assert_eq!(by_dep["d-llama-slots-fail"].speculation, None);
-    assert!(by_dep["e-custom"].engine.is_none());
-    assert_eq!(by_dep["e-custom"].speculation, None);
+    assert!(by_dep["e-llama-slots-fail"].engine.is_none());
+    assert_eq!(by_dep["e-llama-slots-fail"].speculation, None);
+    assert!(by_dep["f-custom"].engine.is_none());
+    assert_eq!(by_dep["f-custom"].speculation, None);
 }
