@@ -995,7 +995,7 @@ mod patch_security_regressions {
     }
 }
 
-fn validate_lock(spec: &EngineInstall, lock: &StrictLock) -> Result<()> {
+pub(crate) fn validate_lock(spec: &EngineInstall, lock: &StrictLock) -> Result<()> {
     if lock.schema_version != 1
         || lock.platform != spec.platform
         || lock.python.as_ref().map(|p| &p.version) != spec.python.as_ref().map(|p| &p.version)

@@ -50,7 +50,9 @@ impl Fixture {
 
     fn command(&self) -> Command {
         Command::EngineInstall {
-            file: self.file.clone(),
+            file: Some(self.file.clone()),
+            bundle: None,
+            variant: None,
             preview: true,
             host: None,
             confirm: None,
@@ -119,7 +121,9 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 async fn execution_requires_digest_before_reading_any_inputs() {
     let dir = tempfile::tempdir().unwrap();
     let command = Command::EngineInstall {
-        file: dir.path().join("missing.yaml"),
+        file: Some(dir.path().join("missing.yaml")),
+        bundle: None,
+        variant: None,
         preview: false,
         host: None,
         confirm: None,
@@ -189,7 +193,9 @@ async fn local_preview_flags_win_over_the_environment() {
     let before = snapshot(fixture.dir.path());
     let preview = |version: Option<&str>, executable: Option<&Path>, stale: &'static str| {
         let command = Command::EngineInstall {
-            file: fixture.file.clone(),
+            file: Some(fixture.file.clone()),
+            bundle: None,
+            variant: None,
             preview: true,
             host: None,
             confirm: None,
@@ -521,7 +527,9 @@ async fn default_preview_uploads_content_addressed_chunks_to_selected_host() {
     std::fs::write(&fixture.file, &spec).unwrap();
     let api = ScriptedManagement::new(fixture.dir.path()).await;
     let command = Command::EngineInstall {
-        file: fixture.file.clone(),
+        file: Some(fixture.file.clone()),
+        bundle: None,
+        variant: None,
         preview: false,
         host: Some("worker".into()),
         confirm: None,
@@ -580,7 +588,9 @@ async fn confirmed_start_and_lifecycle_use_management_without_new_preview() {
         .map(|b| format!("{b:02x}"))
         .collect();
     api.execute(&Command::EngineInstall {
-        file: fixture.file.clone(),
+        file: Some(fixture.file.clone()),
+        bundle: None,
+        variant: None,
         preview: false,
         host: None,
         confirm: Some(digest.clone()),
@@ -691,7 +701,9 @@ async fn preview_uploads_verified_patch_and_refuses_changed_pin() {
     std::fs::write(&fixture.file, spec).unwrap();
     let api = ScriptedManagement::new(fixture.dir.path()).await;
     let command = Command::EngineInstall {
-        file: fixture.file.clone(),
+        file: Some(fixture.file.clone()),
+        bundle: None,
+        variant: None,
         preview: true,
         host: Some("worker".into()),
         confirm: None,
@@ -728,7 +740,9 @@ async fn malformed_confirmation_is_rejected_before_input_or_role_access() {
     let dir = tempfile::tempdir().unwrap();
     for digest in ["", "short", &"A".repeat(64)] {
         let command = Command::EngineInstall {
-            file: dir.path().join("missing.yaml"),
+            file: Some(dir.path().join("missing.yaml")),
+            bundle: None,
+            variant: None,
             preview: false,
             host: None,
             confirm: Some(digest.into()),
@@ -757,7 +771,9 @@ async fn changed_spec_confirmation_is_refused_through_server_snapshot_contract()
     let api = ScriptedManagement::new(fixture.dir.path()).await;
     let preview = api
         .execute(&Command::EngineInstall {
-            file: fixture.file.clone(),
+            file: Some(fixture.file.clone()),
+            bundle: None,
+            variant: None,
             preview: false,
             host: None,
             confirm: None,
@@ -770,7 +786,9 @@ async fn changed_spec_confirmation_is_refused_through_server_snapshot_contract()
     changed.push_str("# changed after preview\n");
     std::fs::write(&fixture.file, changed).unwrap();
     let command = Command::EngineInstall {
-        file: fixture.file.clone(),
+        file: Some(fixture.file.clone()),
+        bundle: None,
+        variant: None,
         preview: false,
         host: None,
         confirm: Some(preview["digest"].as_str().unwrap().into()),

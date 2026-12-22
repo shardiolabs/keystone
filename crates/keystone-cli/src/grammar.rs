@@ -260,7 +260,9 @@ pub enum Command {
     },
     // ADR 0044 §3: preview and digest-bound confirmation are separate actions.
     EngineInstall {
-        file: PathBuf,
+        file: Option<PathBuf>,
+        bundle: Option<String>,
+        variant: Option<String>,
         preview: bool,
         host: Option<String>,
         confirm: Option<String>,
@@ -338,6 +340,49 @@ pub enum Command {
     EngineFlags {
         engine: keystone_config::engine_policy::Engine,
         version: Option<String>,
+    },
+    RegistryAdd {
+        source: String,
+        name: String,
+        reference: Option<String>,
+    },
+    RegistryRefresh {
+        name: String,
+    },
+    RegistryList,
+    RegistryRemove {
+        name: String,
+    },
+    BundleList {
+        registry: Option<String>,
+    },
+    BundleShow {
+        selector: String,
+    },
+    BundleAdd {
+        selector: String,
+        reference: Option<String>,
+        path: Option<String>,
+    },
+    BundlePlan {
+        bundle_id: String,
+        host: Option<String>,
+        variant: Option<String>,
+        engine: Option<String>,
+        name: Option<String>,
+    },
+    BundleDeploy {
+        bundle_id: String,
+        variant: String,
+        host: Option<String>,
+        engine: String,
+        confirm: String,
+        name: Option<String>,
+        activate: bool,
+        wait: bool,
+    },
+    BundleRemove {
+        bundle_id: String,
     },
     /// This build's version and the commit it was built from
     /// (`build_info`); `--version` prints the version line only.
@@ -459,6 +504,16 @@ impl Command {
             Command::EngineList => "engine list".into(),
             Command::EngineRemove { name, .. } => format!("engine remove {name}"),
             Command::EngineFlags { engine, .. } => format!("engine flags {}", engine.name()),
+            Command::RegistryAdd { name, .. } => format!("registry add {name}"),
+            Command::RegistryRefresh { name } => format!("registry refresh {name}"),
+            Command::RegistryList => "registry list".into(),
+            Command::RegistryRemove { name } => format!("registry remove {name}"),
+            Command::BundleList { .. } => "bundle list".into(),
+            Command::BundleShow { selector } => format!("bundle show {selector}"),
+            Command::BundleAdd { selector, .. } => format!("bundle add {selector}"),
+            Command::BundlePlan { bundle_id, .. } => format!("bundle plan {bundle_id}"),
+            Command::BundleDeploy { bundle_id, .. } => format!("bundle deploy {bundle_id}"),
+            Command::BundleRemove { bundle_id } => format!("bundle remove {bundle_id}"),
             Command::Version => "version".into(),
         }
     }
@@ -699,6 +754,16 @@ enum CliCommand {
         #[command(subcommand)]
         action: EngineArgs,
     },
+    /// Manage local or Git bundle registries.
+    Registry {
+        #[command(subcommand)]
+        action: RegistryArgs,
+    },
+    /// Discover, import, plan, and deploy model bundles.
+    Bundle {
+        #[command(subcommand)]
+        action: BundleArgs,
+    },
     /// Print this build's version and, for a release build, the commit it was
     /// built from. `--version` prints the version line only.
     Version,
@@ -791,6 +856,107 @@ pub enum KeyAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+enum RegistryArgs {
+    /// Add an unsigned local directory or Git repository registry.
+    Add {
+        /// A local directory path or an HTTPS/SSH Git repository URL.
+        source: String,
+        /// The owner-selected name for this registry.
+        #[arg(long)]
+        name: String,
+        /// Branch, tag, or commit to pin when adding a Git registry.
+        #[arg(long = "ref", value_name = "REF")]
+        reference: Option<String>,
+    },
+    /// Explicitly refresh a registry pin or local directory listing.
+    Refresh {
+        /// Registry name to refresh.
+        name: String,
+    },
+    /// List configured registries and their pin or scan status.
+    List,
+    /// Remove a registry's discovery registration without deleting imported bundles.
+    Remove {
+        /// Registry name to remove.
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+enum BundleArgs {
+    /// List imported bundles and bundles discovered in configured registries.
+    List {
+        /// Show bundles from this configured registry only.
+        #[arg(long)]
+        registry: Option<String>,
+    },
+    /// Show a bundle's requirements, provenance, and unsigned status without importing it.
+    Show {
+        /// Either `REGISTRY/BUNDLE_ID` or an imported `BUNDLE_ID`.
+        selector: String,
+    },
+    /// Import a bundle into an immutable local snapshot without installing or deploying.
+    Add {
+        /// `REGISTRY/BUNDLE_ID`, an HTTPS/SSH Git URL, or an explicit `./` or `/` local path.
+        selector: String,
+        /// Git branch, tag, or commit (for Git URL selectors).
+        #[arg(long = "ref", value_name = "REF")]
+        reference: Option<String>,
+        /// Subdirectory inside the Git repository (for Git URL selectors).
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+    },
+    /// Compute a read-only plan, fit check, and confirmation digest from a retained snapshot.
+    Plan {
+        /// Imported bundle ID.
+        bundle_id: String,
+        /// Target host name or ID (defaults to standalone).
+        #[arg(long)]
+        host: Option<String>,
+        /// Variant ID (required when the bundle defines more than one variant).
+        #[arg(long)]
+        variant: Option<String>,
+        /// Explicit registered engine profile name on the target host.
+        #[arg(long)]
+        engine: Option<String>,
+        /// Optional deployment name override.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Create an ordinary managed deployment from a verified bundle snapshot.
+    Deploy {
+        /// Imported bundle ID.
+        bundle_id: String,
+        /// Managed variant ID to deploy.
+        #[arg(long)]
+        variant: String,
+        /// Target host name or ID (defaults to standalone).
+        #[arg(long)]
+        host: Option<String>,
+        /// Registered engine profile name on the target host.
+        #[arg(long)]
+        engine: String,
+        /// Complete `sha256:` confirmation digest from `keystone bundle plan`.
+        #[arg(long, value_name = "DIGEST")]
+        confirm: String,
+        /// Optional deployment name override.
+        #[arg(long)]
+        name: Option<String>,
+        /// Start the deployment after creating it.
+        #[arg(long)]
+        activate: bool,
+        /// Wait for activation to settle (requires `--activate`).
+        #[arg(long, requires = "activate")]
+        wait: bool,
+    },
+    /// Remove imported bundle metadata and unreferenced snapshot files only.
+    Remove {
+        /// Imported bundle ID to remove.
+        bundle_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 enum EngineArgs {
     /// List vLLM, SGLang, TensorFold and llama.cpp installations on this machine (reads
     /// metadata only).
@@ -804,9 +970,30 @@ enum EngineArgs {
     Install {
         #[command(subcommand)]
         action: Option<InstallAction>,
-        /// The engine installation specification.
-        #[arg(long, value_name = "FILE", required = true)]
+        /// The engine installation specification file.
+        #[arg(
+            long,
+            value_name = "FILE",
+            conflicts_with = "bundle",
+            required_unless_present = "bundle"
+        )]
         file: Option<PathBuf>,
+        /// An imported bundle ID whose verified engine specification will be installed.
+        #[arg(
+            long,
+            value_name = "BUNDLE_ID",
+            conflicts_with_all = ["file", "preview", "python_version", "python_executable"],
+            required_unless_present = "file"
+        )]
+        bundle: Option<String>,
+        /// The variant inside `--bundle` when the bundle defines more than one.
+        #[arg(
+            long,
+            value_name = "VARIANT",
+            requires = "bundle",
+            conflicts_with = "file"
+        )]
+        variant: Option<String>,
         /// Inert local preview; with --host, preview on the selected role.
         #[arg(long, conflicts_with = "confirm")]
         preview: bool,
@@ -1846,6 +2033,8 @@ impl From<CliCommand> for Command {
                 } => Command::EngineInstallCancel { operation, host },
                 EngineArgs::Install {
                     file,
+                    bundle,
+                    variant,
                     preview,
                     host,
                     confirm,
@@ -1854,7 +2043,9 @@ impl From<CliCommand> for Command {
                     python_executable,
                     ..
                 } => Command::EngineInstall {
-                    file: file.expect("clap requires --file"),
+                    file,
+                    bundle,
+                    variant,
                     preview,
                     host,
                     confirm,
@@ -1930,6 +2121,66 @@ impl From<CliCommand> for Command {
                     engine: family,
                     version,
                 },
+            },
+            CliCommand::Registry { action } => match action {
+                RegistryArgs::Add {
+                    source,
+                    name,
+                    reference,
+                } => Command::RegistryAdd {
+                    source,
+                    name,
+                    reference,
+                },
+                RegistryArgs::Refresh { name } => Command::RegistryRefresh { name },
+                RegistryArgs::List => Command::RegistryList,
+                RegistryArgs::Remove { name } => Command::RegistryRemove { name },
+            },
+            CliCommand::Bundle { action } => match action {
+                BundleArgs::List { registry } => Command::BundleList { registry },
+                BundleArgs::Show { selector } => Command::BundleShow { selector },
+                BundleArgs::Add {
+                    selector,
+                    reference,
+                    path,
+                } => Command::BundleAdd {
+                    selector,
+                    reference,
+                    path,
+                },
+                BundleArgs::Plan {
+                    bundle_id,
+                    host,
+                    variant,
+                    engine,
+                    name,
+                } => Command::BundlePlan {
+                    bundle_id,
+                    host,
+                    variant,
+                    engine,
+                    name,
+                },
+                BundleArgs::Deploy {
+                    bundle_id,
+                    variant,
+                    host,
+                    engine,
+                    confirm,
+                    name,
+                    activate,
+                    wait,
+                } => Command::BundleDeploy {
+                    bundle_id,
+                    variant,
+                    host,
+                    engine,
+                    confirm,
+                    name,
+                    activate,
+                    wait,
+                },
+                BundleArgs::Remove { bundle_id } => Command::BundleRemove { bundle_id },
             },
             CliCommand::Version => Command::Version,
         }

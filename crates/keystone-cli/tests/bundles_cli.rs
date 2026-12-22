@@ -1,0 +1,253 @@
+//! T80–T82 / ADR 0045: CLI grammar, inert text rendering, hostile-control
+//! sanitization, and end-to-end local staging / ADR 0044 §3 bundle-install
+//! preview tests.
+
+use keystone_cli::bundles;
+use keystone_cli::grammar::{parse, Command};
+use serde_json::json;
+
+// T80, T81, T82
+#[test]
+fn registry_bundle_and_engine_install_bundle_grammar() {
+    assert_eq!(
+        parse([
+            "keystone",
+            "registry",
+            "add",
+            "https://example.org/bundles.git",
+            "--name",
+            "official",
+            "--ref",
+            "main",
+        ])
+        .unwrap(),
+        Command::RegistryAdd {
+            source: "https://example.org/bundles.git".into(),
+            name: "official".into(),
+            reference: Some("main".into()),
+        }
+    );
+    assert_eq!(
+        parse(["keystone", "registry", "refresh", "official"]).unwrap(),
+        Command::RegistryRefresh {
+            name: "official".into()
+        }
+    );
+    assert_eq!(
+        parse(["keystone", "registry", "list"]).unwrap(),
+        Command::RegistryList
+    );
+    assert_eq!(
+        parse(["keystone", "registry", "remove", "official"]).unwrap(),
+        Command::RegistryRemove {
+            name: "official".into()
+        }
+    );
+    assert_eq!(
+        parse(["keystone", "bundle", "list", "--registry", "official"]).unwrap(),
+        Command::BundleList {
+            registry: Some("official".into())
+        }
+    );
+    assert_eq!(
+        parse(["keystone", "bundle", "show", "official/example/small"]).unwrap(),
+        Command::BundleShow {
+            selector: "official/example/small".into()
+        }
+    );
+    assert_eq!(
+        parse(["keystone", "bundle", "add", "./my-bundle"]).unwrap(),
+        Command::BundleAdd {
+            selector: "./my-bundle".into(),
+            reference: None,
+            path: None,
+        }
+    );
+    assert_eq!(
+        parse([
+            "keystone",
+            "bundle",
+            "plan",
+            "example/small",
+            "--host",
+            "gpu-box",
+            "--variant",
+            "x86-discrete",
+            "--engine",
+            "vllm-035",
+        ])
+        .unwrap(),
+        Command::BundlePlan {
+            bundle_id: "example/small".into(),
+            host: Some("gpu-box".into()),
+            variant: Some("x86-discrete".into()),
+            engine: Some("vllm-035".into()),
+            name: None,
+        }
+    );
+    assert_eq!(
+        parse([
+            "keystone",
+            "bundle",
+            "deploy",
+            "example/small",
+            "--variant",
+            "x86-discrete",
+            "--host",
+            "gpu-box",
+            "--engine",
+            "vllm-035",
+            "--confirm",
+            "sha256:0123",
+            "--activate",
+            "--wait",
+        ])
+        .unwrap(),
+        Command::BundleDeploy {
+            bundle_id: "example/small".into(),
+            variant: "x86-discrete".into(),
+            host: Some("gpu-box".into()),
+            engine: "vllm-035".into(),
+            confirm: "sha256:0123".into(),
+            name: None,
+            activate: true,
+            wait: true,
+        }
+    );
+    // --wait without --activate is refused by clap.
+    assert!(parse([
+        "keystone",
+        "bundle",
+        "deploy",
+        "example/small",
+        "--variant",
+        "x86-discrete",
+        "--engine",
+        "vllm-035",
+        "--confirm",
+        "sha256:0123",
+        "--wait",
+    ])
+    .is_err());
+    assert_eq!(
+        parse(["keystone", "bundle", "remove", "example/small"]).unwrap(),
+        Command::BundleRemove {
+            bundle_id: "example/small".into()
+        }
+    );
+    // engine install --bundle parses cleanly and rejects --file + --bundle together.
+    assert_eq!(
+        parse([
+            "keystone",
+            "engine",
+            "install",
+            "--bundle",
+            "example/small",
+            "--variant",
+            "x86-discrete",
+            "--host",
+            "gpu-box",
+        ])
+        .unwrap(),
+        Command::EngineInstall {
+            file: None,
+            bundle: Some("example/small".into()),
+            variant: Some("x86-discrete".into()),
+            preview: false,
+            host: Some("gpu-box".into()),
+            confirm: None,
+            yes: false,
+            python_version: None,
+            python_executable: None,
+        }
+    );
+    assert!(parse([
+        "keystone",
+        "engine",
+        "install",
+        "--file",
+        "engine.yaml",
+        "--bundle",
+        "example/small",
+    ])
+    .is_err());
+    assert!(parse([
+        "keystone",
+        "engine",
+        "install",
+        "--file",
+        "engine.yaml",
+        "--variant",
+        "x86-discrete",
+    ])
+    .is_err());
+}
+
+// T81, T82
+#[test]
+fn bundle_and_registry_views_escape_hostile_controls_and_show_unsigned_and_collisions() {
+    let list_val = json!({
+        "imported": [],
+        "discovered": [
+            {
+                "selector": "reg-a/example/small",
+                "has_managed_variant": true,
+                "has_outside_variant": false,
+                "publisher_claim": "evil\u{1b}[31m-pub",
+                "description": "hello\u{9b}31m\nfake line",
+            }
+        ],
+        "collisions": [
+            {
+                "id": "example/small",
+                "sources": [
+                    {"registry": "reg-a", "bundle_digest": "sha256:111"},
+                    {"registry": "reg-b", "bundle_digest": "sha256:222"},
+                ]
+            }
+        ]
+    });
+    let text = bundles::render(&Command::BundleList { registry: None }, &list_val);
+    assert!(!text.contains('\u{1b}'), "ESC byte leaked: {text:?}");
+    assert!(!text.contains('\u{9b}'), "CSI byte leaked: {text:?}");
+    assert!(text.contains("unsigned"), "{text}");
+    assert!(text.contains("Cross-registry ID collisions"), "{text}");
+
+    let plan_val = json!({
+        "plan": {
+            "bundle_id": "example/small",
+            "bundle_digest": "sha256:abc",
+            "publisher_claim": "example",
+            "host": "lab",
+            "variant": {"id": "x86", "management": "managed"},
+            "engine_match": {"status": "missing", "provenance": "none"},
+            "fit": {"verdict": "unknown", "reason": "engine_not_installed"},
+            "plan_digest": "sha256:plan",
+            "install_handoff": {
+                "disclosure": "Standard mode runs build code from bundle example/small as the host user with access to that user's files and Keystone's own credentials. Source: local. Trust status: unsigned."
+            },
+            "next_steps": {
+                "steps": [
+                    {"step": "install", "command": "keystone engine install --bundle example/small"},
+                    {"step": "register_and_approve", "command": "keystone engine add ..."},
+                    {"step": "deploy", "command": "keystone bundle deploy example/small ..."},
+                ]
+            }
+        }
+    });
+    let plan_text = bundles::render(
+        &Command::BundlePlan {
+            bundle_id: "example/small".into(),
+            host: Some("lab".into()),
+            variant: None,
+            engine: None,
+            name: None,
+        },
+        &plan_val,
+    );
+    assert!(plan_text.contains("unsigned"), "{plan_text}");
+    assert!(plan_text.contains("Step 1 (install)"), "{plan_text}");
+    assert!(plan_text.contains("Step 2 (register)"), "{plan_text}");
+    assert!(plan_text.contains("Step 3 (deploy)"), "{plan_text}");
+    assert!(plan_text.contains("host user"), "{plan_text}");
+}

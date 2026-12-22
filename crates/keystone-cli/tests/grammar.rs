@@ -19,7 +19,9 @@ fn engine_install_preview_grammar() {
     assert_eq!(
         invocation.command,
         Command::EngineInstall {
-            file: "engine.yaml".into(),
+            file: Some("engine.yaml".into()),
+            bundle: None,
+            variant: None,
             preview: true,
             host: None,
             confirm: None,
@@ -63,7 +65,9 @@ fn engine_install_preview_takes_the_interpreter_by_flag() {
     assert_eq!(
         parsed(&["--preview"]).unwrap(),
         Command::EngineInstall {
-            file: "engine.yaml".into(),
+            file: Some("engine.yaml".into()),
+            bundle: None,
+            variant: None,
             preview: true,
             host: None,
             confirm: None,

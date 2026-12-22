@@ -1,0 +1,2284 @@
+//! ADR 0045 / SPEC §§4.2, 14, 15.1–15.3, 17: authenticated management API for
+//! local/Git registries and distributable model bundles, shared by CLI and UI.
+//!
+//! Security boundaries:
+//! - Local filesystem sources are staged by the CLI under the invoking user's
+//!   permissions; management never opens arbitrary client-supplied local paths.
+//! - Planning, engine-input extraction, and deployment read ONLY the retained
+//!   immutable snapshot on disk after re-verifying its SHA-256 digest.
+//! - Install, register-and-approve, and deploy remain three separate confirmed
+//!   actions; `outside_keystone` variants are refused at deploy time.
+//! - Desktop grants are default-denied by `compose::serve_desktop`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::{
+    body::to_bytes,
+    extract::{Path, Query, Request, State},
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use keystone_agent::bundles::{
+    read_git_bundle, read_git_bundle_at_commit, remove_snapshot_dir, scan_git_registry,
+    summarize_scanned_bundle, verify_and_read_snapshot, write_immutable_snapshot, GitFetchPolicy,
+    RetainedSnapshot, StagedBundle,
+};
+use keystone_config::bundle::{
+    bind_deployment_for_deploy, bundle_deploy_confirmation_digest, bundle_install_confirm_phrase,
+    bundle_plan_digest, bundle_standard_install_disclosure, sha256_hex, validate_bundle_id,
+    validate_git_ref, validate_git_url, validate_payload_path, validate_registry_name, BundleError,
+    BundleLock, BundleManifest, BundleProvenance, LockedVariant, VariantManagement,
+    MAX_REGISTRY_BUNDLES, PAYLOAD_MAX_FILES,
+};
+use keystone_config::engine_install::normalize_confirmation_digest;
+use keystone_controller::{
+    agent_sessions::AgentSessions, installation_gate::EmbeddedInstallations,
+    ownership::SharedCoordinatorState,
+};
+use keystone_store::{
+    bundles::{
+        DiscoveredBundleSummary, DiscoveredVariantSummary, ImportedBundleRecord,
+        RegistryDiscoverySnapshot, RegistryKind, RegistryRecord,
+    },
+    managed_configuration::HostFit,
+    StoreError,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::{
+    actions::{Action, ActionCommand, ActionSource, OwnedActionSource},
+    configuration::{ConfigurationCommand, ConfigurationSource},
+    error,
+    hosts::StandaloneHost,
+};
+
+const MAX_JSON_BODY: usize = 256 * 1024;
+const MAX_STAGED_IMPORT_BODY: usize = 36 * 1024 * 1024;
+const MAX_STAGED_REGISTRY_BODY: usize = 4 * 1024 * 1024;
+const BODY_TIMEOUT: Duration = Duration::from_secs(15);
+const STALE_REGISTRY_MS: i64 = 24 * 60 * 60 * 1000;
+
+enum RoleTarget {
+    Standalone {
+        host_id: String,
+        document: Arc<dyn Fn() -> Value + Send + Sync>,
+        installations: Arc<EmbeddedInstallations>,
+    },
+    Server {
+        sessions: Arc<AgentSessions>,
+    },
+}
+
+struct BundleState {
+    owner: SharedCoordinatorState,
+    actions: Arc<OwnedActionSource>,
+    role: RoleTarget,
+    git_policy: GitFetchPolicy,
+}
+
+pub fn standalone_router(
+    owner: SharedCoordinatorState,
+    actions: Arc<OwnedActionSource>,
+    host: &StandaloneHost,
+) -> Router {
+    build_router(Arc::new(BundleState {
+        owner,
+        actions,
+        role: RoleTarget::Standalone {
+            host_id: host.host_id.clone(),
+            document: host.document.clone(),
+            installations: host.installations.clone(),
+        },
+        git_policy: GitFetchPolicy::default(),
+    }))
+}
+
+pub fn server_router(
+    owner: SharedCoordinatorState,
+    actions: Arc<OwnedActionSource>,
+    sessions: Arc<AgentSessions>,
+) -> Router {
+    build_router(Arc::new(BundleState {
+        owner,
+        actions,
+        role: RoleTarget::Server { sessions },
+        git_policy: GitFetchPolicy::default(),
+    }))
+}
+
+fn build_router(state: Arc<BundleState>) -> Router {
+    Router::new()
+        .route(
+            "/management/v1/registries",
+            get(list_registries).post(add_registry),
+        )
+        .route("/management/v1/registries/{name}", delete(remove_registry))
+        .route(
+            "/management/v1/registries/{name}/refresh",
+            post(refresh_registry),
+        )
+        .route(
+            "/management/v1/bundles",
+            get(list_bundles).post(import_bundle),
+        )
+        .route(
+            "/management/v1/bundles/{id}",
+            get(show_bundle).delete(remove_bundle),
+        )
+        .route(
+            "/management/v1/bundles/{id}/engine-inputs",
+            get(bundle_engine_inputs),
+        )
+        .route("/management/v1/bundles/{id}/plan", post(plan_bundle))
+        .route("/management/v1/bundles/{id}/deploy", post(deploy_bundle))
+        .layer(middleware::from_fn(authenticate))
+        .with_state(state)
+}
+
+async fn authenticate(request: Request, next: Next) -> Response {
+    let mut response = if !crate::authorized(&request) {
+        error(StatusCode::UNAUTHORIZED, "unauthenticated", false)
+    } else {
+        next.run(request).await
+    };
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response
+        .headers_mut()
+        .insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    response
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn api_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+    (
+        status,
+        Json(json!({
+            "api_version": "1",
+            "error": {
+                "code": code,
+                "message": message.into(),
+                "retryable": false,
+            }
+        })),
+    )
+        .into_response()
+}
+
+fn bundle_err_response(err: BundleError) -> Response {
+    let status = match err.code {
+        "not_found" | "bundle_not_found" | "git_ref_not_found" => StatusCode::NOT_FOUND,
+        "registry_duplicate_bundle_id" | "bundle_concurrent_change" | "bundle_snapshot_corrupt" => {
+            StatusCode::CONFLICT
+        }
+        "bundle_payload_too_large"
+        | "bundle_manifest_too_large"
+        | "bundle_deployment_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
+        "git_timeout" => StatusCode::GATEWAY_TIMEOUT,
+        "git_unavailable" | "git_fetch_failed" | "remote_origin_unresolved" => {
+            StatusCode::BAD_GATEWAY
+        }
+        _ => StatusCode::BAD_REQUEST,
+    };
+    api_error(status, err.code, err.message)
+}
+
+#[allow(clippy::result_large_err)]
+async fn read_json_body<T: for<'de> Deserialize<'de>>(
+    request: Request,
+    max_bytes: usize,
+) -> Result<T, Response> {
+    let is_json = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(';')
+                .next()
+                .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"))
+        });
+    if !is_json {
+        return Err(api_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "JSON content type required",
+        ));
+    }
+    let bytes = tokio::time::timeout(BODY_TIMEOUT, to_bytes(request.into_body(), max_bytes))
+        .await
+        .map_err(|_| {
+            api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "deadline_exceeded",
+                "Request body deadline exceeded",
+            )
+        })?
+        .map_err(|_| {
+            api_error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                "Request body exceeds limit",
+            )
+        })?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            format!("Invalid JSON body: {e}"),
+        )
+    })
+}
+
+fn registry_json(record: &RegistryRecord, now: i64) -> Value {
+    let age_ms = now.saturating_sub(record.refreshed_at_ms).max(0);
+    let stale = age_ms > STALE_REGISTRY_MS;
+    json!({
+        "name": record.name,
+        "kind": record.kind.as_str(),
+        "source": record.source,
+        "unsigned": true,
+        "requested_ref": record.requested_ref,
+        "pinned_commit": record.pinned_commit,
+        "observed_head": record.observed_head,
+        "observed_dirty": record.observed_dirty,
+        "bundle_count": record.snapshot.bundles.len(),
+        "refreshed_at_ms": record.refreshed_at_ms,
+        "created_at_ms": record.created_at_ms,
+        "age_ms": age_ms,
+        "stale": stale,
+        "bundles": record.snapshot.bundles,
+    })
+}
+
+fn validate_staged_discovery_snapshot(snap: &RegistryDiscoverySnapshot) -> Result<(), BundleError> {
+    if snap.schema_version != 1 {
+        return Err(BundleError::new(
+            "invalid_request",
+            "staged discovery snapshot requires schema_version 1",
+        ));
+    }
+    if snap.bundles.len() > MAX_REGISTRY_BUNDLES {
+        return Err(BundleError::new(
+            "registry_limit_exceeded",
+            format!("registry exceeds {MAX_REGISTRY_BUNDLES} bundles"),
+        ));
+    }
+    let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    for b in &snap.bundles {
+        validate_bundle_id(&b.id)?;
+        if b.path != "." {
+            validate_payload_path(&b.path)?;
+        }
+        if let Some(prev) = seen.insert(b.id.as_str(), b.path.as_str()) {
+            return Err(BundleError::new(
+                "registry_duplicate_bundle_id",
+                format!(
+                    "duplicate bundle id {} in registry at {} and {}",
+                    b.id, prev, b.path
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn scanned_to_discovery_snapshot(
+    scanned: &keystone_agent::bundles::ScannedRegistry,
+) -> RegistryDiscoverySnapshot {
+    let bundles = scanned
+        .bundles
+        .iter()
+        .map(|entry| {
+            let summary = summarize_scanned_bundle(entry);
+            DiscoveredBundleSummary {
+                id: entry.id.clone(),
+                path: entry.relative_path.clone(),
+                publisher_claim: entry.manifest.publisher.clone(),
+                description: entry.manifest.description.clone(),
+                bundle_digest: entry.lock.bundle_digest.clone(),
+                manifest_sha256: entry.lock.manifest_sha256.clone(),
+                unsigned: true,
+                has_managed_variant: summary.has_managed,
+                has_outside_variant: summary.has_outside,
+                variants: summary
+                    .variants
+                    .into_iter()
+                    .map(|v| DiscoveredVariantSummary {
+                        id: v.id,
+                        management: v.management,
+                        os: v.os,
+                        arch: v.arch,
+                        reason: v.reason,
+                    })
+                    .collect(),
+                license_bundle: entry.manifest.license.bundle.clone(),
+                license_model: entry.manifest.license.model.clone(),
+            }
+        })
+        .collect();
+    RegistryDiscoverySnapshot {
+        schema_version: 1,
+        bundles,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Registry routes
+// ---------------------------------------------------------------------------
+
+async fn list_registries(State(state): State<Arc<BundleState>>) -> Response {
+    let owner = state.owner.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+        guard.store().list_registries()
+    })
+    .await;
+    match res {
+        Ok(Ok(regs)) => {
+            let now = now_ms();
+            let items: Vec<Value> = regs.iter().map(|r| registry_json(r, now)).collect();
+            Json(json!({"api_version": "1", "registries": items})).into_response()
+        }
+        _ => api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "snapshot_unavailable",
+            "Could not list registries",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AddRegistryBody {
+    name: String,
+    kind: RegistryKind,
+    source: String,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    /// Required for `kind: local`: CLI scans under the invoking user's
+    /// permissions and stages the bounded discovery snapshot.
+    staged_snapshot: Option<RegistryDiscoverySnapshot>,
+    observed_head: Option<String>,
+    observed_dirty: Option<bool>,
+}
+
+async fn add_registry(State(state): State<Arc<BundleState>>, request: Request) -> Response {
+    let body: AddRegistryBody = match read_json_body(request, MAX_STAGED_REGISTRY_BODY).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if let Err(err) = validate_registry_name(&body.name) {
+        return bundle_err_response(err);
+    }
+    if body.source.trim().is_empty() || body.source.len() > 2048 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "registry source must be non-empty",
+        );
+    }
+
+    let now = now_ms();
+    let record = match body.kind {
+        RegistryKind::Git => {
+            if body.staged_snapshot.is_some() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "staged_snapshot is only valid for local registries",
+                );
+            }
+            if let Err(err) = validate_git_url(&body.source) {
+                return bundle_err_response(err);
+            }
+            if let Some(ref r) = body.reference {
+                if let Err(err) = validate_git_ref(r) {
+                    return bundle_err_response(err);
+                }
+            }
+            let url = body.source.clone();
+            let reference = body.reference.clone();
+            let policy = state.git_policy.clone();
+            let scanned = match tokio::task::spawn_blocking(move || {
+                scan_git_registry(&url, reference.as_deref(), &policy)
+            })
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => return bundle_err_response(err),
+                Err(_) => {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal",
+                        "scan task failed",
+                    )
+                }
+            };
+            RegistryRecord {
+                name: body.name,
+                kind: RegistryKind::Git,
+                source: body.source,
+                requested_ref: body.reference,
+                pinned_commit: scanned.pinned_commit.clone(),
+                observed_head: None,
+                observed_dirty: None,
+                snapshot: scanned_to_discovery_snapshot(&scanned),
+                refreshed_at_ms: now,
+                created_at_ms: now,
+            }
+        }
+        RegistryKind::Local => {
+            if body.reference.is_some() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "--ref is only valid for Git registries",
+                );
+            }
+            let Some(snap) = body.staged_snapshot else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "local_source_staging_required",
+                    "Local registries must be scanned under the invoking user's permissions and staged via staged_snapshot",
+                );
+            };
+            if let Err(err) = validate_staged_discovery_snapshot(&snap) {
+                return bundle_err_response(err);
+            }
+            RegistryRecord {
+                name: body.name,
+                kind: RegistryKind::Local,
+                source: body.source,
+                requested_ref: None,
+                pinned_commit: None,
+                observed_head: body.observed_head,
+                observed_dirty: body.observed_dirty,
+                snapshot: snap,
+                refreshed_at_ms: now,
+                created_at_ms: now,
+            }
+        }
+    };
+
+    let owner = state.owner.clone();
+    let rec_clone = record.clone();
+    match tokio::task::spawn_blocking(move || {
+        let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+        guard.store().insert_registry(&rec_clone)
+    })
+    .await
+    {
+        Ok(Ok(())) => (
+            StatusCode::CREATED,
+            Json(json!({"api_version": "1", "registry": registry_json(&record, now)})),
+        )
+            .into_response(),
+        Ok(Err(StoreError::Conflict)) => api_error(
+            StatusCode::CONFLICT,
+            "registry_exists",
+            format!("Registry {} already exists", record.name),
+        ),
+        _ => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Could not persist registry",
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RefreshRegistryBody {
+    staged_snapshot: Option<RegistryDiscoverySnapshot>,
+    observed_head: Option<String>,
+    observed_dirty: Option<bool>,
+}
+
+async fn refresh_registry(
+    State(state): State<Arc<BundleState>>,
+    Path(name): Path<String>,
+    request: Request,
+) -> Response {
+    if let Err(err) = validate_registry_name(&name) {
+        return bundle_err_response(err);
+    }
+    let body: RefreshRegistryBody = if request.headers().get(header::CONTENT_TYPE).is_some() {
+        match read_json_body(request, MAX_STAGED_REGISTRY_BODY).await {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        }
+    } else {
+        RefreshRegistryBody::default()
+    };
+
+    let owner = state.owner.clone();
+    let name_lookup = name.clone();
+    let existing = match tokio::task::spawn_blocking(move || {
+        let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+        guard.store().get_registry(&name_lookup)
+    })
+    .await
+    {
+        Ok(Ok(Some(r))) => r,
+        Ok(Ok(None)) => {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Registry {name} not found"),
+            )
+        }
+        _ => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "snapshot_unavailable",
+                "Could not read registry",
+            )
+        }
+    };
+
+    let (new_commit, new_head, new_dirty, new_snapshot) = match existing.kind {
+        RegistryKind::Git => {
+            let url = existing.source.clone();
+            let reference = existing.requested_ref.clone();
+            let policy = state.git_policy.clone();
+            let scanned = match tokio::task::spawn_blocking(move || {
+                scan_git_registry(&url, reference.as_deref(), &policy)
+            })
+            .await
+            {
+                Ok(Ok(s)) => s,
+                Ok(Err(err)) => return bundle_err_response(err),
+                Err(_) => {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal",
+                        "refresh task failed",
+                    )
+                }
+            };
+            (
+                scanned.pinned_commit.clone(),
+                None,
+                None,
+                scanned_to_discovery_snapshot(&scanned),
+            )
+        }
+        RegistryKind::Local => {
+            let Some(snap) = body.staged_snapshot else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "local_source_staging_required",
+                    "Local registry refresh requires staged_snapshot scanned under the invoking user's permissions",
+                );
+            };
+            if let Err(err) = validate_staged_discovery_snapshot(&snap) {
+                return bundle_err_response(err);
+            }
+            (None, body.observed_head, body.observed_dirty, snap)
+        }
+    };
+
+    let now = now_ms();
+    let owner = state.owner.clone();
+    let name_update = name.clone();
+    match tokio::task::spawn_blocking(move || {
+        let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+        guard.store().refresh_registry(
+            &name_update,
+            new_commit.as_deref(),
+            new_head.as_deref(),
+            new_dirty,
+            &new_snapshot,
+            now,
+        )
+    })
+    .await
+    {
+        Ok(Ok(Some((updated, diff)))) => Json(json!({
+            "api_version": "1",
+            "registry": registry_json(&updated, now),
+            "diff": diff,
+        }))
+        .into_response(),
+        Ok(Ok(None)) => api_error(StatusCode::NOT_FOUND, "not_found", "Registry not found"),
+        _ => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Could not refresh registry",
+        ),
+    }
+}
+
+async fn remove_registry(
+    State(state): State<Arc<BundleState>>,
+    Path(name): Path<String>,
+) -> Response {
+    if let Err(err) = validate_registry_name(&name) {
+        return bundle_err_response(err);
+    }
+    let owner = state.owner.clone();
+    let name_del = name.clone();
+    match tokio::task::spawn_blocking(move || {
+        let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+        guard.store().delete_registry(&name_del)
+    })
+    .await
+    {
+        Ok(Ok(true)) => Json(json!({
+            "api_version": "1",
+            "removed": name,
+            "note": "Removed discovery registration only; imported bundles, engines, and deployments remain intact.",
+        }))
+        .into_response(),
+        Ok(Ok(false)) => api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("Registry {name} not found"),
+        ),
+        _ => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Could not remove registry",
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bundle list / show / import / remove routes
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct BundleListQuery {
+    registry: Option<String>,
+}
+
+async fn list_bundles(
+    State(state): State<Arc<BundleState>>,
+    query: Result<Query<BundleListQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid query parameters",
+        );
+    };
+    if let Some(ref reg) = query.registry {
+        if let Err(err) = validate_registry_name(reg) {
+            return bundle_err_response(err);
+        }
+    }
+    let owner = state.owner.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+        let store = guard.store();
+        let imported = store.list_imported_bundles()?;
+        let registries = store.list_registries()?;
+        Ok::<_, StoreError>((imported, registries))
+    })
+    .await;
+
+    let Ok(Ok((imported, registries))) = res else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "snapshot_unavailable",
+            "Could not list bundles",
+        );
+    };
+    let now = now_ms();
+    let imported_json: Vec<Value> = imported
+        .iter()
+        .filter(|b| {
+            query
+                .registry
+                .as_deref()
+                .is_none_or(|r| b.registry_name.as_deref() == Some(r))
+        })
+        .map(imported_summary_json)
+        .collect();
+
+    // Never merge collisions across registries; preserve every registry's provenance.
+    let mut discovered = Vec::new();
+    let mut by_id: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for reg in &registries {
+        if query
+            .registry
+            .as_deref()
+            .is_some_and(|filter| filter != reg.name)
+        {
+            continue;
+        }
+        let age_ms = now.saturating_sub(reg.refreshed_at_ms).max(0);
+        let stale = age_ms > STALE_REGISTRY_MS;
+        for b in &reg.snapshot.bundles {
+            let entry = json!({
+                "selector": format!("{}/{}", reg.name, b.id),
+                "registry": reg.name,
+                "registry_kind": reg.kind.as_str(),
+                "registry_source": reg.source,
+                "pinned_commit": reg.pinned_commit,
+                "observed_head": reg.observed_head,
+                "age_ms": age_ms,
+                "stale": stale,
+                "id": b.id,
+                "path": b.path,
+                "publisher_claim": b.publisher_claim,
+                "description": b.description,
+                "bundle_digest": b.bundle_digest,
+                "unsigned": true,
+                "has_managed_variant": b.has_managed_variant,
+                "has_outside_variant": b.has_outside_variant,
+                "variants": b.variants,
+                "license_bundle": b.license_bundle,
+                "license_model": b.license_model,
+            });
+            by_id.entry(b.id.clone()).or_default().push(json!({
+                "registry": reg.name,
+                "source": reg.source,
+                "bundle_digest": b.bundle_digest,
+                "pinned_commit": reg.pinned_commit,
+            }));
+            discovered.push(entry);
+        }
+    }
+    let collisions: Vec<Value> = by_id
+        .into_iter()
+        .filter(|(_, entries)| entries.len() > 1)
+        .map(|(id, entries)| json!({"id": id, "sources": entries}))
+        .collect();
+
+    Json(json!({
+        "api_version": "1",
+        "imported": imported_json,
+        "discovered": discovered,
+        "collisions": collisions,
+    }))
+    .into_response()
+}
+
+fn imported_summary_json(rec: &ImportedBundleRecord) -> Value {
+    let manifest: Option<BundleManifest> = serde_json::from_str(&rec.manifest_json).ok();
+    let lock: Option<BundleLock> = serde_json::from_str(&rec.lock_json).ok();
+    json!({
+        "id": rec.id,
+        "registry_name": rec.registry_name,
+        "source_kind": rec.source_kind.as_str(),
+        "bundle_digest": rec.bundle_digest,
+        "manifest_sha256": rec.manifest_sha256,
+        "unsigned": true,
+        "publisher_claim": manifest.as_ref().map(|m| m.publisher.as_str()),
+        "description": manifest.as_ref().map(|m| m.description.as_str()),
+        "source": lock.as_ref().map(|l| &l.source),
+        "variants": manifest.as_ref().map(|m| &m.variants),
+        "imported_at_ms": rec.imported_at_ms,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StagedBundleUpload {
+    manifest_hex: String,
+    content_manifest_hex: String,
+    files_hex: BTreeMap<String, String>,
+    provenance: BundleProvenance,
+    registry_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegistryImportRef {
+    name: String,
+    bundle_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitImportRef {
+    url: String,
+    #[serde(rename = "ref")]
+    reference: Option<String>,
+    path: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportBundleBody {
+    staged: Option<StagedBundleUpload>,
+    registry: Option<RegistryImportRef>,
+    git: Option<GitImportRef>,
+}
+
+async fn import_bundle(State(state): State<Arc<BundleState>>, request: Request) -> Response {
+    let body: ImportBundleBody = match read_json_body(request, MAX_STAGED_IMPORT_BODY).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let count = usize::from(body.staged.is_some())
+        + usize::from(body.registry.is_some())
+        + usize::from(body.git.is_some());
+    if count != 1 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Specify exactly one of staged, registry, or git",
+        );
+    }
+
+    let (staged, registry_name) = if let Some(upload) = body.staged {
+        if let Some(ref reg) = upload.registry_name {
+            if let Err(err) = validate_registry_name(reg) {
+                return bundle_err_response(err);
+            }
+        }
+        if upload.files_hex.len() > PAYLOAD_MAX_FILES {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bundle_payload_too_many_files",
+                "Staged bundle exceeds file count limit",
+            );
+        }
+        let Ok(manifest_bytes) = hex::decode(&upload.manifest_hex) else {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid hex in manifest_hex",
+            );
+        };
+        let Ok(content_manifest_bytes) = hex::decode(&upload.content_manifest_hex) else {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid hex in content_manifest_hex",
+            );
+        };
+        let mut payload_files = BTreeMap::new();
+        for (path, hex_str) in upload.files_hex {
+            if let Err(err) = validate_payload_path(&path) {
+                return bundle_err_response(err);
+            }
+            let Ok(bytes) = hex::decode(&hex_str) else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("Invalid hex for payload file {path}"),
+                );
+            };
+            payload_files.insert(path, bytes);
+        }
+        (
+            StagedBundle {
+                manifest_bytes,
+                content_manifest_bytes,
+                payload_files,
+                provenance: upload.provenance,
+            },
+            upload.registry_name,
+        )
+    } else if let Some(reg_ref) = body.registry {
+        if let Err(err) = validate_registry_name(&reg_ref.name) {
+            return bundle_err_response(err);
+        }
+        if let Err(err) = validate_bundle_id(&reg_ref.bundle_id) {
+            return bundle_err_response(err);
+        }
+        let owner = state.owner.clone();
+        let reg_name = reg_ref.name.clone();
+        let reg = match tokio::task::spawn_blocking(move || {
+            let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+            guard.store().get_registry(&reg_name)
+        })
+        .await
+        {
+            Ok(Ok(Some(r))) => r,
+            Ok(Ok(None)) => {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    format!("Registry {} not found", reg_ref.name),
+                )
+            }
+            _ => {
+                return api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "snapshot_unavailable",
+                    "Could not read registry",
+                )
+            }
+        };
+        let Some(entry) = reg
+            .snapshot
+            .bundles
+            .iter()
+            .find(|b| b.id == reg_ref.bundle_id)
+        else {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "bundle_not_found",
+                format!(
+                    "Bundle {} not found in registry {}",
+                    reg_ref.bundle_id, reg.name
+                ),
+            );
+        };
+        match reg.kind {
+            RegistryKind::Local => {
+                // Local registries must be reread and staged by the CLI under
+                // the invoking user's permissions rather than opened by a remote service.
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "api_version": "1",
+                        "error": {
+                            "code": "local_source_staging_required",
+                            "message": "Local registry bundles must be read under the invoking user's permissions and staged via staged upload",
+                            "retryable": false,
+                            "details": {
+                                "registry": reg.name,
+                                "source": reg.source,
+                                "relative_path": entry.path,
+                            }
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            RegistryKind::Git => {
+                let Some(pinned) = reg.pinned_commit.clone() else {
+                    return api_error(
+                        StatusCode::CONFLICT,
+                        "registry_unpinned",
+                        "Git registry has no pinned commit",
+                    );
+                };
+                let url = reg.source.clone();
+                let subpath = if entry.path == "." {
+                    String::new()
+                } else {
+                    entry.path.clone()
+                };
+                let policy = state.git_policy.clone();
+                let (staged, _) = match tokio::task::spawn_blocking(move || {
+                    read_git_bundle_at_commit(&url, &pinned, &subpath, &policy)
+                })
+                .await
+                {
+                    Ok(Ok(pair)) => pair,
+                    Ok(Err(err)) => return bundle_err_response(err),
+                    Err(_) => {
+                        return api_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal",
+                            "Git fetch task failed",
+                        )
+                    }
+                };
+                (staged, Some(reg.name))
+            }
+        }
+    } else if let Some(git_ref) = body.git {
+        if let Err(err) = validate_git_url(&git_ref.url) {
+            return bundle_err_response(err);
+        }
+        if let Some(ref r) = git_ref.reference {
+            if let Err(err) = validate_git_ref(r) {
+                return bundle_err_response(err);
+            }
+        }
+        if let Some(ref p) = git_ref.path {
+            if !p.is_empty() && p != "." {
+                if let Err(err) = validate_payload_path(p) {
+                    return bundle_err_response(err);
+                }
+            }
+        }
+        let policy = state.git_policy.clone();
+        let (staged, _) = match tokio::task::spawn_blocking(move || {
+            read_git_bundle(
+                &git_ref.url,
+                git_ref.reference.as_deref(),
+                git_ref.path.as_deref(),
+                &policy,
+            )
+        })
+        .await
+        {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => return bundle_err_response(err),
+            Err(_) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal",
+                    "Git fetch task failed",
+                )
+            }
+        };
+        (staged, None)
+    } else {
+        unreachable!()
+    };
+
+    let owner = state.owner.clone();
+    let now = now_ms();
+    let outcome = tokio::task::spawn_blocking(move || -> Result<Value, BundleError> {
+        let state_dir = {
+            let guard = owner
+                .lock()
+                .map_err(|_| BundleError::new("internal", "coordinator lock poisoned"))?;
+            guard.state_dir().to_path_buf()
+        };
+        // Write and re-verify immutable snapshot outside SQLite lock.
+        let retained = write_immutable_snapshot(&state_dir, &staged)?;
+        let source_kind = match retained.verified.lock.source {
+            BundleProvenance::Local { .. } => RegistryKind::Local,
+            BundleProvenance::Git { .. } => RegistryKind::Git,
+        };
+        let lock_json = serde_json::to_string(&retained.verified.lock)
+            .map_err(|e| BundleError::new("internal", e.to_string()))?;
+        let manifest_json = serde_json::to_string(&retained.verified.manifest)
+            .map_err(|e| BundleError::new("internal", e.to_string()))?;
+        let record = ImportedBundleRecord {
+            id: retained.verified.manifest.id.clone(),
+            registry_name,
+            source_kind,
+            bundle_digest: retained.verified.lock.bundle_digest.clone(),
+            manifest_sha256: retained.verified.lock.manifest_sha256.clone(),
+            snapshot_dir: retained.snapshot_dir.clone(),
+            lock_json,
+            manifest_json,
+            imported_at_ms: now,
+        };
+        let old_unreferenced = {
+            let guard = owner
+                .lock()
+                .map_err(|_| BundleError::new("internal", "coordinator lock poisoned"))?;
+            let store = guard.store();
+            let prev = store
+                .upsert_imported_bundle(&record)
+                .map_err(|e| BundleError::new("internal", e.to_string()))?;
+            match prev {
+                Some(old_dir)
+                    if !store
+                        .is_bundle_snapshot_referenced(&old_dir)
+                        .unwrap_or(true) =>
+                {
+                    Some(old_dir)
+                }
+                _ => None,
+            }
+        };
+        if let Some(old_dir) = old_unreferenced {
+            let _ = remove_snapshot_dir(&state_dir, &old_dir);
+        }
+        Ok(json!({
+            "api_version": "1",
+            "bundle": {
+                "id": record.id,
+                "bundle_digest": record.bundle_digest,
+                "unsigned": true,
+                "registry_name": record.registry_name,
+                "imported_at_ms": record.imported_at_ms,
+                "manifest": retained.verified.manifest,
+                "lock": retained.verified.lock,
+            }
+        }))
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(val)) => (StatusCode::CREATED, Json(val)).into_response(),
+        Ok(Err(err)) => bundle_err_response(err),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Bundle import task failed",
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ShowBundleQuery {
+    registry: Option<String>,
+}
+
+async fn show_bundle(
+    State(state): State<Arc<BundleState>>,
+    Path(id): Path<String>,
+    query: Result<Query<ShowBundleQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_request", "Invalid query");
+    };
+    if let Err(err) = validate_bundle_id(&id) {
+        return bundle_err_response(err);
+    }
+    if let Some(ref reg) = query.registry {
+        if let Err(err) = validate_registry_name(reg) {
+            return bundle_err_response(err);
+        }
+        let owner = state.owner.clone();
+        let reg_name = reg.clone();
+        let bid = id.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+            guard.store().get_registry(&reg_name)
+        })
+        .await;
+        return match res {
+            Ok(Ok(Some(registry))) => {
+                let now = now_ms();
+                let age_ms = now.saturating_sub(registry.refreshed_at_ms).max(0);
+                if let Some(found) = registry.snapshot.bundles.iter().find(|b| b.id == bid) {
+                    Json(json!({
+                        "api_version": "1",
+                        "imported": false,
+                        "unsigned": true,
+                        "registry": registry.name,
+                        "registry_kind": registry.kind.as_str(),
+                        "registry_source": registry.source,
+                        "pinned_commit": registry.pinned_commit,
+                        "observed_head": registry.observed_head,
+                        "age_ms": age_ms,
+                        "stale": age_ms > STALE_REGISTRY_MS,
+                        "bundle": found,
+                    }))
+                    .into_response()
+                } else {
+                    api_error(
+                        StatusCode::NOT_FOUND,
+                        "bundle_not_found",
+                        format!("Bundle {bid} not found in registry {}", registry.name),
+                    )
+                }
+            }
+            Ok(Ok(None)) => api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("Registry {reg} not found"),
+            ),
+            _ => api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "snapshot_unavailable",
+                "Could not read registry",
+            ),
+        };
+    }
+
+    match load_verified_imported_bundle(&state.owner, &id).await {
+        Ok((record, retained)) => Json(json!({
+            "api_version": "1",
+            "imported": true,
+            "unsigned": true,
+            "bundle": {
+                "id": record.id,
+                "registry_name": record.registry_name,
+                "bundle_digest": record.bundle_digest,
+                "imported_at_ms": record.imported_at_ms,
+                "manifest": retained.verified.manifest,
+                "lock": retained.verified.lock,
+            }
+        }))
+        .into_response(),
+        Err(resp) => resp,
+    }
+}
+
+async fn remove_bundle(State(state): State<Arc<BundleState>>, Path(id): Path<String>) -> Response {
+    if let Err(err) = validate_bundle_id(&id) {
+        return bundle_err_response(err);
+    }
+    let owner = state.owner.clone();
+    let bid = id.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<bool, StoreError> {
+        let (removed, state_dir, still_referenced) = {
+            let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+            let state_dir = guard.state_dir().to_path_buf();
+            let store = guard.store();
+            let removed = store.delete_imported_bundle(&bid)?;
+            let still_ref = match &removed {
+                Some(rec) => store.is_bundle_snapshot_referenced(&rec.snapshot_dir)?,
+                None => true,
+            };
+            (removed, state_dir, still_ref)
+        };
+        if let Some(rec) = removed {
+            if !still_referenced {
+                let _ = remove_snapshot_dir(&state_dir, &rec.snapshot_dir);
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(true)) => Json(json!({
+            "api_version": "1",
+            "removed": id,
+            "note": "Removed imported bundle metadata and unreferenced snapshot only; deployments, engines, and model weights remain intact.",
+        }))
+        .into_response(),
+        Ok(Ok(false)) => api_error(
+            StatusCode::NOT_FOUND,
+            "bundle_not_found",
+            format!("Imported bundle {id} not found"),
+        ),
+        _ => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Could not remove bundle",
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine-inputs handoff for `engine install --bundle BUNDLE_ID` (ADR 0044 §3)
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct EngineInputsQuery {
+    variant: Option<String>,
+}
+
+async fn bundle_engine_inputs(
+    State(state): State<Arc<BundleState>>,
+    Path(id): Path<String>,
+    query: Result<Query<EngineInputsQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_request", "Invalid query");
+    };
+    if let Err(err) = validate_bundle_id(&id) {
+        return bundle_err_response(err);
+    }
+    let (_, retained) = match load_verified_imported_bundle(&state.owner, &id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let variant = match select_variant(&retained.verified.manifest, query.variant.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let Some(spec_path) = retained.verified.manifest.effective_engine_spec(variant) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bundle_no_engine_spec",
+            format!("Variant {} has no declarative engine spec", variant.id),
+        );
+    };
+    let Some(locked_spec) = retained.verified.lock.engine_specs.get(spec_path) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Missing verified engine spec metadata",
+        );
+    };
+    let Some(spec_bytes) = retained.payload_files.get(spec_path) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Missing engine spec payload bytes",
+        );
+    };
+    let mut files = Vec::new();
+    let spec_parent = std::path::Path::new(spec_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
+    let relative_to_spec = |full_path: &str| -> String {
+        if let Some(parent) = spec_parent {
+            let prefix = format!("{}/", parent.to_string_lossy());
+            full_path
+                .strip_prefix(&prefix)
+                .unwrap_or(full_path)
+                .to_owned()
+        } else {
+            full_path.to_owned()
+        }
+    };
+    for patch_path in &locked_spec.patch_paths {
+        if let Some(bytes) = retained.payload_files.get(patch_path) {
+            files.push(json!({
+                "path": relative_to_spec(patch_path),
+                "bytes_hex": hex::encode(bytes),
+                "sha256": sha256_hex(bytes),
+            }));
+        }
+    }
+    if let Some(lock_path) = &locked_spec.lock_path {
+        if let Some(bytes) = retained.payload_files.get(lock_path) {
+            files.push(json!({
+                "path": relative_to_spec(lock_path),
+                "bytes_hex": hex::encode(bytes),
+                "sha256": sha256_hex(bytes),
+            }));
+        }
+    }
+    let source_summary = retained.verified.lock.source.summary();
+    let disclosure = bundle_standard_install_disclosure(&id, &source_summary);
+    let confirm_phrase = bundle_install_confirm_phrase(&locked_spec.engine, &id);
+
+    Json(json!({
+        "api_version": "1",
+        "bundle_id": id,
+        "bundle_digest": retained.verified.lock.bundle_digest,
+        "variant": variant.id,
+        "engine": locked_spec.engine,
+        "mode": locked_spec.mode,
+        "spec_path": spec_path,
+        "spec_digest": locked_spec.spec_digest,
+        "spec_hex": hex::encode(spec_bytes),
+        "files": files,
+        "unsigned": true,
+        "publisher_claim": retained.verified.lock.publisher_claim,
+        "source": retained.verified.lock.source,
+        "source_summary": source_summary,
+        "disclosure": disclosure,
+        "confirm_phrase": confirm_phrase,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Read-only planning & separate confirmed deployment
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanBundleBody {
+    host: String,
+    variant: Option<String>,
+    engine: Option<String>,
+    deployment_name: Option<String>,
+}
+
+async fn plan_bundle(
+    State(state): State<Arc<BundleState>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    if let Err(err) = validate_bundle_id(&id) {
+        return bundle_err_response(err);
+    }
+    let body: PlanBundleBody = match read_json_body(request, MAX_JSON_BODY).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    if body.host.trim().is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "host is required",
+        );
+    }
+    let (_, retained) = match load_verified_imported_bundle(&state.owner, &id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let variant = match select_variant(&retained.verified.manifest, body.variant.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let locked_variant = retained
+        .verified
+        .lock
+        .variants
+        .iter()
+        .find(|lv| lv.id == variant.id)
+        .expect("verified lock contains every variant");
+    let host_ctx = match resolve_host_context(&state, &body.host).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+
+    let plan = build_bundle_plan(
+        &state,
+        &retained,
+        variant,
+        locked_variant,
+        &host_ctx,
+        body.engine.as_deref(),
+        body.deployment_name.as_deref(),
+    )
+    .await;
+    Json(json!({"api_version": "1", "plan": plan})).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeployBundleBody {
+    variant: String,
+    host: String,
+    engine: String,
+    confirm: String,
+    deployment_name: Option<String>,
+    #[serde(default)]
+    activate: bool,
+    idempotency_key: Option<String>,
+}
+
+async fn deploy_bundle(
+    State(state): State<Arc<BundleState>>,
+    Path(id): Path<String>,
+    request: Request,
+) -> Response {
+    if let Err(err) = validate_bundle_id(&id) {
+        return bundle_err_response(err);
+    }
+    let body: DeployBundleBody = match read_json_body(request, MAX_JSON_BODY).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let Some(normalized_confirm) = normalize_confirmation_digest(&body.confirm) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "confirmation_required",
+            "Supply the complete sha256: confirmation digest from `keystone bundle plan`",
+        );
+    };
+
+    let (_, retained) = match load_verified_imported_bundle(&state.owner, &id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let Some(variant) = retained.verified.manifest.variant(&body.variant) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "variant_not_found",
+            format!("Variant {} not found in bundle {id}", body.variant),
+        );
+    };
+    if variant.management == VariantManagement::OutsideKeystone {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bundle_outside_keystone",
+            format!(
+                "Variant {} is marked outside_keystone and cannot be deployed through Keystone: {}",
+                variant.id,
+                variant.reason.as_deref().unwrap_or("see bundle readme")
+            ),
+        );
+    }
+    let locked_variant = retained
+        .verified
+        .lock
+        .variants
+        .iter()
+        .find(|lv| lv.id == variant.id)
+        .expect("verified lock contains every variant");
+
+    let host_ctx = match resolve_host_context(&state, &body.host).await {
+        Ok(ctx) => ctx,
+        Err(resp) => return resp,
+    };
+
+    // Verify selected engine profile is already registered on the target host.
+    let Some(profile_info) = host_ctx.profiles.get(&body.engine) else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "profile_not_published",
+            format!(
+                "Engine profile {} is not published on host {}; install and register it separately before deploying",
+                body.engine, host_ctx.host_id
+            ),
+        );
+    };
+
+    let dep_sha = locked_variant.deployment_sha256.as_deref().unwrap_or("");
+    let expected_digest = bundle_deploy_confirmation_digest(
+        &id,
+        &retained.verified.lock.bundle_digest,
+        &variant.id,
+        &host_ctx.host_id,
+        &body.engine,
+        body.deployment_name.as_deref(),
+        dep_sha,
+        &host_ctx.policy_revision,
+        &retained.verified.manifest.license.bundle,
+        &retained.verified.manifest.license.model,
+    );
+    if normalized_confirm.as_ref() != expected_digest {
+        let fresh_plan = build_bundle_plan(
+            &state,
+            &retained,
+            variant,
+            locked_variant,
+            &host_ctx,
+            Some(&body.engine),
+            body.deployment_name.as_deref(),
+        )
+        .await;
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "api_version": "1",
+                "error": {
+                    "code": "confirmation_stale",
+                    "message": "Confirmation digest does not match the current snapshot, host policy, or deploy inputs; review the fresh plan and re-confirm",
+                    "retryable": false,
+                },
+                "expected_digest": expected_digest,
+                "plan": fresh_plan,
+            })),
+        )
+            .into_response();
+    }
+
+    let Some(dep_path) = locked_variant.deployment_path.as_deref() else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Missing managed deployment path in verified lock",
+        );
+    };
+    let Some(dep_bytes) = retained.payload_files.get(dep_path) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Missing managed deployment bytes in verified snapshot",
+        );
+    };
+    let Ok(dep_text) = std::str::from_utf8(dep_bytes) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_bundle_deployment",
+            "Deployment YAML is not valid UTF-8",
+        );
+    };
+    let bound_doc = match bind_deployment_for_deploy(
+        dep_text,
+        &host_ctx.host_id,
+        &body.engine,
+        profile_info.revision,
+        body.deployment_name.as_deref(),
+    ) {
+        Ok(doc) => doc,
+        Err(err) => return bundle_err_response(err),
+    };
+    let config_json = match serde_json::to_string(&bound_doc) {
+        Ok(s) => s,
+        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()),
+    };
+
+    // Delegate to the exact shared managed-configuration acceptance path.
+    let idem_key = body
+        .idempotency_key
+        .unwrap_or_else(|| format!("bundle-deploy-{}", ulid::Ulid::new()));
+    let config_source = state.actions.configuration().clone();
+    let command = ConfigurationCommand::Create { config_json };
+    let observations = match config_source.observe(&idem_key, &command).await {
+        Ok(obs) => obs,
+        Err(failure) => return failure.response(),
+    };
+    let receipt = match tokio::task::spawn_blocking(move || {
+        config_source.accept_observed(&idem_key, command, observations)
+    })
+    .await
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(failure)) => return failure.response(),
+        Err(_) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "Deployment creation task failed",
+            )
+        }
+    };
+
+    // Only activate when explicitly requested with `activate: true`.
+    let activation = if body.activate {
+        let actions = state.actions.clone();
+        let dep_id = receipt.deployment_id.clone();
+        let rev = receipt.revision;
+        let deadline_ms = now_ms().saturating_add(600_000);
+        let act_key = format!("bundle-activate-{}", ulid::Ulid::new());
+        match tokio::task::spawn_blocking(move || {
+            actions.accept_action(
+                &dep_id,
+                &act_key,
+                ActionCommand {
+                    expected_revision: rev,
+                    action: Action::Start,
+                    deadline_ms,
+                    evict: false,
+                },
+            )
+        })
+        .await
+        {
+            Ok(Ok(act_receipt)) => Some(json!({
+                "accepted": true,
+                "operation_id": act_receipt.operation_id,
+                "joined": act_receipt.joined,
+            })),
+            Ok(Err(failure)) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "api_version": "1",
+                        "deployment_id": receipt.deployment_id,
+                        "revision": receipt.revision,
+                        "activated": false,
+                        "error": {
+                            "code": "activation_refused",
+                            "message": format!("Deployment was created stopped, but activation was refused: {failure:?}"),
+                            "retryable": false,
+                        }
+                    })),
+                )
+                    .into_response();
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    (
+        StatusCode::CREATED,
+        Json(json!({
+            "api_version": "1",
+            "bundle_id": id,
+            "bundle_digest": retained.verified.lock.bundle_digest,
+            "variant": variant.id,
+            "host": host_ctx.host_id,
+            "engine": body.engine,
+            "deployment_id": receipt.deployment_id,
+            "revision": receipt.revision,
+            "activated": body.activate && activation.is_some(),
+            "activation": activation,
+        })),
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: snapshot read, host profile resolution, engine match & fit verdict
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::result_large_err)]
+async fn load_verified_imported_bundle(
+    owner: &SharedCoordinatorState,
+    id: &str,
+) -> Result<(ImportedBundleRecord, RetainedSnapshot), Response> {
+    let owner = owner.clone();
+    let bid = id.to_owned();
+    let res = tokio::task::spawn_blocking(move || {
+        let (record, state_dir) = {
+            let guard = owner
+                .lock()
+                .map_err(|_| BundleError::new("internal", "coordinator lock poisoned"))?;
+            let state_dir = guard.state_dir().to_path_buf();
+            let rec = guard
+                .store()
+                .get_imported_bundle(&bid)
+                .map_err(|e| BundleError::new("internal", e.to_string()))?
+                .ok_or_else(|| {
+                    BundleError::new(
+                        "bundle_not_found",
+                        format!("Imported bundle {bid} not found"),
+                    )
+                })?;
+            (rec, state_dir)
+        };
+        let retained =
+            verify_and_read_snapshot(&state_dir, &record.snapshot_dir, &record.bundle_digest)?;
+        let stored_lock: BundleLock = serde_json::from_str(&record.lock_json).map_err(|_| {
+            BundleError::new(
+                "bundle_snapshot_corrupt",
+                "stored bundle lock metadata is unreadable",
+            )
+        })?;
+        if retained.verified.lock != stored_lock {
+            return Err(BundleError::new(
+                "bundle_snapshot_corrupt",
+                "retained bundle snapshot lock does not match recorded immutable lock",
+            ));
+        }
+        Ok::<_, BundleError>((record, retained))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(pair)) => Ok(pair),
+        Ok(Err(err)) => Err(bundle_err_response(err)),
+        Err(_) => Err(api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "Snapshot verification task failed",
+        )),
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn select_variant<'a>(
+    manifest: &'a BundleManifest,
+    requested: Option<&str>,
+) -> Result<&'a keystone_config::bundle::BundleVariant, Response> {
+    match requested {
+        Some(vid) => manifest.variant(vid).ok_or_else(|| {
+            api_error(
+                StatusCode::NOT_FOUND,
+                "variant_not_found",
+                format!("Variant {vid} not found in bundle {}", manifest.id),
+            )
+        }),
+        None if manifest.variants.len() == 1 => Ok(&manifest.variants[0]),
+        None => {
+            let ids: Vec<&str> = manifest.variants.iter().map(|v| v.id.as_str()).collect();
+            Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "variant_required",
+                format!(
+                    "Bundle {} has multiple variants ({}); specify --variant explicitly",
+                    manifest.id,
+                    ids.join(", ")
+                ),
+            ))
+        }
+    }
+}
+
+struct HostProfileInfo {
+    name: String,
+    engine: String,
+    revision: Option<i64>,
+    install_receipt_spec_digest: Option<String>,
+    install_receipt_operation_id: Option<String>,
+    fingerprint: Option<Value>,
+    approved_options: BTreeSet<String>,
+    approved_paths: BTreeSet<String>,
+    approved_env: BTreeSet<String>,
+    allow_remote_code: bool,
+}
+
+struct HostContext {
+    host_id: String,
+    policy_revision: String,
+    profiles: BTreeMap<String, HostProfileInfo>,
+}
+
+#[allow(clippy::result_large_err)]
+async fn resolve_host_context(
+    state: &BundleState,
+    requested_host: &str,
+) -> Result<HostContext, Response> {
+    match &state.role {
+        RoleTarget::Standalone {
+            host_id,
+            document,
+            installations,
+        } => {
+            if requested_host != "standalone" && requested_host != host_id {
+                return Err(api_error(
+                    StatusCode::NOT_FOUND,
+                    "host_not_found",
+                    format!("Host {requested_host} not found (standalone host is {host_id})"),
+                ));
+            }
+            // Capture document & fingerprints BEFORE touching any store lock.
+            let doc = document();
+            let views = installations.views();
+            let doc_bytes = serde_json::to_vec(&doc).unwrap_or_default();
+            let policy_revision = sha256_hex(&doc_bytes);
+            let mut profiles = BTreeMap::new();
+            if let Some(map) = doc.get("runtime_profiles").and_then(Value::as_object) {
+                for (name, prof) in map {
+                    let fp = views
+                        .iter()
+                        .find(|v| v["profile"] == name.as_str())
+                        .map(|view| {
+                            json!({
+                                "version": view["version"],
+                                "digest": view["digest"],
+                                "state": view["state"],
+                            })
+                        });
+                    profiles.insert(name.clone(), parse_host_profile(name, prof, fp));
+                }
+            }
+            Ok(HostContext {
+                host_id: host_id.clone(),
+                policy_revision,
+                profiles,
+            })
+        }
+        RoleTarget::Server { sessions } => {
+            // Snapshot session BEFORE taking owner lock (never nest locks!).
+            let session = sessions.inspect(requested_host);
+            let owner = state.owner.clone();
+            let host_key = requested_host.to_owned();
+            let pub_res = tokio::task::spawn_blocking(move || {
+                let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
+                guard.store().host_publication(&host_key)
+            })
+            .await;
+            let pub_doc = match pub_res {
+                Ok(Ok(Some(p))) => p,
+                Ok(Ok(None)) => {
+                    return Err(api_error(
+                        StatusCode::NOT_FOUND,
+                        "host_not_found",
+                        format!("Host {requested_host} has no published configuration"),
+                    ))
+                }
+                _ => {
+                    return Err(api_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "snapshot_unavailable",
+                        "Could not read host publication",
+                    ))
+                }
+            };
+            let doc: Value = serde_json::from_str(&pub_doc.config_json).unwrap_or(Value::Null);
+            let mut profiles = BTreeMap::new();
+            if let Some(map) = doc.get("runtime_profiles").and_then(Value::as_object) {
+                for (name, prof) in map {
+                    let fp = session.as_ref().and_then(|s| {
+                        s.profiles.iter().find(|p| &p.name == name).map(|p| {
+                            json!({
+                                "version": p.installation.version,
+                                "digest": p.installation.digest,
+                                "state": p.installation.state,
+                            })
+                        })
+                    });
+                    profiles.insert(name.clone(), parse_host_profile(name, prof, fp));
+                }
+            }
+            Ok(HostContext {
+                host_id: pub_doc.host_id,
+                policy_revision: pub_doc.fingerprint,
+                profiles,
+            })
+        }
+    }
+}
+
+fn parse_host_profile(name: &str, prof: &Value, fingerprint: Option<Value>) -> HostProfileInfo {
+    let engine = prof["engine"].as_str().unwrap_or("unknown").to_owned();
+    let revision = prof.get("revision").and_then(Value::as_i64);
+    let receipt = prof.get("install_receipt");
+    let spec_digest = receipt
+        .and_then(|r| r.get("spec_digest"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let op_id = receipt
+        .and_then(|r| r.get("operation_id"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let read_set = |key: &str| -> BTreeSet<String> {
+        prof.get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    };
+    let allow_remote_code = prof
+        .get("allow_remote_code")
+        .or_else(|| prof.get("remote_code"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    HostProfileInfo {
+        name: name.to_owned(),
+        engine,
+        revision,
+        install_receipt_spec_digest: spec_digest,
+        install_receipt_operation_id: op_id,
+        fingerprint,
+        approved_options: read_set("approved_options"),
+        approved_paths: read_set("approved_paths"),
+        approved_env: read_set("approved_env"),
+        allow_remote_code,
+    }
+}
+
+async fn build_bundle_plan(
+    state: &BundleState,
+    retained: &RetainedSnapshot,
+    variant: &keystone_config::bundle::BundleVariant,
+    locked_variant: &LockedVariant,
+    host_ctx: &HostContext,
+    requested_engine: Option<&str>,
+    deployment_name: Option<&str>,
+) -> Value {
+    let manifest = &retained.verified.manifest;
+    let lock = &retained.verified.lock;
+    let locked_engine_spec = locked_variant
+        .engine_spec_path
+        .as_deref()
+        .and_then(|p| lock.engine_specs.get(p));
+
+    // ADR 0045 §4: match existing installations ONLY by matching engine-spec
+    // receipt + measured output identity, or explicit manual binding marked
+    // provenance unknown. Never match solely by profile name or version string!
+    let (engine_match_json, selected_profile) = if let Some(spec) = locked_engine_spec {
+        let receipt_match = host_ctx.profiles.values().find(|p| {
+            p.install_receipt_spec_digest.as_deref() == Some(spec.spec_digest.as_str())
+                && p.fingerprint.is_some()
+                && requested_engine.is_none_or(|req| req == p.name)
+        });
+        if let Some(matched) = receipt_match {
+            (
+                json!({
+                    "status": "receipt_matched",
+                    "provenance": "verified_receipt",
+                    "profile": matched.name,
+                    "engine": matched.engine,
+                    "operation_id": matched.install_receipt_operation_id,
+                    "spec_digest": spec.spec_digest,
+                    "fingerprint": matched.fingerprint,
+                }),
+                Some(matched),
+            )
+        } else if let Some(req_name) = requested_engine {
+            if let Some(manual) = host_ctx.profiles.get(req_name) {
+                (
+                    json!({
+                        "status": "manual_binding",
+                        "provenance": "unknown",
+                        "profile": manual.name,
+                        "engine": manual.engine,
+                        "fingerprint": manual.fingerprint,
+                        "warning": "Selected profile has no matching bundle install receipt; provenance is unknown.",
+                    }),
+                    Some(manual),
+                )
+            } else {
+                (
+                    json!({
+                        "status": "missing",
+                        "provenance": "none",
+                        "requested_profile": req_name,
+                        "required_spec_digest": spec.spec_digest,
+                    }),
+                    None,
+                )
+            }
+        } else {
+            (
+                json!({
+                    "status": "missing",
+                    "provenance": "none",
+                    "required_engine": spec.engine,
+                    "required_spec_digest": spec.spec_digest,
+                    "note": "No registered engine on this host matches this bundle's engine spec receipt. Install and register it, or pass --engine NAME for an explicit manual binding (provenance unknown).",
+                }),
+                None,
+            )
+        }
+    } else {
+        (
+            json!({
+                "status": "not_applicable",
+                "provenance": "none",
+            }),
+            None,
+        )
+    };
+
+    // Approvals comparison against selected profile (if present).
+    let missing_approvals = if let Some(prof) = selected_profile {
+        let missing_options: Vec<&String> = locked_variant
+            .derived_approvals
+            .options
+            .iter()
+            .filter(|o| !prof.approved_options.contains(o.as_str()))
+            .collect();
+        let missing_paths: Vec<&String> = locked_variant
+            .derived_approvals
+            .paths
+            .iter()
+            .filter(|p| !prof.approved_paths.contains(p.as_str()))
+            .collect();
+        let missing_env: Vec<&String> = locked_variant
+            .derived_approvals
+            .env
+            .iter()
+            .filter(|e| !prof.approved_env.contains(e.as_str()))
+            .collect();
+        let missing_remote =
+            locked_variant.derived_approvals.remote_code && !prof.allow_remote_code;
+        json!({
+            "options": missing_options,
+            "paths": missing_paths,
+            "env": missing_env,
+            "remote_code": missing_remote,
+        })
+    } else {
+        json!({
+            "options": locked_variant.derived_approvals.options,
+            "paths": locked_variant.derived_approvals.paths,
+            "env": locked_variant.derived_approvals.env,
+            "remote_code": locked_variant.derived_approvals.remote_code,
+        })
+    };
+
+    // Fit verdict reusing ADR 0040 §9 (`fits`, `needs_room`, `does_not_fit`, `unknown`).
+    let fit = evaluate_bundle_fit(
+        state,
+        retained,
+        variant,
+        locked_variant,
+        host_ctx,
+        selected_profile,
+        deployment_name,
+    )
+    .await;
+
+    let plan_digest = bundle_plan_digest(
+        &manifest.id,
+        &lock.bundle_digest,
+        &variant.id,
+        &host_ctx.host_id,
+        selected_profile.map(|p| p.name.as_str()),
+        &host_ctx.policy_revision,
+    );
+    let deploy_digest = if variant.management == VariantManagement::Managed {
+        selected_profile.map(|p| {
+            bundle_deploy_confirmation_digest(
+                &manifest.id,
+                &lock.bundle_digest,
+                &variant.id,
+                &host_ctx.host_id,
+                &p.name,
+                deployment_name,
+                locked_variant.deployment_sha256.as_deref().unwrap_or(""),
+                &host_ctx.policy_revision,
+                &manifest.license.bundle,
+                &manifest.license.model,
+            )
+        })
+    } else {
+        None
+    };
+
+    let source_summary = lock.source.summary();
+    let install_handoff = locked_engine_spec.map(|spec| {
+        let disclosure = bundle_standard_install_disclosure(&manifest.id, &source_summary);
+        let confirm_phrase = bundle_install_confirm_phrase(&spec.engine, &manifest.id);
+        json!({
+            "engine": spec.engine,
+            "mode": spec.mode,
+            "spec_path": spec.path,
+            "spec_digest": spec.spec_digest,
+            "unsigned": true,
+            "source_summary": source_summary,
+            "disclosure": disclosure,
+            "confirm_phrase": confirm_phrase,
+            "command": format!(
+                "keystone engine install --bundle {} --variant {} --host {}",
+                manifest.id, variant.id, host_ctx.host_id
+            ),
+        })
+    });
+
+    let next_steps = if variant.management == VariantManagement::OutsideKeystone {
+        json!({
+            "deployable": false,
+            "outside_reason": variant.reason,
+            "readme": variant.readme,
+            "steps": [],
+        })
+    } else {
+        let deploy_cmd = match (&selected_profile, &deploy_digest) {
+            (Some(p), Some(digest)) => format!(
+                "keystone bundle deploy {} --variant {} --host {} --engine {} --confirm {}",
+                manifest.id, variant.id, host_ctx.host_id, p.name, digest
+            ),
+            _ => format!(
+                "keystone bundle deploy {} --variant {} --host {} --engine <NAME> --confirm <DIGEST>",
+                manifest.id, variant.id, host_ctx.host_id
+            ),
+        };
+        json!({
+            "deployable": true,
+            "separate_confirmations_required": true,
+            "steps": [
+                {
+                    "step": "install",
+                    "command": format!(
+                        "keystone engine install --bundle {} --variant {} --host {}",
+                        manifest.id, variant.id, host_ctx.host_id
+                    ),
+                },
+                {
+                    "step": "register_and_approve",
+                    "command": "keystone engine add <INSTALLED_PATH> --name <NAME> [--approve-option ...] [--approve-env ...] [--allow-remote-code]",
+                },
+                {
+                    "step": "deploy",
+                    "command": deploy_cmd,
+                },
+            ]
+        })
+    };
+
+    json!({
+        "plan_digest": plan_digest,
+        "deploy_digest": deploy_digest,
+        "bundle_id": manifest.id,
+        "bundle_digest": lock.bundle_digest,
+        "publisher_claim": lock.publisher_claim,
+        "unsigned": true,
+        "source": lock.source,
+        "host": host_ctx.host_id,
+        "policy_revision": host_ctx.policy_revision,
+        "variant": {
+            "id": variant.id,
+            "management": variant.management,
+            "hardware": variant.hardware,
+            "hardware_note": "Hardware match is eligibility to check, not qualification.",
+            "outside_reason": variant.reason,
+            "readme": variant.readme,
+            "normalized_model_source": locked_variant.normalized_model_source,
+            "normalized_draft_source": locked_variant.normalized_draft_source,
+        },
+        "engine_match": engine_match_json,
+        "install_handoff": install_handoff,
+        "approvals": {
+            "requested": manifest.approvals_requested,
+            "derived": locked_variant.derived_approvals,
+            "declaration_mismatches": locked_variant.approval_mismatches,
+            "missing_on_selected_profile": missing_approvals,
+            "note": "Bundle approval requests are informational only; registration and host policy remain authoritative.",
+        },
+        "license": {
+            "bundle": manifest.license.bundle,
+            "model": manifest.license.model,
+            "notices": manifest.license.notices,
+            "note": "A licence declaration does not grant access to gated weights.",
+        },
+        "evidence": lock.evidence,
+        "fit": fit,
+        "next_steps": next_steps,
+    })
+}
+
+async fn evaluate_bundle_fit(
+    state: &BundleState,
+    retained: &RetainedSnapshot,
+    variant: &keystone_config::bundle::BundleVariant,
+    locked_variant: &LockedVariant,
+    host_ctx: &HostContext,
+    selected_profile: Option<&HostProfileInfo>,
+    deployment_name: Option<&str>,
+) -> Value {
+    if variant.management == VariantManagement::OutsideKeystone {
+        return json!({
+            "verdict": "unknown",
+            "estimated": false,
+            "reason": "outside_keystone",
+        });
+    }
+    let Some(profile) = selected_profile else {
+        return json!({
+            "verdict": "unknown",
+            "estimated": false,
+            "reason": "engine_not_installed",
+        });
+    };
+    let Some(dep_path) = locked_variant.deployment_path.as_deref() else {
+        return json!({"verdict": "unknown", "estimated": false, "reason": "missing_deployment"});
+    };
+    let Some(dep_bytes) = retained.payload_files.get(dep_path) else {
+        return json!({"verdict": "unknown", "estimated": false, "reason": "missing_deployment"});
+    };
+    let Ok(dep_text) = std::str::from_utf8(dep_bytes) else {
+        return json!({"verdict": "unknown", "estimated": false, "reason": "invalid_deployment"});
+    };
+    let Ok(bound) = bind_deployment_for_deploy(
+        dep_text,
+        &host_ctx.host_id,
+        &profile.name,
+        profile.revision,
+        deployment_name,
+    ) else {
+        return json!({"verdict": "unknown", "estimated": false, "reason": "invalid_deployment"});
+    };
+    let Ok(config) =
+        keystone_config::parse_strict_value(keystone_config::ConfigKind::Deployment, bound)
+    else {
+        return json!({"verdict": "unknown", "estimated": false, "reason": "deployment_needs_host_resolution"});
+    };
+
+    let commands = state.actions.commands();
+    let (observations, residents) = commands
+        .observe_for_check(host_ctx.host_id.clone())
+        .await
+        .unwrap_or_default();
+    let now = now_ms();
+
+    let owner = state.owner.clone();
+    let cfg_source = state.actions.configuration().clone();
+    let target_host = host_ctx.host_id.clone();
+    let fit_result = tokio::task::spawn_blocking(move || {
+        let guard = owner.lock().ok()?;
+        let store = guard.store();
+        let (targets, _refusals) = cfg_source.check_targets(store, &config.to_string()).ok()?;
+        let measured = store.recorded_weights(&config, &target_host).ok().flatten();
+        let checks = store
+            .check_deployment_fit(&config, &targets, measured, &observations, &residents, now)
+            .ok()?;
+        let check = checks.into_iter().find(|c| c.host_id == target_host)?;
+        Some((check.fit, measured.is_none()))
+    })
+    .await;
+
+    match fit_result {
+        Ok(Some((HostFit::Fits, estimated))) => json!({
+            "verdict": "fits",
+            "estimated": estimated,
+            "reason": null,
+            "limit": null,
+        }),
+        Ok(Some((HostFit::NeedsRoom(reason), estimated))) => json!({
+            "verdict": "needs_room",
+            "estimated": estimated,
+            "reason": reason,
+            "limit": null,
+        }),
+        Ok(Some((HostFit::DoesNotFit(limit), estimated))) => json!({
+            "verdict": "does_not_fit",
+            "estimated": estimated,
+            "reason": null,
+            "limit": limit,
+        }),
+        Ok(Some((HostFit::Unknown(reason), estimated))) => json!({
+            "verdict": "unknown",
+            "estimated": estimated,
+            "reason": reason,
+            "limit": null,
+        }),
+        Ok(Some((HostFit::Refused(reason), estimated))) => json!({
+            "verdict": "unknown",
+            "estimated": estimated,
+            "reason": reason,
+            "limit": null,
+        }),
+        _ => json!({
+            "verdict": "unknown",
+            "estimated": false,
+            "reason": "fit_unavailable",
+            "limit": null,
+        }),
+    }
+}
