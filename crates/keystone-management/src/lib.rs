@@ -158,6 +158,10 @@ struct AppState {
     evictions: Arc<Semaphore>,
     /// ADR 0046 M2: reads, streams and command slots only grants draw on.
     grant_budget: desktop_grants::GrantBudget,
+    /// ADR 0049 §7: zero-I/O live startup-phase observation cache shared with
+    /// the coordinator (and enrolled host sessions on server roles).
+    startup_observations:
+        Option<Arc<keystone_controller::startup_observations::StartupObservationCache>>,
 }
 impl AppState {
     fn reads_for(&self, desktop: bool) -> Arc<Semaphore> {
@@ -197,6 +201,7 @@ pub fn snapshot_router(source: Arc<dyn SnapshotSource>) -> Router {
         commands_in_flight: Arc::new(Semaphore::new(0)),
         evictions: Arc::new(Semaphore::new(actions::MAX_EVICTING_STARTS)),
         grant_budget: desktop_grants::GrantBudget::new(),
+        startup_observations: None,
     });
     routes(state, false)
 }
@@ -225,6 +230,7 @@ pub fn read_only_router_with_event_options<T: SnapshotSource + events::EventSour
         commands_in_flight: Arc::new(Semaphore::new(0)),
         evictions: Arc::new(Semaphore::new(actions::MAX_EVICTING_STARTS)),
         grant_budget: desktop_grants::GrantBudget::new(),
+        startup_observations: None,
     });
     Ok(routes(state, true))
 }
@@ -248,6 +254,7 @@ pub fn configuration_router<
         commands_in_flight: Arc::new(Semaphore::new(2)),
         evictions: Arc::new(Semaphore::new(actions::MAX_EVICTING_STARTS)),
         grant_budget: desktop_grants::GrantBudget::new(),
+        startup_observations: None,
     });
     routes(state, true)
 }
@@ -256,6 +263,7 @@ pub fn configuration_router<
 /// authority. Retain OwnedCoordinator outside this router.
 pub fn lifecycle_router(source: Arc<actions::OwnedActionSource>) -> Router {
     let options = events::EventStreamOptions::default();
+    let startup_observations = Some(source.commands().startup_observations());
     routes(
         Arc::new(AppState {
             source: source.clone(),
@@ -268,6 +276,7 @@ pub fn lifecycle_router(source: Arc<actions::OwnedActionSource>) -> Router {
             commands_in_flight: Arc::new(Semaphore::new(2)),
             evictions: Arc::new(Semaphore::new(actions::MAX_EVICTING_STARTS)),
             grant_budget: desktop_grants::GrantBudget::new(),
+            startup_observations,
         }),
         true,
     )
@@ -361,16 +370,78 @@ async fn snapshot(State(state): State<Arc<AppState>>, request: Request) -> Respo
         return error(StatusCode::TOO_MANY_REQUESTS, "queue_full", true);
     };
     let source = state.source.clone();
+    let startup_observations = state.startup_observations.clone();
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut snapshot = source.snapshot()?;
         action_hints::map_reasons(&mut snapshot);
-        Ok::<_, SnapshotUnavailable>(snapshot)
+        if let Some(cache) = startup_observations.filter(|c| !c.is_empty()) {
+            let now_ms = keystone_protocol::now_unix_ms();
+            let mut value = serde_json::to_value(&snapshot).map_err(|_| SnapshotUnavailable)?;
+            merge_startup_observations(&mut value, &cache, now_ms);
+            return Ok::<_, SnapshotUnavailable>(value);
+        }
+        serde_json::to_value(&snapshot).map_err(|_| SnapshotUnavailable)
     })
     .await
     {
         Ok(Ok(value)) => Json(value).into_response(),
         _ => error(StatusCode::INTERNAL_SERVER_ERROR, "internal", false),
+    }
+}
+
+/// ADR 0049 §7: merge active zero-I/O live startup-phase observations into the
+/// serialized management snapshot's `startup` objects (per instance and at
+/// deployment level) without touching durable reservation bytes or performing
+/// any I/O.
+fn merge_startup_observations(
+    snapshot: &mut serde_json::Value,
+    cache: &keystone_controller::startup_observations::StartupObservationCache,
+    now_ms: i64,
+) {
+    let Some(deployments) = snapshot["deployments"].as_array_mut() else {
+        return;
+    };
+    for deployment in deployments {
+        let Some(deployment_id) = deployment["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(obs) = cache.primary_for_deployment(&deployment_id) {
+            merge_startup_json(deployment, obs.to_status_json(now_ms));
+        }
+        if let Some(instances) = deployment["instances"].as_array_mut() {
+            for instance in instances {
+                let Some(index) = instance["index"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                else {
+                    continue;
+                };
+                if let Some(obs) = cache.for_instance(&deployment_id, index) {
+                    merge_startup_json(instance, obs.to_status_json(now_ms));
+                }
+            }
+        }
+    }
+}
+
+fn merge_startup_json(target: &mut serde_json::Value, patch: serde_json::Value) {
+    let Some(patch_map) = patch.as_object() else {
+        return;
+    };
+    let Some(target_obj) = target.as_object_mut() else {
+        return;
+    };
+    let startup_entry = target_obj
+        .entry("startup".to_owned())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !startup_entry.is_object() {
+        *startup_entry = serde_json::Value::Object(serde_json::Map::new());
+    }
+    if let Some(startup_map) = startup_entry.as_object_mut() {
+        for (k, v) in patch_map {
+            startup_map.insert(k.clone(), v.clone());
+        }
     }
 }
 async fn not_found() -> Response {

@@ -1868,6 +1868,13 @@ fn cancel(
         "DELETE FROM lifecycle_claims WHERE operation_id=?1",
         [&p.operation_id],
     )?;
+    // ADR 0049 §§5, 8 (defense-in-depth): ensure a cancelled planned wake can
+    // never leave a build slot or checkpoint row behind.
+    crate::kernel_build::release_build_slots_for_operation_tx(tx, &p.operation_id)?;
+    tx.execute(
+        "DELETE FROM kernel_build_checkpoints WHERE operation_id=?1",
+        [&p.operation_id],
+    )?;
     if p.kind == ResidencyKind::Park && p.reopens_dispatch {
         // Nothing reached the engine or its host's gate: the launch is still
         // Ready and serves again, through the gate this park closed.
@@ -2277,6 +2284,40 @@ fn arm(
     }
     // SPEC §6.5, §7.3: budget the transition, and a park's parked result
     // (the parked count and residual budget), before anything increases.
+    // ADR 0049 §§5, 8: a `restart_only` wake respawns the engine and may
+    // rebuild kernels after cache loss or a toolchain change. Check read-only
+    // whether the host's physical build pool is busy BEFORE calling `fit()` /
+    // `reclaim()` so we never stop parked victims while another build holds
+    // the pool. Acquire the slot only after `reserve_increase_in_transaction`
+    // succeeds so a `Blocked` return never commits an orphaned build slot.
+    let restart_only_wake = p.kind == ResidencyKind::Restore
+        && !identities.iter().any(|id| id.is_engine())
+        && crate::kernel_build::engine_requires_build_slot(e.profile.engine, e.profile.line);
+    let wake_pool_key = if restart_only_wake {
+        Some(crate::kernel_build::live_pool_key_tx(
+            tx,
+            &e.host.name,
+            &e.host.domains,
+        )?)
+    } else {
+        None
+    };
+    if let Some(ref pool_key) = wake_pool_key {
+        if let Some(holder) =
+            crate::kernel_build::active_build_slot_for_pool_tx(tx, &e.host.name, pool_key)?
+        {
+            if !(holder.operation_id == p.operation_id
+                && holder.owner_kind == crate::kernel_build::BuildSlotOwnerKind::Start)
+            {
+                return Ok(ResidencyArm::Blocked(format!(
+                    "kernel_build_pool_busy: pool {} is held by {} {}",
+                    holder.pool_key,
+                    holder.owner_kind.as_str(),
+                    holder.operation_id
+                )));
+            }
+        }
+    }
     let scoped = resource_ledger::scoped_to_domain_hosts(
         tx,
         &ledger,
@@ -2350,6 +2391,28 @@ fn arm(
         Ok(_) => {}
         // Stale observation, a racing epoch: nothing was written; retry later.
         Err(error) => return Ok(ResidencyArm::Blocked(error.to_string())),
+    }
+    // Acquire the build-pool slot inside the same immediate transaction AFTER
+    // `reserve_increase_in_transaction` succeeded. Because we checked the slot
+    // above inside this same Immediate transaction, no other writer could take
+    // it; if anything fails here, returning `Err` rolls back the entire tx.
+    if let Some(pool_key) = wake_pool_key {
+        let req = crate::kernel_build::BuildSlotRequest {
+            host_id: e.host.name.clone(),
+            pool_key,
+            owner_kind: crate::kernel_build::BuildSlotOwnerKind::Start,
+            operation_id: p.operation_id.clone(),
+            deployment_id: Some(p.deployment_id.clone()),
+            instance_index: Some(p.instance_index),
+            acquired_at_ms: context.now_ms,
+        };
+        match crate::kernel_build::acquire_build_slots_tx(tx, &[req]) {
+            Ok(_) => {}
+            Err(crate::kernel_build::BuildSlotError::Busy { .. }) => {
+                return Err(LifecycleError::Conflict);
+            }
+            Err(crate::kernel_build::BuildSlotError::Sql(err)) => return Err(err.into()),
+        }
     }
     // ADR 0033 amendment A13: from here the engine may stop and leave its KV
     // with the server, so no GPU reading of the server is its measurement
@@ -2573,6 +2636,13 @@ fn complete(
         "DELETE FROM lifecycle_claims WHERE operation_id=?1",
         [&p.operation_id],
     )?)?;
+    // ADR 0049 §§5, 8: release any build slot / checkpoints held by a
+    // `restart_only` wake once readiness is proven.
+    crate::kernel_build::release_build_slots_for_operation_tx(tx, &p.operation_id)?;
+    tx.execute(
+        "DELETE FROM kernel_build_checkpoints WHERE operation_id=?1",
+        [&p.operation_id],
+    )?;
     journal(
         tx,
         &p.operation_id,
@@ -2645,6 +2715,13 @@ fn refuse(
         "DELETE FROM lifecycle_claims WHERE operation_id=?1",
         [&p.operation_id],
     )?)?;
+    // ADR 0049 §§5, 8: refused before effect; release any build slot acquired
+    // for a `restart_only` wake.
+    crate::kernel_build::release_build_slots_for_operation_tx(tx, &p.operation_id)?;
+    tx.execute(
+        "DELETE FROM kernel_build_checkpoints WHERE operation_id=?1",
+        [&p.operation_id],
+    )?;
     let gate = if p.kind == ResidencyKind::Park && !remote(tx, &p.binding_id)? {
         if p.reopens_dispatch {
             reopen(tx, &p)?;
@@ -2858,6 +2935,27 @@ impl crate::Store {
         }
         current(&tx, s, &p, false)?;
         let ledger = resource_ledger::read_snapshot(&tx).map_err(resource)?;
+        // ADR 0049 §5 (B2): if this start requires a physical build-pool slot
+        // and another build or engine installation holds that pool, return
+        // `kernel_build_pool_busy` BEFORE reclaiming any parked instances.
+        if crate::kernel_build::engine_requires_build_slot(e.profile.engine, e.profile.line) {
+            let pool_key =
+                crate::kernel_build::live_pool_key_tx(&tx, &e.host.name, &e.host.domains)?;
+            if let Some(holder) =
+                crate::kernel_build::active_build_slot_for_pool_tx(&tx, &e.host.name, &pool_key)?
+            {
+                if !(holder.operation_id == p.operation_id
+                    && holder.owner_kind == crate::kernel_build::BuildSlotOwnerKind::Start)
+                {
+                    return Ok(Some(format!(
+                        "kernel_build_pool_busy: pool {} is held by {} {}",
+                        holder.pool_key,
+                        holder.owner_kind.as_str(),
+                        holder.operation_id
+                    )));
+                }
+            }
+        }
         let scoped = resource_ledger::scoped_to_domain_hosts(
             &tx,
             &ledger,

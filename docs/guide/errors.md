@@ -204,7 +204,10 @@ A deployment on one machine can show these codes the same way:
   need a longer `timeouts.wake` in the deployment (as in the
   [example deployment](../examples/deployment-single.yaml)).
 - `kernel_build_timeout` (vLLM, SGLang, Python TensorFold): a startup
-  bound expired with a compiler observed in the owned process group.
+  kernel build exceeded its absolute build safety bound (`timeouts.kernel_build`,
+  default 8 hours, within `resource_policy.kernel_build.max_duration`), or on a
+  legacy host without `kernel_build_phase_v1` expired at its watched startup
+  bound with a compiler observed in the owned process group.
   This is not readiness or proof of compilation progress. The Initialize
   operation fails; a wake retains its existing `wake_uncertain` lifecycle
   state while cleanup is pending. Admission stays closed and memory remains
@@ -214,20 +217,39 @@ A deployment on one machine can show these codes the same way:
   host may release neighbours again to make room. There is no implicit relaunch
   of the failed operation, including no LMCache `auto` retry without its
   connector for this diagnostic. Check the engine log, compile-job count and
-  cache permissions; set `timeouts.initialize` or `--initialize-timeout` for
-  start, or `timeouts.wake` for wake, within the host request deadline.
+  cache permissions; adjust `timeouts.kernel_build` within
+  `resource_policy.kernel_build.max_duration` for a build-phase host, or
+  `timeouts.initialize` / `timeouts.wake` within the host request deadline for
+  non-build loading or a legacy host.
   Keystone does not remove the engine's kernel cache. Finished units can be
   continued on the next start only when the engine cache is writable and
   persistent; an unfinished unit restarts. Ephemeral or read-only caches do
   not guarantee reuse. Initialize records the typed operation code; wake
   retains `wake_uncertain`. Its build-specific status/UI hint is exposed only
   while the wake is the latest operation; the owed Stop normally replaces it
-  at once. The wake journal and owning-host log retain the observation.
-  On an enrolled host, the typed reason cannot travel while the engine is alive,
-  so the server shows a generic launch failure even though LMCache `auto`'s
-  fallback is suppressed; the host's role log (`journalctl -u keystone-host -o cat`
-  for the system service) says the start was building kernels. See
+  at once. The wake journal and owning-host log retain the observation. See
   [first-start estimates and observation limits](../operations/configuration.md#first-start-kernel-builds).
+- `kernel_build_stalled` (vLLM, SGLang, Python TensorFold): an observed
+  kernel build made no observable compiler CPU or completed-output progress for
+  the configured no-progress limit (`timeouts.kernel_build_no_progress`, default
+  10 minutes, within `resource_policy.kernel_build.max_no_progress`). Admission
+  stays closed and memory remains charged until owned cleanup is proven, and
+  LMCache `auto` does not retry without its connector. Check the host's
+  compiler log, cache permissions and available memory, then start the
+  deployment again after it shows `stopped`; finished cache units may be reused
+  when the cache is writable and persistent.
+- `kernel_build_pool_busy`: another active kernel build or engine installation
+  currently holds this host's physical compiler-memory pool slot. Wait for the
+  active build or installation on this host to finish, then try again.
+- `model_building_kernels` (HTTP 503 with `Retry-After: 5`): an inference
+  request targeted a model whose Start is currently compiling kernels. The
+  request was answered promptly before forwarding and is retryable; the start
+  remains running.
+- `host_capability_missing:kernel_build_phase_v1`: the deployment declares
+  explicit `timeouts.kernel_build` or `timeouts.kernel_build_no_progress`,
+  which requires a host advertising `kernel_build_phase_v1` (and
+  `stop_during_initialize`). Upgrade Keystone on the host and reconnect it, or
+  remove those settings to use legacy startup timing on older hosts.
 - `source_incomplete:config`, `source_incomplete:tokenizer`,
   `source_incomplete:draft_config` (vLLM, SGLang): the model's directory on
   the host (or its draft model's) has no config file, or no tokenizer file.

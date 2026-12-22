@@ -678,6 +678,10 @@ pub fn check_honoured(
                 crate::parked_growth::ParkedGrowthLimit::parse(text)
                     .map_err(|_| invalid_value(path, &value, allowed))?;
             }
+            // ADR 0049 §3: host kernel-build timeout ceilings, as on a host.
+            if let Some(value) = map.remove("kernel_build") {
+                crate::effective::normalize_kernel_build(&value).map_err(host_error)?;
+            }
         }
         // Owner decision 2026-10-03: the memory limits take a size or a
         // share of the observed memory; the derived value stays the default.

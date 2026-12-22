@@ -84,6 +84,7 @@ fn launch(id: &str, deployment: &str, instance: u32, generation: i64, slot: u8) 
             checkpoint_tables: None,
             checkpoint_gguf: None,
             vllm_device_request_no_floor: false,
+            kernel_build_policy: None,
             unified_total_bytes: None,
             startup_bytes: None,
             startup_host_bytes: None,
@@ -133,6 +134,7 @@ fn restore(owner: &MemberCommand, id: &str) -> MemberCommand {
         MemberAction::Restore {
             owned_handle: owner.identity.command_id.clone(),
             checkpoint_digest: String::new(),
+            kernel_build_policy: None,
         },
     )
 }

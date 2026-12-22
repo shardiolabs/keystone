@@ -195,6 +195,19 @@ pub trait LifecyclePort: Send + Sync {
         Ok(1)
     }
 
+    /// ADR 0049 §3: true when any active start for `deployment` is currently
+    /// in the `building_kernels` phase (prompts HTTP 503 `model_building_kernels`
+    /// with `Retry-After: 5` instead of holding inference requests for hours).
+    fn is_building_kernels(&self, _deployment: &str) -> bool {
+        false
+    }
+
+    /// ADR 0049 §3: watch channel bumped whenever any deployment's startup
+    /// phase changes, so waiting callers wake promptly when compilation begins.
+    fn subscribe_startup_phase(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
+
     /// One deployment's current record.
     fn get_deployment(&self, id: &str) -> Result<Option<DeploymentRow>, LifecycleFault>;
 

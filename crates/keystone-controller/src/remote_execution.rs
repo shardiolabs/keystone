@@ -465,6 +465,35 @@ impl RemoteEngine {
                 MemberAction::Restore {
                     owned_handle,
                     checkpoint_digest,
+                    // ADR 0049 §8 (I1): only `restart_only` respawning wakes
+                    // (which have no retained engine process) can compile
+                    // kernels; deep / host-backed wakes get no blanket build
+                    // allowance. Use the wake's own remaining non-build window
+                    // (from `timeouts.wake`), not `timeouts.initialize`.
+                    kernel_build_policy: (!recorded.iter().any(ProcessIdentity::is_engine)
+                        && self.sessions.host_supports_kernel_build_phase(&b.host_id))
+                    .then(|| {
+                        let now_ms = keystone_protocol::now_unix_ms();
+                        let wake_budget_ms = c.deadline_ms.saturating_sub(now_ms).max(1);
+                        let own_owner = keystone_store::instances::instance_owner_id(
+                            &c.token.deployment_id,
+                            b.instance_index,
+                        );
+                        let fresh_unresident = self.owner.lock().ok().and_then(|o| {
+                            o.store()
+                                .unresident_pool_committed_bytes(&b.host_id, Some(&own_owner))
+                                .ok()
+                        });
+                        b.plan.kernel_build_policy.clone().map(|mut policy| {
+                            policy.non_build_budget_ms = wake_budget_ms;
+                            policy.pool_lease_id = c.token.operation_id.clone();
+                            if let Some(unres) = fresh_unresident {
+                                policy.unresident_pool_committed_bytes = unres;
+                            }
+                            policy
+                        })
+                    })
+                    .flatten(),
                 }
             },
         };
@@ -1336,6 +1365,14 @@ fn launch_evidence(result: &pb::MemberExecutionResult) -> Result<(), RuntimeErro
         };
         return Err(RuntimeError::LaunchFailed(reason));
     }
+    // ADR 0049 §§4, 6: typed alive build-phase failure (`kernel_build_stalled`
+    // or `kernel_build_timeout`) with cleanup still owed.
+    if !result.build_terminal_cause.is_empty() {
+        return Err(RuntimeError::Uncertain(format!(
+            "{}: host reported kernel build failure; cleanup pending",
+            result.build_terminal_cause
+        )));
+    }
     Err(RuntimeError::Uncertain(
         "remote model readiness is unproven".into(),
     ))
@@ -1527,7 +1564,17 @@ impl crate::coordinator::ExecutionBindings for RemoteProfileBindings {
             &work.effective().host.name,
             capabilities::STARTUP_HOST_BYTES,
         );
-        let launch = remote_launch(&self.owner, &self.controller_id, work, host_takes_split)?;
+        // ADR 0049 §6: whether the host negotiated build-phase tracking.
+        let host_supports_build_phase = self
+            .sessions
+            .host_supports_kernel_build_phase(&work.effective().host.name);
+        let launch = remote_launch(
+            &self.owner,
+            &self.controller_id,
+            work,
+            host_takes_split,
+            host_supports_build_phase,
+        )?;
         Ok(binding(
             self.sessions.clone(),
             self.owner.clone(),
@@ -1554,6 +1601,7 @@ fn remote_launch(
     controller_id: &str,
     work: &keystone_store::ordinary_lifecycle::worker::InitializeWork,
     host_takes_split: bool,
+    host_supports_build_phase: bool,
 ) -> Result<RemoteLaunchBinding, CoordinatorError> {
     let denied = || CoordinatorError::Service("remote frozen binding unavailable".into());
     let owner = owner.lock().map_err(|_| denied())?;
@@ -1706,6 +1754,35 @@ fn remote_launch(
             keystone_domain::launch::LaunchSettings::Vllm(settings)
                 if settings.device_request_floor_pct == Some(0)
         ),
+        // ADR 0049 §§3, 5, 6: attach build-phase policy when the engine family
+        // supports build-phase tracking and the target host negotiated
+        // `kernel_build_phase_v1` + `stop_during_initialize`, including other
+        // owners' unresident commitments on this host for `MAX_JOBS` sizing.
+        kernel_build_policy: (keystone_store::kernel_build::engine_supports_build_phase(
+            work.effective().profile.engine,
+            work.effective().profile.line,
+        ) && host_supports_build_phase)
+            .then(|| {
+                let host_kb = &work.effective().host.kernel_build;
+                let timeouts = &work.effective().timeouts;
+                let own_owner = keystone_store::instances::instance_owner_id(
+                    &work.fence().deployment_id,
+                    work.instance_index(),
+                );
+                let unresident_other = owner
+                    .store()
+                    .unresident_pool_committed_bytes(host, Some(&own_owner))
+                    .unwrap_or(0);
+                keystone_domain::kernel_build::KernelBuildPolicy {
+                    non_build_budget_ms: timeouts.initialize_ms.max(1),
+                    no_progress_limit_ms: timeouts.effective_kernel_build_no_progress_ms(host_kb),
+                    build_safety_bound_ms: timeouts.effective_kernel_build_ms(host_kb),
+                    pool_lease_id: work.operation_id().to_owned(),
+                    group_local_rank_share: 1,
+                    unresident_pool_committed_bytes: unresident_other,
+                    explicit_settings: timeouts.has_explicit_kernel_build(),
+                }
+            }),
         // Owner decision 2026-09-23: the peak this launch reserved. ADR
         // 0019 §3: on a discrete GPU measured per domain, the card's and
         // host RAM's apart, so the host charges each where it belongs.
@@ -2081,6 +2158,7 @@ mod tests {
                 checkpoint_tables: None,
                 checkpoint_gguf: None,
                 vllm_device_request_no_floor: false,
+                kernel_build_policy: None,
                 startup_bytes: None,
                 startup_host_bytes: None,
                 lmcache: None,
@@ -2367,7 +2445,7 @@ mod tests {
             None,
         );
         assert_eq!(work.effective().local_tensor_parallel(), 2);
-        let launch = remote_launch(&owned, "controller", &work, true).unwrap();
+        let launch = remote_launch(&owned, "controller", &work, true, false).unwrap();
         assert_eq!(launch.plan.devices, ["gpu0", "gpu1"]);
         assert_eq!(launch.plan.checkpoint_layout, Some(layout()));
         let set = work
@@ -2405,7 +2483,7 @@ mod tests {
     fn a_remote_launch_on_one_gpu_is_unchanged() {
         let (_dir, owned, host, work) = remote_work(None, layout(), None);
         assert_eq!(work.effective().local_tensor_parallel(), 1);
-        let launch = remote_launch(&owned, "controller", &work, true).unwrap();
+        let launch = remote_launch(&owned, "controller", &work, true, false).unwrap();
         assert!(launch.plan.devices.is_empty());
         assert_eq!(launch.plan.checkpoint_layout, None);
         let [claim] = work.effective().selected_devices.as_slice() else {
@@ -2424,7 +2502,7 @@ mod tests {
     fn a_remote_vllm_device_launch_carries_its_no_floor_derivation() {
         use keystone_config::effective::{resolve_effective_with_checkpoint, CheckpointFacts};
         let (_dir, owned, host, work) = remote_work(None, layout(), None);
-        let launch = remote_launch(&owned, "controller", &work, true).unwrap();
+        let launch = remote_launch(&owned, "controller", &work, true, false).unwrap();
         assert!(launch.plan.vllm_device_request_no_floor);
         let host_document = {
             let owner = owned.lock().unwrap();
@@ -2485,7 +2563,7 @@ mod tests {
         // T54: 20 GiB of weights through the conservative non-eager loader,
         // plus 4 GiB overhead. The card's request is independent.
         let host_startup = 49_i64 << 30;
-        let launch = remote_launch(&owned, "controller", &work, true).unwrap();
+        let launch = remote_launch(&owned, "controller", &work, true, false).unwrap();
         assert!(!launch.plan.vllm_device_request_no_floor);
         assert_eq!(launch.plan.startup_bytes, Some(card));
         assert_eq!(launch.plan.startup_host_bytes, Some(host_startup));
@@ -2528,7 +2606,7 @@ mod tests {
         );
         // Without the capability the plan is the old one: the host keeps its
         // own figure.
-        let old = remote_launch(&owned, "controller", &work, false).unwrap();
+        let old = remote_launch(&owned, "controller", &work, false, false).unwrap();
         assert_eq!(old.plan.startup_host_bytes, None);
         let mut effective = resolve();
         apply_planned_startup(&mut effective, old.plan.startup_bytes, None);
@@ -2549,7 +2627,7 @@ mod tests {
             .unwrap(),
         );
         let (_dir, owned, _host, work) = remote_work(None, layout(), Some(custom));
-        let launch = remote_launch(&owned, "controller", &work, true).unwrap();
+        let launch = remote_launch(&owned, "controller", &work, true, false).unwrap();
         let frozen = work.effective().profile.custom.as_ref().unwrap();
         assert_eq!(
             launch.extraction_types,

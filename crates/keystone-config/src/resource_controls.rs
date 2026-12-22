@@ -1,4 +1,6 @@
-use crate::effective::{DomainPolicy, HostPolicy, PortRange, QueuePolicy, Sharing};
+use crate::effective::{
+    DomainPolicy, HostPolicy, KernelBuildHostPolicy, PortRange, QueuePolicy, Sharing,
+};
 use crate::parked_growth::{ParkedGrowthLimit, MAX_PERCENT};
 use crate::{ConfigError, ConfigErrorCode};
 use serde::Serialize;
@@ -17,6 +19,9 @@ pub struct ResourceControls {
     /// growth before its next park is a stop. Encoded only when stated.
     #[serde(skip_serializing_if = "ParkedGrowthLimit::is_auto")]
     pub parked_growth_limit: ParkedGrowthLimit,
+    /// ADR 0049 §3: host ceilings on deployment `timeouts.kernel_build*`.
+    #[serde(default, skip_serializing_if = "KernelBuildHostPolicy::is_default")]
+    pub kernel_build: KernelBuildHostPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -65,6 +70,37 @@ fn check_bound(path: &str, value: i64, min: i64, max: i64, unit: &str) -> Result
             path,
             format_args!("{value}{unit}"),
             format_args!("{min} to {max}{unit}"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_kernel_build_policy(
+    policy: &KernelBuildHostPolicy,
+) -> Result<(), ConfigError> {
+    let floor = keystone_domain::kernel_build::MIN_KERNEL_BUILD_NO_PROGRESS_MS;
+    check_bound(
+        "resource_policy.kernel_build.max_duration",
+        policy.max_duration_ms,
+        floor,
+        i64::MAX,
+        " ms",
+    )?;
+    check_bound(
+        "resource_policy.kernel_build.max_no_progress",
+        policy.max_no_progress_ms,
+        floor,
+        i64::MAX,
+        " ms",
+    )?;
+    if policy.max_no_progress_ms > policy.max_duration_ms {
+        return Err(combination_bound_error(
+            "resource_policy.kernel_build.max_no_progress",
+            format_args!("{} ms", policy.max_no_progress_ms),
+            format_args!(
+                "{floor} to {} ms (resource_policy.kernel_build.max_duration = {} ms)",
+                policy.max_duration_ms, policy.max_duration_ms,
+            ),
         ));
     }
     Ok(())
@@ -152,6 +188,7 @@ impl ResourceControls {
                 .map(|(id, policy)| (id.clone(), policy.sharing))
                 .collect(),
             parked_growth_limit: host.parked_growth_limit,
+            kernel_build: host.kernel_build,
         }
     }
 
@@ -281,6 +318,7 @@ impl ResourceControls {
             }
             _ => {}
         }
+        validate_kernel_build_policy(&self.kernel_build)?;
         Ok(())
     }
 }
@@ -334,6 +372,7 @@ mod tests {
             queue: controls.queue,
             model_sources: Default::default(),
             parked_growth_limit: controls.parked_growth_limit,
+            kernel_build: controls.kernel_build,
             lmcache: Default::default(),
             retention: Default::default(),
         }
@@ -375,6 +414,7 @@ mod tests {
             device_sharing: Sharing::Shared,
             device_sharing_overrides: BTreeMap::from([("gpu0".into(), Sharing::Exclusive)]),
             parked_growth_limit: ParkedGrowthLimit::Auto,
+            kernel_build: KernelBuildHostPolicy::default(),
         };
         (context, controls)
     }

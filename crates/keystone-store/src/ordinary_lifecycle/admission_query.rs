@@ -162,6 +162,10 @@ pub struct DeploymentAdmissionReport {
     pub missing_fields: Vec<String>,
     pub instances: Vec<InstanceAdmissionReport>,
     pub with_eviction: EvictionProjection,
+    /// ADR 0049 §8 / ADR 0048: cached kernel-build readiness & pool-slot facts
+    /// (zero I/O, no cache walks or host probes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_build: Option<keystone_domain::kernel_build::KernelBuildAdmissionFacts>,
 }
 
 /// Per-instance transition evaluation within one deployment's admission check.
@@ -476,6 +480,7 @@ fn evaluate_one_deployment(
                 missing_fields,
                 instances: Vec::new(),
                 with_eviction: EvictionProjection::unavailable(reason, Some(detail)),
+                kernel_build: None,
             }
         };
 
@@ -815,6 +820,8 @@ fn evaluate_one_deployment(
         )
     };
 
+    let kernel_build = cached_kernel_build_facts(tx, deployment_id, revision, &instance_reports)?;
+
     Ok(DeploymentAdmissionReport {
         api_version: "1",
         snapshot_id: meta.snapshot_id.clone(),
@@ -834,7 +841,97 @@ fn evaluate_one_deployment(
         missing_fields,
         instances: instance_reports,
         with_eviction,
+        kernel_build,
     })
+}
+
+/// ADR 0049 §8: compute read-only cached kernel-build facts for ADR 0048's
+/// start-admission query using only already-stored revision metadata and
+/// `kernel_build_slots` (zero I/O, zero cache walks, zero host probes).
+fn cached_kernel_build_facts(
+    tx: &Transaction<'_>,
+    deployment_id: &str,
+    revision: i64,
+    instances: &[InstanceAdmissionReport],
+) -> Result<Option<keystone_domain::kernel_build::KernelBuildAdmissionFacts>, AdmissionQueryError> {
+    use keystone_domain::kernel_build::{JobsSource, KernelBuildAdmissionFacts, KernelBuildNeeded};
+    let effective_json: Option<String> = tx
+        .query_row(
+            "SELECT effective_json FROM effective_revisions WHERE deployment_id=?1 AND revision=?2",
+            params![deployment_id, revision],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = effective_json else {
+        return Ok(None);
+    };
+    let Ok(effective) = decode_effective_snapshot(&raw) else {
+        return Ok(None);
+    };
+    let requires_slot = crate::kernel_build::engine_requires_build_slot(
+        effective.profile.engine,
+        effective.profile.line,
+    );
+    let supports_phase = crate::kernel_build::engine_supports_build_phase(
+        effective.profile.engine,
+        effective.profile.line,
+    );
+    let selected_host = instances
+        .iter()
+        .find_map(|i| i.selected_host.as_deref())
+        .unwrap_or(&effective.host.name);
+    let active_slot = crate::kernel_build::active_build_slot_on_host_tx(tx, selected_host)?;
+    let (pool_busy, pool_blocker_operation_id) = match active_slot {
+        Some(slot) if requires_slot && slot.deployment_id.as_deref() != Some(deployment_id) => {
+            (true, Some(slot.operation_id))
+        }
+        _ => (false, None),
+    };
+    let explicit_jobs = effective
+        .engine_env
+        .vars
+        .get("MAX_JOBS")
+        .and_then(|v| v.0.parse::<u32>().ok())
+        .filter(|j| *j > 0);
+    let (predicted_jobs, jobs_source) = match explicit_jobs {
+        Some(j) => (Some(j), Some(JobsSource::Explicit)),
+        None => (None, None),
+    };
+    if !supports_phase {
+        let summary = if requires_slot {
+            "Custom engine requires a build slot; no inferred compiler or cache contract."
+                .to_owned()
+        } else {
+            "No automatic startup kernel build for this compiled engine.".to_owned()
+        };
+        return Ok(Some(KernelBuildAdmissionFacts {
+            needed: KernelBuildNeeded::No,
+            requires_build_slot: requires_slot,
+            pool_busy,
+            pool_blocker_operation_id,
+            predicted_jobs,
+            jobs_source,
+            estimated_duration_min_ms: None,
+            estimated_duration_max_ms: None,
+            provenance: "engine_family_compiled".into(),
+            summary,
+        }));
+    }
+    // ADR 0049 §8: a Ready memory peak proves neither warm cache nor no-build;
+    // without a matching cached build graph + scoped job-second evidence, report
+    // `unknown` and "May build kernels; duration unknown."
+    Ok(Some(KernelBuildAdmissionFacts {
+        needed: KernelBuildNeeded::Unknown,
+        requires_build_slot: requires_slot,
+        pool_busy,
+        pool_blocker_operation_id,
+        predicted_jobs,
+        jobs_source,
+        estimated_duration_min_ms: None,
+        estimated_duration_max_ms: None,
+        provenance: "unobserved_cache_state".into(),
+        summary: "May build kernels; duration unknown.".into(),
+    }))
 }
 
 fn is_evictable_refusal(code: &str) -> bool {

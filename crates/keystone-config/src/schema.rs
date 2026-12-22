@@ -182,6 +182,11 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
         // ADR 0014 amendment A19: the bound on a launch's parked-charge
         // growth, as on a host.
         ("parked_growth_limit", SCALAR),
+        // ADR 0049 §3: host ceilings on deployment `timeouts.kernel_build*`.
+        (
+            "kernel_build",
+            FieldSpec::Struct(&[("max_duration", DURATION), ("max_no_progress", DURATION)]),
+        ),
     ];
     const DEVICE: FieldSpec = FieldSpec::Struct(&[("id", SCALAR), ("sharing", SCALAR)]);
     const ALLOCATION: FieldSpec = FieldSpec::Struct(&[
@@ -337,6 +342,11 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
         // ADR 0014 amendment A19: `auto`, `off`, a percentage of a launch's
         // first measured parked charge, or a size.
         ("parked_growth_limit", SCALAR),
+        // ADR 0049 §3: host ceilings on deployment `timeouts.kernel_build*`.
+        (
+            "kernel_build",
+            FieldSpec::Struct(&[("max_duration", DURATION), ("max_no_progress", DURATION)]),
+        ),
         ("observation_ttl", DURATION),
         ("device_sharing", SCALAR),
         (
@@ -806,7 +816,12 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 // beside `request_deadline`; derived when omitted.
                 (
                     "timeouts",
-                    FieldSpec::Struct(&[("initialize", DURATION), ("wake", DURATION)]),
+                    FieldSpec::Struct(&[
+                        ("initialize", DURATION),
+                        ("wake", DURATION),
+                        ("kernel_build", DURATION),
+                        ("kernel_build_no_progress", DURATION),
+                    ]),
                 ),
                 ("env", FieldSpec::Struct(NO_FIELDS)),
                 // SPEC §6.5 (ADR 0013 amendment 2026-09-23): the warm-residency

@@ -1107,6 +1107,20 @@ impl LifecyclePort for CoordinatorLifecycle {
             .read(|store| store.deployment_request_limit(deployment))
     }
 
+    fn is_building_kernels(&self, deployment: &str) -> bool {
+        self.commands
+            .startup_observations()
+            .is_building_kernels(deployment)
+    }
+
+    fn subscribe_startup_phase(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(
+            self.commands
+                .startup_observations()
+                .subscribe_phase_changes(),
+        )
+    }
+
     fn inference_body_limit(&self) -> Result<Option<usize>, LifecycleFault> {
         Ok(self.queue_policy()?.map(|policy| {
             usize::try_from(policy.max_buffered_bytes_total)

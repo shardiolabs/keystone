@@ -59,6 +59,11 @@ pub struct Capabilities {
     /// For `desktop_grant` only: `read`, `operate` or `manage`.
     #[serde(default)]
     pub grant_scope: Option<String>,
+    /// ADR 0049 §7 (amendment to ADR 0046): this role reports allowlisted
+    /// live startup-phase / kernel-build summaries on `Deployment`, `Instance`
+    /// and `Operation` from the controller's in-memory cache.
+    #[serde(default)]
+    pub kernel_build_phase: bool,
 }
 fn legacy_credential_kind() -> String {
     "unknown".into()
@@ -154,6 +159,10 @@ pub struct Deployment {
     pub operation: Option<Operation>,
     pub last_problem: Option<Problem>,
     pub actions: Vec<Action>,
+    /// ADR 0049 §7: allowlisted live startup-phase summary, zero I/O, zero
+    /// PIDs/paths/argv/env/raw diagnostics. Absent when idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<keystone_domain::kernel_build::DesktopStartupSummary>,
     pub instances: Vec<Instance>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +175,9 @@ pub struct Instance {
     pub operation: Option<Operation>,
     pub last_problem: Option<Problem>,
     pub actions: Vec<Action>,
+    /// ADR 0049 §7: allowlisted live startup-phase summary for this instance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<keystone_domain::kernel_build::DesktopStartupSummary>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Operation {
@@ -173,6 +185,10 @@ pub struct Operation {
     pub kind: String,
     pub state: String,
     pub started_at_ms: Option<i64>,
+    /// ADR 0049 §7: allowlisted live startup-phase summary for this active
+    /// start/wake operation, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup: Option<keystone_domain::kernel_build::DesktopStartupSummary>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
@@ -380,7 +396,10 @@ fn parking(deployment: &keystone_store::snapshot::DeploymentSnapshot) -> Parking
         Some(RevisionParks::Never) | None => Parking::Never,
     }
 }
-fn operation(value: Option<&LatestOperation>) -> Option<Operation> {
+fn operation(
+    value: Option<&LatestOperation>,
+    startup: Option<keystone_domain::kernel_build::DesktopStartupSummary>,
+) -> Option<Operation> {
     let value =
         value.filter(|v| matches!(v.state.as_str(), "pending" | "running") && !v.given_up)?;
     Some(Operation {
@@ -388,7 +407,48 @@ fn operation(value: Option<&LatestOperation>) -> Option<Operation> {
         kind: label(&value.kind),
         state: label(&value.state),
         started_at_ms: value.accepted_at_ms,
+        startup,
     })
+}
+
+/// ADR 0049 §7: aggregate multiple active instance observations for a
+/// deployment without summing elapsed durations into percentages or inventing
+/// unknown denominators.
+fn aggregate_deployment_startup(
+    observations: &[keystone_domain::kernel_build::StartupObservation],
+    now: i64,
+) -> Option<keystone_domain::kernel_build::DesktopStartupSummary> {
+    if observations.is_empty() {
+        return None;
+    }
+    if observations.len() == 1 {
+        return Some(observations[0].to_desktop_startup(now));
+    }
+    let primary = observations.iter().max_by_key(|obs| match obs.phase {
+        keystone_domain::kernel_build::StartupPhase::BuildingKernels => 3,
+        keystone_domain::kernel_build::StartupPhase::WaitingForBuildSlot => 2,
+        keystone_domain::kernel_build::StartupPhase::CheckingReadiness => 1,
+        keystone_domain::kernel_build::StartupPhase::Initializing => 0,
+    })?;
+    let mut summary = primary.to_desktop_startup(now);
+    let mut completed_sum: u64 = 0;
+    let mut expected_sum: Option<u64> = Some(0);
+    let mut any_completed = false;
+    for obs in observations {
+        if let Some(c) = obs.outputs_completed {
+            completed_sum = completed_sum.saturating_add(c);
+            any_completed = true;
+        }
+        expected_sum = match (expected_sum, obs.outputs_expected) {
+            (Some(acc), Some(e)) => Some(acc.saturating_add(e)),
+            _ => None,
+        };
+    }
+    if any_completed {
+        summary.outputs_completed = Some(completed_sum);
+    }
+    summary.outputs_expected = expected_sum;
+    Some(summary)
 }
 fn failure(value: Option<&LatestOperation>, last_error: Option<&str>) -> Option<Problem> {
     let code = value.and_then(|v| v.error_code.as_deref()).or(last_error)?;
@@ -706,11 +766,26 @@ fn engine_kind(engine: Engine) -> &'static str {
         Engine::Custom => "custom",
     }
 }
+#[cfg(test)]
 fn project(
     snapshot: &Snapshot,
     role: &str,
     hosts: Vec<HostInput>,
     refusals: &Refusals,
+    now: i64,
+    credential: Credential,
+) -> Status {
+    project_with_startup(snapshot, role, hosts, refusals, None, now, credential)
+}
+
+fn project_with_startup(
+    snapshot: &Snapshot,
+    role: &str,
+    hosts: Vec<HostInput>,
+    refusals: &Refusals,
+    startup_observations: Option<
+        &keystone_controller::startup_observations::StartupObservationCache,
+    >,
     now: i64,
     credential: Credential,
 ) -> Status {
@@ -773,32 +848,49 @@ fn project(
             desktop_grants: true,
             credential_kind: credential.kind().into(),
             grant_scope: credential.scope().map(str::to_owned),
+            kernel_build_phase: true,
         },
         deployments: snapshot
             .deployments
             .iter()
             .map(|d| {
                 let deployment_fresh = !d.instances.is_empty() && d.instances.iter().all(&fresh);
+                let deployment_obs = startup_observations
+                    .map(|cache| cache.for_deployment(&d.id))
+                    .unwrap_or_default();
+                let deployment_startup = aggregate_deployment_startup(&deployment_obs, now);
                 let instances: Vec<_> = d
                     .instances
                     .iter()
-                    .map(|i| Instance {
-                        id: format!("{}:{}", label(&d.id), i.index),
-                        name: format!("{} #{}", label(&d.name), i.index),
-                        index: i.index,
-                        host: i.host_id.as_deref().map(label),
-                        state: label(&i.observed_state),
-                        operation: operation(i.latest_operation.as_ref()),
-                        last_problem: refusals.get(&d.id, Some(i.index)).or_else(|| {
-                            failure(i.latest_operation.as_ref(), i.last_error.as_deref())
-                        }),
-                        actions: actions(
-                            &i.actions,
-                            &i.observed_state,
-                            false,
-                            fresh(i),
-                            Parking::Parks,
-                        ),
+                    .map(|i| {
+                        let inst_obs = startup_observations
+                            .and_then(|cache| cache.for_instance(&d.id, i.index));
+                        let inst_startup = inst_obs.as_ref().map(|obs| obs.to_desktop_startup(now));
+                        let op_startup = inst_obs.as_ref().and_then(|obs| {
+                            i.latest_operation
+                                .as_ref()
+                                .filter(|op| op.id == obs.operation_id)
+                                .map(|_| obs.to_desktop_startup(now))
+                        });
+                        Instance {
+                            id: format!("{}:{}", label(&d.id), i.index),
+                            name: format!("{} #{}", label(&d.name), i.index),
+                            index: i.index,
+                            host: i.host_id.as_deref().map(label),
+                            state: label(&i.observed_state),
+                            operation: operation(i.latest_operation.as_ref(), op_startup),
+                            last_problem: refusals.get(&d.id, Some(i.index)).or_else(|| {
+                                failure(i.latest_operation.as_ref(), i.last_error.as_deref())
+                            }),
+                            actions: actions(
+                                &i.actions,
+                                &i.observed_state,
+                                false,
+                                fresh(i),
+                                Parking::Parks,
+                            ),
+                            startup: inst_startup,
+                        }
                     })
                     .collect();
                 // Group members are also placements; never expose their rendezvous,
@@ -815,6 +907,14 @@ fn project(
                     })
                     .map(|h| label(h))
                     .collect();
+                let dep_op_startup = d.latest_operation.as_ref().and_then(|op| {
+                    let matching: Vec<_> = deployment_obs
+                        .iter()
+                        .filter(|obs| obs.operation_id == op.id)
+                        .cloned()
+                        .collect();
+                    aggregate_deployment_startup(&matching, now)
+                });
                 Deployment {
                     id: label(&d.id),
                     name: label(&d.name),
@@ -829,7 +929,7 @@ fn project(
                         .into(),
                     hosts: hosts.into_iter().collect(),
                     state: label(&d.observed_state),
-                    operation: operation(d.latest_operation.as_ref()),
+                    operation: operation(d.latest_operation.as_ref(), dep_op_startup),
                     last_problem: refusals
                         .get(&d.id, None)
                         .or_else(|| failure(d.latest_operation.as_ref(), None)),
@@ -840,6 +940,7 @@ fn project(
                         deployment_fresh,
                         parking(d),
                     ),
+                    startup: deployment_startup,
                     instances,
                 }
             })
@@ -1017,11 +1118,13 @@ fn collect(
             domains,
         });
     }
-    Ok(project(
+    let startup_observations = state.actions.commands().startup_observations();
+    Ok(project_with_startup(
         &snapshot,
         role,
         hosts,
         &state.actions.refusals,
+        Some(&startup_observations),
         now,
         credential,
     ))

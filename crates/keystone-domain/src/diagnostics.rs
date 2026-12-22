@@ -13,8 +13,26 @@ pub const MAX_REASON_BYTES: usize = 512;
 /// What a reason cut to its bound ends with, so a reader sees it was cut.
 pub const ELLIPSIS: char = '…';
 
-/// Initialize reached its deadline while owned compiler processes were observed.
+/// Initialize reached its deadline while owned compiler processes were observed,
+/// or reached the cumulative kernel build safety bound (ADR 0049 §4).
 pub const KERNEL_BUILD_TIMEOUT: &str = "kernel_build_timeout";
+
+/// ADR 0049 §4: kernel build made no observable output or compiler CPU progress
+/// within `timeouts.kernel_build_no_progress`.
+pub const KERNEL_BUILD_STALLED: &str = "kernel_build_stalled";
+
+/// ADR 0049 §5: another start or engine installation currently holds this
+/// host's physical compiler-memory build slot.
+pub const KERNEL_BUILD_POOL_BUSY: &str = "kernel_build_pool_busy";
+
+/// ADR 0049 §3: inference request answered promptly with HTTP 503 while the
+/// model's start is actively in `building_kernels`.
+pub const MODEL_BUILDING_KERNELS: &str = "model_building_kernels";
+
+/// ADR 0049 §6: explicit kernel build-phase settings requested for a host
+/// lacking `kernel_build_phase_v1`.
+pub const HOST_CAPABILITY_MISSING_KERNEL_BUILD_PHASE: &str =
+    "host_capability_missing:kernel_build_phase_v1";
 
 /// #458: the explicit KV cache grant cannot hold one full-length context.
 pub const KV_CACHE_BELOW_ONE_CONTEXT: &str = "kv_cache_below_one_context";
@@ -23,10 +41,8 @@ pub const KV_CACHE_BELOW_ONE_CONTEXT: &str = "kv_cache_below_one_context";
 /// I/O error or wedged driver); never silently fall back to CPU.
 pub const CUDA_INIT_FAILED: &str = "cuda_init_failed";
 
-/// Recognize the adapter's diagnostic, optionally inside the controller's
-/// start or wake wrappers. Engine output or rejected argument names are not
-/// diagnostic evidence.
-pub fn is_kernel_build_timeout(reason: &str) -> bool {
+/// Strip standard controller/wake wrappers around an adapter diagnostic reason.
+fn unwrap_diagnostic_reason(reason: &str) -> &str {
     let mut reason = reason;
     loop {
         let unwrapped = [
@@ -52,9 +68,31 @@ pub fn is_kernel_build_timeout(reason: &str) -> bool {
         reason = inner;
     }
     reason
+}
+
+/// Recognize the adapter's diagnostic, optionally inside the controller's
+/// start or wake wrappers. Engine output or rejected argument names are not
+/// diagnostic evidence.
+pub fn is_kernel_build_timeout(reason: &str) -> bool {
+    unwrap_diagnostic_reason(reason)
         .strip_prefix(KERNEL_BUILD_TIMEOUT)
         .and_then(|tail| tail.strip_prefix(": "))
         .is_some_and(|detail| !detail.is_empty())
+}
+
+/// ADR 0049 §4: recognize a typed `kernel_build_stalled` diagnostic, optionally
+/// inside controller or wake wrappers.
+pub fn is_kernel_build_stalled(reason: &str) -> bool {
+    unwrap_diagnostic_reason(reason)
+        .strip_prefix(KERNEL_BUILD_STALLED)
+        .and_then(|tail| tail.strip_prefix(": "))
+        .is_some_and(|detail| !detail.is_empty())
+}
+
+/// ADR 0049 §8: true when a failure reason is either `kernel_build_stalled` or
+/// `kernel_build_timeout` (never an LMCache connector failure).
+pub fn is_kernel_build_failure(reason: &str) -> bool {
+    is_kernel_build_timeout(reason) || is_kernel_build_stalled(reason)
 }
 
 /// `text` within `max_bytes` bytes: as it is when it fits, else cut on a
@@ -213,8 +251,20 @@ const HINTS: &[(&str, &str)] = &[
         "no allowed host has room without eviction; start it with --evict, or free capacity on an allowed host",
     ),
     (
+        KERNEL_BUILD_STALLED,
+        "kernel compilation made no observable output or compiler CPU progress within timeouts.kernel_build_no_progress; check the host's compiler log, cache permissions and available memory; after the deployment shows stopped, start it again (Keystone does not remove the engine's kernel cache, so completed units may be reused)",
+    ),
+    (
         KERNEL_BUILD_TIMEOUT,
-        "check that the engine's kernel cache is writable and persists between launches; Keystone does not remove it, but cannot guarantee cached builds survive; after cleanup is proven, retry this revision with --initialize-timeout for a longer Start, or set timeouts.initialize/timeouts.wake in a new revision; the host's request_deadline must permit the window",
+        "check that the engine's kernel cache is writable and persists between launches; Keystone does not remove it, but cannot guarantee cached builds survive; after cleanup is proven, retry this revision or raise timeouts.kernel_build (within the host's resource_policy.kernel_build.max_duration), or on legacy hosts retry with --initialize-timeout or raise timeouts.initialize/timeouts.wake within request_deadline",
+    ),
+    (
+        KERNEL_BUILD_POOL_BUSY,
+        "another start or engine installation currently holds this host's physical compiler-memory build slot; wait for it to finish or stop it before starting",
+    ),
+    (
+        HOST_CAPABILITY_MISSING_KERNEL_BUILD_PHASE,
+        "the host runs an older Keystone agent that does not support separate kernel build-phase budgets (kernel_build_phase_v1); upgrade the host agent, or remove explicit timeouts.kernel_build / timeouts.kernel_build_no_progress to use legacy startup bounds",
     ),
     (
         "engine_argument_rejected",
@@ -305,13 +355,15 @@ pub fn operator_hint(code: &str) -> Option<&'static str> {
 /// the reason names, else what the reason says happened to the engine, else
 /// the operation's own error code when it has a hint.
 pub fn classify(error_code: Option<&str>, reason: &str) -> Option<&'static str> {
+    if is_kernel_build_stalled(reason) {
+        return Some(KERNEL_BUILD_STALLED);
+    }
     if is_kernel_build_timeout(reason) {
         return Some(KERNEL_BUILD_TIMEOUT);
     }
-    if let Some((code, _)) = HINTS
-        .iter()
-        .find(|(code, _)| *code != KERNEL_BUILD_TIMEOUT && reason.contains(code))
-    {
+    if let Some((code, _)) = HINTS.iter().find(|(code, _)| {
+        *code != KERNEL_BUILD_TIMEOUT && *code != KERNEL_BUILD_STALLED && reason.contains(code)
+    }) {
         return Some(code);
     }
     if reason.contains("rejected argument") || reason.contains("rejected its argument") {

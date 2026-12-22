@@ -48,12 +48,14 @@ pub mod native_launch;
 pub mod operations;
 // ADR 0046 P3: controller-owned passive last observations.
 pub mod observation_cache;
+// ADR 0049 §§6–7: controller-owned live startup phase & kernel-build observations.
 pub mod ownership;
 pub mod port;
 pub mod request_leases;
 pub mod runtime;
 pub mod sequence;
 pub mod sglang_observer;
+pub mod startup_observations;
 // Review finding 15: supervisor child tasks end with their supervisor.
 mod supervised;
 // SPEC §10, ADR 0013 §8 (W10): request-driven switching.

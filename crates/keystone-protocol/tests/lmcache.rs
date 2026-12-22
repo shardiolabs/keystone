@@ -85,6 +85,7 @@ fn plan(lmcache: Option<LmcacheGrant>) -> SingleLaunchPlan {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        kernel_build_policy: None,
     }
 }
 
@@ -338,6 +339,7 @@ fn a_restart_park_claims_parked_with_the_server_group_alone() {
     let restore = with_action(MemberAction::Restore {
         owned_handle: "launch".into(),
         checkpoint_digest: String::new(),
+        kernel_build_policy: None,
     });
     let restored = pb::MemberExecutionResult {
         identity: restore.to_wire().identity,

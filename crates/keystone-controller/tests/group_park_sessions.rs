@@ -651,6 +651,7 @@ impl World {
                         checkpoint_tables: None,
                         checkpoint_gguf: None,
                         vllm_device_request_no_floor: false,
+                        kernel_build_policy: None,
                         startup_bytes: None,
                         startup_host_bytes: None,
                         lmcache: None,
@@ -719,6 +720,7 @@ impl World {
             hosts,
             observations: self.sessions.clone(),
             clock: Arc::new(|| Ok(keystone_protocol::now_unix_ms())),
+            startup_observations: Arc::default(),
         }
     }
 

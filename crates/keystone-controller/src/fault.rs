@@ -194,7 +194,11 @@ impl From<LifecycleError> for LifecycleFault {
             | LifecycleError::Rejected(_) => Self::Blocked(text),
             // ADR 0014 §7 (WE3): a digest still being measured clears on its
             // own; a checkpoint known not to match needs the operator.
-            LifecycleError::CheckpointDigestPending => Self::Unavailable(text),
+            // ADR 0049 §5: another build holds the host's physical build pool;
+            // retryable once that build finishes.
+            LifecycleError::CheckpointDigestPending | LifecycleError::BuildSlotBusy { .. } => {
+                Self::Unavailable(text)
+            }
             LifecycleError::RemovedEngine(error) => Self::RemovedEngine(error),
             LifecycleError::CheckpointMismatch
             | LifecycleError::CheckpointUnusable(_)

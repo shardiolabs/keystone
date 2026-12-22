@@ -82,11 +82,50 @@ pub enum TimeoutBasis {
 pub struct DeploymentTimeouts {
     pub initialize_ms: i64,
     pub wake_ms: i64,
-    /// T14: `declared` or `derived`, per field (`initialize`, `wake`).
+    /// ADR 0049 §3: explicit cumulative kernel build safety bound (ms).
+    /// Omitted when unset so older revisions keep their exact digest; effective
+    /// default is [`keystone_domain::kernel_build::DEFAULT_KERNEL_BUILD_MS`] (8h).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_build_ms: Option<i64>,
+    /// ADR 0049 §3: explicit kernel build inactivity limit (ms).
+    /// Omitted when unset so older revisions keep their exact digest; effective
+    /// default is [`keystone_domain::kernel_build::DEFAULT_KERNEL_BUILD_NO_PROGRESS_MS`] (10m).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_build_no_progress_ms: Option<i64>,
+    /// T14: `declared` or `derived`, per field (`initialize`, `wake`, and
+    /// `kernel_build` / `kernel_build_no_progress` when declared).
     pub provenance: BTreeMap<String, TimeoutSource>,
     /// Present when any value is derived.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub basis: Option<TimeoutBasis>,
+}
+
+impl DeploymentTimeouts {
+    /// ADR 0049 §3: effective cumulative kernel build safety bound, bounded by
+    /// host ceilings when using defaults (explicit values exceeding host
+    /// ceilings are refused at resolution and launch).
+    pub fn effective_kernel_build_ms(&self, host: &KernelBuildHostPolicy) -> i64 {
+        self.kernel_build_ms.unwrap_or(
+            keystone_domain::kernel_build::DEFAULT_KERNEL_BUILD_MS.min(host.max_duration_ms),
+        )
+    }
+
+    /// ADR 0049 §3: effective kernel build inactivity limit.
+    pub fn effective_kernel_build_no_progress_ms(&self, host: &KernelBuildHostPolicy) -> i64 {
+        let duration = self.effective_kernel_build_ms(host);
+        self.kernel_build_no_progress_ms.unwrap_or(
+            keystone_domain::kernel_build::DEFAULT_KERNEL_BUILD_NO_PROGRESS_MS
+                .min(host.max_no_progress_ms)
+                .min(duration),
+        )
+    }
+
+    /// True when the deployment explicitly declared `timeouts.kernel_build` or
+    /// `timeouts.kernel_build_no_progress`, requiring `kernel_build_phase_v1`
+    /// rather than legacy fallback on an older host (ADR 0049 §6).
+    pub fn has_explicit_kernel_build(&self) -> bool {
+        self.kernel_build_ms.is_some() || self.kernel_build_no_progress_ms.is_some()
+    }
 }
 
 /// The declared `timeouts` block.
@@ -97,6 +136,10 @@ pub(super) struct RawTimeouts {
     initialize: Option<String>,
     #[serde(default)]
     wake: Option<String>,
+    #[serde(default)]
+    kernel_build: Option<String>,
+    #[serde(default)]
+    kernel_build_no_progress: Option<String>,
 }
 
 /// The placeholder Initialize formula for `weights_bytes`, before the request
@@ -169,8 +212,35 @@ fn refuse_short_request_deadline(request_deadline_ms: i64) -> Result<(), ConfigE
     Ok(())
 }
 
-/// Resolve the `timeouts` block against the deployment's request deadline and
-/// the checkpoint facts the rest of the revision is resolved with.
+/// Parse an explicit kernel-build duration (ADR 0049 §3: decoupled from
+/// `request_deadline`, bounded by positive finite floor and optional host
+/// ceiling; larger explicit values are refused, never silently clamped).
+fn declared_kernel_build(
+    value: Option<&str>,
+    path: &str,
+    floor: i64,
+    host_ceiling: Option<i64>,
+) -> Result<Option<i64>, ConfigError> {
+    let Some(text) = value else {
+        return Ok(None);
+    };
+    let ms = parse_duration_ms(text).map_err(|e| ConfigError::new(e.code, path, e.detail))?;
+    if ms < floor {
+        return Err(invalid(path, format!("must be at least {}s", floor / 1000)));
+    }
+    if let Some(ceiling) = host_ceiling {
+        if ms > ceiling {
+            return Err(invalid(
+                path,
+                format!("must not exceed host ceiling ({}s)", ceiling / 1000),
+            ));
+        }
+    }
+    Ok(Some(ms))
+}
+
+/// Resolve the `timeouts` block against the deployment's request deadline,
+/// optional host kernel-build policy ceilings, and the checkpoint facts.
 ///
 /// ADR 0014 amendment A23: a `restart_only` deployment parks only by stopping
 /// its engine beside its LMCache server and wakes by starting the engine
@@ -181,6 +251,7 @@ fn refuse_short_request_deadline(request_deadline_ms: i64) -> Result<(), ConfigE
 pub(super) fn resolve_timeouts(
     raw: Option<&RawTimeouts>,
     request_deadline_ms: i64,
+    host_kernel_build: Option<&KernelBuildHostPolicy>,
     facts: CheckpointFacts,
     engine: Engine,
     line: crate::tensorfold_native::TensorfoldLine,
@@ -204,6 +275,52 @@ pub(super) fn resolve_timeouts(
         MIN_WAKE_MS,
         request_deadline_ms,
     )?;
+    let kernel_build_ms = declared_kernel_build(
+        raw.kernel_build.as_deref(),
+        "timeouts.kernel_build",
+        keystone_domain::kernel_build::MIN_KERNEL_BUILD_NO_PROGRESS_MS,
+        host_kernel_build.map(|p| p.max_duration_ms),
+    )?;
+    let kernel_build_no_progress_ms = declared_kernel_build(
+        raw.kernel_build_no_progress.as_deref(),
+        "timeouts.kernel_build_no_progress",
+        keystone_domain::kernel_build::MIN_KERNEL_BUILD_NO_PROGRESS_MS,
+        host_kernel_build.map(|p| p.max_no_progress_ms),
+    )?;
+    // ADR 0049 §3: `kernel_build_no_progress` must not exceed the effective
+    // absolute `kernel_build` safety bound, and `kernel_build` must be at least
+    // the effective no-progress interval.
+    let effective_duration = kernel_build_ms.unwrap_or_else(|| {
+        host_kernel_build.map_or(
+            keystone_domain::kernel_build::DEFAULT_KERNEL_BUILD_MS,
+            |h| keystone_domain::kernel_build::DEFAULT_KERNEL_BUILD_MS.min(h.max_duration_ms),
+        )
+    });
+    let effective_no_progress = kernel_build_no_progress_ms.unwrap_or_else(|| {
+        host_kernel_build.map_or(
+            keystone_domain::kernel_build::DEFAULT_KERNEL_BUILD_NO_PROGRESS_MS,
+            |h| {
+                keystone_domain::kernel_build::DEFAULT_KERNEL_BUILD_NO_PROGRESS_MS
+                    .min(h.max_no_progress_ms)
+            },
+        )
+    });
+    if let Some(no_progress) = kernel_build_no_progress_ms {
+        if no_progress > effective_duration {
+            return Err(invalid(
+                "timeouts.kernel_build_no_progress",
+                "must not exceed the effective timeouts.kernel_build bound",
+            ));
+        }
+    }
+    if let Some(duration) = kernel_build_ms {
+        if duration < effective_no_progress {
+            return Err(invalid(
+                "timeouts.kernel_build",
+                "must be at least the effective timeouts.kernel_build_no_progress interval",
+            ));
+        }
+    }
     let mut provenance = BTreeMap::new();
     let mut pick = |field: &str, declared: Option<i64>, derived: i64| match declared {
         Some(ms) => {
@@ -236,6 +353,15 @@ pub(super) fn resolve_timeouts(
         Residency::Deep | Residency::HostBacked => derived_wake_ms(weights),
     };
     let wake_ms = pick("wake", wake, derived_wake);
+    if kernel_build_ms.is_some() {
+        provenance.insert("kernel_build".to_owned(), TimeoutSource::Declared);
+    }
+    if kernel_build_no_progress_ms.is_some() {
+        provenance.insert(
+            "kernel_build_no_progress".to_owned(),
+            TimeoutSource::Declared,
+        );
+    }
     let basis = (initialize.is_none() || wake.is_none()).then_some(match weights {
         Some(_) => TimeoutBasis::CheckpointWeights,
         None => TimeoutBasis::CheckpointDigestPending,
@@ -243,6 +369,8 @@ pub(super) fn resolve_timeouts(
     Ok(DeploymentTimeouts {
         initialize_ms,
         wake_ms,
+        kernel_build_ms,
+        kernel_build_no_progress_ms,
         provenance,
         basis,
     })
@@ -263,6 +391,7 @@ pub fn validate_declared_timeouts(deployment: &serde_json::Value) -> Result<(), 
     resolve_timeouts(
         Some(&raw),
         ceiling,
+        None,
         CheckpointFacts::default(),
         Engine::Vllm,
         crate::tensorfold_native::TensorfoldLine::Python,
@@ -314,6 +443,7 @@ mod tests {
             let t = resolve_timeouts(
                 None,
                 3_600_000,
+                None,
                 CheckpointFacts {
                     weights_bytes: Some(22 * GB),
                     ..Default::default()
@@ -333,6 +463,7 @@ mod tests {
         let pending = resolve_timeouts(
             None,
             3_600_000,
+            None,
             CheckpointFacts::default(),
             Engine::Vllm,
             Python,
@@ -348,6 +479,7 @@ mod tests {
         let t = resolve_timeouts(
             None,
             300_000,
+            None,
             CheckpointFacts {
                 weights_bytes: Some(60 * GB),
                 ..Default::default()
@@ -374,7 +506,16 @@ mod tests {
             ..Default::default()
         };
         let window = |raw: Option<&RawTimeouts>, residency| {
-            resolve_timeouts(raw, 3_600_000, qwen, Engine::Sglang, Python, residency).unwrap()
+            resolve_timeouts(
+                raw,
+                3_600_000,
+                None,
+                qwen,
+                Engine::Sglang,
+                Python,
+                residency,
+            )
+            .unwrap()
         };
         let deep = window(None, Residency::Deep);
         assert_eq!(deep.wake_ms, 105_000);
@@ -387,6 +528,7 @@ mod tests {
         let declared_initialize = RawTimeouts {
             initialize: Some("1200s".into()),
             wake: None,
+            ..Default::default()
         };
         let restart = window(Some(&declared_initialize), Residency::RestartOnly);
         assert_eq!(
@@ -397,6 +539,7 @@ mod tests {
         let declared_wake = RawTimeouts {
             initialize: None,
             wake: Some("150s".into()),
+            ..Default::default()
         };
         let restart = window(Some(&declared_wake), Residency::RestartOnly);
         assert_eq!(restart.wake_ms, 150_000);
@@ -405,6 +548,7 @@ mod tests {
         let short = resolve_timeouts(
             None,
             300_000,
+            None,
             qwen,
             Engine::Sglang,
             Python,
@@ -427,10 +571,12 @@ mod tests {
             let raw = RawTimeouts {
                 initialize: Some(initialize.into()),
                 wake: Some(wake.into()),
+                ..Default::default()
             };
             let error = resolve_timeouts(
                 Some(&raw),
                 600_000,
+                None,
                 CheckpointFacts::default(),
                 Engine::Vllm,
                 Python,
@@ -447,6 +593,7 @@ mod tests {
         let t = resolve_timeouts(
             None,
             3_600_000,
+            None,
             CheckpointFacts {
                 weights_bytes: Some(0),
                 ..Default::default()
@@ -473,6 +620,7 @@ mod tests {
             let error = resolve_timeouts(
                 None,
                 deadline,
+                None,
                 CheckpointFacts::default(),
                 Engine::Vllm,
                 Python,
@@ -485,6 +633,7 @@ mod tests {
         let t = resolve_timeouts(
             None,
             MIN_INITIALIZE_MS,
+            None,
             CheckpointFacts::default(),
             Engine::Vllm,
             Python,
@@ -529,6 +678,7 @@ mod tests {
             resolve_timeouts(
                 None,
                 3_600_000,
+                None,
                 nemotron,
                 Engine::Tensorfold,
                 line,
@@ -547,6 +697,7 @@ mod tests {
         let pending = resolve_timeouts(
             None,
             3_600_000,
+            None,
             CheckpointFacts::default(),
             Engine::Tensorfold,
             Native,
@@ -554,5 +705,134 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pending.initialize_ms, PENDING_INITIALIZE_MS);
+    }
+
+    // T55 (ADR 0049 §3): kernel build timeouts are decoupled from
+    // request_deadline, bounded by 30s floor, no_progress <= duration, and
+    // host ceilings (larger explicit deployment values are refused, not clamped).
+    #[test]
+    fn kernel_build_timeouts_honor_floors_ordering_and_host_ceilings() {
+        let host = KernelBuildHostPolicy::default();
+        // Omitted values leave Option fields None (digest-preserving) with 8h/10m defaults.
+        let default_t = resolve_timeouts(
+            None,
+            600_000,
+            Some(&host),
+            CheckpointFacts::default(),
+            Engine::Vllm,
+            Python,
+            Residency::Deep,
+        )
+        .unwrap();
+        assert_eq!(default_t.kernel_build_ms, None);
+        assert_eq!(default_t.kernel_build_no_progress_ms, None);
+        assert!(!default_t.has_explicit_kernel_build());
+        assert_eq!(default_t.effective_kernel_build_ms(&host), 8 * 3_600_000);
+        assert_eq!(
+            default_t.effective_kernel_build_no_progress_ms(&host),
+            10 * 60_000
+        );
+
+        // Explicit 12h build and 30m no-progress exceed 600s request_deadline cleanly!
+        let explicit = RawTimeouts {
+            initialize: None,
+            wake: None,
+            kernel_build: Some("12h".into()),
+            kernel_build_no_progress: Some("30m".into()),
+        };
+        let resolved = resolve_timeouts(
+            Some(&explicit),
+            600_000,
+            Some(&host),
+            CheckpointFacts::default(),
+            Engine::Sglang,
+            Python,
+            Residency::Deep,
+        )
+        .unwrap();
+        assert_eq!(resolved.kernel_build_ms, Some(12 * 3_600_000));
+        assert_eq!(resolved.kernel_build_no_progress_ms, Some(30 * 60_000));
+        assert!(resolved.has_explicit_kernel_build());
+        assert_eq!(resolved.provenance["kernel_build"], TimeoutSource::Declared);
+        assert_eq!(
+            resolved.provenance["kernel_build_no_progress"],
+            TimeoutSource::Declared
+        );
+
+        // Refused when exceeding host ceilings (never silently clamped).
+        let over_duration = RawTimeouts {
+            kernel_build: Some("25h".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_timeouts(
+                Some(&over_duration),
+                600_000,
+                Some(&host),
+                CheckpointFacts::default(),
+                Engine::Vllm,
+                Python,
+                Residency::Deep,
+            )
+            .unwrap_err()
+            .path,
+            "timeouts.kernel_build"
+        );
+        let over_no_progress = RawTimeouts {
+            kernel_build_no_progress: Some("2h".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_timeouts(
+                Some(&over_no_progress),
+                600_000,
+                Some(&host),
+                CheckpointFacts::default(),
+                Engine::Vllm,
+                Python,
+                Residency::Deep,
+            )
+            .unwrap_err()
+            .path,
+            "timeouts.kernel_build_no_progress"
+        );
+        // Refused when below 30s or no_progress > duration.
+        let too_short = RawTimeouts {
+            kernel_build_no_progress: Some("29s".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_timeouts(
+                Some(&too_short),
+                600_000,
+                Some(&host),
+                CheckpointFacts::default(),
+                Engine::Vllm,
+                Python,
+                Residency::Deep,
+            )
+            .unwrap_err()
+            .path,
+            "timeouts.kernel_build_no_progress"
+        );
+        let inverted = RawTimeouts {
+            kernel_build: Some("5m".into()),
+            kernel_build_no_progress: Some("6m".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_timeouts(
+                Some(&inverted),
+                600_000,
+                Some(&host),
+                CheckpointFacts::default(),
+                Engine::Vllm,
+                Python,
+                Residency::Deep,
+            )
+            .unwrap_err()
+            .path,
+            "timeouts.kernel_build_no_progress"
+        );
     }
 }

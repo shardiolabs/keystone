@@ -375,6 +375,12 @@ pub fn apply_stated_memory(
     {
         host["resource_policy"]["parked_growth_limit"] = json!(text);
     }
+    // ADR 0049 §3: carry host kernel-build ceilings into the published host policy.
+    if let Some(kb) = stated_host["resource_policy"]["kernel_build"].as_object() {
+        if !kb.is_empty() {
+            host["resource_policy"]["kernel_build"] = Value::Object(kb.clone());
+        }
+    }
     let stated = &stated_host["resource_policy"]["memory"]["system"];
     let mut shares = Vec::new();
     for field in STATED_MEMORY_LIMITS {

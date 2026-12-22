@@ -344,7 +344,9 @@ async fn a_restarted_controller_adopts_and_settles_an_uncertain_remote_launch() 
 #[tokio::test]
 async fn a_restart_pauses_and_retries_every_adopted_uncertain_launch() {
     let (dir, owner, fence, observations) = setup().await;
-    let other = fixture::owned_source().await.other.clone();
+    // ADR 0049 §5: pair vLLM with llama.cpp so both launches arm concurrently
+    // on the same host before both lose contact and are adopted uncertain.
+    let other = deploy_llamacpp_concurrent(&owner, "remote-llama");
     let host = ScriptedHost::new(false);
     let gate = lost_remote_launch(&owner);
     // Hold both launches until each has armed, so the first one's pause does
@@ -613,6 +615,7 @@ impl crate::remote_readiness::ReadinessHosts for ScriptedReadiness {
             cache_salt_supported: false,
             lmcache: None,
             engine_tracing: String::new(),
+            build_terminal_cause: String::new(),
         };
         Box::pin(async move { session.map(|s| (s, result)).ok_or(()) })
     }
@@ -1901,6 +1904,7 @@ async fn a_remote_cancelling_lease_settles_only_on_an_idle_sample_after_the_hang
                 checkpoint_tables: None,
                 checkpoint_gguf: None,
                 vllm_device_request_no_floor: false,
+                kernel_build_policy: None,
                 startup_bytes: None,
                 startup_host_bytes: None,
                 lmcache: None,
@@ -2070,6 +2074,7 @@ async fn a_remote_cancelling_lease_settles_while_a_stop_drains() {
                 checkpoint_tables: None,
                 checkpoint_gguf: None,
                 vllm_device_request_no_floor: false,
+                kernel_build_policy: None,
                 startup_bytes: None,
                 startup_host_bytes: None,
                 lmcache: None,

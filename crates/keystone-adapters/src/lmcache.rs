@@ -902,7 +902,7 @@ impl Connector {
         error: RuntimeError,
     ) -> RuntimeError {
         if self.first_start
-            && !matches!(&error, RuntimeError::Uncertain(reason) if keystone_domain::diagnostics::is_kernel_build_timeout(reason))
+            && !matches!(&error, RuntimeError::Uncertain(reason) if keystone_domain::diagnostics::is_kernel_build_failure(reason))
         {
             self.state.set_report(LmcacheReport::Off {
                 reason: LmcacheOffReason::EngineStartFailed,

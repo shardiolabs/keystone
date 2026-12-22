@@ -301,6 +301,8 @@ struct Shared {
     /// ADR 0037 §4: the activation traces the worker's steps hang under, and
     /// the role's tracing (off until the lifecycle authority sets it).
     traces: crate::activation_trace::ActivationTraces,
+    /// ADR 0049 §§6–7: controller-owned live startup phase and build progress cache.
+    startup_observations: Arc<crate::startup_observations::StartupObservationCache>,
     // Drop retained adapters and queues before releasing process ownership.
     owner: SharedCoordinatorState,
 }
@@ -341,6 +343,13 @@ enum StopDeadline {
 }
 
 impl CoordinatorCommands {
+    /// ADR 0049 §§6–7: shared live startup phase and kernel-build progress cache.
+    pub fn startup_observations(
+        &self,
+    ) -> Arc<crate::startup_observations::StartupObservationCache> {
+        self.shared.startup_observations.clone()
+    }
+
     /// Answer a read against the owned store.
     ///
     /// The coordinator owns its store exclusively behind the controller lock, so
@@ -497,7 +506,77 @@ impl CoordinatorCommands {
             hosts,
             observations: self.shared.observations.clone(),
             clock: self.shared.clock.clone(),
+            startup_observations: self.shared.startup_observations.clone(),
         })
+    }
+
+    /// ADR 0049 §5 (B2): read-only check whether the target deployment requires
+    /// a physical build-pool slot that is currently held on any of `hosts` by
+    /// another operation. Used before victim eviction in `--evict` / switching.
+    /// ADR 0049 §5 (B2): read-only check whether any target host's physical
+    /// build-pool slot is currently held by another operation for a deployment
+    /// whose engine requires a build slot. Fails closed on lock/store errors
+    /// so eviction never runs blindly when slot state cannot be read.
+    pub(crate) fn build_slot_busy_for_target(
+        &self,
+        target: &str,
+        hosts: &[String],
+    ) -> Result<Option<String>, String> {
+        let owner =
+            self.shared.owner.lock().map_err(|_| {
+                "controller state unavailable while checking build slots".to_owned()
+            })?;
+        let store = owner.store();
+        let snap = store
+            .snapshot()
+            .map_err(|e| format!("store snapshot failed while checking build slots: {e}"))?;
+        let Some(dep) = snap
+            .deployments
+            .iter()
+            .find(|d| d.id == target || d.name == target)
+        else {
+            return Ok(None);
+        };
+        let requires_slot = match dep
+            .revision
+            .parse::<i64>()
+            .ok()
+            .map(|rev| store.effective_deployment(&dep.id, rev))
+        {
+            Some(Ok(Some(eff))) => keystone_store::kernel_build::engine_requires_build_slot(
+                eff.profile.engine,
+                eff.profile.line,
+            ),
+            Some(Ok(None)) | None => dep.revision_summary.is_some_and(|(engine, _)| {
+                !matches!(engine, keystone_config::engine_policy::Engine::Llamacpp)
+            }),
+            Some(Err(e)) => {
+                return Err(format!(
+                    "failed to read effective deployment while checking build slots: {e}"
+                ))
+            }
+        };
+        if !requires_slot {
+            return Ok(None);
+        }
+        let slots = store
+            .active_build_slots()
+            .map_err(|e| format!("failed to read active build slots: {e}"))?;
+        for host in hosts {
+            if let Some(slot) = slots
+                .iter()
+                .find(|s| s.host_id == *host && s.deployment_id.as_deref() != Some(dep.id.as_str()))
+            {
+                return Ok(Some(format!(
+                    "kernel_build_pool_busy: build pool {} on host {} is held by {} {}",
+                    slot.pool_key,
+                    slot.host_id,
+                    slot.owner_kind.as_str(),
+                    slot.operation_id
+                )));
+            }
+        }
+        Ok(None)
     }
 
     /// ADR 0028 §11 (decided 2026-10-06): the request-stall probes running
@@ -2056,6 +2135,7 @@ impl OwnedCoordinator {
             groups,
             stalls: Default::default(),
             traces: Default::default(),
+            startup_observations: crate::startup_observations::StartupObservationCache::new(),
         });
         // ADR 0047: wake the scheduler immediately when the role hold is released.
         // Hold a Weak reference so the listener never forms an Arc cycle with
@@ -2370,6 +2450,8 @@ impl Shared {
             LifecycleError::Sql(_) | LifecycleError::CorruptStoredData
         ) {
             self.fail_locked(owner, error.to_string())
+        } else if matches!(error, LifecycleError::BuildSlotBusy { .. }) {
+            CoordinatorError::Deferred(keystone_domain::diagnostics::KERNEL_BUILD_POOL_BUSY.into())
         } else {
             CoordinatorError::Service(error.to_string())
         }
@@ -2906,6 +2988,98 @@ pub(super) fn step_code(error: &CoordinatorError) -> &'static str {
     }
 }
 
+/// ADR 0049 §§3, 6: await an Initialize execution while pausing the non-build
+/// timeout whenever `StartupObservationCache` reports `BuildingKernels` for
+/// `(deployment_id, instance_index)`, bounded by the finite `total_envelope`.
+/// When no build phase is active (or for non-build-phase engines / FakeEngine),
+/// expires promptly at `non_build_budget`.
+pub(crate) async fn await_with_build_pause<F, T>(
+    fut: F,
+    non_build_budget: Duration,
+    total_envelope: Duration,
+    build_watch: Option<(
+        Arc<crate::startup_observations::StartupObservationCache>,
+        String,
+        u32,
+    )>,
+) -> Result<T, tokio::time::error::Elapsed>
+where
+    F: std::future::Future<Output = T>,
+{
+    let Some((cache, deployment_id, instance_index)) = build_watch else {
+        return tokio::time::timeout(non_build_budget, fut).await;
+    };
+    tokio::pin!(fut);
+    let mut non_build_used = Duration::ZERO;
+    let mut total_used = Duration::ZERO;
+    let mut last_tick = tokio::time::Instant::now();
+    let mut phase_rx = cache.subscribe_phase_changes();
+    let mut ticker = tokio::time::interval(Duration::from_millis(50));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        // ADR 0049 §6 (B3): require a FRESH BuildingKernels observation so
+        // disconnected/stale reports never pause the non-build clock forever.
+        let is_building = cache.is_instance_building_kernels(
+            &deployment_id,
+            instance_index,
+            keystone_protocol::now_unix_ms(),
+        );
+        let remaining_total = total_envelope.saturating_sub(total_used);
+        if remaining_total.is_zero() {
+            return tokio::time::timeout(Duration::ZERO, std::future::pending::<T>()).await;
+        }
+        let step_budget = if is_building {
+            remaining_total
+        } else {
+            let remaining_non_build = non_build_budget.saturating_sub(non_build_used);
+            if remaining_non_build.is_zero() {
+                return tokio::time::timeout(Duration::ZERO, std::future::pending::<T>()).await;
+            }
+            remaining_non_build.min(remaining_total)
+        };
+        let sleep = tokio::time::sleep(step_budget);
+        tokio::pin!(sleep);
+        tokio::select! {
+            biased;
+            output = &mut fut => return Ok(output),
+            _ = &mut sleep => {
+                let now = tokio::time::Instant::now();
+                let delta = now.saturating_duration_since(last_tick);
+                last_tick = now;
+                total_used = total_used.saturating_add(delta);
+                if !is_building {
+                    non_build_used = non_build_used.saturating_add(delta);
+                }
+                if total_used >= total_envelope || (!is_building && non_build_used >= non_build_budget) {
+                    return tokio::time::timeout(Duration::ZERO, std::future::pending::<T>()).await;
+                }
+            }
+            _ = ticker.tick() => {
+                let now = tokio::time::Instant::now();
+                let delta = now.saturating_duration_since(last_tick);
+                last_tick = now;
+                total_used = total_used.saturating_add(delta);
+                if !is_building {
+                    non_build_used = non_build_used.saturating_add(delta);
+                }
+            }
+            changed = phase_rx.changed() => {
+                let now = tokio::time::Instant::now();
+                let delta = now.saturating_duration_since(last_tick);
+                last_tick = now;
+                total_used = total_used.saturating_add(delta);
+                if !is_building {
+                    non_build_used = non_build_used.saturating_add(delta);
+                }
+                if changed.is_err() {
+                    // Sender dropped; fall back to finite remaining budget.
+                }
+            }
+        }
+    }
+}
+
 async fn drive(
     shared: &Arc<Shared>,
     work: &InitializeWork,
@@ -2967,6 +3141,53 @@ async fn drive(
     let step = work.step_id().to_owned();
     let ttl = controls.observation_ttl_ms;
     let max_parked = controls.max_parked as usize;
+    // ADR 0049 §5 (B2): check read-only whether the host's physical build pool
+    // is already held by another build or engine installation BEFORE reclaiming
+    // any parked victims. A start that must wait for the build slot never stops
+    // parked neighbors prematurely.
+    if keystone_store::kernel_build::engine_requires_build_slot(
+        work.effective().profile.engine,
+        work.effective().profile.line,
+    ) {
+        let check_host = work.effective().host.name.clone();
+        let fallback_domains = work.effective().host.domains.clone();
+        let op_id = work.operation_id().to_owned();
+        let busy_slot = shared
+            .with_owner(move |owner| {
+                let live_domains = owner
+                    .store()
+                    .resource_policy(&check_host)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.controls.domains);
+                let domains = live_domains.as_ref().unwrap_or(&fallback_domains);
+                let check_pool =
+                    keystone_store::kernel_build::pool_key_for_domains(&check_host, domains);
+                owner
+                    .store()
+                    .active_build_slot_for_pool(&check_host, &check_pool)
+                    .map_err(|e| CoordinatorError::Service(e.to_string()))
+            })
+            .await?;
+        if let Some(holder) = busy_slot.filter(|s| s.operation_id != op_id) {
+            let now_ms = (shared.clock)().unwrap_or(0);
+            shared.startup_observations.record(
+                keystone_domain::kernel_build::StartupObservation::waiting_for_build_slot(
+                    op_id,
+                    work.fence().deployment_id.clone(),
+                    work.instance_index(),
+                    work.fence().generation,
+                    holder.operation_id,
+                    now_ms.saturating_sub(holder.acquired_at_ms),
+                    now_ms,
+                ),
+            );
+            reserve.fail("deferred");
+            return Err(CoordinatorError::Deferred(
+                keystone_domain::diagnostics::KERNEL_BUILD_POOL_BUSY.into(),
+            ));
+        }
+    }
     // SPEC §6.5 (W5): a start that does not fit first reclaims the least
     // recently parked instances on its host; it waits, planned, meanwhile.
     let (reclaim_step, reclaim_observed, reclaim_limits, reclaim_residents) = (
@@ -3000,7 +3221,7 @@ async fn drive(
         return Err(CoordinatorError::Stopped("shutdown before arm".into()));
     }
     remaining(shared, work.deadline_ms())?;
-    let (result, context) = shared
+    let (result, context) = match shared
         .read(move |owner, now| {
             owner.store().arm_initialize_with_residents(
                 owner.session(),
@@ -3015,7 +3236,44 @@ async fn drive(
                 &residents,
             )
         })
-        .await?;
+        .await
+    {
+        Ok(armed) => armed,
+        Err(CoordinatorError::Deferred(ref code))
+            if code == keystone_domain::diagnostics::KERNEL_BUILD_POOL_BUSY =>
+        {
+            let now_ms = (shared.clock)().unwrap_or(0);
+            let slot_holder = shared
+                .owner
+                .lock()
+                .ok()
+                .and_then(|o| o.store().active_build_slots().ok())
+                .and_then(|slots| {
+                    slots
+                        .into_iter()
+                        .find(|s| s.host_id == work.effective().host.name)
+                });
+            let (holder_op, elapsed) = slot_holder
+                .map(|s| (s.operation_id, now_ms.saturating_sub(s.acquired_at_ms)))
+                .unwrap_or_else(|| ("active_build".into(), 0));
+            shared.startup_observations.record(
+                keystone_domain::kernel_build::StartupObservation::waiting_for_build_slot(
+                    work.operation_id().to_owned(),
+                    work.fence().deployment_id.clone(),
+                    work.instance_index(),
+                    work.fence().generation,
+                    holder_op,
+                    elapsed,
+                    now_ms,
+                ),
+            );
+            reserve.fail("deferred");
+            return Err(CoordinatorError::Deferred(
+                keystone_domain::diagnostics::KERNEL_BUILD_POOL_BUSY.into(),
+            ));
+        }
+        Err(err) => return Err(err),
+    };
     if !permits_send(&result) {
         return Err(CoordinatorError::Service(
             "recorded arm is not replay permission".into(),
@@ -3067,11 +3325,110 @@ async fn drive(
             "pre-send deadline, observation, or shutdown fence".into(),
         ));
     }
-    // Spec §4: Initialize is bounded by its own timeout. `protocol_timeout` bounds a
-    // control call to a running engine; a cold start is not one, and giving up on a
-    // loading engine after thirty seconds would kill a healthy one.
-    let bound = Duration::from_millis((work.deadline_ms() - now) as u64)
-        .min(shared.options.initialize_timeout);
+    // Spec §4 & ADR 0049 §3: Initialize is bounded by its own timeout; for
+    // build-phase-capable engines (vLLM, SGLang, Python TensorFold), wrap the
+    // execution in ADR 0049's dual-clock BuildPhaseConfig and use the finite
+    // envelope (`non_build_budget + build_safety_bound`) so active compilation
+    // is never cut off at the legacy request deadline.
+    let non_build_budget_ms = (work.deadline_ms() - now)
+        .max(1)
+        .min(i64::try_from(shared.options.initialize_timeout.as_millis()).unwrap_or(i64::MAX));
+    let build_phase_cfg = keystone_store::kernel_build::engine_supports_build_phase(
+        work.effective().profile.engine,
+        work.effective().profile.line,
+    )
+    .then(|| {
+        let host_kb = &work.effective().host.kernel_build;
+        let timeouts = &work.effective().timeouts;
+        let own_owner = keystone_store::instances::instance_owner_id(
+            &work.fence().deployment_id,
+            work.instance_index(),
+        );
+        let (recovered_checkpoint, unresident_other) = shared
+            .owner
+            .lock()
+            .ok()
+            .map(|o| {
+                let cp = o
+                    .store()
+                    .kernel_build_checkpoint(work.operation_id(), work.instance_index(), "")
+                    .ok()
+                    .flatten();
+                let unres = o
+                    .store()
+                    .unresident_pool_committed_bytes(&work.effective().host.name, Some(&own_owner))
+                    .unwrap_or(0);
+                (cp, unres)
+            })
+            .unwrap_or((None, 0));
+        let policy = keystone_domain::kernel_build::KernelBuildPolicy {
+            non_build_budget_ms,
+            no_progress_limit_ms: timeouts.effective_kernel_build_no_progress_ms(host_kb),
+            build_safety_bound_ms: timeouts.effective_kernel_build_ms(host_kb),
+            pool_lease_id: work.operation_id().to_owned(),
+            group_local_rank_share: 1,
+            unresident_pool_committed_bytes: unresident_other,
+            explicit_settings: timeouts.has_explicit_kernel_build(),
+        };
+        let obs_cache = shared.startup_observations.clone();
+        let cp_owner = shared.owner.clone();
+        keystone_adapters::kernel_builds::BuildPhaseConfig {
+            operation_id: work.operation_id().to_owned(),
+            deployment_id: work.fence().deployment_id.clone(),
+            instance_index: work.instance_index(),
+            member_name: String::new(),
+            generation: work.fence().generation,
+            binding_id: work.binding_id().to_owned(),
+            policy,
+            recovered_checkpoint,
+            on_observation: Some(Arc::new(move |obs| {
+                obs_cache.record(obs);
+            })),
+            // ADR 0049 §6 (I9): offload SQLite checkpoint write to blocking
+            // pool so the async runtime thread never blocks on `owner`.
+            on_checkpoint: Some(Arc::new(move |cp| {
+                let owner = cp_owner.clone();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn_blocking(move || {
+                        if let Ok(guard) = owner.lock() {
+                            let _ = guard.store().upsert_kernel_build_checkpoint(&cp);
+                        }
+                    });
+                }
+            })),
+            explicit_max_jobs: work.effective().engine_env.vars.contains_key("MAX_JOBS"),
+        }
+    });
+    // ADR 0049 §6 (B3, N1): register an RAII active-attempt guard under the
+    // exact member identity used on the wire (`"head"` for remote single-host
+    // bindings matching `RemoteLaunchBinding::member_id`, empty for standalone)
+    // so remote host frames are accepted ONLY for this
+    // host/operation/generation/binding and automatically cleared on EVERY exit
+    // path (completion, error, stop, panic).
+    let active_member_name = if driver.settle.is_some() {
+        "head".to_owned()
+    } else {
+        String::new()
+    };
+    let _active_obs_guard = shared.startup_observations.register_active(
+        work.fence().deployment_id.clone(),
+        work.instance_index(),
+        active_member_name,
+        crate::startup_observations::ActiveAttempt {
+            operation_id: work.operation_id().to_owned(),
+            generation: work.fence().generation,
+            binding_id: work.binding_id().to_owned(),
+            expected_host: Some(work.effective().host.name.clone()),
+        },
+    );
+    let non_build_timeout = Duration::from_millis(u64::try_from(non_build_budget_ms).unwrap_or(1));
+    let total_envelope = match &build_phase_cfg {
+        Some(cfg) => {
+            Duration::from_millis(u64::try_from(cfg.policy.total_envelope_ms()).unwrap_or(0))
+                .max(non_build_timeout)
+        }
+        None => non_build_timeout,
+    };
     let command = RuntimeCommand {
         action: RuntimeAction::Initialize,
         context,
@@ -3114,13 +3471,52 @@ async fn drive(
     // ADR 0037 §4, §6: `keystone.launch` is the engine's start; a remote
     // host's launch command carries its context.
     let launch = trace.step(keystone_trace::Name::Launch);
-    let observation = tokio::select! {
+    let has_build_phase = build_phase_cfg.is_some();
+    let exec_fut = async {
+        match build_phase_cfg {
+            Some(cfg) => {
+                keystone_adapters::kernel_builds::scope_build_phase(
+                    cfg,
+                    driver.engine.execute_persisted(&command),
+                )
+                .await
+            }
+            None => driver.engine.execute_persisted(&command).await,
+        }
+    };
+    let timed_exec = await_with_build_pause(
+        exec_fut,
+        non_build_timeout,
+        total_envelope,
+        has_build_phase.then_some((
+            shared.startup_observations.clone(),
+            work.fence().deployment_id.clone(),
+            work.instance_index(),
+        )),
+    );
+    let observation_res = tokio::select! {
         biased;
-        _ = stop.changed() => return Err(CoordinatorError::Stopped("shutdown during Initialize".into())),
-        _ = loading_stop(shared, work, &driver) => return Err(CoordinatorError::Stopped("administrative stop during Initialize".into())),
-        result = crate::activation_trace::within(launch.cx(), tokio::time::timeout(bound, driver.engine.execute_persisted(&command))) => result.map_err(|_| CoordinatorError::Service("Initialize timeout".into()))?.map_err(|e| CoordinatorError::Service(e.to_string()))?,
+        _ = stop.changed() => Err(CoordinatorError::Stopped("shutdown during Initialize".into())),
+        _ = loading_stop(shared, work, &driver) => Err(CoordinatorError::Stopped("administrative stop during Initialize".into())),
+        result = crate::activation_trace::within(launch.cx(), timed_exec) => {
+            result
+                .map_err(|_| CoordinatorError::Service("Initialize timeout".into()))
+                .and_then(|inner| inner.map_err(|e| CoordinatorError::Service(e.to_string())))
+        }
         _ = sampling => unreachable!("sampling never ends"),
     };
+    let observation = match observation_res {
+        Ok(obs) => obs,
+        Err(err) => {
+            shared
+                .startup_observations
+                .clear_instance(&work.fence().deployment_id, work.instance_index());
+            return Err(err);
+        }
+    };
+    shared
+        .startup_observations
+        .clear_instance(&work.fence().deployment_id, work.instance_index());
     launch.completed();
     // ADR 0037 §4: `keystone.readiness` is the launch's readiness proved and
     // recorded: its ranks and listeners checked, the owned launch and the
@@ -3552,6 +3948,7 @@ async fn drive_group(
         hosts: hosts.clone(),
         observations: shared.observations.clone(),
         clock: shared.clock.clone(),
+        startup_observations: shared.startup_observations.clone(),
     };
     // No child task: shutdown drops the activation; a dispatched member keeps
     // its charge and the armed step is recorded uncertain.
@@ -3971,6 +4368,7 @@ async fn drive_group_residency(
         hosts: hosts.clone(),
         observations: shared.observations.clone(),
         clock: shared.clock.clone(),
+        startup_observations: shared.startup_observations.clone(),
     };
     let outcome = tokio::select! {
         biased;
@@ -4327,6 +4725,96 @@ async fn execute_residency(
     let deadline = tokio::time::Instant::now() + bound;
     let canary_context = context.clone();
     let restore = work.kind == ResidencyKind::Restore;
+    // ADR 0049 §8 (I1): a `restart_only` respawning wake (whose retained
+    // identities carry no engine process) receives the same build-phase clocks
+    // and observation tracking, using the wake's own `bound` as its non-build
+    // budget. Ordinary deep/host-backed restores keep the existing wake bound.
+    let is_respawning_wake = restore
+        && matches!(
+            &context.identities,
+            keystone_domain::completion::ExecutionIdentities::Retained(ids)
+                if !ids.iter().any(keystone_domain::completion::ProcessIdentity::is_engine)
+        );
+    let wake_build_cfg = if is_respawning_wake {
+        let wake_effective = shared.owner.lock().ok().and_then(|o| {
+            let eff = o
+                .store()
+                .effective_deployment(&work.deployment_id, context.token.revision)
+                .ok()
+                .flatten()?;
+            let own_owner =
+                keystone_store::instances::instance_owner_id(&work.deployment_id, work.instance);
+            let unres = o
+                .store()
+                .unresident_pool_committed_bytes(&work.host, Some(&own_owner))
+                .unwrap_or(0);
+            Some((eff, unres))
+        });
+        wake_effective.and_then(|(effective, unresident_other)| {
+            let host_kb = &effective.host.kernel_build;
+            let timeouts = &effective.timeouts;
+            keystone_store::kernel_build::engine_supports_build_phase(
+                effective.profile.engine,
+                effective.profile.line,
+            )
+            .then(|| {
+                let wake_budget_ms = i64::try_from(bound.as_millis()).unwrap_or(1).max(1);
+                let policy = keystone_domain::kernel_build::KernelBuildPolicy {
+                    non_build_budget_ms: wake_budget_ms,
+                    no_progress_limit_ms: timeouts.effective_kernel_build_no_progress_ms(host_kb),
+                    build_safety_bound_ms: timeouts.effective_kernel_build_ms(host_kb),
+                    pool_lease_id: context.token.operation_id.clone(),
+                    group_local_rank_share: 1,
+                    unresident_pool_committed_bytes: unresident_other,
+                    explicit_settings: timeouts.has_explicit_kernel_build(),
+                };
+                let obs_cache = shared.startup_observations.clone();
+                keystone_adapters::kernel_builds::BuildPhaseConfig {
+                    operation_id: context.token.operation_id.clone(),
+                    deployment_id: work.deployment_id.clone(),
+                    instance_index: work.instance,
+                    member_name: String::new(),
+                    generation: context.token.generation,
+                    binding_id: work.binding_id.clone(),
+                    policy,
+                    recovered_checkpoint: None,
+                    on_observation: Some(Arc::new(move |obs| {
+                        obs_cache.record(obs);
+                    })),
+                    on_checkpoint: None,
+                    explicit_max_jobs: effective.engine_env.vars.contains_key("MAX_JOBS"),
+                }
+            })
+        })
+    } else {
+        None
+    };
+    let wake_member_name = if driver.settle.is_some() {
+        "head".to_owned()
+    } else {
+        String::new()
+    };
+    let _wake_obs_guard = wake_build_cfg.as_ref().map(|_| {
+        shared.startup_observations.register_active(
+            work.deployment_id.clone(),
+            work.instance,
+            wake_member_name,
+            crate::startup_observations::ActiveAttempt {
+                operation_id: context.token.operation_id.clone(),
+                generation: context.token.generation,
+                binding_id: work.binding_id.clone(),
+                expected_host: Some(work.host.clone()),
+            },
+        )
+    });
+    let wake_total_envelope = wake_build_cfg
+        .as_ref()
+        .map(|cfg| {
+            Duration::from_millis(u64::try_from(cfg.policy.total_envelope_ms()).unwrap_or(0))
+                .max(bound)
+        })
+        .unwrap_or(bound);
+    let has_wake_build = wake_build_cfg.is_some();
     // ADR 0037 §4, §6: a wake's `keystone.wake` is the restore itself; a
     // park's command carries the switch release's context.
     let effect = if restore {
@@ -4334,10 +4822,32 @@ async fn execute_residency(
     } else {
         Default::default()
     };
+    let residency_fut = async {
+        match wake_build_cfg {
+            Some(cfg) => {
+                keystone_adapters::kernel_builds::scope_build_phase(
+                    cfg,
+                    residency_effect(driver, work.kind, context),
+                )
+                .await
+            }
+            None => residency_effect(driver, work.kind, context).await,
+        }
+    };
+    let timed_residency = await_with_build_pause(
+        residency_fut,
+        bound,
+        wake_total_envelope,
+        has_wake_build.then_some((
+            shared.startup_observations.clone(),
+            work.deployment_id.clone(),
+            work.instance,
+        )),
+    );
     let outcome = tokio::select! {
         biased;
         _ = stop.changed() => None,
-        result = crate::activation_trace::within(effect.cx().or(trace.cx()), tokio::time::timeout_at(deadline, residency_effect(driver, work.kind, context))) => Some(result),
+        result = crate::activation_trace::within(effect.cx().or(trace.cx()), timed_residency) => Some(result),
     };
     match &outcome {
         Some(Ok(Ok(_))) => effect.completed(),
@@ -5424,6 +5934,7 @@ async fn drive_group_cleanup(
         hosts,
         observations: shared.observations.clone(),
         clock: shared.clock.clone(),
+        startup_observations: shared.startup_observations.clone(),
     };
     let reason = recorded_reason(
         &ctx,

@@ -63,6 +63,7 @@ fn policy(owner: &SharedCoordinatorState) {
         },
         model_sources: Default::default(),
         parked_growth_limit: Default::default(),
+        kernel_build: Default::default(),
         lmcache: Default::default(),
         retention: Default::default(),
     };

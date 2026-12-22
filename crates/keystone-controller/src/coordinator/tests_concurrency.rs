@@ -59,7 +59,9 @@ fn admission_closed(sql: &rusqlite::Connection, deployment: &str) -> bool {
 #[tokio::test]
 async fn a_hung_initialize_never_holds_another_deployments_start_or_stop() {
     let (_dir, owner, fence, observations) = setup().await;
-    let other = fixture::owned_source().await.other.clone();
+    // ADR 0049 §5: llama.cpp needs no build-pool slot, so it starts and stops
+    // concurrently right beside a hung vLLM Initialize on the same host.
+    let other = deploy_llamacpp_concurrent(&owner, "quick-llama");
     let hung = Gate::new(false);
     let quick = Gate::new(false);
     quick.release.add_permits(1);
@@ -352,7 +354,9 @@ async fn a_retry_cooldown_holds_only_its_own_start() {
 #[tokio::test]
 async fn shutdown_joins_every_in_flight_initialize_and_restart_resends_none() {
     let (dir, owner, fence, observations) = setup().await;
-    let other = fixture::owned_source().await.other.clone();
+    // ADR 0049 §5: pair vLLM with llama.cpp so both launches arm concurrently
+    // on the same host before shutdown joins both.
+    let other = deploy_llamacpp_concurrent(&owner, "second-llama");
     let (a, b) = (Gate::new(false), Gate::new(false));
     let w = lane_worker(
         owner.clone(),

@@ -45,12 +45,18 @@ fn compatibility_ignores_unknown_string_actions() {
 fn legacy_capability_metadata_remains_readable_without_grant_authority() {
     let mut status = fixture("snapshot")["status"].clone();
     let capabilities = status["capabilities"].as_object_mut().unwrap();
-    for field in ["desktop_grants", "credential_kind", "grant_scope"] {
+    for field in [
+        "desktop_grants",
+        "credential_kind",
+        "grant_scope",
+        "kernel_build_phase",
+    ] {
         capabilities.remove(field);
     }
     assert!(compatible(&status, true));
     let decoded: Status = serde_json::from_value(status).unwrap();
     assert!(!decoded.capabilities.desktop_grants);
+    assert!(!decoded.capabilities.kernel_build_phase);
     assert_eq!(decoded.capabilities.credential_kind, "unknown");
     assert!(decoded.capabilities.grant_scope.is_none());
 }

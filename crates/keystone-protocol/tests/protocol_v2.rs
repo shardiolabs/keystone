@@ -37,6 +37,7 @@ fn base() -> MemberCommand {
             probe_embedding: false,
             probe_extraction: false,
             trace_parent: String::new(),
+            kernel_build_policy: None,
         })),
     })
     .unwrap()
@@ -57,6 +58,7 @@ fn restore(handle: &str) -> MemberCommand {
     with_action(MemberAction::Restore {
         owned_handle: handle.into(),
         checkpoint_digest: String::new(),
+        kernel_build_policy: None,
     })
 }
 fn wire(command: &MemberCommand) -> pb::ServerToAgent {
@@ -85,6 +87,7 @@ fn park_and_restore_roundtrip_and_are_digest_bound() {
             _ => MemberAction::Restore {
                 owned_handle: "other".into(),
                 checkpoint_digest: String::new(),
+                kernel_build_policy: None,
             },
         };
         assert!(moved.verify_digest().is_err());
@@ -97,6 +100,7 @@ fn park_and_restore_roundtrip_and_are_digest_bound() {
                 _ => MemberAction::Restore {
                     owned_handle: handle.into(),
                     checkpoint_digest: String::new(),
+                    kernel_build_policy: None,
                 },
             };
             bad.identity.payload_digest = bad.canonical_digest();
@@ -240,6 +244,7 @@ fn parked_result(command: &MemberCommand) -> pb::MemberExecutionResult {
         probe_embedding: None,
         probe_extraction: None,
         cache_salt_supported: false,
+        build_terminal_cause: String::new(),
         lmcache: None,
         engine_tracing: String::new(),
     }
@@ -765,6 +770,7 @@ fn restore_carries_a_recorded_checkpoint_digest() {
     let command = with_action(MemberAction::Restore {
         owned_handle: "launch".into(),
         checkpoint_digest: digest.clone(),
+        kernel_build_policy: None,
     });
     command.verify_digest().unwrap();
     assert_eq!(command.to_wire().restore_checkpoint_digest, digest);
@@ -777,6 +783,7 @@ fn restore_carries_a_recorded_checkpoint_digest() {
     swapped.action = MemberAction::Restore {
         owned_handle: "launch".into(),
         checkpoint_digest: format!("sha256:{}", "cd".repeat(32)),
+        kernel_build_policy: None,
     };
     assert!(swapped.verify_digest().is_err());
     assert_ne!(
@@ -1449,6 +1456,7 @@ fn extraction_startup_evidence_belongs_to_successful_extraction_launch_only() {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        kernel_build_policy: None,
     };
     let command = with_action(MemberAction::LaunchSingle(plan.clone()));
     let mut result = parked_result(&command);
@@ -1565,6 +1573,7 @@ fn cache_salt_supported_roundtrips_and_requires_usable_launch() {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        kernel_build_policy: None,
     };
     let command = with_action(MemberAction::LaunchSingle(plan));
     let mut bare = parked_result(&command);

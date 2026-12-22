@@ -87,6 +87,13 @@ pub enum GroupStoreError {
     Plan,
     #[error("group conflict: the request clashes with stored group state")]
     Conflict,
+    /// ADR 0049 §§5, 8: one of the group's physical host build pools is held by
+    /// another active build or engine installation; no member was reserved.
+    #[error("kernel_build_pool_busy: pool {pool_key} is held by {holder_summary}")]
+    BuildSlotBusy {
+        pool_key: String,
+        holder_summary: String,
+    },
 }
 
 impl From<rusqlite::Error> for GroupStoreError {
@@ -887,6 +894,17 @@ fn finish_if_settled(
                  WHERE deployment_id=?1 AND instance_index=?2 AND generation=?3)",
             params![deployment_id, instance_index, generation],
         )?;
+        // ADR 0049 §§5, 8: every member settled (undispatched or gone);
+        // release every pool build slot and checkpoint owned by this group.
+        crate::kernel_build::release_build_slots_for_instance_tx(
+            tx,
+            deployment_id,
+            instance_index,
+        )?;
+        tx.execute(
+            "DELETE FROM kernel_build_checkpoints WHERE deployment_id=?1 AND instance_index=?2",
+            params![deployment_id, i64::from(instance_index)],
+        )?;
     }
     Ok(GroupSettlement::Complete)
 }
@@ -1067,6 +1085,60 @@ impl crate::Store {
         )?;
         if u64::try_from(epoch).ok() != Some(first.expected_epoch) {
             return Err(GroupStoreError::Conflict);
+        }
+        // ADR 0049 §§5, 8: acquire the complete set of physical pool build
+        // slots atomically in stable sorted order before reserving any member's
+        // memory when the group's engine family requires a build slot.
+        let group_engine = match plan.engine() {
+            keystone_domain::group::GroupEngine::Vllm => {
+                keystone_config::engine_policy::Engine::Vllm
+            }
+            keystone_domain::group::GroupEngine::Sglang => {
+                keystone_config::engine_policy::Engine::Sglang
+            }
+            keystone_domain::group::GroupEngine::Tensorfold => {
+                keystone_config::engine_policy::Engine::Tensorfold
+            }
+        };
+        if crate::kernel_build::engine_requires_build_slot(
+            group_engine,
+            keystone_config::tensorfold_native::TensorfoldLine::Python,
+        ) {
+            let mut slot_requests = Vec::with_capacity(r.members.len());
+            for (host, _) in &r.members {
+                let pool_key = match crate::resource_policy::read_selected_policy(&tx, host)
+                    .map_err(|_| GroupStoreError::Conflict)?
+                {
+                    Some(policy) => {
+                        crate::kernel_build::pool_key_for_domains(host, &policy.controls.domains)
+                    }
+                    None => format!("host:{host}"),
+                };
+                slot_requests.push(crate::kernel_build::BuildSlotRequest {
+                    host_id: host.clone(),
+                    pool_key,
+                    owner_kind: crate::kernel_build::BuildSlotOwnerKind::Start,
+                    operation_id: first.operation_id.clone(),
+                    deployment_id: Some(r.deployment_id.clone()),
+                    instance_index: Some(r.instance_index),
+                    acquired_at_ms: now,
+                });
+            }
+            match crate::kernel_build::acquire_build_slots_tx(&tx, &slot_requests) {
+                Ok(_) => {}
+                Err(crate::kernel_build::BuildSlotError::Busy {
+                    pool_key,
+                    holder_operation_id,
+                    holder_kind,
+                    ..
+                }) => {
+                    return Err(GroupStoreError::BuildSlotBusy {
+                        pool_key,
+                        holder_summary: format!("{} {holder_operation_id}", holder_kind.as_str()),
+                    });
+                }
+                Err(crate::kernel_build::BuildSlotError::Sql(err)) => return Err(err.into()),
+            }
         }
         // ADR 0028 §12, SPEC §7: each grant is admitted against its own host's
         // context, so the ledger it sees and the parked owners it counts are

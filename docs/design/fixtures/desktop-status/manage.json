@@ -20,7 +20,8 @@
     ],
     "desktop_grants": true,
     "credential_kind": "desktop_grant",
-    "grant_scope": "manage"
+    "grant_scope": "manage",
+    "kernel_build_phase": true
   },
   "hosts": [
     {
@@ -69,7 +70,7 @@
           "refusal": {
             "kind": "refusal",
             "code": "runtime_retained",
-            "reason": "The model’s engine is still being cleaned up.",
+            "reason": "The model\u2019s engine is still being cleaned up.",
             "action": "Wait until the model shows stopped, then try again."
           }
         },
@@ -110,7 +111,7 @@
               "refusal": {
                 "kind": "refusal",
                 "code": "runtime_retained",
-                "reason": "The model’s engine is still being cleaned up.",
+                "reason": "The model\u2019s engine is still being cleaned up.",
                 "action": "Wait until the model shows stopped, then try again."
               }
             },

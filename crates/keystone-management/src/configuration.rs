@@ -119,6 +119,9 @@ pub enum ConfigurationFailure {
     ModelSourcePending,
     /// ADR 0008: the declared remote model source failed terminally.
     ModelSourceFailed,
+    /// ADR 0049 §5: another build holds the host's physical build pool;
+    /// retryable once that build finishes.
+    KernelBuildPoolBusy,
     /// ADR 0047: the role or a required host was started with `--hold` and
     /// refuses new effectful work until explicit Resume.
     StartupHeld(String),
@@ -401,6 +404,12 @@ impl ConfigurationFailure {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "checkpoint_digest_pending",
                 "The checkpoint digest is still being measured; retry shortly",
+                true,
+            ),
+            KernelBuildPoolBusy => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "kernel_build_pool_busy",
+                "Another kernel build or engine installation holds this host's build pool; waiting for it to finish",
                 true,
             ),
             CheckpointMismatch => (

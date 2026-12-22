@@ -118,6 +118,37 @@
       </section>
     {/if}
     {#if deployment.context?.warning}<p class="notice">{deployment.context.warning}</p>{/if}
+    {#if deployment.startup?.phase}
+      <section class="panel" aria-label="Kernel build status">
+        {#if deployment.startup.phase === 'waiting_for_build_slot'}
+          <p class="reason">Waiting for build slot (not serving)</p>
+          <p class="muted">Another build or engine installation holds this host’s build slot.{#if deployment.startup.pool_busy_operation} ({deployment.startup.pool_busy_operation}){/if}</p>
+        {:else if deployment.startup.observation && (deployment.startup.observation.status === 'unavailable' || deployment.startup.observation.status === 'stale' || deployment.startup.observation.age_ms > 15_000)}
+          <p class="reason">{deployment.startup.phase === 'building_kernels' ? 'Building kernels (not serving)' : `Starting — ${deployment.startup.phase.replaceAll('_', ' ')}`}</p>
+          <p class="muted">Build progress unavailable; last observation {Math.round(deployment.startup.observation.age_ms / 1000)} s ago.</p>
+        {:else if deployment.startup.phase === 'building_kernels'}
+          <p class="reason">Building kernels (not serving)</p>
+          <p>
+            {#if deployment.startup.outputs_completed != null && deployment.startup.outputs_expected != null}
+              {deployment.startup.outputs_completed} / {deployment.startup.outputs_expected} outputs in current graph
+            {:else if deployment.startup.outputs_completed != null}
+              {deployment.startup.outputs_completed} built; total unknown
+            {:else}
+              Total unknown
+            {/if}
+            {#if deployment.startup.jobs != null}
+              · {deployment.startup.jobs} {deployment.startup.jobs === 1 ? 'job' : 'jobs'}
+            {/if}
+            {#if deployment.startup.build_elapsed_ms != null}
+              · {Math.round(deployment.startup.build_elapsed_ms / 1000)} s elapsed
+            {/if}
+          </p>
+          <p class="muted">Non-build start allowance paused while building. Stop remains available.</p>
+        {:else}
+          <p class="muted">Starting — {deployment.startup.phase.replaceAll('_', ' ')}</p>
+        {/if}
+      </section>
+    {/if}
     {#if deployment.switch}<p class="notice">Making room · {deployment.switch.role === 'target' ? 'Starting after other models release memory' : `Releasing memory for ${deployment.switch.target}`} · {deployment.switch.phase.replaceAll('_', ' ')}</p>{/if}
     {#each deployment.model_sources ?? [] as source (`${source.host_id}:${source.source_key}`)}{#if source.state === 'downloading'}<div class="download panel"><div class="fact"><span>Downloading model · {source.host_id}</span><span>{gib(source.bytes_done)} of {gib(source.bytes_total)}</span></div><progress aria-label="Model download" value={source.bytes_done} max={source.bytes_total || 1}></progress></div>{/if}{/each}
 

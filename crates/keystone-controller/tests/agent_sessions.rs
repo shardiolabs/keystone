@@ -459,6 +459,7 @@ async fn certificate_expiry_closes_existing_stream_and_backpressure_is_bounded()
             probe_embedding: false,
             probe_extraction: false,
             trace_parent: String::new(),
+            kernel_build_policy: None,
         })),
     })
     .unwrap();
@@ -1332,6 +1333,7 @@ async fn a_checkpoint_mismatch_is_answered_and_the_session_stays_up() {
                 checkpoint_tables: None,
                 checkpoint_gguf: None,
                 vllm_device_request_no_floor: false,
+                kernel_build_policy: None,
                 startup_bytes: None,
                 startup_host_bytes: None,
                 lmcache: None,
@@ -1470,6 +1472,7 @@ fn launch_command(
                 checkpoint_tables: None,
                 checkpoint_gguf: None,
                 vllm_device_request_no_floor: false,
+                kernel_build_policy: None,
                 startup_bytes: None,
                 startup_host_bytes: None,
                 lmcache: None,

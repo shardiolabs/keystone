@@ -29,6 +29,7 @@ fn command() -> pb::ServerToAgent {
             probe_embedding: false,
             probe_extraction: false,
             trace_parent: String::new(),
+            kernel_build_policy: None,
         })),
     }
 }
@@ -213,6 +214,7 @@ fn group_member_launch(
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        kernel_build_policy: None,
     }
 }
 
@@ -257,6 +259,7 @@ fn single_host_launch_binds_local_resolution_and_retained_grant() {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        kernel_build_policy: None,
     });
     typed.identity.payload_digest = typed.canonical_digest();
     typed.verify_digest().unwrap();
@@ -359,6 +362,7 @@ fn ready_result(command: &MemberCommand) -> pb::MemberExecutionResult {
         probe_embedding: None,
         probe_extraction: None,
         cache_salt_supported: false,
+        build_terminal_cause: String::new(),
         lmcache: None,
         engine_tracing: String::new(),
     }
@@ -478,6 +482,7 @@ fn launch_single() -> MemberCommand {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        kernel_build_policy: None,
     });
     typed.identity.payload_digest = typed.canonical_digest();
     typed

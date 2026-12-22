@@ -166,18 +166,46 @@ fn err_json(code: &str, message: &str) -> (StatusCode, Json<serde_json::Value>) 
 
 /// SPEC §10 (T19): every 429 the router answers (a full queue, admission
 /// blocked for resources) tells the client when to retry.
+/// ADR 0049 §3: HTTP 503 `model_building_kernels` carries `Retry-After: 5`.
 async fn retry_after(mut response: axum::response::Response) -> axum::response::Response {
     if response.status() == StatusCode::TOO_MANY_REQUESTS {
         response
             .headers_mut()
             .entry(axum::http::header::RETRY_AFTER)
             .or_insert(axum::http::HeaderValue::from_static(RETRY_AFTER_SECONDS));
+    } else if response.status() == StatusCode::SERVICE_UNAVAILABLE {
+        use axum::body::HttpBody;
+        let is_small = response
+            .body()
+            .size_hint()
+            .upper()
+            .is_some_and(|n| n <= 512);
+        if is_small {
+            let (mut parts, body) = response.into_parts();
+            if let Ok(bytes) = axum::body::to_bytes(body, 512).await {
+                if bytes
+                    .windows(keystone_domain::diagnostics::MODEL_BUILDING_KERNELS.len())
+                    .any(|w| w == keystone_domain::diagnostics::MODEL_BUILDING_KERNELS.as_bytes())
+                {
+                    parts
+                        .headers
+                        .entry(axum::http::header::RETRY_AFTER)
+                        .or_insert(axum::http::HeaderValue::from_static(
+                            BUILDING_RETRY_AFTER_SECONDS,
+                        ));
+                }
+                return axum::response::Response::from_parts(parts, axum::body::Body::from(bytes));
+            }
+            return axum::response::Response::from_parts(parts, axum::body::Body::empty());
+        }
     }
     response
 }
 
 /// How long a refused client should wait before retrying (seconds).
 const RETRY_AFTER_SECONDS: &str = "1";
+/// ADR 0049 §3: Retry-After polling hint while a model is building kernels.
+const BUILDING_RETRY_AFTER_SECONDS: &str = "5";
 
 /// `GET /v1/models` — lists enabled public ids; NEVER wakes a deployment.
 /// ADR 0030 §5: each entry names the API its deployment answers, so a client

@@ -240,6 +240,11 @@ pub const OUTSIDE_GPU_PROCESSES: &str = "outside_gpu_processes";
 pub const INFERENCE_BODY_LIMITS: &str = "inference_body_limits";
 /// ADR 0047: held starts and boot-bound explicit resume across roles.
 pub const HELD_START_V1: &str = keystone_domain::hold::HELD_START_CAPABILITY;
+/// ADR 0049 §6: kernel compilation as a phase of Start (`building_kernels`),
+/// separate non-build / cumulative-build / inactivity budgets, and live
+/// startup progress observations. Requires `stop_during_initialize`.
+pub const KERNEL_BUILD_PHASE_V1: &str =
+    keystone_domain::kernel_build::KERNEL_BUILD_PHASE_CAPABILITY;
 
 /// ADR 0018: bounds on the new messages' strings and lists.
 pub const MAX_REQUEST_ID: usize = 64;
@@ -260,6 +265,7 @@ pub fn server_capabilities() -> Vec<String> {
         STOP_DURING_INITIALIZE.to_owned(),
         INFERENCE_BODY_LIMITS.to_owned(),
         HELD_START_V1.to_owned(),
+        KERNEL_BUILD_PHASE_V1.to_owned(),
     ]
 }
 
@@ -273,6 +279,9 @@ pub fn server_takes_refusal(server: &[String], reason: &str) -> bool {
     }
     if reason == keystone_domain::hold::STARTUP_HELD_CODE {
         return server.iter().any(|name| name == HELD_START_V1);
+    }
+    if reason == "kernel_build_ceiling_exceeded" {
+        return server.iter().any(|name| name == KERNEL_BUILD_PHASE_V1);
     }
     if reason.starts_with("source_incomplete:") {
         return server.iter().any(|name| name == SOURCE_INCOMPLETE);
@@ -342,6 +351,7 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (OUTSIDE_GPU_PROCESSES, Direction::HostToServer),
     (INFERENCE_BODY_LIMITS, Direction::ServerToHost),
     (HELD_START_V1, Direction::ServerToHost),
+    (KERNEL_BUILD_PHASE_V1, Direction::ServerToHost),
 ];
 
 /// What this build's agent declares: it implements every feature it knows.
@@ -499,13 +509,28 @@ pub fn required(command: &pb::ExecuteMember) -> Vec<&'static str> {
         api_needs(&plan.deployment_config, &mut needs);
         launch_feature_needs(plan, &mut needs);
     }
+    // ADR 0049 §6: carrying a kernel-build phase policy requires both
+    // `kernel_build_phase_v1` and `stop_during_initialize` on the host.
+    if command.kernel_build_policy.is_some() {
+        needs.push(STOP_DURING_INITIALIZE);
+        needs.push(KERNEL_BUILD_PHASE_V1);
+    }
     needs.sort_by_key(|need| CATALOGUE.iter().position(|(name, _)| name == need));
     // ADR 0033: a grant and `lmcache: required` both name `lmcache`.
     needs.dedup();
+    // ADR 0049 §6: when a command requires `kernel_build_phase_v1` (alongside
+    // `stop_during_initialize`), report `kernel_build_phase_v1` first so a host
+    // missing both is refused `host_capability_missing:kernel_build_phase_v1`.
+    if let Some(pos) = needs.iter().position(|&c| c == KERNEL_BUILD_PHASE_V1) {
+        if pos > 0 {
+            let cap = needs.remove(pos);
+            needs.insert(0, cap);
+        }
+    }
     needs
 }
 
-/// ADR 0017 §3: the 0.2.0 launch features apply equally to single launches
+/// ADR 0017 §3: the 0.2.0+ launch features apply equally to single launches
 /// and a group member's own launch.
 fn launch_feature_needs(plan: &pb::SingleLaunchPlan, needs: &mut Vec<&'static str>) {
     if plan.vllm_device_request_no_floor {
@@ -514,6 +539,31 @@ fn launch_feature_needs(plan: &pb::SingleLaunchPlan, needs: &mut Vec<&'static st
     if cuda_graph_phases_required(&plan.deployment_config) {
         needs.push(CUDA_GRAPH_PHASES);
     }
+    // ADR 0049 §6: explicit deployment build-phase timeouts require
+    // `kernel_build_phase_v1` + `stop_during_initialize`; never silently ignore.
+    if explicit_kernel_build_timeouts_required(&plan.deployment_config) {
+        needs.push(STOP_DURING_INITIALIZE);
+        needs.push(KERNEL_BUILD_PHASE_V1);
+    }
+}
+
+/// ADR 0049 §6: true when a deployment JSON explicitly sets
+/// `timeouts.kernel_build` or `timeouts.kernel_build_no_progress`.
+pub fn explicit_kernel_build_timeouts_required(deployment_config: &str) -> bool {
+    if !deployment_config.contains("kernel_build") {
+        return false;
+    }
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(deployment_config) else {
+        return false;
+    };
+    document
+        .get("timeouts")
+        .and_then(serde_json::Value::as_object)
+        .is_some_and(|t| {
+            t.get("kernel_build").is_some_and(|v| !v.is_null())
+                || t.get("kernel_build_no_progress")
+                    .is_some_and(|v| !v.is_null())
+        })
 }
 
 /// SPEC §15.3, #236; ADR 0017 §3: whether a deployment carries the

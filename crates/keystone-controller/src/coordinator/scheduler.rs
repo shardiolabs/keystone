@@ -717,6 +717,7 @@ impl Scheduler {
                 .await
                 .map_err(failed)?;
             if expired {
+                shared.startup_observations.clear_waiting_for_build_slot();
                 shared.changed.notify_waiters();
             }
             return Ok(());
@@ -828,7 +829,10 @@ impl Scheduler {
                     );
                     self.spawn(lane, binding, Kind::Activation, Some(permit), task);
                 }
-                InitializePoll::ExpiredUnarmed => shared.changed.notify_waiters(),
+                InitializePoll::ExpiredUnarmed => {
+                    shared.startup_observations.clear_waiting_for_build_slot();
+                    shared.changed.notify_waiters();
+                }
                 InitializePoll::Idle => break,
             }
         }
@@ -1265,6 +1269,7 @@ async fn conclude_initialize(
     let step_id = work.step_id().to_owned();
     let failure = match result {
         Ok(Ok(())) => {
+            shared.startup_observations.clear_operation(&operation_id);
             // ADR 0011 decision 5: a success resets the budget. This
             // configuration reached Ready, so the failures it took to get
             // there must not count against the next time it is started.
@@ -1291,6 +1296,9 @@ async fn conclude_initialize(
         // Review finding: the deferral is journaled once per reason, not on
         // every retry, and the hold backs off while the reason repeats.
         Ok(Err(CoordinatorError::Deferred(reason))) => {
+            if reason != keystone_domain::diagnostics::KERNEL_BUILD_POOL_BUSY {
+                shared.startup_observations.clear_operation(&operation_id);
+            }
             let (new, hold) = shared.defer(work.binding_id(), &reason);
             if new {
                 journal_failure(
@@ -1309,6 +1317,7 @@ async fn conclude_initialize(
         }
         failure => failure,
     };
+    shared.startup_observations.clear_operation(&operation_id);
     shared.forget_deferral(work.binding_id());
     let reason = match failure {
         Ok(Err(error)) => error.to_string(),

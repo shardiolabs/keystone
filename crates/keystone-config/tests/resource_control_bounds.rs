@@ -40,6 +40,7 @@ fn fixture() -> (ResourceContext, ResourceControls) {
         device_sharing: Sharing::Shared,
         device_sharing_overrides: BTreeMap::from([("gpu0".into(), Sharing::Exclusive)]),
         parked_growth_limit: ParkedGrowthLimit::Auto,
+        kernel_build: Default::default(),
     };
     (context, controls)
 }

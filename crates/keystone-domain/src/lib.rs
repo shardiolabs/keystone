@@ -6,6 +6,7 @@ pub mod gguf;
 pub mod group;
 pub mod hold;
 pub mod identity;
+pub mod kernel_build;
 pub mod latency;
 pub mod launch;
 pub mod lifecycle;

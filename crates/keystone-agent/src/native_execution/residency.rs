@@ -515,8 +515,78 @@ impl NativeHostExecution {
         // SPEC §§9.1, 13.2: the readiness this session proved for the launch,
         // held aside so a Park refused after the gate closed can give it back.
         let prior = self.ready_claim(session, &owner.identity.command_id);
-        let (outcome, evidence, held) = match self.drive(session, command, &owner, &expected).await
-        {
+        // ADR 0049 §8 (I1): when a `restart_only` Restore carries a negotiated
+        // `kernel_build_policy`, wrap its execution in `scope_build_phase` so
+        // the respawning wake enforces dual build clocks and forwards live
+        // `HostStartupObservation` frames to the server.
+        let restore_build_cfg = match &command.action {
+            MemberAction::Restore {
+                kernel_build_policy: Some(policy),
+                ..
+            } => {
+                let obs_tx = self
+                    .startup_obs_tx
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                let host_id = command.identity.member.host_id.clone();
+                let explicit_max_jobs = owner
+                    .action
+                    .launch_plan()
+                    .and_then(|plan| {
+                        serde_json::from_str::<serde_json::Value>(&plan.deployment_config).ok()
+                    })
+                    .is_some_and(|doc| {
+                        doc["engine_config"]["env"]
+                            .as_object()
+                            .is_some_and(|env| env.contains_key("MAX_JOBS"))
+                    });
+                Some(keystone_adapters::kernel_builds::BuildPhaseConfig {
+                    operation_id: command.identity.operation_id.clone(),
+                    deployment_id: command.identity.deployment_id.clone(),
+                    instance_index: command.identity.instance_index,
+                    member_name: command.identity.member.member_id.clone(),
+                    generation: command.identity.generation,
+                    binding_id: owner
+                        .action
+                        .launch_plan()
+                        .map(|p| p.binding_id.clone())
+                        .unwrap_or_default(),
+                    policy: policy.clone(),
+                    recovered_checkpoint: None,
+                    on_observation: obs_tx.map(|tx| {
+                        Arc::new(
+                            move |obs: keystone_domain::kernel_build::StartupObservation| {
+                                let wire =
+                                    keystone_protocol::execution::startup_observation_to_wire(
+                                        &host_id, &obs,
+                                    );
+                                let _ = tx.try_send(wire);
+                            },
+                        )
+                            as Arc<
+                                dyn Fn(keystone_domain::kernel_build::StartupObservation)
+                                    + Send
+                                    + Sync,
+                            >
+                    }),
+                    on_checkpoint: None,
+                    explicit_max_jobs,
+                })
+            }
+            _ => None,
+        };
+        let drive_outcome = match restore_build_cfg {
+            Some(cfg) => {
+                keystone_adapters::kernel_builds::scope_build_phase(
+                    cfg,
+                    self.drive(session, command, &owner, &expected),
+                )
+                .await
+            }
+            None => self.drive(session, command, &owner, &expected).await,
+        };
+        let (outcome, evidence, held) = match drive_outcome {
             Ok(done) => done,
             // The intent is durable and nothing proved the launch unchanged.
             Err(_) => (

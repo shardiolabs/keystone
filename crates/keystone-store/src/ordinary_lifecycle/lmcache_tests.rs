@@ -344,7 +344,10 @@ fn ports_are_leased_disjoint_and_held_until_release() {
     let a = lab.deploy("a", |_| {});
     let b = lab.deploy("b", |_| {});
     let (_, ca) = lab.start(&a, 100);
-    let (_, cb) = lab.start(&b, 100);
+    // ADR 0049 §5: bring `a` Ready first so its build slot releases while its
+    // engine and LMCache ports remain leased beside `b`.
+    lab.ready(&ca, 1000, Some(LmcacheOutcome::On), 150);
+    let (_, cb) = lab.start(&b, 150);
     let grant_a = lab
         .store
         .launch_lmcache_grant(&ca.binding_id)
@@ -377,14 +380,14 @@ fn ports_are_leased_disjoint_and_held_until_release() {
     assert_eq!(grant_a.pool_bytes, GIB);
     // Held while the binding is retained.
     let tx = lab.store.conn.unchecked_transaction().unwrap();
-    assert!(port_held(&tx, "lab", grant_a.rpc_port).unwrap());
+    assert!(port_held(&tx, "lab", grant_b.rpc_port).unwrap());
     drop(tx);
     // Released with the launch, so a later start may lease them again.
-    lab.release(&ca, Vec::new(), 200);
+    lab.release(&cb, Vec::new(), 200);
     let tx = lab.store.conn.unchecked_transaction().unwrap();
-    assert!(!port_held(&tx, "lab", grant_a.rpc_port).unwrap());
-    assert!(!port_held(&tx, "lab", grant_a.http_port).unwrap());
-    assert!(port_held(&tx, "lab", grant_b.http_port).unwrap());
+    assert!(!port_held(&tx, "lab", grant_b.rpc_port).unwrap());
+    assert!(!port_held(&tx, "lab", grant_b.http_port).unwrap());
+    assert!(port_held(&tx, "lab", grant_a.http_port).unwrap());
 }
 
 // T45 T43: a reason the store knows journals `lmcache_off` once per launch;
@@ -398,7 +401,10 @@ fn store_known_off_reasons_are_recorded_once_and_disabled_is_not() {
     });
     let parked = lab.deploy("deep", |c| c["residency"] = json!("deep"));
     let (_, cd) = lab.start(&disabled, 100);
-    let (_, cp) = lab.start(&parked, 100);
+    // ADR 0049 §5: bring `disabled` Ready so its build slot releases before
+    // `parked` arms on the same host.
+    lab.ready(&cd, 1000, None, 150);
+    let (_, cp) = lab.start(&parked, 150);
     let plan = lab.store.launch_lmcache(&cd.binding_id).unwrap().unwrap();
     assert_eq!(
         plan.planned,
@@ -2824,13 +2830,17 @@ fn admission_shrinks_an_automatic_pool_to_the_room_left_or_runs_without_lmcache(
         resources(c, "5GiB", "1GiB");
         c["lmcache_pool"] = json!("3GiB");
     });
-    lab.start(&first, 100);
+    let (_, c1) = lab.start(&first, 100);
+    // ADR 0049 §5: bring each vLLM deployment Ready before arming the next on
+    // the same host so its build slot releases while its LMCache pool stays held.
+    lab.ready(&c1, 1000, Some(LmcacheOutcome::On), 150);
     // 3 GiB of room beside its own 1 GiB: the 4 GiB default shrinks to 3.
     let second = lab.deploy("second", |c| {
         resources(c, "5GiB", "1GiB");
         c.as_object_mut().unwrap().remove("lmcache_pool");
     });
     let (_, context) = lab.start(&second, 200);
+    lab.ready(&context, 2000, Some(LmcacheOutcome::On), 250);
     let grant = lab
         .store
         .launch_lmcache_grant(&context.binding_id)

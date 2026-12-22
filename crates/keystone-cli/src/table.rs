@@ -130,6 +130,169 @@ pub fn seconds(ms: i64) -> String {
     }
 }
 
+/// Format a non-negative duration in compact human form (e.g. `18s`, `12m 20s`, `8h`).
+fn human_duration_ms(ms: i64) -> String {
+    if ms < 0 {
+        return "-".into();
+    }
+    let total_secs = ms / 1000;
+    let hours = total_secs / 3600;
+    let mins = (total_secs % 3600) / 60;
+    let secs = total_secs % 60;
+    if hours > 0 && mins == 0 && secs == 0 {
+        format!("{hours}h")
+    } else if hours > 0 && secs == 0 {
+        format!("{hours}h {mins}m")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m {secs}s")
+    } else if mins > 0 && secs == 0 {
+        format!("{mins}m")
+    } else if mins > 0 {
+        format!("{mins}m {secs}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// ADR 0049 §7: render live kernel-build / startup-phase progress lines into
+/// `status deployment` notes.
+fn append_kernel_build_notes(notes: &mut Vec<String>, startup: &Value) {
+    let Some(phase) = startup["phase"].as_str() else {
+        return;
+    };
+    if phase == "waiting_for_build_slot" {
+        let blocker = startup["pool_busy_operation"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(|b| {
+                let elapsed = startup["pool_busy_elapsed_ms"]
+                    .as_i64()
+                    .map(|ms| format!(", elapsed {}", human_duration_ms(ms)))
+                    .unwrap_or_default();
+                format!(" ({}{elapsed})", clean(b))
+            })
+            .unwrap_or_default();
+        notes.push(format!(
+            "Phase       waiting_for_build_slot — kernel_build_pool_busy{blocker}"
+        ));
+        return;
+    }
+    let obs_status = startup["observation"]["status"]
+        .as_str()
+        .unwrap_or("unavailable");
+    let obs_age_ms = startup["observation"]["age_ms"]
+        .as_i64()
+        .unwrap_or(0)
+        .max(0);
+    let stale = matches!(obs_status, "unavailable" | "stale")
+        || obs_age_ms > keystone_domain::kernel_build::OBSERVATION_STALE_AFTER_MS;
+    if phase == "building_kernels" {
+        notes.push("Phase       starting — building kernels (not serving)".into());
+    } else {
+        notes.push(format!(
+            "Phase       starting — {}",
+            clean(phase).replace('_', " ")
+        ));
+    }
+    if stale {
+        notes.push(format!(
+            "Build       Build progress unavailable; last observation {} ago",
+            human_duration_ms(obs_age_ms)
+        ));
+        return;
+    }
+    let jobs_text = match (startup["jobs"].as_u64(), startup["jobs_source"].as_str()) {
+        (Some(jobs), Some(source)) => {
+            let unit = if jobs == 1 { "job" } else { "jobs" };
+            let src = match source {
+                "automatic" => "automatic",
+                "explicit_env" => "explicit env",
+                _ => "unavailable",
+            };
+            format!("{jobs} {unit} ({src})")
+        }
+        _ => "jobs unknown".into(),
+    };
+    if phase == "building_kernels" {
+        match (
+            startup["outputs_completed"].as_u64(),
+            startup["outputs_expected"].as_u64(),
+        ) {
+            (Some(done), Some(total)) => {
+                notes.push(format!(
+                    "Build       {done} / {total} outputs in current graph; {jobs_text}"
+                ));
+            }
+            (Some(done), None) => {
+                notes.push(format!(
+                    "Build       {done} built; total unknown; {jobs_text}"
+                ));
+            }
+            (None, _) => {
+                notes.push(format!("Build       total unknown; {jobs_text}"));
+            }
+        }
+        let build_elapsed = startup["build_elapsed_ms"]
+            .as_i64()
+            .map(human_duration_ms)
+            .unwrap_or_else(|| "0s".into());
+        let output_part = startup["last_output_age_ms"]
+            .as_i64()
+            .map(|age| format!("; last output {} ago", human_duration_ms(age)))
+            .unwrap_or_default();
+        let cpu_part = startup["last_cpu_progress_age_ms"]
+            .as_i64()
+            .map(|age| format!("; compiler CPU advanced {} ago", human_duration_ms(age)))
+            .unwrap_or_else(|| {
+                if startup["outputs_expected"].is_null() {
+                    "; no completion estimate available".into()
+                } else {
+                    String::new()
+                }
+            });
+        notes.push(format!(
+            "Building    {build_elapsed}{output_part}{cpu_part}"
+        ));
+    }
+    if let (Some(used), Some(budget)) = (
+        startup["non_build_elapsed_ms"].as_i64(),
+        startup["non_build_budget_ms"].as_i64(),
+    ) {
+        let suffix = if phase == "building_kernels" {
+            "; paused while building"
+        } else {
+            ""
+        };
+        notes.push(format!(
+            "Non-build   {} used of {}{suffix}",
+            human_duration_ms(used),
+            human_duration_ms(budget),
+        ));
+    }
+    if let (Some(no_prog), Some(bound)) = (
+        startup["no_progress_limit_ms"].as_i64(),
+        startup["build_safety_bound_ms"].as_i64(),
+    ) {
+        notes.push(format!(
+            "Limits      no-progress {}; build safety bound {}",
+            human_duration_ms(no_prog),
+            human_duration_ms(bound),
+        ));
+    }
+    let cache_reuse = startup["cache_reuse"].as_str().unwrap_or("unverified");
+    notes.push(format!(
+        "Observation {} old; engine cache reuse: {}",
+        human_duration_ms(obs_age_ms),
+        clean(cache_reuse),
+    ));
+    if phase == "building_kernels" {
+        notes.push(
+            "Note        Stop remains available. Other starts on this memory pool wait for this build."
+                .into(),
+        );
+    }
+}
+
 /// A host by name; its id when the inventory has no name for it.
 pub fn host_label(id: &str, names: &HostNames) -> String {
     names.get(id).cloned().unwrap_or_else(|| id.to_owned())
@@ -626,6 +789,9 @@ fn status(value: &Value, names: &HostNames) -> String {
     if let Some(note) = startup_over_limit(&d["startup"], names) {
         notes.push(format!("Startup     {note}"));
     }
+    // ADR 0049 §7: live startup-phase / kernel-build progress, shared with the
+    // management snapshot and desktop status.
+    append_kernel_build_notes(&mut notes, &d["startup"]);
     // ADR 0014 §7 (found live on a 16 GB card): a checkpoint that measured
     // to its digest but whose weights do not resolve the revision says why,
     // not that it could not be measured.
@@ -2593,5 +2759,113 @@ Group of instance 0: vllm, TP 2 x PP 1 on 2 hosts
         .unwrap();
         assert!(!sanitized.contains('\x1b'));
         assert_eq!(sanitized.lines().count(), 1);
+    }
+
+    // T55 (ADR 0049 §7): status deployment renders building_kernels (known and
+    // unknown total), stale observations, and waiting_for_build_slot honestly.
+    #[test]
+    fn kernel_build_status_notes_render_known_unknown_stale_and_slot_wait() {
+        let mut known_notes = Vec::new();
+        append_kernel_build_notes(
+            &mut known_notes,
+            &json!({
+                "phase": "building_kernels",
+                "build_elapsed_ms": 740_000,
+                "non_build_elapsed_ms": 35_000,
+                "non_build_budget_ms": 740_000,
+                "no_progress_limit_ms": 600_000,
+                "build_safety_bound_ms": 28_800_000,
+                "outputs_completed": 79,
+                "outputs_expected": 97,
+                "jobs": 5,
+                "jobs_source": "automatic",
+                "last_output_age_ms": 18_000,
+                "last_cpu_progress_age_ms": 1_000,
+                "observation": {"status": "available", "age_ms": 1_000},
+                "cache_reuse": "unverified",
+            }),
+        );
+        let joined = known_notes.join("\n");
+        assert!(
+            joined.contains("starting — building kernels (not serving)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("79 / 97 outputs in current graph; 5 jobs (automatic)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("12m 20s; last output 18s ago; compiler CPU advanced 1s ago"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("35s used of 12m 20s; paused while building"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("no-progress 10m; build safety bound 8h"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("Observation 1s old; engine cache reuse: unverified"),
+            "{joined}"
+        );
+
+        let mut unknown_notes = Vec::new();
+        append_kernel_build_notes(
+            &mut unknown_notes,
+            &json!({
+                "phase": "building_kernels",
+                "build_elapsed_ms": 2_640_000,
+                "outputs_completed": 79,
+                "outputs_expected": null,
+                "jobs": 1,
+                "jobs_source": "automatic",
+                "observation": {"status": "available", "age_ms": 1_000},
+                "cache_reuse": "unverified",
+            }),
+        );
+        let unknown_joined = unknown_notes.join("\n");
+        assert!(
+            unknown_joined.contains("79 built; total unknown; 1 job (automatic)"),
+            "{unknown_joined}"
+        );
+        assert!(
+            unknown_joined.contains("no completion estimate available"),
+            "{unknown_joined}"
+        );
+
+        let mut stale_notes = Vec::new();
+        append_kernel_build_notes(
+            &mut stale_notes,
+            &json!({
+                "phase": "building_kernels",
+                "observation": {"status": "available", "age_ms": 45_000},
+            }),
+        );
+        assert!(
+            stale_notes
+                .join("\n")
+                .contains("Build progress unavailable; last observation 45s ago"),
+            "{stale_notes:?}"
+        );
+
+        let mut waiting_notes = Vec::new();
+        append_kernel_build_notes(
+            &mut waiting_notes,
+            &json!({
+                "phase": "waiting_for_build_slot",
+                "pool_busy_operation": "start op-123\x1b[31m\nforged",
+                "pool_busy_elapsed_ms": 120_000,
+            }),
+        );
+        let waiting = waiting_notes.join("\n");
+        assert!(
+            waiting.contains("waiting_for_build_slot — kernel_build_pool_busy"),
+            "{waiting}"
+        );
+        assert!(waiting.contains("elapsed 2m"), "{waiting}");
+        assert!(!waiting.contains('\x1b'));
+        assert_eq!(waiting.lines().count(), 1);
     }
 }

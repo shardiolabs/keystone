@@ -347,6 +347,7 @@ impl Fixture {
                 checkpoint_tables: None,
                 checkpoint_gguf: None,
                 vllm_device_request_no_floor: false,
+                kernel_build_policy: None,
                 unified_total_bytes: effective
                     .engine_config
                     .memory()

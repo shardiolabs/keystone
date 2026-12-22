@@ -82,6 +82,7 @@ pub(super) async fn settle_failed_group(
                 hosts,
                 observations: shared.observations.clone(),
                 clock: shared.clock.clone(),
+                startup_observations: shared.startup_observations.clone(),
             };
             let reason = recorded_reason(
                 &ctx,
@@ -343,7 +344,9 @@ async fn conclude(
         }
         _ => None,
     };
-    let code = if keystone_domain::diagnostics::is_kernel_build_timeout(reason) {
+    let code = if keystone_domain::diagnostics::is_kernel_build_stalled(reason) {
+        keystone_domain::diagnostics::KERNEL_BUILD_STALLED.to_owned()
+    } else if keystone_domain::diagnostics::is_kernel_build_timeout(reason) {
         keystone_domain::diagnostics::KERNEL_BUILD_TIMEOUT.to_owned()
     } else {
         lmcache_unavailable(reason)

@@ -669,6 +669,34 @@ impl crate::Store {
     /// A deployment created before managed configuration has no frozen revision and
     /// keeps its single route in the column on its own row, so both forms are read.
     /// An unknown deployment yields an empty list.
+    /// Read the frozen [`keystone_config::effective::EffectiveDeployment`] for
+    /// a specific `(deployment_id, revision)` (read-only).
+    pub fn effective_deployment(
+        &self,
+        deployment_id: &str,
+        revision: i64,
+    ) -> Result<Option<keystone_config::effective::EffectiveDeployment>, StoreError> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT effective_json FROM effective_revisions WHERE deployment_id=?1 AND revision=?2",
+                params![deployment_id, revision],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        keystone_config::effective::decode_effective_snapshot(&raw)
+            .map(Some)
+            .map_err(|e| {
+                StoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("deployment {deployment_id} rev {revision} undecodable: {e}"),
+                ))
+            })
+    }
+
     /// SPEC §8.2 (`inspect deployment --effective-config`): the current
     /// revision's effective configuration, found by id or name, with each
     /// allowed host's resolution of it (ADR 0013 §3). Raw stored values: the

@@ -1173,6 +1173,8 @@ fn command_failure(error: CoordinatorCommandError) -> ConfigurationFailure {
             LifecycleError::Sql(_)
             | LifecycleError::CorruptStoredData
             | LifecycleError::Rejected(_) => F::Internal,
+            // ADR 0049 §5: another build holds the host's physical build pool.
+            LifecycleError::BuildSlotBusy { .. } => F::KernelBuildPoolBusy,
             // ADR 0014 §7 (WE3).
             LifecycleError::CheckpointDigestPending => F::CheckpointDigestPending,
             LifecycleError::CheckpointMismatch => F::CheckpointMismatch,

@@ -67,6 +67,35 @@ pub(crate) fn pin_offline_switches(env: &mut BTreeMap<String, String>) {
 /// available. 11 GiB covers the largest measured job with a margin.
 pub const BUILD_JOB_BYTES: u64 = 11 << 30;
 
+/// ADR 0049 §5: structured compiler job selection for live startup reporting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildJobSelection {
+    pub jobs: u32,
+    pub source: keystone_domain::kernel_build::JobsSource,
+}
+
+/// `clamp(floor((available − committed − unresident_other − reserve) /
+/// BUILD_JOB_BYTES / local_rank_share), 1, cpus)`, where `committed` is this
+/// deployment's Ready charge on the compiler pool, `unresident_other` is other
+/// owners' unresident commitments on the same pool (ADR 0049 §5), `reserve` is
+/// the pool's free reserve, and `local_rank_share` divides the aggregate job
+/// budget across multiple ranks sharing one physical pool (ADR 0049 §8).
+pub fn build_job_cap_with_context(
+    available_bytes: Option<u64>,
+    committed_bytes: u64,
+    unresident_other_bytes: u64,
+    reserve_bytes: Option<u64>,
+    cpus: usize,
+    local_rank_share: u32,
+) -> usize {
+    let total_committed = committed_bytes.saturating_add(unresident_other_bytes);
+    let share = usize::try_from(local_rank_share.max(1)).unwrap_or(1);
+    let per_pool = build_budget_bytes(available_bytes, total_committed, reserve_bytes)
+        .map_or(1, |bytes| bytes / BUILD_JOB_BYTES);
+    let per_rank = usize::try_from(per_pool).unwrap_or(usize::MAX) / share;
+    per_rank.clamp(1, (cpus.max(1) / share).max(1))
+}
+
 /// `clamp(floor((available − committed − reserve) / BUILD_JOB_BYTES), 1,
 /// cpus)`, where `committed` is the memory the engine itself takes from the
 /// same pool before its builds run ([`build_ready_bytes`]) and `reserve` is
@@ -78,11 +107,25 @@ pub fn build_job_cap(
     reserve_bytes: Option<u64>,
     cpus: usize,
 ) -> usize {
-    let by_memory = build_budget_bytes(available_bytes, committed_bytes, reserve_bytes)
-        .map_or(1, |bytes| bytes / BUILD_JOB_BYTES);
-    usize::try_from(by_memory)
-        .unwrap_or(usize::MAX)
-        .clamp(1, cpus.max(1))
+    build_job_cap_with_context(available_bytes, committed_bytes, 0, reserve_bytes, cpus, 1)
+}
+
+/// Extract the selected compile job count and its source (`automatic` vs
+/// `explicit`) from a rendered launch environment and resolved engine overrides.
+pub fn job_selection(
+    rendered_env: &BTreeMap<String, String>,
+    overrides: &BTreeMap<String, String>,
+) -> Option<BuildJobSelection> {
+    let jobs = rendered_env
+        .get("MAX_JOBS")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|j| *j > 0)?;
+    let source = if overrides.contains_key("MAX_JOBS") {
+        keystone_domain::kernel_build::JobsSource::Explicit
+    } else {
+        keystone_domain::kernel_build::JobsSource::Automatic
+    };
+    Some(BuildJobSelection { jobs, source })
 }
 
 /// What the compilers may use: `available − committed − reserve`, saturating
@@ -239,12 +282,30 @@ pub fn toolchain_environment(
     if let Some(home) = cuda_home {
         env.insert("CUDA_HOME".to_owned(), home.to_owned());
     }
-    // ADR 0028 §2.1: the resolved engine env (the runtime profile's `env`
-    // and the deployment's `engine_config.env`) wins over the computed cap.
+    // ADR 0028 §2.1 & ADR 0049 §5: the resolved engine env (the runtime
+    // profile's `env` and the deployment's `engine_config.env`) wins over the
+    // computed cap. When a build-phase policy is active, subtract other
+    // owners' unresident pool commitments and divide across local group ranks.
+    let (unresident_other_bytes, local_rank_share) = crate::kernel_builds::current_build_phase()
+        .map(|cfg| {
+            (
+                cfg.policy.unresident_pool_committed_bytes,
+                cfg.policy.group_local_rank_share.max(1),
+            )
+        })
+        .unwrap_or((0, 1));
     let (jobs, source) = match overrides.get("MAX_JOBS") {
         Some(value) => (value.clone(), "engine env".to_owned()),
         None => (
-            build_job_cap(available_bytes, committed_bytes, reserve_bytes, cpus).to_string(),
+            build_job_cap_with_context(
+                available_bytes,
+                committed_bytes,
+                unresident_other_bytes,
+                reserve_bytes,
+                cpus,
+                local_rank_share,
+            )
+            .to_string(),
             build_limit_source(available_bytes, committed_bytes, reserve_bytes, cpus),
         ),
     };

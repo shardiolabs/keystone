@@ -133,7 +133,10 @@ impl NativeHostExecution {
             })
             .await
             .map_err(|_| SessionError)?;
-        verdict.map_err(|engine| LaunchError { engine })?;
+        verdict.map_err(|engine| LaunchError {
+            engine,
+            build_terminal_cause: None,
+        })?;
         observation.receipt = format!(
             "{}; every owned listener is on loopback",
             observation.receipt

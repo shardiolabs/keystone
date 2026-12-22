@@ -65,6 +65,63 @@ async fn setup() -> (
     (dir, owner, fence, source.observations.clone())
 }
 
+/// ADR 0049 §5: deploy a llama.cpp model on `"lab"` with the same startup/ready
+/// memory shape as `fixture::owned_source().other`. Native llama.cpp launches
+/// need no build-pool slot and therefore run concurrently beside an active vLLM
+/// start on the same host.
+fn deploy_llamacpp_concurrent(owner: &SharedCoordinatorState, name: &str) -> DeploymentFence {
+    let vllm: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../keystone-config/tests/fixtures/effective-vllm-golden.json"
+    ))
+    .unwrap();
+    let mut host = vllm["input"]["host"].clone();
+    let mut llama_profile = host["runtime_profiles"]["local"].clone();
+    llama_profile["engine"] = serde_json::json!("llamacpp");
+    llama_profile["executable"] = serde_json::json!("/opt/llama.cpp/bin/llama-server");
+    llama_profile["build_fingerprint"] = serde_json::json!("0.6.0+d812350");
+    llama_profile["security"]["deep_park"] = serde_json::json!("disabled");
+    host["runtime_profiles"]["llama"] = llama_profile;
+    let mut deployment = vllm["input"]["deployment"].clone();
+    deployment["name"] = serde_json::json!(name);
+    deployment["routes"] = serde_json::json!([name]);
+    deployment["runtime_profile"] = serde_json::json!("llama");
+    deployment["residency"] = serde_json::json!("restart_only");
+    deployment["engine_config"] = serde_json::json!({
+        "context_length": 4096
+    });
+    let o = owner.lock().unwrap();
+    let receipt = o
+        .store()
+        .create_stopped_managed_configuration(
+            o.session(),
+            "owner",
+            name,
+            &serde_json::json!({ "config": deployment }).to_string(),
+            &host,
+            1700,
+        )
+        .unwrap();
+    let digest = deployment["model"]["content_fingerprint"]
+        .as_str()
+        .filter(|s| s.starts_with("sha256:") && s.len() == 71)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("sha256:{}", "a".repeat(64)));
+    let _ = o.store().record_checkpoint_digest(
+        o.session(),
+        &receipt.deployment_id,
+        receipt.revision,
+        "lab",
+        &digest,
+        2_i64 << 30,
+        1700,
+    );
+    DeploymentFence {
+        deployment_id: receipt.deployment_id,
+        revision: receipt.revision,
+        generation: receipt.generation,
+    }
+}
+
 struct Compiling(Arc<keystone_testkit::ScriptedTool>);
 impl OwnedProcessLaunch for Compiling {
     fn spawn_durable(

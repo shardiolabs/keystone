@@ -424,6 +424,7 @@ async fn head_residency(
                 // Task 13: the plan's checkpoint fingerprint is the agreed
                 // checkpoint digest every member measured.
                 checkpoint_digest: member.checkpoint_fingerprint.clone(),
+                kernel_build_policy: None,
             },
         },
     };

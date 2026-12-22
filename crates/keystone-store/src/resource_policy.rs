@@ -141,6 +141,16 @@ struct StoredControls {
     /// and omitted at `auto` so their stored identity is unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parked_growth_limit: Option<String>,
+    /// ADR 0049 §3: host kernel-build ceilings; omitted at default so stored
+    /// policy identity stays unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kernel_build: Option<StoredKernelBuildPolicy>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredKernelBuildPolicy {
+    max_duration_ms: i64,
+    max_no_progress_ms: i64,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -299,6 +309,10 @@ impl StoredControls {
                 .map(|(id, s)| (id.clone(), sharing(*s)))
                 .collect(),
             parked_growth_limit: value.parked_growth_limit.stated(),
+            kernel_build: (!value.kernel_build.is_default()).then_some(StoredKernelBuildPolicy {
+                max_duration_ms: value.kernel_build.max_duration_ms,
+                max_no_progress_ms: value.kernel_build.max_no_progress_ms,
+            }),
         }
     }
     fn to_public(&self) -> Result<ResourceControls, ResourcePolicyError> {
@@ -344,6 +358,13 @@ impl StoredControls {
                 .transpose()
                 .map_err(|_| ResourcePolicyError::CorruptStoredPolicy)?
                 .unwrap_or_default(),
+            kernel_build: self.kernel_build.as_ref().map_or_else(
+                keystone_config::effective::KernelBuildHostPolicy::default,
+                |kb| keystone_config::effective::KernelBuildHostPolicy {
+                    max_duration_ms: kb.max_duration_ms,
+                    max_no_progress_ms: kb.max_no_progress_ms,
+                },
+            ),
         })
     }
 }

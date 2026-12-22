@@ -53,6 +53,7 @@ fn wire(owned_handle: &str, request_id: &str) -> pb::ExecuteMember {
         probe_embedding: false,
         probe_extraction: false,
         trace_parent: String::new(),
+        kernel_build_policy: None,
     }
 }
 

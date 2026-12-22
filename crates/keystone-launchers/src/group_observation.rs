@@ -200,6 +200,135 @@ const KERNEL_BUILD_TOOLS: &[&str] = &[
     "cmake",
 ];
 
+/// ADR 0049 §1: compiler workers whose own `utime + stime` CPU advancement
+/// establishes forward progress (excludes build drivers).
+pub const COMPILER_WORKERS: &[&str] = &[
+    "nvcc",
+    "cicc",
+    "ptxas",
+    "cudafe++",
+    "fatbinary",
+    "nvlink",
+    "cc1plus",
+    "cc1",
+    "c++",
+    "g++",
+    "gcc",
+    "cc",
+    "ld",
+    "collect2",
+    "as",
+];
+
+/// ADR 0049 §1: build drivers whose presence enters/keeps `building_kernels`,
+/// but whose CPU alone never counts as progress.
+pub const BUILD_DRIVERS: &[&str] = &["ninja", "make", "cmake"];
+
+/// ADR 0049 §6: read monotonic `CLOCK_BOOTTIME` in milliseconds (preserves
+/// elapsed time across role restarts and suspend within the same boot).
+pub fn read_boottime_ms() -> Option<i64> {
+    let mut ts = nix::libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { nix::libc::clock_gettime(nix::libc::CLOCK_BOOTTIME, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return None;
+    }
+    let secs: i64 = ts.tv_sec as _;
+    let nanos: i64 = ts.tv_nsec as _;
+    secs.checked_mul(1_000)?.checked_add(nanos / 1_000_000)
+}
+
+/// ADR 0049 §§1, 2: observe verified owned compiler workers and build drivers
+/// in `api`'s process group. Collects each worker's own `utime + stime` ticks
+/// (fields 14 and 15 of `/proc/<pid>/stat`, NEVER `cutime`/`cstime`) and
+/// compiler group RSS. Fails closed on `/proc` read/boot failure so callers
+/// classify the poll as `Unknown`, never a fabricated clear poll.
+pub fn observe_compiler_group(
+    api: &ProcessIdentity,
+) -> Result<keystone_domain::kernel_build::ProcessPollSample, GroupObservationError> {
+    use keystone_domain::kernel_build::{CompilerWorkerSample, ProcessPollSample, WorkerKey};
+    if api.pid == 0 || api.start_ticks == 0 {
+        return Err(GroupObservationError::ApiIdentity);
+    }
+    let boot = read_boot()?;
+    if boot != api.boot_id {
+        return Err(GroupObservationError::ApiIdentity);
+    }
+    // ADR 0049 §2: re-verify the owned leader's own `/proc/<pid>/stat`
+    // identity before trusting any PGID member, so a dead/reused leader PID
+    // never matches unrelated processes.
+    let leader_raw = read_bounded(&format!("/proc/{}/stat", api.pid), MAX_STAT_BYTES)
+        .map_err(|_| GroupObservationError::ApiIdentity)?;
+    let leader_fact =
+        parse_stat(api.pid, &leader_raw, &boot).map_err(|_| GroupObservationError::ApiIdentity)?;
+    if leader_fact.start_ticks != api.start_ticks || leader_fact.process_group != api.pid {
+        return Err(GroupObservationError::ApiIdentity);
+    }
+    let pids = list_pids()?;
+    let page_size = unsafe { nix::libc::sysconf(nix::libc::_SC_PAGESIZE) }.max(4096) as u64;
+    let mut workers = Vec::new();
+    let mut driver_present = false;
+    let mut compiler_rss_bytes = 0_u64;
+    for pid in pids {
+        let Ok(raw) = read_bounded(&format!("/proc/{pid}/stat"), MAX_STAT_BYTES) else {
+            continue;
+        };
+        let Ok(fact) = parse_stat(pid, &raw, &boot) else {
+            continue;
+        };
+        if fact.process_group != api.pid || fact.start_ticks < api.start_ticks {
+            continue;
+        }
+        let Some(comm) = stat_comm(&raw) else {
+            continue;
+        };
+        let is_worker = COMPILER_WORKERS.contains(&comm);
+        let is_driver = BUILD_DRIVERS.contains(&comm);
+        if !is_worker && !is_driver {
+            continue;
+        }
+        let Some((own_cpu_ticks, rss_pages)) = parse_stat_cpu_and_rss(&raw) else {
+            continue;
+        };
+        compiler_rss_bytes = compiler_rss_bytes.saturating_add(rss_pages.saturating_mul(page_size));
+        if is_worker {
+            workers.push(CompilerWorkerSample {
+                key: WorkerKey {
+                    boot_id: boot.clone(),
+                    pid,
+                    start_ticks: fact.start_ticks,
+                },
+                cpu_ticks: own_cpu_ticks,
+            });
+        } else {
+            driver_present = true;
+        }
+    }
+    Ok(ProcessPollSample::Observed {
+        workers,
+        driver_present,
+        compiler_rss_bytes,
+    })
+}
+
+/// Extract a process's own `utime + stime` ticks (indices 11 and 12 after `) `)
+/// and `rss` in pages (index 21 after `) `) from `/proc/<pid>/stat`.
+/// Deliberately ignores `cutime`/`cstime` (indices 13 and 14) so ancestor child
+/// CPU is never counted twice (ADR 0049 §2).
+fn parse_stat_cpu_and_rss(raw: &str) -> Option<(u64, u64)> {
+    let close = raw.rfind(") ")?;
+    let fields: Vec<_> = raw[close + 2..].split_ascii_whitespace().collect();
+    if fields.len() < 22 {
+        return None;
+    }
+    let utime: u64 = fields[11].parse().ok()?;
+    let stime: u64 = fields[12].parse().ok()?;
+    let rss: u64 = fields[21].parse::<i64>().ok()?.max(0) as u64;
+    Some((utime.saturating_add(stime), rss))
+}
+
 /// ADR 0014 amendments A12/A27: whether a compiler runs now in the process group
 /// `api` leads. Best-effort evidence for the startup peak and bound-expiry
 /// diagnostic, never ownership or progress. Unreadable observations answer

@@ -25,7 +25,8 @@
         "park",
         "stop",
         "delete"
-      ]
+      ],
+      "kernel_build_phase": true
     },
     "hosts": [],
     "deployments": []

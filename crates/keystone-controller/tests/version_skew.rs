@@ -297,6 +297,7 @@ fn launch() -> MemberAction {
         checkpoint_tables: None,
         checkpoint_gguf: None,
         vllm_device_request_no_floor: false,
+        kernel_build_policy: None,
         startup_bytes: Some(2 << 30),
         startup_host_bytes: None,
         lmcache: None,
@@ -659,6 +660,7 @@ async fn a_missing_capability_is_refused_typed_and_never_sent() {
         MemberAction::Restore {
             owned_handle: "01K00000000000000000000009".into(),
             checkpoint_digest: format!("sha256:{}", "1".repeat(64)),
+            kernel_build_policy: None,
         },
     );
     let sessions = h.sessions.clone();
