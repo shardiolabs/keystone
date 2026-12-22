@@ -10,11 +10,12 @@
     pollVideo,
     submitVideo,
     type VideoJob,
+    type VideoJobError,
     type VideoJobStatus,
   } from '../../lib/playground';
   import { snapshot } from '../../lib/state';
   import type { DeploymentSnapshot, VideoInputKind } from '../../lib/types';
-  import { stateWord } from '../../lib/vocabulary';
+  import { describeRefusal, stateWord } from '../../lib/vocabulary';
   import StartModel from './StartModel.svelte';
   import { autoGrow, followContent, submitOnEnter } from './interactions';
   import AttachmentBar from './shared/AttachmentBar.svelte';
@@ -64,11 +65,51 @@
   let offerStart = $state(false);
   let elapsedSeconds = $state(0);
 
-  const controller = new AbortController();
+  const VIDEO_ERROR_MESSAGES: Record<string, string> = {
+    activation_failed: 'The video model could not be started.',
+    lease_refused: 'The video model is busy and could not accept the request right now.',
+    capacity_blocked: 'The video model is busy and could not accept the request right now.',
+    engine_unavailable: 'The video model is not reachable right now.',
+    video_job_timeout: 'Video generation exceeded the job timeout.',
+    controller_restarted: 'Video generation was interrupted by a restart.',
+    artifact_too_large: 'The generated video exceeded the configured server size limit.',
+    engine_error: 'The video model failed to generate this video.',
+    internal: 'Keystone hit an internal error while processing this video job.',
+  };
+
+  function videoFailureText(err?: VideoJobError | null): string {
+    const code = err?.code?.trim();
+    if (code) {
+      if (Object.hasOwn(VIDEO_ERROR_MESSAGES, code)) {
+        return VIDEO_ERROR_MESSAGES[code];
+      }
+      const mapped = describeRefusal({ code, message: '', envelope: 'router' });
+      if (mapped.reason) {
+        return mapped.reason;
+      }
+    }
+    return 'Video generation failed.';
+  }
+
+  let destroyed = false;
+  let viewController = new AbortController();
+  let activeViewToken = 0;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let elapsedTimer: ReturnType<typeof setInterval> | null = null;
   let startedAt = 0;
   let pollFailures = 0;
+
+  function beginView(): { token: number; signal: AbortSignal } {
+    activeViewToken += 1;
+    clearTimers();
+    viewController.abort();
+    viewController = new AbortController();
+    return { token: activeViewToken, signal: viewController.signal };
+  }
+
+  function isCurrentView(token: number, id: string, signal: AbortSignal): boolean {
+    return !destroyed && !signal.aborted && token === activeViewToken && (job === null || job.id === id);
+  }
 
   function clearTimers(): void {
     if (pollTimer !== null) {
@@ -106,14 +147,15 @@
     recentJobs = loadVideoJobs(deployment.id);
     const activeSaved = recentJobs.find((item) => !isVideoTerminal(item.status));
     if (activeSaved) {
-      job = activeSaved;
-      startElapsed(activeSaved.created_at > 0 ? activeSaved.created_at * 1000 : undefined);
-      void refreshJob(activeSaved.id);
+      void openRecent(activeSaved);
+    } else if (recentJobs.length > 0 && recentJobs[0].status === 'completed') {
+      void openRecent(recentJobs[0]);
     }
   });
 
   onDestroy(() => {
-    controller.abort();
+    destroyed = true;
+    viewController.abort();
     clearTimers();
     revokeVideoUrl();
   });
@@ -148,53 +190,53 @@
     }, 1000);
   }
 
-  function schedulePoll(id: string, delayMs = BASE_POLL_MS): void {
+  function schedulePoll(id: string, token: number, signal: AbortSignal, delayMs = BASE_POLL_MS): void {
     if (pollTimer !== null) {
       clearTimeout(pollTimer);
     }
     pollTimer = setTimeout(() => {
-      void refreshJob(id);
+      void refreshJob(id, token, signal);
     }, delayMs);
   }
 
-  async function loadCompletedVideo(id: string): Promise<void> {
+  async function loadCompletedVideo(id: string, token: number, signal: AbortSignal): Promise<void> {
     try {
-      const content = await fetchVideoBlob(id, controller.signal);
-      if (controller.signal.aborted) {
+      const content = await fetchVideoBlob(id, signal);
+      if (!isCurrentView(token, id, signal)) {
         return;
       }
       revokeVideoUrl();
       videoUrl = URL.createObjectURL(content.blob);
     } catch (caught) {
-      if (controller.signal.aborted) {
+      if (!isCurrentView(token, id, signal)) {
         return;
       }
       error = playgroundError(caught);
     }
   }
 
-  async function refreshJob(id: string): Promise<void> {
-    if (controller.signal.aborted) {
+  async function refreshJob(id: string, token = activeViewToken, signal = viewController.signal): Promise<void> {
+    if (!isCurrentView(token, id, signal)) {
       return;
     }
     try {
-      const latest = await pollVideo(id, controller.signal);
-      if (controller.signal.aborted) {
+      const latest = await pollVideo(id, signal);
+      if (!isCurrentView(token, id, signal)) {
         return;
       }
       pollFailures = 0;
       pollWarning = null;
       recordJob(latest);
       if (!isVideoTerminal(latest.status)) {
-        schedulePoll(id);
+        schedulePoll(id, token, signal);
         return;
       }
       clearTimers();
       if (latest.status === 'completed') {
-        await loadCompletedVideo(id);
+        await loadCompletedVideo(id, token, signal);
       }
     } catch (caught) {
-      if (controller.signal.aborted) {
+      if (!isCurrentView(token, id, signal)) {
         return;
       }
       const err = playgroundError(caught);
@@ -208,7 +250,7 @@
       if (pollFailures <= MAX_POLL_RETRIES) {
         const backoff = Math.min(15000, BASE_POLL_MS * 2 ** (pollFailures - 1));
         pollWarning = `Connection interrupted while checking status (retry ${pollFailures}/${MAX_POLL_RETRIES})…`;
-        schedulePoll(id, backoff);
+        schedulePoll(id, token, signal, backoff);
       } else {
         clearTimers();
         pollWarning = 'Automatic status checks paused after repeated errors. The job may still be running.';
@@ -241,7 +283,7 @@
     pollWarning = null;
     pollFailures = 0;
     offerStart = false;
-    clearTimers();
+    const { token, signal } = beginView();
     revokeVideoUrl();
     job = null;
     startElapsed();
@@ -256,23 +298,23 @@
           audio: acceptsAudio ? (audioFiles[0] ?? null) : null,
           video: acceptsVideo ? (videoFiles[0] ?? null) : null,
         },
-        controller.signal,
+        signal,
       );
-      if (controller.signal.aborted) {
+      if (destroyed || signal.aborted || token !== activeViewToken) {
         return;
       }
       recordJob(created);
       if (isVideoTerminal(created.status)) {
         clearTimers();
         if (created.status === 'completed') {
-          await loadCompletedVideo(created.id);
+          await loadCompletedVideo(created.id, token, signal);
         }
       } else {
-        schedulePoll(created.id);
+        schedulePoll(created.id, token, signal);
       }
     } catch (caught) {
       clearTimers();
-      if (controller.signal.aborted) {
+      if (destroyed || signal.aborted || token !== activeViewToken) {
         return;
       }
       error = playgroundError(caught);
@@ -291,28 +333,40 @@
     const wasActive = !isVideoTerminal(chosen.status);
     busyAction = true;
     error = null;
+    const actionController = new AbortController();
     try {
-      const reply = await deleteVideo(targetId, controller.signal);
-      if (controller.signal.aborted) {
+      const reply = await deleteVideo(targetId, actionController.signal);
+      if (destroyed) {
         return;
       }
       if (wasActive && reply.status === 'cancelling') {
         const updated: VideoJob = { ...chosen, status: 'cancelling' };
-        recordJob(updated);
-        schedulePoll(targetId);
+        if (job?.id === targetId) {
+          const { token, signal } = beginView();
+          recordJob(updated);
+          schedulePoll(targetId, token, signal);
+        } else {
+          recentJobs = upsertVideoJob(recentJobs, updated);
+          saveVideoJobs(deployment.id, recentJobs);
+        }
       } else if (wasActive) {
-        clearTimers();
-        revokeVideoUrl();
-        recordJob({ ...chosen, status: reply.status ?? 'cancelled' });
+        if (job?.id === targetId) {
+          beginView();
+          revokeVideoUrl();
+          recordJob({ ...chosen, status: reply.status ?? 'cancelled' });
+        } else {
+          recentJobs = upsertVideoJob(recentJobs, { ...chosen, status: reply.status ?? 'cancelled' });
+          saveVideoJobs(deployment.id, recentJobs);
+        }
       } else {
         if (job?.id === targetId) {
-          clearTimers();
+          beginView();
           revokeVideoUrl();
         }
         dropJob(targetId);
       }
     } catch (caught) {
-      if (controller.signal.aborted) {
+      if (destroyed) {
         return;
       }
       error = playgroundError(caught);
@@ -324,13 +378,15 @@
   async function openRecent(item: VideoJob): Promise<void> {
     error = null;
     pollWarning = null;
+    pollFailures = 0;
+    const { token, signal } = beginView();
     revokeVideoUrl();
     job = item;
     if (!isVideoTerminal(item.status)) {
       startElapsed(item.created_at > 0 ? item.created_at * 1000 : undefined);
-      await refreshJob(item.id);
+      await refreshJob(item.id, token, signal);
     } else if (item.status === 'completed') {
-      await loadCompletedVideo(item.id);
+      await loadCompletedVideo(item.id, token, signal);
     }
   }
 
@@ -481,8 +537,8 @@
           <p class="muted">{pollWarning}</p>
         {/if}
 
-        {#if job.status === 'failed' && job.error?.message}
-          <p class="muted">{job.error.message}</p>
+        {#if job.status === 'failed'}
+          <p class="muted">{videoFailureText(job.error)}</p>
         {/if}
 
         {#if videoUrl}
@@ -510,7 +566,7 @@
       </div>
     {/if}
 
-    {#if recentJobs.length > 1}
+    {#if recentJobs.length > 0 && (job === null || recentJobs.length > 1)}
       <details class="recent-jobs">
         <summary>Recent videos in this session ({recentJobs.length})</summary>
         <ul>

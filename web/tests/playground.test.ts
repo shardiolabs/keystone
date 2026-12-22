@@ -898,9 +898,198 @@ describe('playground video', () => {
     await tick(2000);
     expect(document.body.textContent).toContain('Cancelled');
   });
+
+  it('maps video failure codes to safe public messages, shows single recent job on reload, and ignores stale loads', async () => {
+    const createObj = vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:fresh');
+    const revokeObj = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    try {
+      window.sessionStorage.setItem(
+        'keystone.playground.videoJobs.v1.01VID2',
+        JSON.stringify([
+          {
+            id: 'vid_done_1',
+            model: 'vidu-avatar',
+            status: 'completed',
+            progress: 100,
+            created_at: 1_700_000_000,
+          },
+          {
+            id: 'vid_fail_1',
+            model: 'vidu-avatar',
+            status: 'failed',
+            progress: 10,
+            created_at: 1_699_999_900,
+            error: { code: 'lease_refused', message: 'could not open request lease: secret' },
+          },
+        ]),
+      );
+
+      const pendingContent: { resolve: ((res: Response) => void) | null } = { resolve: null };
+      role({
+        snapshots: [
+          snapshotWith([
+            deployment({
+              id: '01VID2',
+              name: 'vidu-avatar',
+              api: 'videos',
+              video_inputs: ['text', 'image', 'audio'],
+            }),
+          ]),
+        ],
+        route: (call) => {
+          if (call.url === `${VIDEOS}/vid_done_1/content`) {
+            return new Promise<Response>((resolve) => {
+              pendingContent.resolve = resolve;
+            });
+          }
+          return undefined;
+        },
+      });
+
+      await open('/playground');
+      expect(document.querySelector('.recent-jobs')).not.toBeNull();
+
+      // Switch to the failed job while vid_done_1's content download is still in flight.
+      const openButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.recent-jobs button')).filter(
+        (b) => b.textContent?.trim() === 'Open',
+      );
+      openButtons[1].click();
+      await tick();
+
+      // Now let the superseded content response resolve: it must NOT attach a video player to vid_fail_1.
+      pendingContent.resolve?.(
+        new Response(new Uint8Array([0, 1, 2]), { status: 200, headers: { 'Content-Type': 'video/mp4' } }),
+      );
+      await tick();
+      expect(document.querySelector('video')).toBeNull();
+      expect(document.body.textContent).not.toContain('lease');
+      expect(document.body.textContent).toContain('busy and could not accept the request right now');
+    } finally {
+      createObj.mockRestore();
+      revokeObj.mockRestore();
+    }
+  });
+
+  it('stops microphone tracks if getUserMedia resolves after leaving the playground', async () => {
+    const stopTrack = vi.fn();
+    const pendingMic: { resolve: ((stream: MediaStream) => void) | null } = { resolve: null };
+    const getUserMedia = vi.fn(
+      () =>
+        new Promise<MediaStream>((resolve) => {
+          pendingMic.resolve = resolve;
+        }),
+    );
+    const origSecure = Object.getOwnPropertyDescriptor(window, 'isSecureContext');
+    const origMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+    const origRecorder = globalThis.MediaRecorder;
+    Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+    Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia }, configurable: true });
+    (globalThis as unknown as { MediaRecorder: unknown }).MediaRecorder = {
+      isTypeSupported: () => false,
+    };
+    try {
+      role({
+        snapshots: [
+          snapshotWith([
+            deployment({
+              id: '01MIC',
+              name: 'vidu-avatar',
+              api: 'videos',
+              video_inputs: ['text', 'audio'],
+            }),
+          ]),
+        ],
+      });
+      await open('/playground');
+      button('Record from microphone').click();
+      flushSync();
+      // Repeated click while permission is pending does not invoke getUserMedia twice.
+      expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+      // Navigate away before getUserMedia resolves.
+      navigate('/');
+      await tick();
+      pendingMic.resolve?.({ getTracks: () => [{ stop: stopTrack }] } as unknown as MediaStream);
+      await tick();
+      expect(stopTrack).toHaveBeenCalledTimes(1);
+    } finally {
+      if (origSecure) Object.defineProperty(window, 'isSecureContext', origSecure);
+      if (origMediaDevices) Object.defineProperty(navigator, 'mediaDevices', origMediaDevices);
+      else delete (navigator as unknown as { mediaDevices?: unknown }).mediaDevices;
+      (globalThis as unknown as { MediaRecorder: unknown }).MediaRecorder = origRecorder;
+    }
+  });
 });
 
 describe('playground embeddings and extractions', () => {
+  it('supports list, estimate, and forecast extraction fields and initializes from advertised capabilities', async () => {
+    const server = role({
+      snapshots: [
+        snapshotWith([
+          deployment({
+            id: '01EXT2',
+            name: 'clairic-extract',
+            api: 'extractions',
+            extraction_inputs: ['text'],
+            extraction_field_types: ['list', 'estimate', 'forecast'],
+          }),
+        ]),
+      ],
+      route: (call) => {
+        if (call.url === '/management/v1/playground/systemone' && call.method === 'POST') {
+          return json({
+            answers: {
+              items_found: { type: 'list', value: ['a', 'b'] },
+              cost_est: { type: 'estimate', guess: 42 },
+              ship_date: { type: 'forecast', guess: '2026-06-01' },
+            },
+          });
+        }
+        return undefined;
+      },
+    });
+
+    await open('/playground');
+    // First field initializes to the first advertised type (`list`) and exposes Item type.
+    const firstSelect = document.querySelector<HTMLSelectElement>('.extraction-fields select')!;
+    expect(firstSelect.value).toBe('list');
+    const nameInputs = () => Array.from(document.querySelectorAll<HTMLInputElement>('.extraction-fields input[placeholder="e.g. invoice_total"]'));
+    nameInputs()[0].value = 'items_found';
+    nameInputs()[0].dispatchEvent(new Event('input'));
+
+    button('Add field').click();
+    button('Add field').click();
+    flushSync();
+
+    const rows = Array.from(document.querySelectorAll('.extraction-fields .video-row'));
+    const typeSelect = (row: Element) => row.querySelectorAll<HTMLSelectElement>('select')[0];
+    nameInputs()[1].value = 'cost_est';
+    nameInputs()[1].dispatchEvent(new Event('input'));
+    typeSelect(rows[1]).value = 'estimate';
+    typeSelect(rows[1]).dispatchEvent(new Event('change', { bubbles: true }));
+
+    nameInputs()[2].value = 'ship_date';
+    nameInputs()[2].dispatchEvent(new Event('input', { bubbles: true }));
+    typeSelect(rows[2]).value = 'forecast';
+    typeSelect(rows[2]).dispatchEvent(new Event('change', { bubbles: true }));
+    flushSync();
+
+    const state = document.querySelector<HTMLTextAreaElement>('#extraction-state')!;
+    state.value = 'Estimate cost and ship date.';
+    state.dispatchEvent(new Event('input'));
+    flushSync();
+
+    button('Extract').click();
+    await tick();
+
+    const req = server.calls.find((c) => c.url === '/management/v1/playground/systemone')!;
+    expect(JSON.parse(req.body!).fields).toEqual({
+      items_found: { type: 'list', items: 'text' },
+      cost_est: { type: 'estimate', min: 0, max: 100 },
+      ship_date: { type: 'forecast', min: 0, max: 100 },
+    });
+  });
+
   it('routes embeddings deployments to the Embeddings workspace and computes cosine similarity', async () => {
     const server = role({
       snapshots: [

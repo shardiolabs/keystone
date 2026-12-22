@@ -187,18 +187,59 @@ impl VideoCallbacksPolicy {
                 "must be between 1 and 32",
             ));
         }
+        if self.enabled && self.allowed_hosts.is_empty() {
+            return Err(invalid(
+                "video_callbacks.allowed_hosts",
+                "must list at least one allowed host, IP, or CIDR when video_callbacks.enabled is true",
+            ));
+        }
         for (idx, host) in self.allowed_hosts.iter().enumerate() {
             let trimmed = host.trim();
             if trimmed.is_empty()
                 || trimmed.len() > 253
                 || trimmed.contains("://")
-                || trimmed.contains('/')
-                || trimmed.contains(':')
                 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
             {
                 return Err(invalid(
                     &format!("video_callbacks.allowed_hosts[{idx}]"),
-                    "must be a bare hostname or `*.suffix` pattern without scheme, port or path",
+                    "must be a hostname, `*.suffix` wildcard, IP address, or CIDR block without scheme or whitespace",
+                ));
+            }
+            if let Some((net_str, prefix_str)) = trimmed.split_once('/') {
+                let net = net_str
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .map_err(|_| {
+                        invalid(
+                            &format!("video_callbacks.allowed_hosts[{idx}]"),
+                            "CIDR entry must have a valid IPv4 or IPv6 network address before `/`",
+                        )
+                    })?;
+                let prefix = prefix_str.parse::<u32>().map_err(|_| {
+                    invalid(
+                        &format!("video_callbacks.allowed_hosts[{idx}]"),
+                        "CIDR entry must have an integer prefix length after `/`",
+                    )
+                })?;
+                let max_prefix = match net {
+                    IpAddr::V4(_) => 32,
+                    IpAddr::V6(_) => 128,
+                };
+                if prefix > max_prefix {
+                    return Err(invalid(
+                        &format!("video_callbacks.allowed_hosts[{idx}]"),
+                        format!("CIDR prefix length must be at most {max_prefix}"),
+                    ));
+                }
+                continue;
+            }
+            if trimmed.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+                continue;
+            }
+            if trimmed.contains(':') {
+                return Err(invalid(
+                    &format!("video_callbacks.allowed_hosts[{idx}]"),
+                    "hostname entries must not include a port; use a bare hostname, IP address, or CIDR",
                 ));
             }
             if let Some(suffix) = trimmed.strip_prefix("*.") {
@@ -669,6 +710,74 @@ pub fn check_document(deployment: &Value) -> Result<(), ConfigError> {
         ));
     }
     Ok(())
+}
+
+/// ADR 0053 §7: open and validate a private webhook signing secret file.
+/// Rejects symlinks, non-regular files, hard-linked files, group/world-readable
+/// modes, foreign owners, oversized files, invalid UTF-8, and empty secrets.
+pub fn load_signing_secret_file(path: &str) -> Result<String, String> {
+    use std::io::Read;
+
+    let p = std::path::Path::new(path);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(p)
+        .map_err(|e| format!("could not open video_callbacks.signing_secret_file `{path}`: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("could not stat video_callbacks.signing_secret_file `{path}`: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "video_callbacks.signing_secret_file `{path}` must be a regular file"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if meta.nlink() != 1 {
+            return Err(format!(
+                "video_callbacks.signing_secret_file `{path}` must not have multiple hard links"
+            ));
+        }
+        if meta.uid() != 0 && meta.uid() != euid {
+            return Err(format!(
+                "video_callbacks.signing_secret_file `{path}` must be owned by root or uid {euid}"
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(format!(
+                "video_callbacks.signing_secret_file `{path}` must not be accessible by group or others (expected mode 0600 or 0400)"
+            ));
+        }
+    }
+    const MAX_SECRET_BYTES: u64 = 4096;
+    let mut buf = Vec::new();
+    file.take(MAX_SECRET_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read video_callbacks.signing_secret_file `{path}`: {e}"))?;
+    if buf.len() as u64 > MAX_SECRET_BYTES {
+        return Err(format!(
+            "video_callbacks.signing_secret_file `{path}` exceeds {MAX_SECRET_BYTES} bytes"
+        ));
+    }
+    let text = String::from_utf8(buf).map_err(|_| {
+        format!("video_callbacks.signing_secret_file `{path}` must contain valid UTF-8")
+    })?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "video_callbacks.signing_secret_file `{path}` must not be empty"
+        ));
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// ADR 0053 §7: compute `sha256=<hex>` HMAC-SHA256 over `<timestamp>.<body>`

@@ -105,26 +105,38 @@ impl ParsedVideoRequest {
             }
         };
         let mut inputs = Vec::new();
-        if map
-            .get("prompt")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|p| !p.trim().is_empty())
-        {
-            push_unique(&mut inputs, VideoInputKind::Text);
+        match map.get("prompt") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::String(p)) => {
+                if !p.trim().is_empty() {
+                    push_unique(&mut inputs, VideoInputKind::Text);
+                }
+            }
+            Some(_) => {
+                return Err(VideoRequestError::InvalidRequest(
+                    "`prompt` must be a string".into(),
+                ));
+            }
         }
         for key in ["image", "input_reference", "first_frame", "last_frame"] {
-            if map.get(key).is_some_and(|v| !v.is_null()) {
-                push_unique(&mut inputs, VideoInputKind::Image);
+            if let Some(val) = map.get(key) {
+                if validate_json_media_value(key, val)? {
+                    push_unique(&mut inputs, VideoInputKind::Image);
+                }
             }
         }
         for key in ["audio", "input_audio"] {
-            if map.get(key).is_some_and(|v| !v.is_null()) {
-                push_unique(&mut inputs, VideoInputKind::Audio);
+            if let Some(val) = map.get(key) {
+                if validate_json_media_value(key, val)? {
+                    push_unique(&mut inputs, VideoInputKind::Audio);
+                }
             }
         }
         for key in ["video", "input_video"] {
-            if map.get(key).is_some_and(|v| !v.is_null()) {
-                push_unique(&mut inputs, VideoInputKind::Video);
+            if let Some(val) = map.get(key) {
+                if validate_json_media_value(key, val)? {
+                    push_unique(&mut inputs, VideoInputKind::Video);
+                }
             }
         }
         if inputs.is_empty() {
@@ -465,6 +477,39 @@ fn split_multipart<'a>(
         ));
     }
     Ok(parts)
+}
+
+fn validate_json_media_value(
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<bool, VideoRequestError> {
+    match value {
+        serde_json::Value::Null => Ok(false),
+        serde_json::Value::String(s) => {
+            if s.trim().is_empty() {
+                Err(VideoRequestError::InvalidRequest(format!(
+                    "`{key}` must not be empty"
+                )))
+            } else {
+                Ok(true)
+            }
+        }
+        serde_json::Value::Object(obj) => {
+            if obj
+                .values()
+                .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+            {
+                Ok(true)
+            } else {
+                Err(VideoRequestError::InvalidRequest(format!(
+                    "`{key}` media object must include a non-empty string field"
+                )))
+            }
+        }
+        _ => Err(VideoRequestError::InvalidRequest(format!(
+            "`{key}` must be a non-empty string or media object"
+        ))),
+    }
 }
 
 fn split_part_headers(part: &[u8]) -> Result<(&[u8], &[u8]), VideoRequestError> {

@@ -638,10 +638,13 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
     /// ADR 0028 §11 (decided 2026-10-06): the group request-stall timeout.
     const SERVER_GROUPS: &[(&str, FieldSpec)] = &[("stall_timeout", DURATION)];
     /// ADR 0053 §6: private server-side video artifact staging bounds.
+    /// `max_artifact_bytes` and `max_total_bytes` accept either a positive
+    /// integer byte count or a unit size string (e.g. `512MiB`), validated by
+    /// `keystone_config::videos::video_artifacts_policy`.
     const VIDEO_ARTIFACTS: &[(&str, FieldSpec)] = &[
         ("ttl_seconds", SCALAR),
-        ("max_artifact_bytes", BYTES),
-        ("max_total_bytes", BYTES),
+        ("max_artifact_bytes", SCALAR),
+        ("max_total_bytes", SCALAR),
     ];
     /// ADR 0053 §7: default-closed outbound video completion webhook policy.
     const VIDEO_CALLBACKS: &[(&str, FieldSpec)] = &[

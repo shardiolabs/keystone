@@ -13,8 +13,13 @@ future Image (`api: images`) and Audio/Voice (`api: audio`) APIs.
   `keystone config show` defaults, `--set` / `KEYSTONE_SET__…` overrides, and
   standalone preflight validation, and wired the parsed policies into
   `VideoServiceConfig` in both standalone and server startup (replacing
-  `VideoServiceConfig::default()`). Reconciled `docs/operations/data-retention.md`
-  with the actual `512 MiB` / `10 GiB` defaults.
+  `VideoServiceConfig::default()`). Enforced `max_concurrent` callback delivery
+  limits, fail-closed private `signing_secret_file` validation, CIDR/IPv6
+  allowlist validation, terminal callback scheduling across all failure paths,
+  clearing `callback_url` after terminal delivery, and code-keyed public video
+  errors. Reconciled `docs/operations/data-retention.md` and
+  `docs/operations/configuration.md` with the actual `512 MiB` / `4 GiB` / 24h
+  limits.
 - **Explicit `required_inputs` and snapshot capabilities:** Added optional
   `required_inputs` to `api: videos` custom manifests (canonicalized, verified
   subset of `inputs`, enforced by the video router before activation), and

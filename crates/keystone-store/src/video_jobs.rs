@@ -240,7 +240,9 @@ fn sweep_expired_tx(tx: &Transaction<'_>, now_ms: i64) -> Result<Vec<String>, St
     for (id, path) in expired {
         tx.execute(
             "UPDATE video_jobs \
-             SET status = 'expired', reserved_artifact_bytes = 0, artifact_path = NULL, updated_at_ms = ?2 \
+             SET status = 'expired', reserved_artifact_bytes = 0, artifact_path = NULL, \
+                 callback_url = CASE WHEN callback_status = 'pending' THEN callback_url ELSE NULL END, \
+                 updated_at_ms = ?2 \
              WHERE id = ?1 AND status = 'completed'",
             params![id, now_ms],
         )?;
@@ -478,6 +480,7 @@ impl Store {
             tx.execute(
                 "UPDATE video_jobs \
                  SET status = 'expired', reserved_artifact_bytes = 0, artifact_path = NULL, \
+                     callback_url = CASE WHEN callback_status = 'pending' THEN callback_url ELSE NULL END, \
                      updated_at_ms = ?2 \
                  WHERE id = ?1 AND status = 'completed'",
                 params![id, now_ms],
@@ -503,10 +506,13 @@ impl Store {
         last_status_code: Option<u16>,
         now_ms: i64,
     ) -> Result<(), StoreError> {
+        let clear_url = matches!(status, CallbackStatus::Delivered | CallbackStatus::Failed);
         self.conn.execute(
             "UPDATE video_jobs \
              SET callback_status = ?2, callback_attempts = ?3, \
-                 callback_last_status_code = ?4, updated_at_ms = ?5 \
+                 callback_last_status_code = ?4, \
+                 callback_url = CASE WHEN ?6 THEN NULL ELSE callback_url END, \
+                 updated_at_ms = ?5 \
              WHERE id = ?1",
             params![
                 id,
@@ -514,6 +520,7 @@ impl Store {
                 i64::from(attempts),
                 last_status_code.map(i64::from),
                 now_ms,
+                clear_url,
             ],
         )?;
         Ok(())

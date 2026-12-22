@@ -1174,32 +1174,37 @@ A server document (standalone: under `server:`):
 
 ```yaml
 video_artifacts:
-  ttl_seconds: 3600               # 60 to 604800 (7 days)
-  max_artifact_bytes: 512MiB      # integer bytes or size string; at most max_total_bytes
-  max_total_bytes: 10GiB          # total staged artifact quota across all jobs
+  ttl_seconds: 3600               # 60 to 86400 (24 hours)
+  max_artifact_bytes: 512MiB      # integer bytes or size string; up to 2GiB and at most max_total_bytes
+  max_total_bytes: 4GiB           # total staged artifact quota across all jobs
 
 video_callbacks:
   enabled: false                  # true | false (default false)
-  allowed_hosts: []               # bare hostnames or *.example.com suffix patterns
+  allowed_hosts: []               # hostnames, *.example.com wildcards, IPv4/IPv6 literals, or CIDRs
   allow_http_loopback: false      # allow plain http:// callbacks to loopback only
   timeout_seconds: 10             # 1 to 60
   max_attempts: 3                 # 1 to 10
   max_concurrent: 4               # 1 to 32
-  signing_secret_file: /etc/keystone/video-callback-secret   # optional absolute path
+  signing_secret_file: /etc/keystone/video-callback-secret   # optional private 0600/0400 absolute file path
 ```
 
-Every scalar field can also be set for one run with `--set` or
-`KEYSTONE_SET__…` (for example,
+Every scalar field except `signing_secret_file` can also be set for one run
+with `--set` or `KEYSTONE_SET__…` (for example,
 `--set server.video_artifacts.ttl_seconds=1800` on standalone or
 `--set video_callbacks.enabled=true` on a server), and inspected with
-`keystone config show`.
+`keystone config show`. `signing_secret_file` must be declared in the role
+document itself, must be a regular single-link file owned by the service user
+or root with no group/world permissions (`0600` or `0400`), and fails closed if
+unreadable or empty.
 
-**Refused at start.** A `ttl_seconds` outside `60` to `604800`, a zero byte
-limit, `max_total_bytes` smaller than `max_artifact_bytes`, a `timeout_seconds`
-outside `1` to `60`, `max_attempts` outside `1` to `10`, `max_concurrent`
-outside `1` to `32`, a non-boolean `enabled` or `allow_http_loopback`, an
-`allowed_hosts` entry carrying a scheme, port, path or malformed wildcard, or a
-relative `signing_secret_file` path.
+**Refused at start.** A `ttl_seconds` outside `60` to `86400`, a zero byte
+limit or `max_artifact_bytes` above `2GiB`, `max_total_bytes` smaller than
+`max_artifact_bytes`, `video_callbacks.enabled: true` with an empty
+`allowed_hosts`, a `timeout_seconds` outside `1` to `60`, `max_attempts`
+outside `1` to `10`, `max_concurrent` outside `1` to `32`, a non-boolean
+`enabled` or `allow_http_loopback`, a malformed `allowed_hosts` entry (scheme,
+port, invalid CIDR prefix or wildcard), or a relative, missing, unreadable,
+empty, or non-private `signing_secret_file`.
 
 ### Tracing
 

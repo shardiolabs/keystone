@@ -65,6 +65,7 @@ pub struct VideoService {
     config: VideoServiceConfig,
     client: reqwest::Client,
     semaphores: Mutex<HashMap<(String, u32), Arc<Semaphore>>>,
+    callback_semaphore: Arc<Semaphore>,
     cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
 }
 
@@ -76,6 +77,15 @@ impl VideoService {
         artifacts: VideoArtifactStore,
         config: VideoServiceConfig,
     ) -> Result<Self, ArtifactError> {
+        // ADR 0053 §7: fail startup if webhook signing is configured with an
+        // unreadable, non-private, or empty signing secret file.
+        if config.callbacks.enabled && config.callback_signing_secret.is_none() {
+            if let Some(path) = config.callbacks.signing_secret_file.as_deref() {
+                keystone_config::videos::load_signing_secret_file(path).map_err(|msg| {
+                    ArtifactError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+                })?;
+            }
+        }
         artifacts.sweep_orphan_temps();
         let now_ms = now_unix_ms();
         if let Ok(guard) = store.lock() {
@@ -89,7 +99,7 @@ impl VideoService {
                             let _ = guard.fail_video_job(
                                 &job.id,
                                 "controller_restarted",
-                                "video job was interrupted by controller restart",
+                                video_callbacks::public_video_error_message("controller_restarted"),
                                 now_ms,
                             );
                         }
@@ -103,12 +113,14 @@ impl VideoService {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("video HTTP client builds cleanly");
+        let callback_semaphore = Arc::new(Semaphore::new(config.callbacks.max_concurrent.max(1)));
         Ok(Self {
             store,
             artifacts: Arc::new(artifacts),
             config,
             client,
             semaphores: Mutex::new(HashMap::new()),
+            callback_semaphore,
             cancellations: Mutex::new(HashMap::new()),
         })
     }
@@ -612,60 +624,81 @@ async fn run_video_job(
     parsed: ParsedVideoRequest,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let semaphore = service.deployment_semaphore(&deployment_id, max_concurrent);
+    let _ = run_job_to_terminal(
+        &service,
+        &deps,
+        &job_id,
+        &deployment_id,
+        max_concurrent,
+        &parsed,
+        &mut cancel_rx,
+    )
+    .await;
+    service.remove_cancellation(&job_id);
+
+    // ADR 0053 §8: decoupled async callback delivery for every terminal
+    // transition (completed, failed, or cancelled), strictly after GPU release.
+    spawn_callback_if_configured(&service, &job_id);
+}
+
+async fn run_job_to_terminal(
+    service: &Arc<VideoService>,
+    deps: &RouterDeps,
+    job_id: &str,
+    deployment_id: &str,
+    max_concurrent: u32,
+    parsed: &ParsedVideoRequest,
+    cancel_rx: &mut watch::Receiver<bool>,
+) {
+    let semaphore = service.deployment_semaphore(deployment_id, max_concurrent);
     let permit = tokio::select! {
         res = semaphore.clone().acquire_owned() => match res {
             Ok(p) => p,
             Err(_) => {
-                finish_failed(&service, &job_id, "internal", "concurrency queue closed");
-                service.remove_cancellation(&job_id);
+                finish_failed(service, job_id, "internal", video_callbacks::public_video_error_message("internal"));
                 return;
             }
         },
         _ = cancel_rx.changed() => {
             if *cancel_rx.borrow() {
-                finish_cancelled(&service, &job_id);
-                service.remove_cancellation(&job_id);
+                finish_cancelled(service, job_id);
                 return;
             }
             match semaphore.acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => {
-                    finish_failed(&service, &job_id, "internal", "concurrency queue closed");
-                    service.remove_cancellation(&job_id);
+                    finish_failed(service, job_id, "internal", video_callbacks::public_video_error_message("internal"));
                     return;
                 }
             }
         }
     };
 
-    if *cancel_rx.borrow() || job_is_cancelled_or_cancelling(&service, &job_id) {
-        finish_cancelled(&service, &job_id);
+    if *cancel_rx.borrow() || job_is_cancelled_or_cancelling(service, job_id) {
+        finish_cancelled(service, job_id);
         drop(permit);
-        service.remove_cancellation(&job_id);
         return;
     }
 
     let (lease, endpoint, generation) =
-        match acquire_engine_lease(&deps, &deployment_id, max_concurrent as usize).await {
+        match acquire_engine_lease(deps, deployment_id, max_concurrent as usize).await {
             Ok(acquired) => acquired,
             Err((code, msg)) => {
-                finish_failed(&service, &job_id, code, &msg);
+                finish_failed(service, job_id, code, &msg);
                 drop(permit);
-                service.remove_cancellation(&job_id);
                 return;
             }
         };
 
     let lease_id = lease.as_ref().map(|l| l.id().to_owned());
     let lease_end = execute_with_lease(
-        &service,
-        &job_id,
+        service,
+        job_id,
         &endpoint,
         generation.unwrap_or(0),
         lease_id.as_deref().unwrap_or(""),
-        &parsed,
-        &mut cancel_rx,
+        parsed,
+        cancel_rx,
     )
     .await;
 
@@ -676,10 +709,6 @@ async fn run_video_job(
         let _ = deps.controller.close_request_lease(lease, lease_end).await;
     }
     drop(permit);
-    service.remove_cancellation(&job_id);
-
-    // ADR 0053 §8: decoupled async callback delivery.
-    spawn_callback_if_configured(&service, &job_id);
 }
 
 async fn acquire_engine_lease(
@@ -713,10 +742,10 @@ async fn acquire_engine_lease(
         .controller
         .open_request_lease(deployment_id, max_per_deployment)
         .await
-        .map_err(|e| {
+        .map_err(|_| {
             (
                 "lease_refused",
-                format!("could not open request lease: {e:?}"),
+                video_callbacks::public_video_error_message("lease_refused").to_owned(),
             )
         })?;
     let endpoint = match deps.controller.runtime_endpoint(deployment_id) {
@@ -980,15 +1009,12 @@ async fn execute_with_lease(
                         match status {
                             "completed" | "succeeded" => break,
                             "failed" => {
-                                let msg = v
-                                    .get("error")
-                                    .and_then(|e| {
-                                        e.get("message")
-                                            .and_then(serde_json::Value::as_str)
-                                            .or_else(|| e.as_str())
-                                    })
-                                    .unwrap_or("engine reported video generation failure");
-                                finish_failed(service, job_id, "engine_error", msg);
+                                finish_failed(
+                                    service,
+                                    job_id,
+                                    "engine_error",
+                                    video_callbacks::public_video_error_message("engine_error"),
+                                );
                                 return LeaseEnd::Completed;
                             }
                             "cancelled" | "canceled" => {
@@ -1242,7 +1268,11 @@ fn spawn_callback_if_configured(service: &Arc<VideoService>, job_id: &str) {
         let policy = service.config.callbacks.clone();
         let secret = service.config.callback_signing_secret.clone();
         let backoff = service.config.callback_backoff_base;
+        let semaphore = Arc::clone(&service.callback_semaphore);
         tokio::spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
             video_callbacks::deliver(store, policy, secret, event, backoff).await;
         });
     }

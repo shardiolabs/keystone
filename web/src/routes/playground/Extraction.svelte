@@ -21,6 +21,7 @@
     'estimate',
     'forecast',
   ];
+  const LIST_ITEM_TYPES = ['text', 'number', 'date'] as const;
 
   let { deployment, heading }: { deployment: DeploymentSnapshot; heading: Snippet } = $props();
 
@@ -37,12 +38,28 @@
   const acceptsImage = $derived(inputs.includes('image'));
   const acceptsPdf = $derived(inputs.includes('pdf'));
 
+  function makeField(type: ExtractionFieldType, name = ''): ExtractionFieldSpec {
+    return {
+      name,
+      type,
+      instructions: '',
+      items: 'text',
+      min: type === 'estimate' || type === 'forecast' ? '0' : '',
+      max: type === 'estimate' || type === 'forecast' ? '100' : '',
+    };
+  }
+
+  // svelte-ignore state_referenced_locally
+  const initialFieldType: ExtractionFieldType =
+    deployment.extraction_field_types && deployment.extraction_field_types.length > 0
+      ? deployment.extraction_field_types[0]
+      : 'text';
+
   let stateText = $state('');
   let imageFiles = $state<File[]>([]);
   let pdfFiles = $state<File[]>([]);
-  let fields = $state<ExtractionFieldSpec[]>([
-    { name: 'summary', type: 'text', instructions: '' },
-  ]);
+  let fields = $state<ExtractionFieldSpec[]>([makeField(initialFieldType, 'summary')]);
+  let validationNote = $state<string | null>(null);
   let outstanding = $state(false);
   let result = $state<ExtractionResult | null>(null);
   let error = $state<ApiError | null>(null);
@@ -54,7 +71,18 @@
   const stopped = $derived(offerStart || stateWord(live.observed_state, live.suspended) === 'stopped');
 
   function addField(): void {
-    fields = [...fields, { name: '', type: fieldTypes[0] ?? 'text', instructions: '' }];
+    fields = [...fields, makeField(fieldTypes[0] ?? 'text')];
+  }
+
+  function onFieldTypeChange(field: ExtractionFieldSpec, nextType: string): void {
+    field.type = nextType;
+    if (nextType === 'list' && !field.items) {
+      field.items = 'text';
+    } else if (nextType === 'estimate' || nextType === 'forecast') {
+      if (!String(field.min ?? '').trim()) field.min = '0';
+      if (!String(field.max ?? '').trim()) field.max = '100';
+    }
+    validationNote = null;
   }
 
   function removeField(index: number): void {
@@ -84,6 +112,15 @@
     if (validFields.length === 0) {
       return;
     }
+    for (const field of validFields) {
+      if (field.type === 'estimate' || field.type === 'forecast') {
+        if (!String(field.min ?? '').trim() || !String(field.max ?? '').trim()) {
+          validationNote = `Field "${field.name.trim()}" (${field.type}) requires both min and max bounds.`;
+          return;
+        }
+      }
+    }
+    validationNote = null;
     outstanding = true;
     error = null;
     offerStart = false;
@@ -169,12 +206,35 @@
           </label>
           <label>
             Type
-            <select bind:value={field.type} disabled={outstanding}>
+            <select
+              value={field.type}
+              onchange={(event) => onFieldTypeChange(field, event.currentTarget.value)}
+              disabled={outstanding}
+            >
               {#each fieldTypes as ft (ft)}
                 <option value={ft}>{ft}</option>
               {/each}
             </select>
           </label>
+          {#if field.type === 'list'}
+            <label>
+              Item type
+              <select bind:value={field.items} disabled={outstanding}>
+                {#each LIST_ITEM_TYPES as itemType (itemType)}
+                  <option value={itemType}>{itemType}</option>
+                {/each}
+              </select>
+            </label>
+          {:else if field.type === 'estimate' || field.type === 'forecast'}
+            <label>
+              Min
+              <input type="text" bind:value={field.min} placeholder="e.g. 0 or 2026-01-01" disabled={outstanding} />
+            </label>
+            <label>
+              Max
+              <input type="text" bind:value={field.max} placeholder="e.g. 100 or 2027-12-31" disabled={outstanding} />
+            </label>
+          {/if}
           <label>
             Instructions (optional)
             <input type="text" bind:value={field.instructions} placeholder="Optional guidance" disabled={outstanding} />
@@ -185,6 +245,10 @@
         </div>
       {/each}
     </div>
+
+    {#if validationNote}
+      <p class="muted" role="alert">{validationNote}</p>
+    {/if}
 
     <div class="video-actions">
       <button type="button" onclick={addField} disabled={outstanding}>Add field</button>

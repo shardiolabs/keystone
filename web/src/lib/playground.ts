@@ -571,7 +571,9 @@ export interface ExtractionFieldSpec {
   name: string;
   type: string;
   instructions?: string;
-  items?: string;
+  items?: 'text' | 'number' | 'date';
+  min?: string | number;
+  max?: string | number;
 }
 
 export interface ExtractionInput {
@@ -586,6 +588,23 @@ export interface ExtractionResult {
   answers: Record<string, Record<string, unknown>>;
   state_text?: string;
   total_ms: number;
+}
+
+function parseRangeBound(raw: string | number | undefined): string | number | undefined {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : undefined;
+  }
+  const trimmed = raw?.trim() ?? '';
+  if (trimmed.length === 0) {
+    return undefined;
+  }
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const parsed = Number(trimmed);
+    if (Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return trimmed;
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -614,8 +633,17 @@ export async function extract(input: ExtractionInput, signal?: AbortSignal): Pro
     if (field.instructions?.trim()) {
       spec.instructions = field.instructions.trim();
     }
-    if (field.type === 'list' && field.items) {
-      spec.items = field.items;
+    if (field.type === 'list') {
+      spec.items = field.items ?? 'text';
+    } else if (field.type === 'estimate' || field.type === 'forecast') {
+      const min = parseRangeBound(field.min);
+      const max = parseRangeBound(field.max);
+      if (min !== undefined) {
+        spec.min = min;
+      }
+      if (max !== undefined) {
+        spec.max = max;
+      }
     }
     fields[key] = spec;
   }
