@@ -12,6 +12,7 @@
     { path: '/models', label: 'Models', icon: 'm12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5' },
     { path: '/hosts', label: 'Hosts', icon: 'M3 4h18v6H3zM3 14h18v6H3zM7 7h1M7 17h1' },
     { path: '/engines', label: 'Engines', icon: 'M7 7h10v10H7zM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4' },
+    { path: '/bundles', label: 'Bundles', icon: 'M12 3 4 7.5v9L12 21l8-4.5v-9L12 3zM4 7.5 12 12l8-4.5M12 12v9' },
     { path: '/playground', label: 'Playground', icon: 'm8 4 12 8-12 8z' },
     { path: '/activity', label: 'Activity', icon: 'M2 12h5l3-8 4 16 3-8h5' },
     { path: '/inference-keys', label: 'Inference keys', icon: 'M14 4a5 5 0 0 0-6 7L3 16v5h5v-3h3v-3l2-2a5 5 0 1 0 1-9zM15 7h.01' },

@@ -95,7 +95,7 @@ describe('app shell', () => {
     installFetch(() => new Promise<Response>(() => {}));
     render();
     const labels = Array.from(document.querySelectorAll('nav[aria-label="Sections"] li a > span'), (a) => a.textContent);
-    expect(labels).toEqual(['Overview', 'Models', 'Hosts', 'Engines', 'Playground', 'Activity', 'Inference keys', 'Settings']);
+    expect(labels).toEqual(['Overview', 'Models', 'Hosts', 'Engines', 'Bundles', 'Playground', 'Activity', 'Inference keys', 'Settings']);
     expect(document.querySelector('.brand')?.textContent).toBe('Keystone');
     expect(document.querySelector('.brand img')?.getAttribute('src')).toMatch(/favicon\.png$/);
   });
