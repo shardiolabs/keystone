@@ -224,6 +224,41 @@ when the report succeeds (even when checks report `warn` or `fail`), and
 exits non-zero when the host is not found or the management API cannot be
 reached; pass `--format json` in scripts to check `.status`.
 
+### Starting held and resuming explicitly
+
+Pass `--hold` to `keystone start standalone`, `keystone start server`, or
+`keystone start host` when a supervisor needs to inspect waiting work,
+retained engines, and engine registrations before allowing execution. `--hold`
+is never persisted: pass it on every start (including crash restarts) that
+should begin held.
+
+```bash
+keystone start standalone --hold
+keystone status standalone
+keystone resume
+```
+
+On a multi-machine setup, start both the server and each host with `--hold`
+for a cluster-wide guarantee:
+
+```bash
+keystone start host --hold      # on each GPU machine
+keystone start server --hold    # on the server
+keystone status server          # shows each host's held/unheld/hold_unsupported state and snapshot fingerprint
+keystone resume --snapshot sha256:...
+```
+
+While held, Keystone recovers ownership and accounting, keeps `stop`,
+`delete`, drain, cancellation, verified cleanup, and read-only `check`
+available, and refuses new starts, probes, downloads, installation builds,
+and inference requests with HTTP 409 `startup_held` (`retryable: false`).
+Surviving engines keep running until stopped, but receive no new requests.
+Passing `--snapshot <fingerprint>` checks the exact waiting scope (using
+two-phase prepare/commit across connected supporting hosts) and refuses with
+`resume_snapshot_changed` if anything changed before releasing. Resume
+requires the administrator credential or a signed-in web UI session (desktop
+grants and inference keys are refused).
+
 ## 5. Deploy
 
 Use the file from [Deploy a model](deploy.md). Keystone places the model on a

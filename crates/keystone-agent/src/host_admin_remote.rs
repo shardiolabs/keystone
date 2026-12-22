@@ -83,8 +83,37 @@ impl HostAdminHandler for HostAdminService {
     fn handle(self: Arc<Self>, request: pb::HostAdminRequest) -> ReplyFuture {
         Box::pin(async move {
             let request_id = request.request_id.clone();
-            let reply = if request.deadline_unix_ms <= keystone_protocol::now_unix_ms() {
+            let now_ms = keystone_protocol::now_unix_ms();
+            let hold = self.role.0.hold();
+            let is_non_effectful = match &request.op {
+                Some(Op::ModelStoreList(_))
+                | Some(Op::ModelStorePrune(_))
+                | Some(Op::Remove(_)) => true,
+                Some(Op::EngineInstall(ctrl)) => {
+                    let action = serde_json::from_str::<Value>(&ctrl.request_json)
+                        .ok()
+                        .and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_owned));
+                    matches!(
+                        action.as_deref(),
+                        Some("list" | "status" | "inspect" | "cancel" | "uninstall")
+                    )
+                }
+                _ => false,
+            };
+            if matches!(
+                request.op,
+                Some(Op::Remove(_)) | Some(Op::ModelStorePrune(_))
+            ) || matches!(&request.op, Some(Op::EngineInstall(ctrl)) if serde_json::from_str::<Value>(&ctrl.request_json).ok().and_then(|v| v.get("action").and_then(|a| a.as_str()).map(str::to_owned)).is_some_and(|a| matches!(a.as_str(), "cancel" | "uninstall")))
+            {
+                hold.invalidate_seal();
+            }
+            let reply = if request.deadline_unix_ms <= now_ms {
                 refusal(DEADLINE_EXCEEDED, "the request arrived past its deadline")
+            } else if !is_non_effectful && (hold.is_held() || hold.is_sealed(now_ms)) {
+                refusal(
+                    keystone_domain::hold::STARTUP_HELD_CODE,
+                    "host is started held; run `keystone resume` before running host operations",
+                )
             } else {
                 match request.op {
                     Some(Op::PinAndSize(pin)) => pb::HostAdminReply {

@@ -243,6 +243,23 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
     reason: 'A stop is still finishing, and new starts wait for it.',
     action: 'Wait until the stop finishes, then start again.',
   },
+  // ADR 0047: held starts and explicit Resume.
+  startup_held: {
+    reason: 'Keystone was started held (`--hold`) and is waiting for explicit Resume.',
+    action: 'Inspect waiting work and surviving processes, then run `keystone resume` or click Resume in the web UI.',
+  },
+  resume_snapshot_changed: {
+    reason: 'The held-start snapshot changed before Resume could be applied, so nothing was released.',
+    action: 'Refresh status to review the current waiting work, then run Resume again.',
+  },
+  audit_failed: {
+    reason: 'Keystone could not record the Resume audit event, so the role remains held.',
+    action: 'Check the role’s state storage and logs, then try Resume again.',
+  },
+  'host_capability_missing:held_start_v1': {
+    reason: 'A connected host does not support held starts (`held_start_v1`).',
+    action: 'Upgrade that host before using exact-snapshot distributed Resume, or resume without `--snapshot`.',
+  },
   lifecycle_conflict: {
     reason: 'The model’s current state does not allow that action.',
     action: 'Wait for the model to settle, then try again.',
@@ -794,6 +811,7 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
 // (crates/keystone-router/src/chat.rs `err` and lib.rs `err_json`).
 export const ROUTER_REFUSALS: Record<string, Refusal> = {
   'engine_unavailable_in_release:tensorrt_llm': MANAGEMENT_REFUSALS['engine_unavailable_in_release:tensorrt_llm'],
+  startup_held: MANAGEMENT_REFUSALS.startup_held,
   deadline_exceeded: {
     reason: 'The request passed its deadline before the answer finished.',
     action: 'The engine may still be working; check the model’s status before deciding whether to send another request.',

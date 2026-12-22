@@ -561,6 +561,9 @@ impl ControlHandler for StandaloneControl {
                 self.retire_for_removal(&profile, drain).await
             }
             ControlRequest::List => self.list(),
+            ControlRequest::HoldStatus | ControlRequest::Resume { .. } => {
+                json!({"ok": false, "code": "unsupported", "message": "use the management API for standalone hold control"})
+            }
         }
     }
 }

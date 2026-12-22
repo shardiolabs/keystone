@@ -686,6 +686,8 @@ impl StructuredError {
             "not_interactive" => ExitCode::NOT_INTERACTIVE,
             "profile_not_published" => ExitCode::PROFILE_NOT_PUBLISHED,
             "still_stopping" => ExitCode::STILL_STOPPING,
+            "startup_held" | "resume_snapshot_changed" => ExitCode::INVALID_CONFIG,
+            "host_capability_missing:held_start_v1" => ExitCode::UNSUPPORTED,
             "toolchain_missing" => ExitCode::TOOLCHAIN_MISSING,
             // ADR 0031 §8: the operator answered no at `engine add --custom`.
             "declined" => ExitCode::INVALID_CONFIG,

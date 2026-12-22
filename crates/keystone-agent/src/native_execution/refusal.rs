@@ -489,6 +489,18 @@ impl NativeHostExecution {
                 "fixed_share_memory_total_changed: memory total changed since deployment; deploy it again and upgrade the server to report this reason; server_capability_missing:fixed_share_memory_total_changed"
             );
             "unauthorized".to_owned()
+        } else if reason == keystone_domain::hold::STARTUP_HELD_CODE
+            && !self.server_takes_refusal(&reason)
+        {
+            // ADR 0047 / ADR 0017: a newer host started with `--hold` keeps its
+            // local hold when connected to an older server lacking
+            // `held_start_v1`, downgrading the wire refusal to `unauthorized`
+            // so the older server handles it cleanly.
+            keystone_domain::role_log::notice(
+                keystone_domain::role_log::Level::Warning,
+                "startup_held: host is started held and refused an effectful command from a server without held_start_v1; run `keystone resume` locally on this host or upgrade the server",
+            );
+            "unauthorized".to_owned()
         } else {
             reason
         };

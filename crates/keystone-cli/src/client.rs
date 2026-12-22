@@ -813,6 +813,10 @@ pub(crate) fn refusal(status: reqwest::StatusCode, value: &Value) -> StructuredE
         "reconciliation_required" => "unreconciled",
         // SPEC §6.4: a stop is still being confirmed; nothing was started.
         "still_stopping" => "still_stopping",
+        // ADR 0047: held start and exact-snapshot resume refusals.
+        "startup_held" => "startup_held",
+        "resume_snapshot_changed" => "resume_snapshot_changed",
+        "host_capability_missing:held_start_v1" => "host_capability_missing:held_start_v1",
         "unsupported_capability" => "unsupported",
         "server_capability_missing:engine_install_v1" => {
             "server_capability_missing:engine_install_v1"

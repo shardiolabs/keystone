@@ -26,6 +26,8 @@ pub struct StandaloneAdmin {
     pub observation: std::sync::OnceLock<keystone_agent::engine_install::ResourceObservation>,
     /// ADR 0044: the installation job settings resolved at start.
     pub install: keystone_config::install_settings::InstallSettings,
+    /// ADR 0047: standalone boot hold gate.
+    pub hold: Arc<keystone_domain::hold::HoldGate>,
 }
 
 fn failure(error: HostAdminError) -> Failure {
@@ -103,6 +105,9 @@ impl RoleChannel for LockedChannel<'_> {
                 self.0.retire_for_removal(&profile, drain).await
             }
             ControlRequest::List => self.0.list(),
+            ControlRequest::HoldStatus | ControlRequest::Resume { .. } => {
+                json!({"ok": false, "code": "unsupported", "message": "use the management API for standalone hold control"})
+            }
         })
     }
 }
@@ -118,6 +123,30 @@ impl HostAdminSource for StandaloneAdmin {
                 return Err(Failure {
                     code: "host_not_found".into(),
                     message: "No such host".into(),
+                });
+            }
+            let non_effectful = match &operation {
+                Operation::Config
+                | Operation::ModelStore
+                | Operation::Prune(_)
+                | Operation::Remove { .. } => true,
+                Operation::EngineInstall(body) => matches!(
+                    body["action"].as_str(),
+                    Some("list" | "status" | "inspect" | "cancel" | "uninstall")
+                ),
+                _ => false,
+            };
+            if matches!(&operation, Operation::Prune(_) | Operation::Remove { .. })
+                || matches!(&operation, Operation::EngineInstall(body) if matches!(body["action"].as_str(), Some("cancel" | "uninstall")))
+            {
+                self.hold.invalidate_seal();
+            }
+            if !non_effectful
+                && (self.hold.is_held() || self.hold.is_sealed(keystone_protocol::now_unix_ms()))
+            {
+                return Err(Failure {
+                    code: keystone_domain::hold::STARTUP_HELD_CODE.into(),
+                    message: "Standalone is started held; run `keystone resume` before running host operations".into(),
                 });
             }
             if let Operation::EngineInstall(body) = operation {
@@ -385,6 +414,17 @@ impl StandaloneAdmin {
     }
 
     pub fn resume_installations(self: &Arc<Self>) {
+        if self.hold.is_held() {
+            let weak = Arc::downgrade(self);
+            self.hold.on_change(Arc::new(move || {
+                if let Some(running) = weak.upgrade() {
+                    if !running.hold.is_held() {
+                        running.resume_installations();
+                    }
+                }
+            }));
+            return;
+        }
         if !self.recovery.begin() {
             return;
         }

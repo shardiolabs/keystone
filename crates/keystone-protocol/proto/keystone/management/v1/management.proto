@@ -69,6 +69,12 @@ message AgentToServer {
     HostAdminReply host_admin_reply = 13;
     // ADR 0036 §10: acknowledge a body budget applied on this control session.
     InferenceBodyLimits inference_body_limits_applied = 14;
+    // ADR 0047 (capability `held_start_v1`, additive): host reports its boot ID,
+    // held state, hold revision, and pending-effect fingerprint on state changes.
+    HostHoldReport host_hold_report = 15;
+    // ADR 0047 (capability `held_start_v1`, additive): acknowledgement for a
+    // server-sent HostHoldControl (prepare_resume, commit_resume, cancel_prepare, resume).
+    HostHoldControlReply host_hold_control_reply = 16;
   }
 }
 // Owner decision 2026-09-23 (additive): application-level liveness on the
@@ -240,6 +246,9 @@ message Connect {
   // (`host_capability_missing:<name>`). The `heartbeats` and `model_sources`
   // flags above count as declarations of the same names.
   repeated string capabilities = 8;
+  // ADR 0047 (additive, capability `held_start_v1`): host's current boot ID,
+  // held state, hold revision, and pending-effect fingerprint at Connect.
+  HostHoldReport hold_report = 9;
 }
 message ReportInventory {
   repeated DomainObservation domains = 1;
@@ -412,6 +421,8 @@ message ServerToAgent {
     HostAdminRequest host_admin_request = 14;
     // ADR 0036 §10: only to a host declaring `inference_body_limits`.
     InferenceBodyLimits inference_body_limits = 15;
+    // ADR 0047: sent only to a host whose Connect declared `held_start_v1`.
+    HostHoldControl host_hold_control = 16;
   }
 }
 // ADR 0040 §10: one host administration operation the server carries to a
@@ -1093,3 +1104,47 @@ message ProvisionIngress { ExecuteMember command = 1; bytes gate_key = 2; }
 // `refused` is a closed category when host policy refused the launch before
 // any effect (no key stored); empty when the key was stored.
 message IngressProvisioned { CommandIdentity identity = 1; string refused = 2; }
+
+// ADR 0047 (capability `held_start_v1`): host hold posture reported on Connect
+// and on subsequent hold-state changes. Never carries secret-bearing argv/env.
+message HostHoldReport {
+  string host_id = 1;
+  string role_boot_id = 2;
+  bool held = 3;
+  uint64 hold_revision = 4;
+  string effect_fingerprint = 5;
+  string waiting_effects_json = 6;
+  string surviving_work_json = 7;
+}
+
+// ADR 0047 (capability `held_start_v1`): authenticated boot-bound resume
+// control sent from server to a supporting host. Not a Launch command or
+// general execution credential.
+message HostHoldControl {
+  string request_id = 1;
+  string controller_id = 2;
+  string server_boot_id = 3;
+  string host_id = 4;
+  string host_boot_id = 5;
+  uint64 expected_hold_revision = 6;
+  string expected_effect_fingerprint = 7;
+  // Closed action: "resume" | "prepare_resume" | "commit_resume" | "cancel_prepare".
+  string action = 8;
+  string principal = 9;
+  int64 deadline_unix_ms = 10;
+}
+
+// ADR 0047 (capability `held_start_v1`): host acknowledgement for a
+// HostHoldControl message, echoing request_id and current boot state.
+message HostHoldControlReply {
+  string request_id = 1;
+  string host_id = 2;
+  string host_boot_id = 3;
+  bool held = 4;
+  uint64 hold_revision = 5;
+  string effect_fingerprint = 6;
+  // Closed outcome: "acknowledged" | "already_resumed" | "prepared" | "cancelled" | "rejected".
+  string outcome = 7;
+  string error_code = 8;
+  string detail = 9;
+}

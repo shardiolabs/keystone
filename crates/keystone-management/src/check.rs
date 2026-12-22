@@ -243,6 +243,25 @@ async fn run(
                 sources.push(source);
             }
         }
+        // ADR 0047 §§4, 5: source pinning/sizing touches remote endpoints,
+        // credentials, or checkpoint files; while held, report that host's
+        // check component as `startup_held` rather than bypassing the gate.
+        if !sources.is_empty()
+            && state
+                .observations
+                .as_ref()
+                .is_some_and(|commands| commands.is_held())
+        {
+            hosts.push(json!({
+                "host_id": target.host_id,
+                "verdict": "unknown",
+                "reason": keystone_domain::hold::STARTUP_HELD_CODE,
+                "code": keystone_domain::hold::STARTUP_HELD_CODE,
+                "estimated": false,
+                "config": syntax
+            }));
+            continue;
+        }
         // ADR 0040 §6 / KTD7: end the revoked caller's wait without cancelling
         // work already dispatched to the host.
         let pending = tokio::spawn(state.sources.pin_and_size(target, sources.clone()));

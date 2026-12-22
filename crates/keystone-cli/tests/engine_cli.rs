@@ -943,7 +943,9 @@ impl ControlHandler for ByOp {
         match request {
             ControlRequest::Remove { .. } => self.remove.clone(),
             ControlRequest::Add => self.add.clone(),
-            ControlRequest::List => json!({"ok": false, "code": "internal"}),
+            ControlRequest::List | ControlRequest::HoldStatus | ControlRequest::Resume { .. } => {
+                json!({"ok": false, "code": "internal"})
+            }
         }
     }
 }

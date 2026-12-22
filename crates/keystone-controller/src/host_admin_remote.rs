@@ -25,6 +25,8 @@ pub enum Refusal {
     /// The complete encoded request exceeds the server-to-host message
     /// limit; nothing was sent and the control session remains usable.
     RequestTooLarge,
+    /// ADR 0047: server or target host is started held (`--hold`); nothing was sent.
+    StartupHeld,
 }
 
 impl Refusal {
@@ -38,6 +40,7 @@ impl Refusal {
             Self::DeadlineExceeded => "deadline_exceeded",
             Self::Busy => "host_admin_busy",
             Self::RequestTooLarge => "request_too_large",
+            Self::StartupHeld => keystone_domain::hold::STARTUP_HELD_CODE,
         }
     }
 }

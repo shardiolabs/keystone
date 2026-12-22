@@ -177,6 +177,11 @@ pub struct NativeHostExecution {
     /// checkpoint's page cache before its engine starts.
     page_cache: Arc<dyn crate::page_cache::PageCacheAdvice>,
     memory: crate::memory::MemoryReader,
+    /// ADR 0047: process-local boot hold gate (`--hold`). While held, no new
+    /// launches, probes, wakes, parks, checkpoint hashes or source downloads
+    /// begin, while Stop/Terminate, Inspect, log tail and request abort stay
+    /// available.
+    hold: Arc<keystone_domain::hold::HoldGate>,
 }
 
 /// A GPU sample taken for one command before the journal was locked, and when.
@@ -347,9 +352,118 @@ impl NativeHostExecution {
             memory: Arc::new(|| {
                 crate::memory::read_host_memory().map_err(|error| error.to_string())
             }),
+            hold: keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Host),
         });
         this.prime_gpu();
         this
+    }
+
+    /// ADR 0047: attach this host boot's hold gate.
+    pub fn with_hold(mut self: Arc<Self>, hold: Arc<keystone_domain::hold::HoldGate>) -> Arc<Self> {
+        Arc::make_mut(&mut self).hold = hold;
+        self
+    }
+
+    pub fn hold(&self) -> &Arc<keystone_domain::hold::HoldGate> {
+        &self.hold
+    }
+
+    /// ADR 0047 §3, §5: summarize retained surviving launches and any pending
+    /// local work for the host hold report / snapshot fingerprint, without
+    /// secret-bearing argv or environment variables.
+    pub fn hold_lists(
+        &self,
+    ) -> (
+        Vec<keystone_domain::hold::WaitingEffectView>,
+        Vec<keystone_domain::hold::SurvivingWorkView>,
+    ) {
+        use keystone_domain::hold::{RegistrationMatch, SurvivingWorkView, WaitingEffectView};
+        let mut waiting: Vec<WaitingEffectView> = Vec::new();
+        let mut surviving: Vec<SurvivingWorkView> = Vec::new();
+        let registered = self.profiles.accepted();
+        let mut seen_handles = std::collections::BTreeSet::new();
+        if let Ok(claims) = self.journal.claimed_launches("") {
+            for claim in claims {
+                let cmd = &claim.command;
+                let handle = cmd.identity.command_id.clone();
+                if !seen_handles.insert(handle.clone()) {
+                    continue;
+                }
+                let (profile_name, deployment_name) = match &cmd.action {
+                    MemberAction::LaunchSingle(p) => {
+                        let name = serde_json::from_str::<serde_json::Value>(&p.deployment_config)
+                            .ok()
+                            .and_then(|d| d["name"].as_str().map(str::to_owned));
+                        (Some(p.profile_name.clone()), name)
+                    }
+                    MemberAction::Launch { member, .. } => {
+                        (Some(member.profile_name.clone()), None)
+                    }
+                    _ => (None, None),
+                };
+                let reg_match = match profile_name.as_deref() {
+                    Some(name) => match registered.config.profiles.get(name) {
+                        Some(_) => {
+                            let matched = registered.inventory.profiles.iter().any(|p| {
+                                p.name == name
+                                    && p.build_fingerprint == cmd.identity.profile_fingerprint
+                            });
+                            if matched {
+                                RegistrationMatch::Match
+                            } else {
+                                RegistrationMatch::Mismatch
+                            }
+                        }
+                        None => RegistrationMatch::Missing,
+                    },
+                    None => RegistrationMatch::Missing,
+                };
+                let live_count = self
+                    .journal
+                    .execution_result(&handle, keystone_protocol::now_unix_ms())
+                    .map(|res| {
+                        res.processes
+                            .iter()
+                            .filter(|p| p.presence != "gone")
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if live_count > 0 {
+                    surviving.push(SurvivingWorkView {
+                        kind: "engine".into(),
+                        deployment_id: Some(cmd.identity.deployment_id.clone()),
+                        deployment_name,
+                        revision: Some(cmd.identity.revision),
+                        instance_index: Some(cmd.identity.instance_index),
+                        binding_id: Some(handle),
+                        operation_id: Some(cmd.identity.operation_id.clone()),
+                        host_id: Some(self.host_id.clone()),
+                        state: "running".into(),
+                        registration_match: Some(reg_match),
+                    });
+                } else {
+                    waiting.push(WaitingEffectView {
+                        kind: "retained_claim".into(),
+                        deployment_id: Some(cmd.identity.deployment_id.clone()),
+                        deployment_name,
+                        revision: Some(cmd.identity.revision),
+                        instance_index: Some(cmd.identity.instance_index),
+                        binding_id: Some(handle),
+                        operation_id: Some(cmd.identity.operation_id.clone()),
+                        host_id: Some(self.host_id.clone()),
+                        intended_action: format!("{:?}", claim.phase).to_ascii_lowercase(),
+                        reason: keystone_domain::hold::STARTUP_HELD_CODE.into(),
+                        deadline_ms: Some(cmd.identity.deadline_ms),
+                        frozen_execution_id: Some(cmd.identity.profile_fingerprint.clone()),
+                        registration_match: Some(reg_match),
+                        confirmation_required: false,
+                    });
+                }
+            }
+        }
+        waiting.sort();
+        surviving.sort();
+        (waiting, surviving)
     }
 
     fn read_host_memory(&self) -> Result<crate::memory::HostMemorySample, String> {
@@ -2586,6 +2700,32 @@ impl NativeHostExecution {
         command: MemberCommand,
         trace: host_spans::StepTrace,
     ) -> Result<pb::MemberExecutionResult, SessionError> {
+        // ADR 0047 §§3–5: Stop/Terminate, Inspect, log tail and request abort
+        // ALWAYS remain available while held or prepared; Terminate invalidates
+        // any active exact-snapshot prepare seal immediately. Every effectful
+        // action (including replayed model probes, checkpoint hashing, source
+        // downloads, group prepare, launch, park and restore) is refused
+        // before any side effect while the host gate is held or sealed.
+        let is_non_effectful = matches!(
+            command.action,
+            MemberAction::Terminate { .. }
+                | MemberAction::Inspect
+                | MemberAction::EngineLogTail(_)
+                | MemberAction::AbortRequest { .. }
+        );
+        if matches!(command.action, MemberAction::Terminate { .. }) {
+            self.hold.invalidate_seal();
+        }
+        if !is_non_effectful
+            && (self.hold.is_held() || self.hold.is_sealed(keystone_protocol::now_unix_ms()))
+        {
+            return self
+                .refused_launch(
+                    &command,
+                    Some(keystone_domain::hold::STARTUP_HELD_CODE.to_owned()),
+                )
+                .await;
+        }
         if let MemberAction::DigestCheckpoint(plan) = &command.action {
             return self.digest_checkpoint(&command, plan).await;
         }
@@ -3512,6 +3652,11 @@ impl SessionExecution for NativeHostExecution {
         let host = self.clone();
         Box::pin(async move {
             command.verify_digest().map_err(|_| SessionError)?;
+            if host.hold.is_held() || host.hold.is_sealed(keystone_protocol::now_unix_ms()) {
+                return Ok(Provisioned::Refused(
+                    keystone_domain::hold::STARTUP_HELD_CODE,
+                ));
+            }
             if command.identity.deadline_ms <= keystone_protocol::now_unix_ms()
                 || command.identity.controller_id != host.controller_id
                 || command.identity.member.host_id != host.host_id
@@ -3579,6 +3724,17 @@ impl SessionExecution for NativeHostExecution {
             .server_capabilities
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = capabilities.to_vec();
+    }
+    fn hold_gate(&self) -> Option<Arc<keystone_domain::hold::HoldGate>> {
+        Some(self.hold.clone())
+    }
+    fn hold_lists(
+        &self,
+    ) -> (
+        Vec<keystone_domain::hold::WaitingEffectView>,
+        Vec<keystone_domain::hold::SurvivingWorkView>,
+    ) {
+        self.hold_lists()
     }
     fn inference_body_limit(&self, limit: u64) -> Result<(), SessionError> {
         self.ingress.set_body_limit(limit).map_err(|_| SessionError)

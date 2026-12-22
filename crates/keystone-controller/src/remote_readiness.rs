@@ -79,6 +79,10 @@ pub trait ReadinessHosts: Send + Sync + 'static {
     fn claims_launch(&self, _host: &str, _session: &str, _owned_handle: &str) -> bool {
         false
     }
+    /// ADR 0047: whether `host` is currently reporting `held: true`.
+    fn is_host_held(&self, _host: &str) -> bool {
+        false
+    }
 }
 impl ReadinessHosts for AgentSessions {
     fn current_session(&self, host: &str) -> Option<String> {
@@ -95,6 +99,9 @@ impl ReadinessHosts for AgentSessions {
     }
     fn claims_launch(&self, host: &str, session: &str, owned_handle: &str) -> bool {
         AgentSessions::claims_launch(self, host, session, owned_handle)
+    }
+    fn is_host_held(&self, host: &str) -> bool {
+        AgentSessions::is_host_held(self, host)
     }
     fn probe(&self, command: MemberCommand) -> ProbeFuture {
         let sessions = self.clone();
@@ -124,6 +131,9 @@ pub struct RemoteReadiness {
     probes: Mutex<BTreeMap<String, ProbeState>>,
     /// Review finding 15: every probe task, owned by the supervision loop.
     children: crate::supervised::Children,
+    /// ADR 0047: server hold gate; defers remote readiness probes and dispatch
+    /// reopening while held.
+    hold: Arc<keystone_domain::hold::HoldGate>,
 }
 
 impl RemoteReadiness {
@@ -133,6 +143,22 @@ impl RemoteReadiness {
         controller_id: String,
         ledger: ReadinessLedger,
     ) -> Arc<Self> {
+        Self::with_hold(
+            owner,
+            hosts,
+            controller_id,
+            ledger,
+            keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Server),
+        )
+    }
+
+    pub fn with_hold(
+        owner: SharedCoordinatorState,
+        hosts: Arc<dyn ReadinessHosts>,
+        controller_id: String,
+        ledger: ReadinessLedger,
+        hold: Arc<keystone_domain::hold::HoldGate>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             owner,
             hosts,
@@ -140,6 +166,7 @@ impl RemoteReadiness {
             ledger,
             probes: Mutex::new(BTreeMap::new()),
             children: Default::default(),
+            hold,
         })
     }
 
@@ -202,23 +229,28 @@ impl RemoteReadiness {
         let mut probing = std::collections::BTreeSet::new();
         for launch in launches {
             let current = self.hosts.current_session(&launch.host_id);
+            let host_held = self.hosts.is_host_held(&launch.host_id);
             let proven = self
                 .ledger
                 .lock()
                 .ok()
                 .and_then(|ledger| ledger.get(&launch.binding_id).cloned());
-            if current.is_some() && proven == current {
+            if !host_held && current.is_some() && proven == current {
                 continue;
             }
-            // SPEC §13.2: the session that proved readiness is gone, so its
-            // proof is too. Close dispatch now; ownership and accounting stay.
-            // W10 gap (a): a gate a switch closed still gets this reason, so a
-            // failed switch cannot reopen it.
+            // SPEC §13.2 & ADR 0047 §3: the session that proved readiness is
+            // gone, or the host reported held, so its proof is too. Close
+            // dispatch now; ownership and accounting stay.
             if launch.dispatch_enabled || !launch.host_closure_recorded {
                 let Ok(owner) = self.owner.lock() else { return };
                 let _ = owner
                     .store()
                     .suspend_remote_dispatch(owner.session(), &launch.step_id);
+            }
+            // ADR 0047 §4: never send model probes or reopen dispatch while the
+            // server or target host is held.
+            if self.hold.is_held() || host_held {
+                continue;
             }
             if let Some(session) = current {
                 probing.insert(launch.binding_id.clone());

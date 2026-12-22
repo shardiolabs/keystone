@@ -222,9 +222,16 @@ pub struct App {
     inference_auth: keystone_config::standalone::InferenceAuth,
     /// Design §9: the listener the role serves, reported to status.
     inference_listener: Arc<keystone_management::inference_listener::InferenceListenerView>,
+    /// ADR 0047: this standalone boot's hold gate.
+    hold: Arc<keystone_domain::hold::HoldGate>,
 }
 
 impl App {
+    /// ADR 0047: this standalone boot's hold gate.
+    pub fn hold(&self) -> Arc<keystone_domain::hold::HoldGate> {
+        self.hold.clone()
+    }
+
     /// SPEC §16.5: mount only on the separate loopback management listener.
     pub fn management_router(&self) -> axum::Router {
         self.management.clone()
@@ -1070,6 +1077,9 @@ pub struct EnvEngineProvider {
     document: std::sync::Mutex<EngineOverrides>,
     /// ADR 0023 §2: where a TensorFold's build toolchain is looked for.
     toolchain: keystone_config::toolchain::ToolchainSearch,
+    /// ADR 0047 §1: when started with `--hold`, defer engine executable
+    /// `--version` probes so no installation code executes before Resume.
+    defer_probes: bool,
 }
 
 impl EnvEngineProvider {
@@ -1079,7 +1089,14 @@ impl EnvEngineProvider {
             flags: EngineOverrides::default(),
             document: Default::default(),
             toolchain: Default::default(),
+            defer_probes: false,
         }
+    }
+
+    /// ADR 0047 §1: defer executable `--version` probes when starting held.
+    pub fn with_deferred_probes(mut self, defer: bool) -> Self {
+        self.defer_probes = defer;
+        self
     }
 
     /// Looks for a TensorFold's build toolchain in `search` (a test's own
@@ -1211,6 +1228,7 @@ impl EnvEngineProvider {
         let build_fingerprint = match (fingerprint, settings.build_fingerprint) {
             (Some(registered), _) => registered.to_owned(),
             (None, Some(declared)) => declared,
+            (None, None) if self.defer_probes => "held:unprobed".to_owned(),
             (None, None) => probe_fingerprint(&executable, engine)?,
         };
         let declared_kv = settings.kv_cache;
@@ -1491,6 +1509,15 @@ pub(crate) fn engine_version(engine: Engine, executable: &Path) -> Result<String
     probe_fingerprint(executable, engine).map_err(|error| error.to_string())
 }
 
+/// ADR 0047 §1: placeholder fingerprint used when `start host --hold` defers
+/// installation `--version` execution until explicit Resume.
+pub(crate) fn deferred_engine_version(
+    _engine: Engine,
+    _executable: &Path,
+) -> Result<String, String> {
+    Ok("held:unprobed".to_owned())
+}
+
 /// What the installed engine says it is.
 ///
 /// The fingerprint pins the recipe, so it has to come from the installation rather
@@ -1665,6 +1692,19 @@ pub async fn start_standalone_with_overrides(
     engines: &EngineOverrides,
     overrides: &SettingOverrides,
 ) -> Result<App, StartError> {
+    start_standalone_with_overrides_and_hold(state_dir, config, flags, engines, overrides, false)
+        .await
+}
+
+/// ADR 0047: as [`start_standalone_with_overrides`], optionally starting held (`--hold`).
+pub async fn start_standalone_with_overrides_and_hold(
+    state_dir: &Path,
+    config: Option<&Path>,
+    flags: &ModelOverrides,
+    engines: &EngineOverrides,
+    overrides: &SettingOverrides,
+    hold: bool,
+) -> Result<App, StartError> {
     start_standalone_production(
         state_dir,
         config,
@@ -1672,6 +1712,7 @@ pub async fn start_standalone_with_overrides(
         engines,
         overrides,
         ConfigHome::Process,
+        hold,
     )
     .await
 }
@@ -1691,6 +1732,7 @@ pub async fn start_standalone_with_config_home(
         &EngineOverrides::default(),
         &no_overrides(),
         ConfigHome::Isolated(config_home.to_path_buf()),
+        false,
     )
     .await
 }
@@ -1702,13 +1744,15 @@ async fn start_standalone_production(
     engines: &EngineOverrides,
     overrides: &SettingOverrides,
     config_home: ConfigHome,
+    hold: bool,
 ) -> Result<App, StartError> {
     start_standalone_in(
         state_dir,
         config,
         Arc::new(
             EnvEngineProvider::with_managed_runtime(state_dir.join("runtime"))
-                .with_flags(engines.clone()),
+                .with_flags(engines.clone())
+                .with_deferred_probes(hold),
         ),
         crate::host_observation::proc_meminfo(),
         // Design §1: the production boot reads the GPUs with the bounded
@@ -1728,6 +1772,28 @@ async fn start_standalone_production(
         flags,
         overrides,
         config_home,
+        hold,
+    )
+    .await
+}
+
+/// ADR 0047: boot a test standalone graph with an explicit `hold` flag.
+pub async fn start_standalone_with_hold(
+    state_dir: &Path,
+    provider: Arc<dyn EngineProvider>,
+    hold: bool,
+) -> Result<App, StartError> {
+    start_standalone_in(
+        state_dir,
+        None,
+        provider,
+        crate::host_observation::fixed_memory(64 << 30, 64 << 30),
+        no_gpu(),
+        no_inventory,
+        &ModelOverrides::default(),
+        &no_overrides(),
+        ConfigHome::Isolated(state_dir.join(".config")),
+        hold,
     )
     .await
 }
@@ -1991,6 +2057,7 @@ async fn start_standalone_inner(
         flags,
         overrides,
         ConfigHome::Isolated(state_dir.join(".config")),
+        false,
     )
     .await
 }
@@ -2045,7 +2112,15 @@ async fn start_standalone_in(
     flags: &ModelOverrides,
     overrides: &SettingOverrides,
     config_home: ConfigHome,
+    hold: bool,
 ) -> Result<App, StartError> {
+    // ADR 0047 §1: install this boot's hold gate before role composition can
+    // start any engine, source, checkpoint digest, or installation worker.
+    let hold_gate = if hold {
+        keystone_domain::hold::HoldGate::held(keystone_domain::hold::HoldRole::Standalone)
+    } else {
+        keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Standalone)
+    };
     // Fail-closed credentials (SPEC §15.2, design §9): the generated api key
     // lives in the protected credentials file. There is no constant fallback:
     // credentials that cannot be read, even ones created by this boot, refuse
@@ -2420,6 +2495,7 @@ async fn start_standalone_in(
         // instance here whose launch runs a server.
         retire_lmcache: lmcache_forbidden(&declared_host)
             .map(|reason| (declared_host.name.clone(), reason)),
+        hold: hold_gate.clone(),
         ..Default::default()
     };
     // ADR 0008 (owner decision 2026-09-23): register each installation (its
@@ -2477,9 +2553,10 @@ async fn start_standalone_in(
         // policy on trusting a declared digest (flag > env > YAML > default).
         checkpoints.set_declared_trust(models.trust_declared_digest);
         supervision.supervise(
-            keystone_controller::checkpoint_digests::CheckpointDigests::new(
+            keystone_controller::checkpoint_digests::CheckpointDigests::with_hold(
                 owner.clone(),
                 keystone_controller::checkpoint_digests::LocalDigests::new(checkpoints),
+                hold_gate.clone(),
             )
             .spawn_until(supervision.cancel_signal()),
         );
@@ -2504,9 +2581,10 @@ async fn start_standalone_in(
             }
         };
         supervision.supervise(
-            keystone_controller::model_sources::SourceMaterializer::new(
+            keystone_controller::model_sources::SourceMaterializer::with_hold(
                 owner.clone(),
                 keystone_controller::model_sources::LocalSources::new(store),
+                hold_gate.clone(),
             )
             .spawn_until(supervision.cancel_signal()),
         );
@@ -2549,9 +2627,10 @@ async fn start_standalone_in(
     // by the coordinator at start; this supervisor re-proves each one locally
     // before dispatch reopens.
     supervision.supervise(
-        keystone_controller::local_readiness::LocalReadiness::on_host(
+        keystone_controller::local_readiness::LocalReadiness::on_host_with_hold(
             owner.clone(),
             lmcache_forbidden(&declared_host).is_some(),
+            hold_gate.clone(),
         )
         .spawn_until(supervision.cancel_signal()),
     );
@@ -2780,6 +2859,7 @@ async fn start_standalone_in(
                 observation: Default::default(),
                 // Owner rule 2026-09-25: flag > environment > `host:` block.
                 install: models.install.clone(),
+                hold: hold_gate.clone(),
             }))
         }
         _ => None,
@@ -3031,6 +3111,7 @@ async fn start_standalone_in(
         management_bind: management_listener.bind,
         inference_auth,
         inference_listener,
+        hold: hold_gate,
     })
 }
 

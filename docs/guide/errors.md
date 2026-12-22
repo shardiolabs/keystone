@@ -253,6 +253,20 @@ A deployment on one machine can show these codes the same way:
 - `engine_config_file` (llama.cpp): `/etc/llama.cpp/config.ini` exists on the
   machine, so llama-server would read options Keystone cannot check. Nothing
   starts until the file is removed.
+- `startup_held`: the role or a required host was started with `--hold` and
+  is waiting for explicit approval before starting, waking, probing,
+  downloading, building, or admitting inference requests (HTTP 409,
+  `retryable: false`). Inspect waiting effects and surviving work with
+  `keystone status standalone|server|host`, stop or clean up anything unwanted,
+  then run `keystone resume` (or click Resume in the web UI).
+- `resume_snapshot_changed`: `keystone resume --snapshot <fingerprint>` saw a
+  different waiting scope, host boot, or prepared state than the fingerprint
+  supplied, so nothing was released. Refresh status and inspect the new
+  fingerprint before resuming again.
+- `host_capability_missing:held_start_v1`: a connected host runs an older
+  binary without held-start control support, so exact-snapshot distributed
+  resume could not prepare that host. Upgrade the host, or resume without
+  `--snapshot`.
 - `effective_args_mismatch` (llama.cpp, TensorFold native): once started,
   llama-server reported a different slot count or window, or its `/metrics`
   or `/slots` page off, than Keystone started it with; or a TensorFold native

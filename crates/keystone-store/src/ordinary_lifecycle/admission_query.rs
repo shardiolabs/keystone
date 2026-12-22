@@ -89,6 +89,10 @@ pub struct AdmissionQueryInput {
     /// Last request activity timestamp per `(deployment_id, generation)` for
     /// victim ordering parity with real switching.
     pub activity: BTreeMap<(String, i64), i64>,
+    /// ADR 0047 / ADR 0048: whether this role is currently started held (`--hold`).
+    pub role_held: bool,
+    /// ADR 0047: enrolled hosts currently reporting `held: true`.
+    pub held_hosts: BTreeSet<String>,
 }
 
 impl AdmissionQueryInput {
@@ -496,6 +500,14 @@ fn evaluate_one_deployment(
             AdmissionVerdict::DoesNotFit,
             "lifecycle_conflict",
             "deployment is suspended".into(),
+            Vec::new(),
+        ));
+    }
+    if input.role_held {
+        return Ok(make_refusal(
+            AdmissionVerdict::DoesNotFit,
+            keystone_domain::hold::STARTUP_HELD_CODE,
+            "role is started held; run `keystone resume` before starting deployments".into(),
             Vec::new(),
         ));
     }

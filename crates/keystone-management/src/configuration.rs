@@ -119,6 +119,9 @@ pub enum ConfigurationFailure {
     ModelSourcePending,
     /// ADR 0008: the declared remote model source failed terminally.
     ModelSourceFailed,
+    /// ADR 0047: the role or a required host was started with `--hold` and
+    /// refuses new effectful work until explicit Resume.
+    StartupHeld(String),
     /// ADR 0040 §§9–10: preserve a chosen host's administration refusal.
     HostAdmin(crate::host_admin::Failure),
     Internal,
@@ -206,6 +209,22 @@ impl ConfigurationFailure {
                 };
                 return detailed(StatusCode::SERVICE_UNAVAILABLE, "host_ineligible", message);
             }
+            StartupHeld(reason) => {
+                let message = if reason.is_empty() {
+                    "Role is started held; run `keystone resume` before starting or activating work"
+                } else {
+                    reason.as_str()
+                };
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({"api_version":"1","error":{
+                        "code":keystone_domain::hold::STARTUP_HELD_CODE,
+                        "message":message,
+                        "retryable":false,
+                        "operation_id":null,"details":{}}})),
+                )
+                    .into_response();
+            }
             CheckpointUnusable(reason) => {
                 let message = format!(
                     "The checkpoint measured to its digest, but this revision's memory does not resolve with the measured weights: {reason}. Deploy a corrected configuration (a new revision); `keystone status deployment <name>` shows the reason"
@@ -257,6 +276,7 @@ impl ConfigurationFailure {
             | RemovedEngine { .. }
             | CapacityBlockedBecause(_)
             | HostIneligible(_)
+            | StartupHeld(_)
             | CheckpointUnusable(_)
             | ProfileNotPublished { .. }
             | FailedDeploymentNameHeld { .. }

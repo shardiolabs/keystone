@@ -32,8 +32,15 @@ pub struct HostControl {
     running: HostConfig,
     updates: Arc<ProfileUpdates>,
     journal: Arc<HostJournal>,
-    /// One add or remove at a time; `list` never waits for them.
+    /// One add, remove, or resume at a time; `list` and `hold_status` never wait.
     mutation: tokio::sync::Mutex<()>,
+    /// ADR 0047: this host boot's hold gate.
+    hold: Arc<keystone_domain::hold::HoldGate>,
+    /// Optional native executor for live surviving/waiting hold inventory.
+    execution: Option<Arc<crate::native_execution::NativeHostExecution>>,
+    /// ADR 0047 §6: optional local administrator token required for host-local
+    /// Resume over the owner-protected control socket.
+    local_admin_token: Option<String>,
 }
 
 fn refused(code: &str, message: impl Into<String>) -> Value {
@@ -62,7 +69,138 @@ impl HostControl {
             updates,
             journal,
             mutation: tokio::sync::Mutex::new(()),
+            hold: keystone_domain::hold::HoldGate::unheld(keystone_domain::hold::HoldRole::Host),
+            execution: None,
+            local_admin_token: None,
         })
+    }
+
+    /// ADR 0047: construct a host control handler wired to this boot's hold
+    /// gate, optional native executor (for hold inventory), and optional local
+    /// administrator token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_hold(
+        document: PathBuf,
+        engines: PathBuf,
+        running: HostConfig,
+        updates: Arc<ProfileUpdates>,
+        journal: Arc<HostJournal>,
+        hold: Arc<keystone_domain::hold::HoldGate>,
+        execution: Option<Arc<crate::native_execution::NativeHostExecution>>,
+        local_admin_token: Option<String>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            document,
+            engines,
+            running,
+            updates,
+            journal,
+            mutation: tokio::sync::Mutex::new(()),
+            hold,
+            execution,
+            local_admin_token,
+        })
+    }
+
+    pub fn hold(&self) -> &Arc<keystone_domain::hold::HoldGate> {
+        &self.hold
+    }
+
+    pub fn hold_snapshot(&self) -> keystone_domain::hold::HoldSnapshot {
+        let (waiting, surviving) = self
+            .execution
+            .as_ref()
+            .map(|e| e.hold_lists())
+            .unwrap_or_default();
+        let (resumed_at_ms, resumed_by) = self.hold.resumed_meta();
+        keystone_domain::hold::HoldSnapshot::build(
+            keystone_domain::hold::HoldRole::Host,
+            self.hold.boot_id().to_owned(),
+            self.hold.is_held(),
+            self.hold.hold_revision(),
+            waiting,
+            surviving,
+            Vec::new(),
+            resumed_at_ms,
+            resumed_by,
+        )
+    }
+
+    async fn resume_local(
+        &self,
+        request_id: &str,
+        snapshot: Option<&str>,
+        principal: &str,
+        auth_token: Option<&str>,
+    ) -> Value {
+        use subtle::ConstantTimeEq;
+        if let Some(expected) = &self.local_admin_token {
+            let ok = auth_token.is_some_and(|presented| {
+                presented.len() == expected.len()
+                    && bool::from(presented.as_bytes().ct_eq(expected.as_bytes()))
+            });
+            if !ok {
+                return refused(
+                    "unauthorized",
+                    "missing or invalid host local administrator credential",
+                );
+            }
+        }
+        let current = self.hold_snapshot();
+        if let Err(err) = self
+            .hold
+            .verify_snapshot(snapshot, &current.snapshot_fingerprint)
+        {
+            return refused(err.code(), err.to_string());
+        }
+        let now_ms = keystone_protocol::now_unix_ms();
+        let was_held = self.hold.is_held();
+        let audit_outcome = if was_held {
+            "acknowledged"
+        } else {
+            "already_resumed"
+        };
+        if let Err(err) = self.journal.record_hold_resumed(
+            request_id,
+            self.hold.boot_id(),
+            principal,
+            "local",
+            snapshot.is_some(),
+            &current.snapshot_fingerprint,
+            audit_outcome,
+            now_ms,
+        ) {
+            return refused(
+                "audit_failed",
+                format!("could not write host resume audit record; host remains held ({err})"),
+            );
+        }
+        let transition = match self.hold.release(
+            request_id,
+            principal,
+            snapshot,
+            &current.snapshot_fingerprint,
+            now_ms,
+        ) {
+            Ok(transition) => transition,
+            Err(err) => return refused(err.code(), err.to_string()),
+        };
+        let receipt = keystone_domain::hold::ResumeReceipt {
+            api_version: "1".into(),
+            role: keystone_domain::hold::HoldRole::Host,
+            boot_id: self.hold.boot_id().to_owned(),
+            hold_revision: transition.hold_revision,
+            held: self.hold.is_held(),
+            request_id: request_id.to_owned(),
+            already_resumed: transition.already_resumed,
+            snapshot_checked: snapshot.is_some(),
+            snapshot_fingerprint: current.snapshot_fingerprint,
+            resumed_at_ms: transition.resumed_at_ms,
+            resumed_by: transition.resumed_by,
+            hosts: Vec::new(),
+            all_hosts_acknowledged: true,
+        };
+        json!({"ok": true, "receipt": receipt})
     }
 
     /// The document on disk, measured against the accepted set's inventory.
@@ -119,6 +257,12 @@ impl HostControl {
 
     /// Re-read the document and publish it if it changed (profiles only).
     async fn reload(&self) -> Value {
+        if self.hold.is_sealed(keystone_protocol::now_unix_ms()) {
+            return refused(
+                keystone_domain::hold::STARTUP_HELD_CODE,
+                "host hold list is prepared for exact-snapshot resume; retry shortly",
+            );
+        }
         let set = match self.measured().await {
             Ok(set) => set,
             Err(reply) => return reply,
@@ -197,6 +341,7 @@ impl HostControl {
     /// when the host never published it. Nothing is written here (controller
     /// ruling C1): the CLI rewrites engines.yaml, then asks for a reload.
     async fn retire(&self, profile: &str, drain: bool) -> Value {
+        self.hold.invalidate_seal();
         // ADR 0018 §2: a profile the operator declared in host.yaml stays
         // theirs to edit; keystone never removes it.
         if self.declared_by_operator(profile) {
@@ -313,6 +458,22 @@ impl ControlHandler for HostControl {
                 self.retire(&profile, drain).await
             }
             ControlRequest::List => self.list(),
+            ControlRequest::HoldStatus => json!({"ok": true, "hold": self.hold_snapshot()}),
+            ControlRequest::Resume {
+                request_id,
+                snapshot,
+                principal,
+                auth_token,
+            } => {
+                let _one = self.mutation.lock().await;
+                self.resume_local(
+                    &request_id,
+                    snapshot.as_deref(),
+                    &principal,
+                    auth_token.as_deref(),
+                )
+                .await
+            }
         }
     }
 }

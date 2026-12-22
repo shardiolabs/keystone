@@ -33,6 +33,18 @@ pub enum ControlRequest {
     Remove { profile: String, drain: bool },
     /// Report what the role has published and what uses it.
     List,
+    /// ADR 0047: inspect this host boot's hold state, waiting effects,
+    /// surviving work, and snapshot fingerprint.
+    HoldStatus,
+    /// ADR 0047 §2, §6: locally release this host boot's hold after verifying
+    /// the local administrator credential (when configured) and optional
+    /// snapshot fingerprint.
+    Resume {
+        request_id: String,
+        snapshot: Option<String>,
+        principal: String,
+        auth_token: Option<String>,
+    },
 }
 
 impl ControlRequest {
@@ -43,12 +55,32 @@ impl ControlRequest {
                 json!({"v": 1, "op": "remove", "profile": profile, "drain": drain})
             }
             Self::List => json!({"v": 1, "op": "list"}),
+            Self::HoldStatus => json!({"v": 1, "op": "hold_status"}),
+            Self::Resume {
+                request_id,
+                snapshot,
+                principal,
+                auth_token,
+            } => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("v".into(), json!(1));
+                obj.insert("op".into(), json!("resume"));
+                obj.insert("request_id".into(), json!(request_id));
+                obj.insert("principal".into(), json!(principal));
+                if let Some(fp) = snapshot {
+                    obj.insert("snapshot".into(), json!(fp));
+                }
+                if let Some(tok) = auth_token {
+                    obj.insert("auth_token".into(), json!(tok));
+                }
+                Value::Object(obj)
+            }
         }
         .to_string()
     }
 
-    /// ADR 0018 §3: version 1 only, the three operations only, and no field
-    /// beyond the ones each operation names.
+    /// ADR 0018 §3 / ADR 0047 §6: version 1 only, known operations only, and no
+    /// field beyond the ones each operation names.
     pub fn parse_line(line: &str) -> Result<Self, String> {
         let value: Value =
             serde_json::from_str(line).map_err(|_| "not a JSON object".to_owned())?;
@@ -60,6 +92,44 @@ impl ControlRequest {
         match object.get("op").and_then(Value::as_str) {
             Some("add") if known(&["v", "op"]) => Ok(Self::Add),
             Some("list") if known(&["v", "op"]) => Ok(Self::List),
+            Some("hold_status") if known(&["v", "op"]) => Ok(Self::HoldStatus),
+            Some("resume")
+                if known(&[
+                    "v",
+                    "op",
+                    "request_id",
+                    "snapshot",
+                    "principal",
+                    "auth_token",
+                ]) =>
+            {
+                let request_id = object
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .ok_or("resume needs a request_id")?;
+                let principal = object
+                    .get("principal")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= 128)
+                    .ok_or("resume needs a principal")?;
+                let snapshot = match object.get("snapshot") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.is_empty() && s.len() <= 128 => Some(s.clone()),
+                    _ => return Err("invalid snapshot".into()),
+                };
+                let auth_token = match object.get("auth_token") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if !s.is_empty() && s.len() <= 256 => Some(s.clone()),
+                    _ => return Err("invalid auth_token".into()),
+                };
+                Ok(Self::Resume {
+                    request_id: request_id.into(),
+                    snapshot,
+                    principal: principal.into(),
+                    auth_token,
+                })
+            }
             Some("remove") if known(&["v", "op", "profile", "drain"]) => {
                 let profile = object
                     .get("profile")

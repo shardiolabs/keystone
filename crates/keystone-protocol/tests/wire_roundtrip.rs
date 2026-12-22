@@ -98,6 +98,7 @@ async fn agent_control_roundtrip_over_real_channel() {
                 model_sources: true,
                 binary_version: keystone_protocol::version::BINARY_VERSION.into(),
                 capabilities: keystone_protocol::capabilities::agent_capabilities(),
+                hold_report: None,
             })),
         })
         .await

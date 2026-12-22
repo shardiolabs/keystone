@@ -563,6 +563,18 @@ impl OwnedActionSource {
                 // is answered from history below and changes no mark first, so
                 // a replayed start never lifts a stop made after it.
                 let replay = self.start_key_used(principal, deployment, None, key, &command)?;
+                if replay.is_none()
+                    && (self.commands.is_held()
+                        || self
+                            .commands
+                            .hold()
+                            .is_sealed(keystone_protocol::now_unix_ms()))
+                {
+                    return Err(ConfigurationFailure::StartupHeld(
+                        "role is started held; run `keystone resume` before starting deployments"
+                            .into(),
+                    ));
+                }
                 let previous = if replay.is_some() {
                     Vec::new()
                 } else {
@@ -705,6 +717,7 @@ impl OwnedActionSource {
             // cleanup." Accepted only once every instance is stopped with
             // verified cleanup; it never stops anything or releases accounting.
             Action::Delete => {
+                self.commands.hold().invalidate_seal();
                 let receipt = self
                     .commands
                     .delete(
@@ -751,6 +764,16 @@ impl OwnedActionSource {
             .is_some()
         {
             return Ok(true);
+        }
+        if self.commands.is_held()
+            || self
+                .commands
+                .hold()
+                .is_sealed(keystone_protocol::now_unix_ms())
+        {
+            return Err(ConfigurationFailure::StartupHeld(
+                "role is started held; run `keystone resume` before starting deployments".into(),
+            ));
         }
         let (deleted, revision, rows) = self
             .commands
@@ -806,6 +829,7 @@ impl OwnedActionSource {
         // setting the mark first let a replayed stop re-set a mark a later start
         // lifted (or a replayed start lift a later stop).
         let (replay, start_replay) = if stop {
+            self.commands.hold().invalidate_seal();
             (
                 self.stop_key_used(principal, deployment, instance, key, &command)?,
                 None,
@@ -813,6 +837,17 @@ impl OwnedActionSource {
         } else {
             let found =
                 self.start_key_used(principal, deployment, Some(instance), key, &command)?;
+            if found.is_none()
+                && (self.commands.is_held()
+                    || self
+                        .commands
+                        .hold()
+                        .is_sealed(keystone_protocol::now_unix_ms()))
+            {
+                return Err(ConfigurationFailure::StartupHeld(
+                    "role is started held; run `keystone resume` before starting instances".into(),
+                ));
+            }
             (found.is_some(), found)
         };
         let previous = if replay {
@@ -1092,6 +1127,9 @@ fn command_failure(error: CoordinatorCommandError) -> ConfigurationFailure {
             F::ReconciliationRequired
         }
         CoordinatorCommandError::Coordinator(CoordinatorError::Paused(_)) => F::StillStopping,
+        CoordinatorCommandError::Coordinator(CoordinatorError::StartupHeld(reason)) => {
+            F::StartupHeld(reason)
+        }
         CoordinatorCommandError::Coordinator(CoordinatorError::CallerTimeout) => {
             F::DeadlineExceeded
         }

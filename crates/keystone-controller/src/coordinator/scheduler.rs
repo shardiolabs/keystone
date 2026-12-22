@@ -135,6 +135,10 @@ struct Scheduler {
     /// Bindings whose engine left a question unanswered: when each may be
     /// asked again, and how many in a row went unanswered.
     quiescence_held: BTreeMap<String, (tokio::time::Instant, u32)>,
+    /// ADR 0047: whether `local_adoption::adopt_retired_local_launches` has
+    /// run yet (deferred while started held so no code-running reconstruction
+    /// or readiness probes run before explicit Resume).
+    local_adopted: bool,
 }
 
 pub(super) async fn run(
@@ -159,11 +163,19 @@ pub(super) async fn run(
             Err(error) => return WorkerStatus::Failed(error.to_string()),
         }
     }
-    // SPEC §4.3 (P3): a restarted embedded role re-attaches the Ready engines it
-    // left running before it admits anything new.
-    if let Some(adoption) = shared.local_adoption.clone() {
-        if let Err(error) = local_adoption::adopt_retired_local_launches(&shared, &adoption).await {
-            return WorkerStatus::Failed(error.to_string());
+    // SPEC §4.3 (P3) & ADR 0047 §4: a restarted embedded role re-attaches the
+    // Ready engines it left running before it admits anything new, EXCEPT when
+    // started with `--hold`, in which case code-running reconstruction and
+    // dispatch reopening wait until explicit Resume.
+    let mut local_adopted = false;
+    if !shared.options.hold.is_held() {
+        if let Some(adoption) = shared.local_adoption.clone() {
+            if let Err(error) =
+                local_adoption::adopt_retired_local_launches(&shared, &adoption).await
+            {
+                return WorkerStatus::Failed(error.to_string());
+            }
+            local_adopted = true;
         }
     }
     // W12, SPEC §13.2: resume the Stops a retired session accepted but never
@@ -222,6 +234,7 @@ pub(super) async fn run(
         asking: BTreeMap::new(),
         answers: Vec::new(),
         quiescence_held: BTreeMap::new(),
+        local_adopted,
     };
     let exit = loop {
         while let Some(joined) = scheduler.tasks.try_join_next() {
@@ -472,10 +485,22 @@ impl Scheduler {
         if !resolved.is_empty() {
             shared.changed.notify_waiters();
         }
-        // ADR 0013 §7, owner decision Q8: stops a revision or a count decrease
-        // asks for, retirements, and starts waiting for a host, all durable.
+        // ADR 0013 §7, owner decision Q8, ADR 0047 §4: stops a revision or a
+        // count decrease asks for, retirements, and starts waiting for a host,
+        // all durable. While held, stops/retirements still settle; new starts,
+        // group relaunches, and LMCache relaunches wait for explicit Resume.
+        let role_held = shared.options.hold.is_held();
+        if !role_held && !self.local_adopted {
+            if let Some(adoption) = shared.local_adoption.clone() {
+                local_adoption::adopt_retired_local_launches(&shared, &adoption)
+                    .await
+                    .map_err(|error| WorkerStatus::Failed(error.to_string()))?;
+                self.local_adopted = true;
+            }
+        }
         let eligible = shared.observations.eligible_hosts();
-        let starts = shared.paused_is_empty() && shared.initializing.load(Ordering::Acquire);
+        let starts =
+            !role_held && shared.paused_is_empty() && shared.initializing.load(Ordering::Acquire);
         let done = shared
             .read(move |owner, now| {
                 owner
@@ -670,6 +695,24 @@ impl Scheduler {
         // not new activations are paused.
         if self.settle_cancellations().await.map_err(failed)? {
             shared.changed.notify_waiters();
+        }
+        // ADR 0047 §§1, 4: while started held (`--hold`), adopt retired planned
+        // Initializes and keep original operation deadlines running so expired
+        // work settles, but never arm, launch, restore, park, or preinitialize.
+        if role_held {
+            let busy = self.busy_lanes(true);
+            let expired = shared
+                .read(move |owner, now| {
+                    owner
+                        .store()
+                        .adopt_and_expire_planned_initializes(owner.session(), now, &busy)
+                })
+                .await
+                .map_err(failed)?;
+            if expired {
+                shared.changed.notify_waiters();
+            }
+            return Ok(());
         }
         // An uncertain launch pauses every new activation until it is settled.
         if !shared.paused_is_empty() {

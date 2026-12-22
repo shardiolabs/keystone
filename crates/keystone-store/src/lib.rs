@@ -17,6 +17,8 @@ pub mod engine_install;
 pub mod events;
 // ADR 0028 §5, §11: multi-node group plans, member owners and settlement.
 pub mod groups;
+// ADR 0047: read-only hold inventory of waiting effects and surviving work.
+pub mod hold_inventory;
 pub mod host_drain;
 pub mod host_publication;
 pub mod host_versions;

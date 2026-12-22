@@ -428,6 +428,8 @@ fn every_post_baseline_field_names_its_capability() {
             ENGINE_INSTALL_V1,
             // T77 / ADR 0053: asynchronous video generation on custom engines.
             VIDEOS,
+            // T18 / ADR 0047: held starts and boot-bound explicit resume.
+            HELD_START_V1,
         ]
         .contains(name)
         {
@@ -599,6 +601,7 @@ fn live_profile_update_is_declared_both_ways() {
             DRAFT_INCOMPATIBLE.to_owned(),
             STOP_DURING_INITIALIZE.to_owned(),
             INFERENCE_BODY_LIMITS.to_owned(),
+            HELD_START_V1.to_owned(),
         ]
     );
     let before = pb::SessionReady {
