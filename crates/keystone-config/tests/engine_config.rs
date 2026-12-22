@@ -928,6 +928,8 @@ fn speculative_config_is_admitted_key_by_key() {
         r#"{"method":"mtp","num_speculative_tokens":3,"moe_backend":"triton"}"#,
         r#"{"method":"dflash","model":"/srv/models/draft","draft_lm_head_quantization":"fp8"}"#,
         r#"{"method":"eagle3","model":"/srv/models/draft","draft_lm_head_quantization":"nvfp4"}"#,
+        r#"{"method":"dflash","model":"/srv/models/draft","num_speculative_tokens":16,"disable_by_batch_size":16}"#,
+        r#"{"method":"suffix","num_speculative_tokens":32,"suffix_decoding_max_tree_depth":64,"suffix_decoding_corpus_tokens":4096,"suffix_decoding_min_token_prob":0.1,"suffix_decoding_max_cached_requests":128}"#,
     ] {
         let (deployment, mut host) =
             with_extra_args("vllm", json!(["--speculative-config", config]));

@@ -124,8 +124,6 @@ fn classify(engine: Engine, line: TensorfoldLine, option: &str) -> (&'static str
         Err(ProfileArgError::Sensitive(_) | ProfileArgError::PathNotApproved(_)) => {
             ("approval", None)
         }
-        // ADR 0039 §6: Keystone renders no drafter on the native line.
-        Err(ProfileArgError::NativeDrafter(_)) => ("reserved", None),
         Err(other) => panic!("{option}: unexpected refusal {other}"),
     }
 }

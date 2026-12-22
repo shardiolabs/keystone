@@ -1842,10 +1842,9 @@ pub(super) fn normalize_engine_config(
         }
     }
     // ADR 0023 §5: drafts off and a named drafter contradict each other,
-    // whether the host-fixed or the extra arguments say either. ADR 0039 §6:
-    // the native line refuses `--drafter` itself, so there is nothing to
-    // contradict there.
-    if engine == Engine::Tensorfold && !native {
+    // whether the host-fixed or the extra arguments say either, on both
+    // Python and native TensorFold lines.
+    if engine == Engine::Tensorfold {
         let all: Vec<String> = inputs
             .profile_args
             .iter()
@@ -1865,13 +1864,6 @@ pub(super) fn normalize_engine_config(
     // to render, so the arguments may name no other draft model, and they
     // turn speculation on where the engine needs it (host-fixed or extra).
     if inputs.draft_declared {
-        // ADR 0039 §6: Keystone renders no drafter on the native line.
-        if native {
-            return Err(invalid(
-                "model.draft",
-                crate::tensorfold_native::DRAFTER_REFUSAL,
-            ));
-        }
         let all: Vec<String> = inputs
             .profile_args
             .iter()

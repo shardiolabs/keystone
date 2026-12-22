@@ -6,11 +6,14 @@
 use keystone_config::effective::{
     check_runtime_profile, resolve_effective, EffectiveDeployment, TENSORFOLD_FIRST_BUILD_MS,
 };
-use keystone_config::engine_policy::{validate_extra_args, Engine, ExtraArgsContext};
+use keystone_config::engine_policy::{
+    validate_extra_args, Engine, ExtraArgsContext, TENSORFOLD_DECLARED_DRAFTER_CONFLICT,
+    TENSORFOLD_DRAFTS_CONFLICT,
+};
 use keystone_config::model_source::ModelSource;
 use keystone_config::tensorfold_native::{
-    self, deployment_notes, TensorfoldLine, CHECKPOINT_NOTE, DRAFTER_REFUSAL,
-    KV_CACHE_DTYPE_REFUSAL, RESERVED_FLAGS, RETENTION_ZERO_COMPACTION, RETENTION_ZERO_ENGINE_DISK,
+    self, deployment_notes, TensorfoldLine, CHECKPOINT_NOTE, KV_CACHE_DTYPE_REFUSAL,
+    RESERVED_FLAGS, RETENTION_ZERO_COMPACTION, RETENTION_ZERO_ENGINE_DISK,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -363,21 +366,6 @@ fn native_refusals_carry_their_codes() {
     assert_eq!(error.path, "engine_config.kv_cache_dtype");
     assert_eq!(error.detail, KV_CACHE_DTYPE_REFUSAL);
 
-    let (mut deployment, host) = native();
-    deployment["model"]["draft"] = json!({"type": "local", "path": "/srv/drafters/d"});
-    let error = resolve_effective(&deployment, &host).unwrap_err();
-    assert_eq!(error.path, "model.draft", "{error}");
-    assert_eq!(error.detail, DRAFTER_REFUSAL);
-
-    let (mut deployment, host) = native();
-    with_extra(&mut deployment, &["--drafter", "/srv/drafters/d"]);
-    let error = resolve_effective(&deployment, &host).unwrap_err();
-    assert!(error.detail.starts_with(DRAFTER_REFUSAL), "{error}");
-    let (deployment, mut host) = native();
-    host["runtime_profiles"]["local"]["args"] = json!(["--drafter=none"]);
-    let error = resolve_effective(&deployment, &host).unwrap_err();
-    assert!(error.detail.starts_with("capability_missing:"), "{error}");
-
     for topology in [json!({"tensor_parallel": 2}), json!("auto")] {
         let (mut deployment, host) = native();
         deployment["topology"] = topology.clone();
@@ -424,6 +412,66 @@ fn native_refusals_carry_their_codes() {
         let error = resolve_effective(&deployment, &host).unwrap_err();
         assert!(error.detail.starts_with("capability_missing"), "{error}");
     }
+}
+
+// T41 T21 (ADR 0039 §6 amended): `--drafter` on TensorFold native requires
+// named approval + approved path in `extra_args`, contradicts `--no-drafts`,
+// and `model.draft` resolves cleanly without extra path approval.
+#[test]
+fn native_drafter_requires_approval_and_admits_declared_draft() {
+    // Unapproved `--drafter` in extra_args is refused.
+    let (mut deployment, host) = native();
+    with_extra(&mut deployment, &["--drafter", "/srv/drafters/d"]);
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert!(
+        error.detail.contains("approved_options"),
+        "expected approved_options refusal: {error}"
+    );
+
+    // Approved option but unapproved path is refused.
+    let (mut deployment, mut host) = native();
+    host["runtime_profiles"]["local"]["security"]["approved_options"] = json!(["--drafter"]);
+    host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/models"]);
+    with_extra(&mut deployment, &["--drafter", "/srv/drafters/d"]);
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert!(
+        error.detail.contains("approved_paths"),
+        "expected approved_paths refusal: {error}"
+    );
+
+    // Approved option + approved path is admitted.
+    host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/drafters"]);
+    resolve_effective(&deployment, &host).unwrap();
+
+    // `--drafter` + `--no-drafts` is refused.
+    with_extra(
+        &mut deployment,
+        &["--drafter", "/srv/drafters/d", "--no-drafts"],
+    );
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert_eq!(error.detail, TENSORFOLD_DRAFTS_CONFLICT);
+
+    // `model.draft` resolves on native without requiring option/path approval.
+    let (mut deployment, host) = native();
+    deployment["model"]["draft"] = json!({"type": "local", "path": "/srv/drafters/d"});
+    let effective = resolve_effective(&deployment, &host).unwrap();
+    assert_eq!(
+        effective.model.draft.unwrap().resolved_path.as_deref(),
+        Some("/srv/drafters/d")
+    );
+
+    // `model.draft` conflicts with `--no-drafts`.
+    with_extra(&mut deployment, &["--no-drafts"]);
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert_eq!(error.path, "model.draft");
+    assert_eq!(error.detail, TENSORFOLD_DECLARED_DRAFTER_CONFLICT);
+
+    // `speculation: off` conflicts with `model.draft`.
+    let (mut deployment, host) = native();
+    deployment["model"]["draft"] = json!({"type": "local", "path": "/srv/drafters/d"});
+    deployment["speculation"] = "off".into();
+    let error = resolve_effective(&deployment, &host).unwrap_err();
+    assert_eq!(error.path, "speculation");
 }
 
 // T41 T37 (ADR 0039 §5): the names the native engine reads and Keystone never

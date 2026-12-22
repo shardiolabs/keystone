@@ -174,15 +174,14 @@ pub const TYPED_OPTIONS: &[(&str, &str)] = &[
     ("--no-thinking", "tensorfold.thinking"),
 ];
 
-/// ADR 0039 §6: Keystone renders no drafter on the native line.
+/// ADR 0039 §6 (amended): `--drafter` names a draft model directory on
+/// TensorFold native builds that accept it (1.4.7+ / PR #10942); requires
+/// named approval and an approved path when passed in `extra_args`, or is
+/// rendered by Keystone from `model.draft`.
 pub const DRAFTER: &str = "--drafter";
 
 /// ADR 0039 §4: the requests the native engine decodes together.
 pub const PARALLEL: &str = "--parallel";
-
-/// ADR 0039 §6: why a drafter is refused on the native line.
-pub const DRAFTER_REFUSAL: &str = "capability_missing: Keystone renders no drafter on the \
-     native line; TensorFold native drafts with the checkpoint's own MTP head";
 
 /// ADR 0039 §6: why `kv_cache_dtype` is refused on the native line.
 pub const KV_CACHE_DTYPE_REFUSAL: &str =
@@ -750,11 +749,11 @@ pub fn typed_field(name: &str) -> Option<&'static str> {
 
 /// ADR 0039 §4, §6: the checks of a native pass-through vector, every name
 /// compared exactly. Without `context` this is the check of host-fixed and
-/// rendered pass-through arguments (reserved names, `--drafter`,
-/// duplicates); with it, the deploy-time check of a deployment's extra
-/// arguments adds the typed fields' spellings and duplicates of host-fixed
-/// options. Anything else is ordinary: the binary refuses a flag it does not
-/// serve, at start.
+/// rendered pass-through arguments (reserved names, `--drafter` value
+/// presence, duplicates); with it, the deploy-time check of a deployment's
+/// extra arguments adds `--drafter` option/path approval, the typed fields'
+/// spellings, and duplicates of host-fixed options. Anything else is
+/// ordinary: the binary refuses a flag it does not serve, at start.
 pub fn validate_args(
     args: &[String],
     context: Option<&ExtraArgsContext<'_>>,
@@ -766,7 +765,22 @@ pub fn validate_args(
             return Err(ProfileArgError::Reserved(name));
         }
         if name == DRAFTER {
-            return Err(ProfileArgError::NativeDrafter(name));
+            let value = option
+                .value
+                .as_deref()
+                .ok_or_else(|| ProfileArgError::MissingValue(name.clone()))?;
+            if let Some(context) = context {
+                if !context.approved_options.contains(DRAFTER) {
+                    return Err(ProfileArgError::Sensitive(name));
+                }
+                if !context
+                    .approved_paths
+                    .iter()
+                    .any(|root| crate::engine_policy::path_within(value, root))
+                {
+                    return Err(ProfileArgError::PathNotApproved(name));
+                }
+            }
         }
         if let Some(context) = context {
             if let Some(field) = typed_field(&name) {
@@ -1148,12 +1162,47 @@ mod tests {
 
     // T41
     #[test]
-    fn a_drafter_is_refused_and_no_drafts_is_ordinary() {
-        let refused = validate_args(&args(&["--drafter", "none"]), None).unwrap_err();
-        assert!(
-            refused.to_string().starts_with("capability_missing"),
-            "{refused}"
+    fn a_drafter_requires_approval_and_approved_path_and_no_drafts_is_ordinary() {
+        let host_fixed = BTreeSet::new();
+        let none = BTreeSet::new();
+        let approved: BTreeSet<String> = ["--drafter".to_owned()].into();
+        let paths = [std::path::PathBuf::from("/srv/drafters")];
+        let unapproved_ctx = ExtraArgsContext {
+            engine: crate::engine_policy::Engine::Tensorfold,
+            api: crate::effective::DeploymentApi::Chat,
+            line: TensorfoldLine::Native,
+            sleep_mode: false,
+            approved_options: &none,
+            approved_paths: &paths,
+            checkpoint_root: None,
+            host_fixed: &host_fixed,
+        };
+        assert_eq!(
+            validate_args(
+                &args(&["--drafter", "/srv/drafters/d"]),
+                Some(&unapproved_ctx)
+            ),
+            Err(ProfileArgError::Sensitive("--drafter".into()))
         );
+        let approved_ctx = ExtraArgsContext {
+            approved_options: &approved,
+            ..unapproved_ctx
+        };
+        validate_args(
+            &args(&["--drafter", "/srv/drafters/d"]),
+            Some(&approved_ctx),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_args(&args(&["--drafter", "/elsewhere/d"]), Some(&approved_ctx)),
+            Err(ProfileArgError::PathNotApproved("--drafter".into()))
+        );
+        assert_eq!(
+            validate_args(&args(&["--drafter"]), Some(&approved_ctx)),
+            Err(ProfileArgError::MissingValue("--drafter".into()))
+        );
+        // Host-fixed / adapter-rendered pass-through admits `--drafter <dir>`.
+        validate_args(&args(&["--drafter", "/srv/drafters/d"]), None).unwrap();
         validate_args(&args(&["--no-drafts", "--loop-guard", "on"]), None).unwrap();
     }
 

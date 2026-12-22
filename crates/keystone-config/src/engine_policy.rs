@@ -542,6 +542,12 @@ pub const SPECULATIVE_CONFIG_KEYS: &[&str] = &[
     "moe_backend",
     // ADR 0018 amendment A5 / #239: only the drafter head's fp8/nvfp4 kernels.
     "draft_lm_head_quantization",
+    // vLLM 0.35/0.36 scalar batch-threshold and GPU suffix-decoding tunables.
+    "disable_by_batch_size",
+    "suffix_decoding_max_tree_depth",
+    "suffix_decoding_corpus_tokens",
+    "suffix_decoding_min_token_prob",
+    "suffix_decoding_max_cached_requests",
 ];
 
 /// ADR 0014 §5 amendment A6: the draft model directory a launch's arguments
@@ -1166,9 +1172,6 @@ pub enum ProfileArgError {
          another pooling or leave it out (the model's own is used)"
     )]
     PoolingNone(String),
-    /// ADR 0039 §6: Keystone renders no drafter on TensorFold's native line.
-    #[error("{refusal} (option `{0}`)", refusal = crate::tensorfold_native::DRAFTER_REFUSAL)]
-    NativeDrafter(String),
 }
 
 /// Lowercase long-option name with `_` spelled `-`, without any `=value`.

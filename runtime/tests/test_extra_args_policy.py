@@ -118,6 +118,15 @@ class CheckTests(unittest.TestCase):
             policy.check("vllm", {"speculative_config": {
                 "method": "dflash", "model": "/srv/models/d",
                 "draft_lm_head_quantization": quantization}}, ok, "/srv/models/m")
+        policy.check("vllm", {"speculative_config": {
+            "method": "dflash", "model": "/srv/models/d",
+            "num_speculative_tokens": 16, "disable_by_batch_size": 16}}, ok, "/srv/models/m")
+        policy.check("vllm", {"speculative_config": {
+            "method": "suffix", "num_speculative_tokens": 32,
+            "suffix_decoding_max_tree_depth": 64,
+            "suffix_decoding_corpus_tokens": 4096,
+            "suffix_decoding_min_token_prob": 0.1,
+            "suffix_decoding_max_cached_requests": 128}}, ok, "/srv/models/m")
         for value in ({"method": "mtp"},):
             with self.assertRaises(policy.Refused):
                 policy.check("vllm", {"speculative_config": value}, approvals(paths=["/srv/models"]),

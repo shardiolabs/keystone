@@ -13,7 +13,7 @@ use keystone_adapters::tensorfold::{
 };
 use keystone_config::effective::{resolve_effective, CudaNamespace};
 use keystone_config::tensorfold_native::{
-    TensorfoldLine, CHECKPOINT_NOTE, DRAFTER_REFUSAL, KV_CACHE_DTYPE_REFUSAL, RESERVED_FLAGS,
+    TensorfoldLine, CHECKPOINT_NOTE, KV_CACHE_DTYPE_REFUSAL, RESERVED_FLAGS,
 };
 use keystone_testkit::tensorfold_native::{parse_serve, NativeRelease};
 use serde_json::{json, Value};
@@ -145,11 +145,13 @@ fn arguments_with_their_own_parallel_render_no_second_one() {
     assert_eq!(expected_batch_size(&native_plan()), Some(8));
 }
 
-// T41 (ADR 0039 §4, §6): never `--drafter`, `--kv-dtype` or `--idle-unload`:
-// a KV cache type and a drafter are refused with their capability text,
-// `--idle-unload` as reserved.
+// T41 (ADR 0039 §4, §6 amended): default native launches still omit
+// `--drafter`, `--kv-dtype` and `--idle-unload` (1.0/1.1.5 compatibility);
+// a KV cache type is refused with its capability text, `--idle-unload` as
+// reserved, and an explicit `--drafter <dir>` passes through unless paired
+// with `--no-drafts`.
 #[test]
-fn never_a_drafter_a_kv_dtype_or_idle_unload() {
+fn never_a_default_drafter_a_kv_dtype_or_idle_unload() {
     let argv = render_command(&native_plan()).unwrap().argv;
     for never in ["--drafter", "--kv-dtype", "--idle-unload"] {
         assert!(!argv.iter().any(|a| a.starts_with(never)), "{never}");
@@ -160,14 +162,19 @@ fn never_a_drafter_a_kv_dtype_or_idle_unload() {
         render_command(&kv).unwrap_err(),
         TensorfoldArgsError::NativeRefused(KV_CACHE_DTYPE_REFUSAL.into())
     );
-    for args in [strings(&["--drafter", "none"]), strings(&["--drafter=/d"])] {
-        let mut drafter = native_plan();
-        drafter.extra_args = args;
-        assert_eq!(
-            render_command(&drafter).unwrap_err(),
-            TensorfoldArgsError::NativeRefused(DRAFTER_REFUSAL.into())
-        );
-    }
+    let mut drafter = native_plan();
+    drafter.engine_args = strings(&["--drafter", "/srv/drafters/d"]);
+    let argv = render_command(&drafter).unwrap().argv;
+    assert!(
+        argv.windows(2)
+            .any(|w| w == ["--drafter", "/srv/drafters/d"]),
+        "{argv:?}"
+    );
+    drafter.extra_args = strings(&["--no-drafts"]);
+    assert_eq!(
+        render_command(&drafter).unwrap_err(),
+        TensorfoldArgsError::DraftsConflict
+    );
     let mut idle = native_plan();
     idle.engine_args = strings(&["--idle-unload", "0"]);
     assert_eq!(

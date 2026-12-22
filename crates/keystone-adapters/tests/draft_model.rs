@@ -202,3 +202,42 @@ fn tensorfold_is_told_the_drafter_instead_of_none() {
     assert_eq!(drafter(&effective("tensorfold", true)), [drafter_dir()]);
     assert_eq!(drafter(&effective("tensorfold", false)), ["none"]);
 }
+
+// T41 T14 (ADR 0039 §6 amended): TensorFold native renders `--drafter <dir>`
+// when `model.draft` is declared, and omits `--drafter` entirely when absent
+// so 1.0/1.1.5 builds stay unaffected.
+#[test]
+fn tensorfold_native_renders_declared_drafter_and_omits_when_absent() {
+    let native_effective = |draft: bool| {
+        let all: Value = serde_json::from_str(include_str!(
+            "../../keystone-config/tests/fixtures/f2-deployment.json"
+        ))
+        .expect("fixture JSON");
+        let (mut deployment, mut host) = (all["deployment"].clone(), all["host"].clone());
+        let profile = &mut host["runtime_profiles"]["local"];
+        profile["engine"] = json!("tensorfold");
+        profile["line"] = json!("native");
+        profile["executable"] = json!("/opt/tf-1.4.7/bin/tensorfold-native");
+        profile["build_fingerprint"] = json!("1.4.7");
+        profile["args"] = json!([]);
+        profile["security"]["deep_park"] = json!("disabled");
+        deployment["residency"] = json!("restart_only");
+        deployment["engine_config"] = json!({"context_length": 8192});
+        if draft {
+            deployment["model"]["draft"] = json!({"http": {
+                "url": "https://drafts.example.test/d.tar", "sha256": DIGEST, "archive": "tar"}});
+        }
+        resolve_effective(&deployment, &host).unwrap()
+    };
+    let drafter = |effective: &EffectiveDeployment| {
+        let plan = tensorfold::plan_from_effective(effective, 8101, "/var/log/i.log".into(), None)
+            .unwrap();
+        let argv = tensorfold::render_command(&plan).unwrap().argv;
+        argv.windows(2)
+            .filter(|pair| pair[0] == "--drafter")
+            .map(|pair| pair[1].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(drafter(&native_effective(true)), [drafter_dir()]);
+    assert!(drafter(&native_effective(false)).is_empty());
+}

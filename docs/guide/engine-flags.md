@@ -127,7 +127,7 @@ of every request). Keystone renders engine tracing from the host's
 
 | Need | Option | Class | Keystone |
 |---|---|---|---|
-| Speculative decoding: EAGLE, EAGLE3, MTP, n-gram, a draft model | `--speculative-config` | approval | A JSON object. Only the keys `method`, `model`, `num_speculative_tokens`, `draft_tensor_parallel_size`, `prompt_lookup_max`, `prompt_lookup_min`, `draft_sample_method` and `moe_backend` are accepted. `method` is one of vLLM's names (`eagle`, `eagle3`, `mtp`, `ngram`, `draft_model`, ...). `model`, the draft directory, must be inside `security.approved_paths`. |
+| Speculative decoding: EAGLE, EAGLE3, MTP, DFlash, suffix, n-gram, a draft model | `--speculative-config` | approval | A JSON object. Only the keys `method`, `model`, `num_speculative_tokens`, `draft_tensor_parallel_size`, `prompt_lookup_max`, `prompt_lookup_min`, `draft_sample_method`, `moe_backend`, `draft_lm_head_quantization`, `disable_by_batch_size`, `suffix_decoding_max_tree_depth`, `suffix_decoding_corpus_tokens`, `suffix_decoding_min_token_prob` and `suffix_decoding_max_cached_requests` are accepted. `method` is one of vLLM's names (`eagle`, `eagle3`, `mtp`, `dflash`, `suffix`, `ngram`, `ngram_gpu`, `draft_model`, ...). `model`, the draft directory, must be inside `security.approved_paths`. |
 | Reasoning parser | `--reasoning-parser` | extra | Usually set with `engine_config.vllm.reasoning_parser` (`auto` picks one by model family). Use the field or the option, not both. |
 | Tool-call parser | `--tool-call-parser`, `--enable-auto-tool-choice` | extra | Usually set with `engine_config.vllm.tool_call_parser`, which also adds `--enable-auto-tool-choice`. Use the field or the options, not both. |
 | Parser plugins | `--tool-parser-plugin`, `--reasoning-parser-plugin` | approval | They load code. |
@@ -298,7 +298,7 @@ Fake-engine tests are not qualification.
 | Web search (1.1.5) | `--cortheon` | reserved | It makes web requests from the engine. `BRAVE_SEARCH_API_KEY` is refused too. |
 | Groups, peer prefill and pipeline parallelism | `--tp`, `--pp`, `--rank`, `--rank-secret`, `--master`, `--master-port`, `--prefill-from`, `--mcdma-link`, `--mcdma-produce` | reserved | Upstream's newer TP/PP and remote-prefill shapes do not change Keystone's single-GPU, no-group native policy. |
 | Model switching, auto-fit, stall exit, check mode and Myelin (1.4.7) | `--allow-switch`, `--auto-fit`, `--stall-exit`, `--stall-seconds`, `--check-request`, `--myelin`, `--myelin-cache-dir`, `--myelin-day0`, `--myelin-no-cache` | reserved | Keystone owns deployment revisions, resource budgets, process supervision, listener binding, and control routes. |
-| Draft model | `--drafter` | reserved | Refused `capability_missing`: the native engine drafts with the checkpoint's own MTP head, and Keystone renders no drafter. |
+| Draft model | `--drafter` | approval | The draft directory must be inside `security.approved_paths` (or declare `model.draft`, which Keystone renders as `--drafter <dir>` without path approval). Without `model.draft` or `--drafter`, Keystone renders no `--drafter` flag on the native line, keeping compatibility with 1.0/1.1.5 builds. |
 | No drafts | `--no-drafts` | extra | |
 | Reasoning | `--thinking`, `--no-thinking` | typed | `engine_config.tensorfold.thinking` |
 | Reasoning budget | `--thinking-budget`, `--reasoning-effort` | extra | |
