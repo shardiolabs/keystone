@@ -81,7 +81,9 @@ allows.
   [custom engine](engines.md#custom-engines) in a dialog, which you confirm by
   typing its name.
 - **Playground**: try any deployed model from one grouped selector (**Chat**,
-  **Create**, **Analyze**): chat with a model, send a decision request, compute
+  **Create**, **Analyze**): chat with a model (with collapsible live thinking
+  blocks, safe Markdown rendering including code copy buttons and tables, and a
+  **Stop** control while streaming), send a decision request, compute
   embeddings and cosine similarity (`api: embeddings`), extract structured
   fields from text, images or PDFs (`api: extractions`), or generate a video
   with an `api: videos` custom-engine model (drag-and-drop image, audio or

@@ -9,14 +9,120 @@ import type { ChatMessage, Timings } from './history';
 // a decision model (ADR 0030 §2).
 
 export interface StreamHandlers {
-  // Each piece of content as it arrives.
+  // Each piece of answer content as it arrives.
   onContent(text: string): void;
+  // Each piece of thinking/reasoning content as it arrives.
+  onReasoning?(text: string): void;
   signal?: AbortSignal;
 }
 
 export interface ChatResult {
   content: string;
+  reasoning?: string;
   timings: Timings | null;
+}
+
+const THINK_OPEN = '<think>';
+const THINK_CLOSE = '</think>';
+
+function trailingPrefixLength(text: string, marker: string): number {
+  const max = Math.min(text.length, marker.length - 1);
+  for (let len = max; len > 0; len -= 1) {
+    if (text.endsWith(marker.slice(0, len))) {
+      return len;
+    }
+  }
+  return 0;
+}
+
+// Separates a leading `<think>...</think>` block when an engine streams raw
+// thinking tags in `delta.content` instead of `delta.reasoning_content`.
+function createThinkSplitter(emitContent: (text: string) => void, emitReasoning: (text: string) => void) {
+  let mode: 'start' | 'in_think' | 'passthrough' = 'start';
+  let buffer = '';
+
+  function pushInThink(chunk: string): void {
+    buffer += chunk;
+    const closeIdx = buffer.indexOf(THINK_CLOSE);
+    if (closeIdx !== -1) {
+      const thought = buffer.slice(0, closeIdx);
+      const rest = buffer.slice(closeIdx + THINK_CLOSE.length);
+      buffer = '';
+      mode = 'passthrough';
+      if (thought.length > 0) {
+        emitReasoning(thought);
+      }
+      if (rest.length > 0) {
+        emitContent(rest);
+      }
+      return;
+    }
+    const hold = trailingPrefixLength(buffer, THINK_CLOSE);
+    const safe = buffer.length - hold;
+    if (safe > 0) {
+      emitReasoning(buffer.slice(0, safe));
+      buffer = buffer.slice(safe);
+    }
+  }
+
+  return {
+    disable(): void {
+      if (mode === 'start') {
+        mode = 'passthrough';
+        if (buffer.length > 0) {
+          const pending = buffer;
+          buffer = '';
+          emitContent(pending);
+        }
+      }
+    },
+    push(chunk: string): void {
+      if (chunk.length === 0) {
+        return;
+      }
+      if (mode === 'passthrough') {
+        emitContent(chunk);
+        return;
+      }
+      if (mode === 'in_think') {
+        pushInThink(chunk);
+        return;
+      }
+      buffer += chunk;
+      const trimmed = buffer.trimStart();
+      if (trimmed.length === 0) {
+        return;
+      }
+      if (trimmed.startsWith(THINK_OPEN)) {
+        const after = trimmed.slice(THINK_OPEN.length);
+        buffer = '';
+        mode = 'in_think';
+        if (after.length > 0) {
+          pushInThink(after);
+        }
+        return;
+      }
+      if (THINK_OPEN.startsWith(trimmed)) {
+        return;
+      }
+      const pending = buffer;
+      buffer = '';
+      mode = 'passthrough';
+      emitContent(pending);
+    },
+    flush(): void {
+      if (buffer.length === 0) {
+        return;
+      }
+      const pending = buffer;
+      buffer = '';
+      if (mode === 'in_think') {
+        emitReasoning(pending);
+      } else {
+        emitContent(pending);
+      }
+    },
+  };
 }
 
 // A reasoning model (Qwen3 thinking, for one) streams its reasoning before its
@@ -92,11 +198,22 @@ export async function streamChat(model: string, messages: ChatMessage[], handler
   }
 
   let content = '';
+  let reasoning = '';
   let firstAt: number | null = null;
   let lastAt: number | null = null;
   let reportedTokens: number | null = null;
   let done = false;
   let failure: ApiError | null = null;
+
+  const emitContent = (text: string): void => {
+    content += text;
+    handlers.onContent(text);
+  };
+  const emitReasoning = (text: string): void => {
+    reasoning += text;
+    handlers.onReasoning?.(text);
+  };
+  const splitter = createThinkSplitter(emitContent, emitReasoning);
 
   const parser = createParser({
     onEvent: (event) => {
@@ -123,8 +240,10 @@ export async function streamChat(model: string, messages: ChatMessage[], handler
       }
       const choices = chunk.choices ?? [];
       const text = choices.map((choice) => choice.delta?.content ?? '').join('');
-      const reasoned = choices.some((choice) => (choice.delta?.reasoning_content ?? choice.delta?.reasoning ?? '') !== '');
-      if (text.length === 0 && !reasoned) {
+      const reasoningText = choices
+        .map((choice) => choice.delta?.reasoning_content ?? choice.delta?.reasoning ?? '')
+        .join('');
+      if (text.length === 0 && reasoningText.length === 0) {
         return;
       }
       // SPEC R30: time to first token and the decode rate both start at the
@@ -133,11 +252,13 @@ export async function streamChat(model: string, messages: ChatMessage[], handler
       const now = performance.now();
       firstAt ??= now;
       lastAt = now;
-      if (text.length === 0) {
-        return;
+      if (reasoningText.length > 0) {
+        splitter.disable();
+        emitReasoning(reasoningText);
       }
-      content += text;
-      handlers.onContent(text);
+      if (text.length > 0) {
+        splitter.push(text);
+      }
     },
   });
 
@@ -157,7 +278,16 @@ export async function streamChat(model: string, messages: ChatMessage[], handler
   if (!done) {
     throw lostAnswer();
   }
-  return { content: content.trim(), timings: timings(sentAt, firstAt, lastAt, reportedTokens) };
+  splitter.flush();
+  const trimmedReasoning = reasoning.trim();
+  const result: ChatResult = {
+    content: content.trim(),
+    timings: timings(sentAt, firstAt, lastAt, reportedTokens),
+  };
+  if (trimmedReasoning.length > 0) {
+    result.reasoning = trimmedReasoning;
+  }
+  return result;
 }
 
 function timings(sentAt: number, firstAt: number | null, lastAt: number | null, tokens: number | null): Timings | null {

@@ -38,13 +38,19 @@ future Image (`api: images`) and Audio/Voice (`api: audio`) APIs.
   active/recent jobs), upgraded `Video.svelte` (fixed numeric duration parsing,
   `cancelling` tracking, transient poll backoff + manual refresh, required-input
   validation), and added `Embeddings.svelte` (batch vectors + cosine similarity)
-  and `Extraction.svelte` (field builder + text/image/PDF inputs).
+  and `Extraction.svelte` (field builder + text/image/PDF inputs). Upgraded
+  `Chat.svelte` and `streamChat` with collapsible live thinking/reasoning
+  panels (`reasoning_content`, `reasoning`, and leading `<think>...</think>`
+  fallback, stored locally for display and never sent back in follow-up turns),
+  a zero-dependency AST Markdown renderer (no `{@html}`, raw HTML kept literal,
+  safe link allowlist, fenced code copy buttons, and scrollable tables), and a
+  **Stop** button during streaming.
 - **Proposed ADRs:** Added [ADR 0055](../design/adr/0055-image-generation.md)
   (`api: images`) and [ADR 0056](../design/adr/0056-audio-and-realtime-voice.md)
   (`api: audio` TTS, STT, and realtime duplex voice) for owner review.
 - **Tests:** Added Rust tests in `keystone-config`, `keystone-management`, and
-  `keystone-webui`, plus Web UI Vitest coverage in `web/tests/playground.test.ts`
-  and `web/tests/vocabulary.test.ts`.
+  `keystone-webui`, plus Web UI Vitest coverage in `web/tests/markdown.test.ts`,
+  `web/tests/playground.test.ts`, and `web/tests/vocabulary.test.ts`.
 - **Qualification note:** CPU, Fake-engine, and jsdom tests are not live
   qualification. Live browser testing was exercised against a real GB10
   Vidu-S3 Avatar Mini deployment for the video upload/poll/stage/playback flow;
@@ -64,7 +70,8 @@ future Image (`api: images`) and Audio/Voice (`api: audio`) APIs.
   validated before job creation and highlighted in the Web UI Playground.
 - **Multimodal Web UI Playground.** **Playground** now groups models by task
   (**Chat**, **Create**, **Analyze**) and supports all five Keystone APIs:
-  chat, decisions, embeddings (with cosine similarity), structured extractions
+  chat (with live collapsible thinking panels, safe Markdown rendering, and a
+  Stop control), decisions, embeddings (with cosine similarity), structured extractions
   (text, up to 4 images, or PDF), and videos (drag-and-drop image/audio/video
   attachments with previews, microphone recording over HTTPS or `localhost`,
   resilient progress polling, session-tracked recent jobs, inline MP4 playback,

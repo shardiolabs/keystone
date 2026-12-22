@@ -104,10 +104,119 @@ describe('playground chat', () => {
     server.answers[0].end();
     await tick();
 
-    // Reasoning is timed but not shown as the answer.
+    // Reasoning is timed and shown in its own collapsible panel, separate from the answer.
     expect(messages()).toEqual(['Hello', 'Hi there']);
+    expect(document.querySelector('.thinking-body')?.textContent).toContain('Let me think about it.');
     expect(document.querySelector('.timings')?.textContent).toContain('First token 0.30 s');
     expect(document.querySelector('.timings')?.textContent).toContain('20.0 tokens/s');
+  });
+
+  it('streams thinking live, collapses when the answer arrives, persists it, and omits it from follow-up turns', async () => {
+    const server = chatRole();
+    await open('/playground');
+    await say('Explain 2+2');
+    const reasoning = (text: string) => `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: text }, index: 0 }] })}\n\n`;
+
+    server.answers[0].raw(reasoning('Adding two and two.'));
+    await tick();
+    const liveDetails = document.querySelector<HTMLDetailsElement>('.messages details.thinking');
+    expect(liveDetails?.open).toBe(true);
+    expect(liveDetails?.querySelector('summary')?.textContent).toContain('Thinking…');
+    expect(liveDetails?.querySelector('.thinking-body')?.textContent).toContain('Adding two and two.');
+
+    server.answers[0].raw(chunk('The answer is **4**.'));
+    await tick();
+    expect(document.querySelector<HTMLDetailsElement>('.messages details.thinking')?.open).toBe(false);
+    expect(document.querySelector('.messages .content strong')?.textContent).toBe('4');
+
+    server.answers[0].raw('data: [DONE]\n\n');
+    server.answers[0].end();
+    await tick();
+
+    expect(loadConversation(DEPLOYMENT_ID)[1]).toMatchObject({
+      role: 'assistant',
+      content: 'The answer is **4**.',
+      reasoning: 'Adding two and two.',
+    });
+
+    // Follow-up turn must not send prior reasoning back to the model.
+    await say('Thanks');
+    const followUp = server.calls.filter((c) => c.url === CHAT)[1];
+    expect(JSON.parse(followUp.body!).messages).toEqual([
+      { role: 'user', content: 'Explain 2+2' },
+      { role: 'assistant', content: 'The answer is **4**.' },
+      { role: 'user', content: 'Thanks' },
+    ]);
+  });
+
+  it('separates inline <think>...</think> blocks across chunk boundaries', async () => {
+    const server = chatRole();
+    await open('/playground');
+    await say('Hello');
+    server.answers[0].raw(chunk('<thi'));
+    server.answers[0].raw(chunk('nk>Checking *steps*</thi'));
+    server.answers[0].raw(chunk('nk>\n\nFinal **answer**'));
+    server.answers[0].raw('data: [DONE]\n\n');
+    server.answers[0].end();
+    await tick();
+
+    expect(document.querySelector('.thinking-body em')?.textContent).toBe('steps');
+    expect(document.querySelector('.messages .content strong')?.textContent).toBe('answer');
+    expect(messages()).toEqual(['Hello', 'Final answer']);
+  });
+
+  it('renders Markdown formatting in assistant replies safely without allowing dangerous links or raw HTML', async () => {
+    const server = chatRole();
+    await open('/playground');
+    await say('Show markdown');
+    const md = [
+      '## Summary',
+      '',
+      'Use `keystone` with **bold**, *italic*, [docs](https://example.com/docs), and [bad](javascript:alert(1)).',
+      '',
+      '- one',
+      '- two',
+      '',
+      '```bash',
+      'echo "ok"',
+      '```',
+      '',
+      '| Key | Value |',
+      '| --- | --- |',
+      '| mode | ready |',
+    ].join('\n');
+    server.answers[0].raw(chunk(md));
+    server.answers[0].raw('data: [DONE]\n\n');
+    server.answers[0].end();
+    await tick();
+
+    const answer = document.querySelector('.messages > li.assistant .content')!;
+    expect(answer.querySelector('h2')?.textContent).toBe('Summary');
+    expect(answer.querySelector('strong')?.textContent).toBe('bold');
+    expect(answer.querySelector('em')?.textContent).toBe('italic');
+    expect(answer.querySelector('pre code')?.textContent).toBe('echo "ok"');
+    expect(answer.querySelectorAll('ul > li')).toHaveLength(2);
+    expect(answer.querySelector('table td')?.textContent).toBe('mode');
+    const links = Array.from(answer.querySelectorAll('a'));
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute('href')).toBe('https://example.com/docs');
+    expect(links[0].getAttribute('rel')).toBe('noopener noreferrer');
+    expect(answer.textContent).toContain('[bad](javascript:alert(1))');
+  });
+
+  it('cancels an active stream cleanly when Stop is clicked', async () => {
+    const server = chatRole();
+    await open('/playground');
+    await say('Long answer');
+    server.answers[0].raw(chunk('Halfway'));
+    await tick();
+
+    button('Stop').click();
+    await tick();
+
+    expect(button('Send').disabled).toBe(false);
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(loadConversation(DEPLOYMENT_ID)).toEqual([{ role: 'user', content: 'Long answer' }]);
   });
 
   // SPEC R32, AE8
@@ -297,7 +406,10 @@ describe('playground chat', () => {
     server.answers[0].raw(chunk('\n\n'));
     server.answers[0].raw(chunk('Hi\n\n  there  \n'));
     await tick();
-    expect(messages()).toEqual(['Hello', 'Hi\n\n  there']);
+    const paragraphs = Array.from(document.querySelectorAll('.messages > li.assistant .content p')).map(
+      (p) => p.textContent ?? '',
+    );
+    expect(paragraphs).toEqual(['Hi', '  there']);
     server.answers[0].raw('data: [DONE]\n\n');
     server.answers[0].end();
     await tick();
