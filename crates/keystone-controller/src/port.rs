@@ -189,6 +189,15 @@ pub trait LifecyclePort: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// ADR 0053 §5: declared mandatory video input modalities from the current
+    /// frozen custom manifest (`required_inputs`), empty when omitted.
+    fn deployment_video_required_inputs(
+        &self,
+        _deployment: &str,
+    ) -> Result<Vec<keystone_config::videos::VideoInputKind>, LifecycleFault> {
+        Ok(Vec::new())
+    }
+
     /// ADR 0053 §3: per-deployment video concurrency bound (`max_concurrent_jobs`,
     /// defaulting to 1).
     fn deployment_max_concurrent_jobs(&self, _deployment: &str) -> Result<u32, LifecycleFault> {
@@ -571,6 +580,16 @@ impl LifecyclePort for Controller {
             .lock()
             .unwrap()
             .deployment_video_inputs(deployment)
+            .map_err(Into::into)
+    }
+    fn deployment_video_required_inputs(
+        &self,
+        deployment: &str,
+    ) -> Result<Vec<keystone_config::videos::VideoInputKind>, LifecycleFault> {
+        self.store_ref()
+            .lock()
+            .unwrap()
+            .deployment_video_required_inputs(deployment)
             .map_err(Into::into)
     }
     fn deployment_max_concurrent_jobs(&self, deployment: &str) -> Result<u32, LifecycleFault> {

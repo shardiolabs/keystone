@@ -102,9 +102,10 @@ fn asset<A: Assets>(name: &str) -> Response {
 async fn headers(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     // ADR 0040 §14 / KTD18: applies to redirects, missing assets and errors too.
-    // `media-src 'self' blob:` allows inline playback of fetched Playground videos.
+    // `img-src ... blob:` and `media-src 'self' blob:` allow local attachment
+    // previews and inline playback of fetched Playground artifacts.
     for (name, value) in [
-        (header::CONTENT_SECURITY_POLICY, "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
         (header::X_FRAME_OPTIONS, "DENY"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "same-origin"),

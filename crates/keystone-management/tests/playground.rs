@@ -1174,3 +1174,36 @@ async fn browser_session_proxies_video_lifecycle_and_rejects_bad_ids() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn browser_session_proxies_embeddings_requests() {
+    use axum::routing::post;
+    let fake_embeddings = Router::new().route(
+        "/v1/embeddings",
+        post(|| async {
+            (
+                StatusCode::OK,
+                axum::Json(json!({
+                    "object": "list",
+                    "model": "bge-m3",
+                    "data": [{"object": "embedding", "index": 0, "embedding": [0.5, -0.5]}],
+                    "usage": {"prompt_tokens": 4, "total_tokens": 4}
+                })),
+            )
+        }),
+    );
+    let mgmt = management(fake_embeddings);
+    let session = sign_in(&mgmt.router).await;
+    let resp = from(&mgmt.router, "198.51.100.7:50000")
+        .oneshot(browser(
+            "/management/v1/playground/embeddings",
+            &session,
+            json!({"model": "bge-m3", "input": ["hello"]}).to_string(),
+        ))
+        .await
+        .unwrap();
+    let (status, body) = bytes(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["data"][0]["embedding"], json!([0.5, -0.5]));
+}

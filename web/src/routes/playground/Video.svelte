@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, type Snippet } from 'svelte';
+  import { onDestroy, onMount, type Snippet } from 'svelte';
   import Refusal from '../../components/Refusal.svelte';
   import { ApiError } from '../../lib/api';
   import {
@@ -17,12 +17,17 @@
   import { stateWord } from '../../lib/vocabulary';
   import StartModel from './StartModel.svelte';
   import { autoGrow, followContent, submitOnEnter } from './interactions';
+  import AttachmentBar from './shared/AttachmentBar.svelte';
+  import AudioRecorder from './shared/AudioRecorder.svelte';
+  import { loadVideoJobs, removeVideoJob, saveVideoJobs, upsertVideoJob } from './shared/videoJobs';
 
-  const POLL_MS = 2000;
+  const BASE_POLL_MS = 2000;
+  const MAX_POLL_RETRIES = 4;
 
   const STATUS_LABELS: Record<VideoJobStatus, string> = {
     queued: 'Queued',
     in_progress: 'Generating',
+    cancelling: 'Cancelling',
     completed: 'Completed',
     failed: 'Failed',
     cancelled: 'Cancelled',
@@ -35,23 +40,27 @@
   const inputs = $derived<VideoInputKind[]>(
     live.video_inputs && live.video_inputs.length > 0 ? live.video_inputs : ['text'],
   );
+  const requiredInputs = $derived<VideoInputKind[]>(live.video_required_inputs ?? []);
   const acceptsText = $derived(inputs.includes('text'));
   const acceptsImage = $derived(inputs.includes('image'));
   const acceptsAudio = $derived(inputs.includes('audio'));
   const acceptsVideo = $derived(inputs.includes('video'));
 
   let prompt = $state('');
-  let seconds = $state('');
+  let seconds = $state<string | number | null>('');
   let size = $state('');
-  let imageFile = $state<File | null>(null);
-  let audioFile = $state<File | null>(null);
-  let videoFile = $state<File | null>(null);
+  let imageFiles = $state<File[]>([]);
+  let audioFiles = $state<File[]>([]);
+  let videoFiles = $state<File[]>([]);
 
   let submitting = $state(false);
   let busyAction = $state(false);
+  let recentJobs = $state<VideoJob[]>([]);
   let job = $state<VideoJob | null>(null);
   let videoUrl = $state<string | null>(null);
   let error = $state<ApiError | null>(null);
+  let validationNote = $state<string | null>(null);
+  let pollWarning = $state<string | null>(null);
   let offerStart = $state(false);
   let elapsedSeconds = $state(0);
 
@@ -59,6 +68,7 @@
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let elapsedTimer: ReturnType<typeof setInterval> | null = null;
   let startedAt = 0;
+  let pollFailures = 0;
 
   function clearTimers(): void {
     if (pollTimer !== null) {
@@ -78,6 +88,30 @@
     }
   }
 
+  function recordJob(next: VideoJob): void {
+    job = next;
+    recentJobs = upsertVideoJob(recentJobs, next);
+    saveVideoJobs(deployment.id, recentJobs);
+  }
+
+  function dropJob(id: string): void {
+    recentJobs = removeVideoJob(recentJobs, id);
+    saveVideoJobs(deployment.id, recentJobs);
+    if (job?.id === id) {
+      job = null;
+    }
+  }
+
+  onMount(() => {
+    recentJobs = loadVideoJobs(deployment.id);
+    const activeSaved = recentJobs.find((item) => !isVideoTerminal(item.status));
+    if (activeSaved) {
+      job = activeSaved;
+      startElapsed(activeSaved.created_at > 0 ? activeSaved.created_at * 1000 : undefined);
+      void refreshJob(activeSaved.id);
+    }
+  });
+
   onDestroy(() => {
     controller.abort();
     clearTimers();
@@ -87,14 +121,25 @@
   const stopped = $derived(offerStart || stateWord(live.observed_state, live.suspended) === 'stopped');
   const active = $derived(submitting || (job !== null && !isVideoTerminal(job.status)));
 
-  function pickFile(event: Event): File | null {
-    const input = event.currentTarget as HTMLInputElement;
-    return input.files && input.files.length > 0 ? input.files[0] : null;
-  }
+  const missingRequired = $derived.by(() => {
+    const missing: VideoInputKind[] = [];
+    for (const req of requiredInputs) {
+      if (req === 'text' && prompt.trim().length === 0) {
+        missing.push('text');
+      } else if (req === 'image' && imageFiles.length === 0) {
+        missing.push('image');
+      } else if (req === 'audio' && audioFiles.length === 0) {
+        missing.push('audio');
+      } else if (req === 'video' && videoFiles.length === 0) {
+        missing.push('video');
+      }
+    }
+    return missing;
+  });
 
-  function startElapsed(): void {
-    startedAt = performance.now();
-    elapsedSeconds = 0;
+  function startElapsed(createdAtMs?: number): void {
+    startedAt = createdAtMs ? performance.now() - Math.max(0, Date.now() - createdAtMs) : performance.now();
+    elapsedSeconds = Math.max(0, Math.floor((performance.now() - startedAt) / 1000));
     if (elapsedTimer !== null) {
       clearInterval(elapsedTimer);
     }
@@ -103,10 +148,13 @@
     }, 1000);
   }
 
-  function schedulePoll(id: string): void {
+  function schedulePoll(id: string, delayMs = BASE_POLL_MS): void {
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+    }
     pollTimer = setTimeout(() => {
       void refreshJob(id);
-    }, POLL_MS);
+    }, delayMs);
   }
 
   async function loadCompletedVideo(id: string): Promise<void> {
@@ -134,7 +182,9 @@
       if (controller.signal.aborted) {
         return;
       }
-      job = latest;
+      pollFailures = 0;
+      pollWarning = null;
+      recordJob(latest);
       if (!isVideoTerminal(latest.status)) {
         schedulePoll(id);
         return;
@@ -147,9 +197,33 @@
       if (controller.signal.aborted) {
         return;
       }
-      clearTimers();
-      error = playgroundError(caught);
+      const err = playgroundError(caught);
+      if (err.code === 'video_not_found' || err.code === 'video_expired') {
+        clearTimers();
+        dropJob(id);
+        error = err;
+        return;
+      }
+      pollFailures += 1;
+      if (pollFailures <= MAX_POLL_RETRIES) {
+        const backoff = Math.min(15000, BASE_POLL_MS * 2 ** (pollFailures - 1));
+        pollWarning = `Connection interrupted while checking status (retry ${pollFailures}/${MAX_POLL_RETRIES})…`;
+        schedulePoll(id, backoff);
+      } else {
+        clearTimers();
+        pollWarning = 'Automatic status checks paused after repeated errors. The job may still be running.';
+        error = err;
+      }
     }
+  }
+
+  function parseSeconds(): number | undefined {
+    const raw = String(seconds ?? '').trim();
+    if (raw === '') {
+      return undefined;
+    }
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
   }
 
   async function generate(event: SubmitEvent): Promise<void> {
@@ -157,31 +231,37 @@
     if (active) {
       return;
     }
+    if (missingRequired.length > 0) {
+      validationNote = `This model requires ${missingRequired.join(' and ')} input before generating.`;
+      return;
+    }
+    validationNote = null;
     submitting = true;
     error = null;
+    pollWarning = null;
+    pollFailures = 0;
     offerStart = false;
     clearTimers();
     revokeVideoUrl();
     job = null;
     startElapsed();
     try {
-      const parsedSeconds = seconds.trim() === '' ? undefined : Number(seconds);
       const created = await submitVideo(
         {
           model: deployment.name,
           prompt: acceptsText ? prompt : undefined,
-          seconds: parsedSeconds,
+          seconds: parseSeconds(),
           size,
-          image: acceptsImage ? imageFile : null,
-          audio: acceptsAudio ? audioFile : null,
-          video: acceptsVideo ? videoFile : null,
+          image: acceptsImage ? (imageFiles[0] ?? null) : null,
+          audio: acceptsAudio ? (audioFiles[0] ?? null) : null,
+          video: acceptsVideo ? (videoFiles[0] ?? null) : null,
         },
         controller.signal,
       );
       if (controller.signal.aborted) {
         return;
       }
-      job = created;
+      recordJob(created);
       if (isVideoTerminal(created.status)) {
         clearTimers();
         if (created.status === 'completed') {
@@ -202,25 +282,34 @@
     }
   }
 
-  async function cancelOrDelete(): Promise<void> {
-    if (job === null || busyAction) {
+  async function cancelOrDelete(target?: VideoJob): Promise<void> {
+    const chosen = target ?? job;
+    if (chosen === null || busyAction) {
       return;
     }
-    const targetId = job.id;
-    const wasActive = !isVideoTerminal(job.status);
+    const targetId = chosen.id;
+    const wasActive = !isVideoTerminal(chosen.status);
     busyAction = true;
     error = null;
     try {
-      await deleteVideo(targetId, controller.signal);
+      const reply = await deleteVideo(targetId, controller.signal);
       if (controller.signal.aborted) {
         return;
       }
-      clearTimers();
-      revokeVideoUrl();
-      if (wasActive) {
-        job = { ...job, status: 'cancelled' };
+      if (wasActive && reply.status === 'cancelling') {
+        const updated: VideoJob = { ...chosen, status: 'cancelling' };
+        recordJob(updated);
+        schedulePoll(targetId);
+      } else if (wasActive) {
+        clearTimers();
+        revokeVideoUrl();
+        recordJob({ ...chosen, status: reply.status ?? 'cancelled' });
       } else {
-        job = null;
+        if (job?.id === targetId) {
+          clearTimers();
+          revokeVideoUrl();
+        }
+        dropJob(targetId);
       }
     } catch (caught) {
       if (controller.signal.aborted) {
@@ -230,6 +319,27 @@
     } finally {
       busyAction = false;
     }
+  }
+
+  async function openRecent(item: VideoJob): Promise<void> {
+    error = null;
+    pollWarning = null;
+    revokeVideoUrl();
+    job = item;
+    if (!isVideoTerminal(item.status)) {
+      startElapsed(item.created_at > 0 ? item.created_at * 1000 : undefined);
+      await refreshJob(item.id);
+    } else if (item.status === 'completed') {
+      await loadCompletedVideo(item.id);
+    }
+  }
+
+  function formatExpiry(unixSeconds?: number | null): string | null {
+    if (!unixSeconds || !Number.isFinite(unixSeconds)) {
+      return null;
+    }
+    const mins = Math.max(0, Math.round((unixSeconds * 1000 - Date.now()) / 60000));
+    return mins > 0 ? `expires in ~${mins} min` : 'expiring soon';
   }
 </script>
 
@@ -241,12 +351,18 @@
 
   <form id="video-request" class="video-fields" onsubmit={generate}>
     <p class="muted">
-      Accepts: {inputs.join(', ')}. Generated videos stay in temporary server storage until they expire or you delete them.
+      Accepts: {inputs.join(', ')}{#if requiredInputs.length > 0} (required: {requiredInputs.join(', ')}){/if}.
+      Generated videos stay in temporary server storage until they expire or you delete them.
     </p>
 
     {#if acceptsText}
       <label for="video-prompt">
-        Prompt
+        <span>
+          Prompt
+          {#if requiredInputs.includes('text')}
+            <span class="badge-required">Required</span>
+          {/if}
+        </span>
         <textarea
           id="video-prompt"
           bind:value={prompt}
@@ -271,24 +387,59 @@
     </div>
 
     {#if acceptsImage}
-      <label>
-        Reference image
-        <input type="file" accept="image/*" disabled={active} onchange={(event) => (imageFile = pickFile(event))} />
-      </label>
+      <AttachmentBar
+        label="Reference image"
+        accept="image/*"
+        kind="image"
+        files={imageFiles}
+        required={requiredInputs.includes('image')}
+        disabled={active}
+        onchange={(next) => {
+          imageFiles = next;
+          validationNote = null;
+        }}
+      />
     {/if}
 
     {#if acceptsAudio}
-      <label>
-        Audio track
-        <input type="file" accept="audio/*" disabled={active} onchange={(event) => (audioFile = pickFile(event))} />
-      </label>
+      <AttachmentBar
+        label="Audio track"
+        accept="audio/*"
+        kind="audio"
+        files={audioFiles}
+        required={requiredInputs.includes('audio')}
+        disabled={active}
+        onchange={(next) => {
+          audioFiles = next;
+          validationNote = null;
+        }}
+      />
+      <AudioRecorder
+        disabled={active}
+        onrecorded={(file) => {
+          audioFiles = [file];
+          validationNote = null;
+        }}
+      />
     {/if}
 
     {#if acceptsVideo}
-      <label>
-        Reference video
-        <input type="file" accept="video/*" disabled={active} onchange={(event) => (videoFile = pickFile(event))} />
-      </label>
+      <AttachmentBar
+        label="Reference video"
+        accept="video/*"
+        kind="video"
+        files={videoFiles}
+        required={requiredInputs.includes('video')}
+        disabled={active}
+        onchange={(next) => {
+          videoFiles = next;
+          validationNote = null;
+        }}
+      />
+    {/if}
+
+    {#if validationNote}
+      <p class="muted" role="alert">{validationNote}</p>
     {/if}
 
     <div class="video-actions">
@@ -314,11 +465,21 @@
         <p>
           <strong>{STATUS_LABELS[job.status]}</strong>
           {#if !isVideoTerminal(job.status)}
-            · {Math.round(job.progress)}% · {elapsedSeconds} s
+            {#if typeof job.progress === 'number'}
+              · {Math.round(job.progress)}%
+            {/if}
+            · {elapsedSeconds} s
           {:else if job.status === 'completed'}
             · {elapsedSeconds} s
+            {#if formatExpiry(job.expires_at)}
+              · {formatExpiry(job.expires_at)}
+            {/if}
           {/if}
         </p>
+
+        {#if pollWarning}
+          <p class="muted">{pollWarning}</p>
+        {/if}
 
         {#if job.status === 'failed' && job.error?.message}
           <p class="muted">{job.error.message}</p>
@@ -331,19 +492,41 @@
 
         <div class="video-actions">
           {#if !isVideoTerminal(job.status)}
-            <button type="button" onclick={cancelOrDelete} disabled={busyAction}>
-              {busyAction ? 'Cancelling…' : 'Cancel'}
+            <button type="button" onclick={() => void refreshJob(job!.id)} disabled={busyAction}>
+              Refresh status
+            </button>
+            <button type="button" onclick={() => void cancelOrDelete()} disabled={busyAction || job.status === 'cancelling'}>
+              {busyAction || job.status === 'cancelling' ? 'Cancelling…' : 'Cancel'}
             </button>
           {:else if job.status === 'completed'}
             {#if videoUrl}
               <a class="button" href={videoUrl} download={`${deployment.name}-${job.id}.mp4`}>Download MP4</a>
             {/if}
-            <button type="button" onclick={cancelOrDelete} disabled={busyAction}>
+            <button type="button" onclick={() => void cancelOrDelete()} disabled={busyAction}>
               {busyAction ? 'Deleting…' : 'Delete video'}
             </button>
           {/if}
         </div>
       </div>
+    {/if}
+
+    {#if recentJobs.length > 1}
+      <details class="recent-jobs">
+        <summary>Recent videos in this session ({recentJobs.length})</summary>
+        <ul>
+          {#each recentJobs as item (item.id)}
+            <li>
+              <span><strong>{STATUS_LABELS[item.status]}</strong> · {item.id}</span>
+              <span class="video-actions">
+                <button type="button" onclick={() => void openRecent(item)}>Open</button>
+                <button type="button" onclick={() => void cancelOrDelete(item)} disabled={busyAction}>
+                  {isVideoTerminal(item.status) ? 'Delete' : 'Cancel'}
+                </button>
+              </span>
+            </li>
+          {/each}
+        </ul>
+      </details>
     {/if}
   </div>
 </div>

@@ -14,6 +14,7 @@ const KEY = `keystone.playground.${DEPLOYMENT_ID}`;
 beforeEach(() => {
   setUp();
   window.localStorage.clear();
+  window.sessionStorage.clear();
 });
 afterEach(tearDown);
 
@@ -685,5 +686,206 @@ describe('playground video', () => {
     await tick();
     expect(document.body.textContent).toContain('The model is stopped.');
     expect(button('Start')).toBeDefined();
+  });
+
+  it('parses numeric duration, enforces required inputs, tracks cancelling, and retries transient poll errors', async () => {
+    let pollStep = 0;
+    const server = role({
+      snapshots: [
+        snapshotWith([
+          deployment({
+            name: 'avatar-mini',
+            api: 'videos',
+            video_inputs: ['text', 'image', 'audio'],
+            video_required_inputs: ['image', 'audio'],
+          }),
+        ]),
+      ],
+      route: (call) => {
+        if (call.url === VIDEOS && call.method === 'POST') {
+          return json(
+            {
+              id: 'vid_03RETRY',
+              model: 'avatar-mini',
+              status: 'in_progress',
+              progress: null,
+              created_at: 1793150000,
+            },
+            202,
+          );
+        }
+        if (call.url === `${VIDEOS}/vid_03RETRY` && call.method === 'GET') {
+          pollStep += 1;
+          if (pollStep === 1) {
+            return Promise.reject(new TypeError('temporary drop'));
+          }
+          if (pollStep === 2) {
+            return json({
+              id: 'vid_03RETRY',
+              model: 'avatar-mini',
+              status: 'in_progress',
+              progress: 40,
+              created_at: 1793150000,
+            });
+          }
+          return json({
+            id: 'vid_03RETRY',
+            model: 'avatar-mini',
+            status: 'cancelled',
+            progress: 40,
+            created_at: 1793150000,
+          });
+        }
+        if (call.url === `${VIDEOS}/vid_03RETRY` && call.method === 'DELETE') {
+          return json({ id: 'vid_03RETRY', status: 'cancelling' });
+        }
+        return undefined;
+      },
+    });
+
+    await open('/playground');
+    // Required inputs block submit before hitting server.
+    button('Generate').click();
+    await tick();
+    expect(document.body.textContent).toContain('requires image and audio');
+    expect(server.calls.some((c) => c.url === VIDEOS)).toBe(false);
+
+    // Attach required image + audio and enter a numeric duration.
+    const imageInput = document.querySelector<HTMLInputElement>('input[type="file"][accept="image/*"]')!;
+    const audioInput = document.querySelector<HTMLInputElement>('input[type="file"][accept="audio/*"]')!;
+    const durInput = document.querySelector<HTMLInputElement>('input[type="number"]')!;
+    Object.defineProperty(imageInput, 'files', {
+      value: [new File(['png'], 'face.png', { type: 'image/png' })],
+      configurable: true,
+    });
+    imageInput.dispatchEvent(new Event('change', { bubbles: true }));
+    Object.defineProperty(audioInput, 'files', {
+      value: [new File(['wav'], 'voice.wav', { type: 'audio/wav' })],
+      configurable: true,
+    });
+    audioInput.dispatchEvent(new Event('change', { bubbles: true }));
+    durInput.value = '4';
+    durInput.dispatchEvent(new Event('input', { bubbles: true }));
+    flushSync();
+
+    button('Generate').click();
+    await tick();
+    const createCall = server.calls.find((c) => c.url === VIDEOS && c.method === 'POST')!;
+    expect(createCall.formData?.get('seconds')).toBe('4');
+
+    // First poll fails transiently; retries with backoff and recovers.
+    await tick(2000);
+    expect(document.body.textContent).toContain('retry 1/4');
+    await tick(2000);
+    expect(document.body.textContent).toContain('40%');
+
+    // Cancel returns `cancelling`, keeps polling until `cancelled`.
+    button('Cancel').click();
+    await tick();
+    expect(document.body.textContent).toContain('Cancelling');
+    await tick(2000);
+    expect(document.body.textContent).toContain('Cancelled');
+  });
+});
+
+describe('playground embeddings and extractions', () => {
+  it('routes embeddings deployments to the Embeddings workspace and computes cosine similarity', async () => {
+    const server = role({
+      snapshots: [
+        snapshotWith([
+          deployment({ id: '01EMBED', name: 'bge-m3', api: 'embeddings' }),
+        ]),
+      ],
+      route: (call) => {
+        if (call.url === '/management/v1/playground/embeddings' && call.method === 'POST') {
+          return json({
+            object: 'list',
+            model: 'bge-m3',
+            data: [
+              { object: 'embedding', index: 0, embedding: [1, 0] },
+              { object: 'embedding', index: 1, embedding: [0, 1] },
+            ],
+            usage: { prompt_tokens: 6, total_tokens: 6 },
+          });
+        }
+        return undefined;
+      },
+    });
+
+    await open('/playground');
+    const first = document.querySelector<HTMLTextAreaElement>('#embed-input-0')!;
+    const second = document.querySelector<HTMLTextAreaElement>('#embed-input-1')!;
+    first.value = 'alpha';
+    first.dispatchEvent(new Event('input'));
+    second.value = 'beta';
+    second.dispatchEvent(new Event('input'));
+    flushSync();
+
+    button('Embed').click();
+    await tick();
+    const req = server.calls.find((c) => c.url === '/management/v1/playground/embeddings')!;
+    expect(JSON.parse(req.body!)).toEqual({ model: 'bge-m3', input: ['alpha', 'beta'] });
+    expect(document.body.textContent).toContain('2 vectors');
+    expect(document.body.textContent).toContain('2 dimensions');
+    expect(document.body.textContent).toContain('Cosine similarity');
+    expect(document.body.textContent).toContain('0.0000');
+  });
+
+  it('routes extraction deployments to the Extraction workspace and displays structured fields', async () => {
+    const server = role({
+      snapshots: [
+        snapshotWith([
+          deployment({
+            id: '01EXTRACT',
+            name: 'clairic-extract',
+            api: 'extractions',
+            extraction_inputs: ['text', 'image', 'pdf'],
+            extraction_field_types: ['text', 'number'],
+          }),
+        ]),
+      ],
+      route: (call) => {
+        if (call.url === '/management/v1/playground/systemone' && call.method === 'POST') {
+          return json({
+            answers: {
+              summary: { type: 'text', value: 'Invoice paid' },
+            },
+          });
+        }
+        return undefined;
+      },
+    });
+
+    await open('/playground');
+    const state = document.querySelector<HTMLTextAreaElement>('#extraction-state')!;
+    state.value = 'Invoice #42 was paid in full.';
+    state.dispatchEvent(new Event('input'));
+    flushSync();
+
+    button('Extract').click();
+    await tick();
+    const req = server.calls.find((c) => c.url === '/management/v1/playground/systemone')!;
+    expect(JSON.parse(req.body!)).toMatchObject({
+      model: 'clairic-extract',
+      state: 'Invoice #42 was paid in full.',
+      fields: { summary: { type: 'text' } },
+    });
+    expect(document.body.textContent).toContain('Invoice paid');
+  });
+
+  it('groups models by task when multiple API categories are deployed', async () => {
+    role({
+      snapshots: [
+        snapshotWith([
+          deployment({ id: '01CHAT', name: 'qwen-chat' }),
+          deployment({ id: '01VID', name: 'vidu-avatar', api: 'videos', video_inputs: ['text', 'image', 'audio'] }),
+          deployment({ id: '01EMB', name: 'bge-m3', api: 'embeddings' }),
+        ]),
+      ],
+    });
+
+    await open('/playground');
+    const labels = Array.from(document.querySelectorAll('optgroup')).map((g) => g.label);
+    expect(labels).toEqual(['Chat', 'Create', 'Analyze']);
   });
 });

@@ -293,6 +293,24 @@ impl ParsedVideoRequest {
         Ok(())
     }
 
+    /// Check that every modality marked mandatory by the deployment's frozen
+    /// custom manifest (`required_inputs`) is present in the request.
+    pub fn check_required_inputs(
+        &self,
+        required: &[VideoInputKind],
+    ) -> Result<(), Vec<VideoInputKind>> {
+        let missing: Vec<VideoInputKind> = required
+            .iter()
+            .copied()
+            .filter(|input| !self.inputs.contains(input))
+            .collect();
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(missing)
+        }
+    }
+
     /// Render the sanitized payload for engine dispatch, rewriting `model` to
     /// `served_model` and guaranteeing `callback_url` is absent.
     pub fn render_for_engine(&self, served_model: &str) -> Result<(String, Vec<u8>), String> {

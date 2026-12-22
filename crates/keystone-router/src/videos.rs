@@ -282,6 +282,23 @@ pub(crate) async fn create_video(
         ));
     }
 
+    let required_inputs = deps
+        .controller
+        .deployment_video_required_inputs(&deployment.id)
+        .map_err(crate::chat::map_controller)?;
+    if let Err(missing) = parsed.check_required_inputs(&required_inputs) {
+        let names: Vec<&str> = missing.iter().map(|kind| kind.name()).collect();
+        return Err(video_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            &format!(
+                "model {} requires {} input(s)",
+                parsed.model,
+                names.join(", ")
+            ),
+        ));
+    }
+
     if let Some(cb) = &parsed.callback_url {
         validate_callback_url(cb, &service.config.callbacks).map_err(|refusal| match refusal {
             CallbackRefusal::Disabled => {

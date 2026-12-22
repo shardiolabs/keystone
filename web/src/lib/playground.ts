@@ -250,7 +250,7 @@ export async function decide(model: string, state: string, question: DecisionQue
   return { answers, total_ms: performance.now() - sentAt };
 }
 
-export type VideoJobStatus = 'queued' | 'in_progress' | 'completed' | 'failed' | 'cancelled' | 'expired';
+export type VideoJobStatus = 'queued' | 'in_progress' | 'cancelling' | 'completed' | 'failed' | 'cancelled' | 'expired';
 
 export interface VideoJobError {
   code?: string;
@@ -261,7 +261,7 @@ export interface VideoJob {
   id: string;
   model: string;
   status: VideoJobStatus;
-  progress: number;
+  progress: number | null;
   created_at: number;
   completed_at?: number | null;
   expires_at?: number | null;
@@ -338,8 +338,8 @@ export async function pollVideo(id: string, signal?: AbortSignal): Promise<Video
   return request<VideoJob>(PLAYGROUND.video(id), { method: 'GET', signal });
 }
 
-export async function deleteVideo(id: string, signal?: AbortSignal): Promise<{ id: string; deleted?: boolean; status?: string }> {
-  return request<{ id: string; deleted?: boolean; status?: string }>(PLAYGROUND.video(id), {
+export async function deleteVideo(id: string, signal?: AbortSignal): Promise<{ id: string; deleted?: boolean; status?: VideoJobStatus }> {
+  return request<{ id: string; deleted?: boolean; status?: VideoJobStatus }>(PLAYGROUND.video(id), {
     method: 'DELETE',
     signal,
   });
@@ -357,5 +357,179 @@ export async function fetchVideoBlob(id: string, signal?: AbortSignal): Promise<
   return {
     blob: await response.blob(),
     contentType: response.headers.get('content-type') ?? 'video/mp4',
+  };
+}
+
+export interface EmbeddingVector {
+  index: number;
+  embedding: number[];
+}
+
+export interface EmbeddingResult {
+  vectors: EmbeddingVector[];
+  dimensions: number;
+  prompt_tokens: number | null;
+  total_ms: number;
+}
+
+export function cosineSimilarity(a: number[], b: number[]): number | null {
+  if (a.length === 0 || a.length !== b.length) {
+    return null;
+  }
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom > 0 ? dot / denom : null;
+}
+
+// Embeddings responses stream incrementally; reject incomplete JSON even on HTTP 200.
+export async function embed(model: string, input: string[], signal?: AbortSignal): Promise<EmbeddingResult> {
+  const sentAt = performance.now();
+  const response = await send(PLAYGROUND.embeddings, {
+    method: 'POST',
+    body: { model, input },
+    signal,
+  });
+  const raw = await response.text();
+  let parsed: unknown = undefined;
+  if (raw.length > 0) {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      if (response.ok) {
+        throw lostAnswer();
+      }
+      parsed = undefined;
+    }
+  }
+  if (!response.ok) {
+    throw parseError(response.status, parsed);
+  }
+  const doc = parsed as { data?: unknown; usage?: { prompt_tokens?: number } } | undefined;
+  if (!doc || !Array.isArray(doc.data) || doc.data.length !== input.length) {
+    throw lostAnswer();
+  }
+  const vectors: EmbeddingVector[] = [];
+  for (const item of doc.data) {
+    const row = item as { index?: unknown; embedding?: unknown };
+    if (
+      typeof row?.index !== 'number' ||
+      !Array.isArray(row.embedding) ||
+      row.embedding.length === 0 ||
+      !row.embedding.every((v) => typeof v === 'number' && Number.isFinite(v))
+    ) {
+      throw lostAnswer();
+    }
+    vectors.push({ index: row.index, embedding: row.embedding as number[] });
+  }
+  vectors.sort((a, b) => a.index - b.index);
+  return {
+    vectors,
+    dimensions: vectors[0]?.embedding.length ?? 0,
+    prompt_tokens: typeof doc.usage?.prompt_tokens === 'number' ? doc.usage.prompt_tokens : null,
+    total_ms: performance.now() - sentAt,
+  };
+}
+
+export interface ExtractionFieldSpec {
+  name: string;
+  type: string;
+  instructions?: string;
+  items?: string;
+}
+
+export interface ExtractionInput {
+  model: string;
+  state?: string;
+  fields: ExtractionFieldSpec[];
+  images?: File[];
+  pdf?: File | null;
+}
+
+export interface ExtractionResult {
+  answers: Record<string, Record<string, unknown>>;
+  state_text?: string;
+  total_ms: number;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+async function fileToBase64(file: File): Promise<string> {
+  const buffer = await file.arrayBuffer();
+  return bytesToBase64(new Uint8Array(buffer));
+}
+
+export async function extract(input: ExtractionInput, signal?: AbortSignal): Promise<ExtractionResult> {
+  const sentAt = performance.now();
+  const fields: Record<string, Record<string, unknown>> = {};
+  for (const field of input.fields) {
+    const key = field.name.trim();
+    if (!key) {
+      continue;
+    }
+    const spec: Record<string, unknown> = { type: field.type };
+    if (field.instructions?.trim()) {
+      spec.instructions = field.instructions.trim();
+    }
+    if (field.type === 'list' && field.items) {
+      spec.items = field.items;
+    }
+    fields[key] = spec;
+  }
+
+  const body: Record<string, unknown> = {
+    model: input.model,
+    fields,
+  };
+  if (input.pdf) {
+    const name = input.pdf.name.trim() || 'document.pdf';
+    body.assets = {
+      [name]: {
+        type: 'document',
+        format: 'pdf',
+        data_base64: await fileToBase64(input.pdf),
+      },
+    };
+    body.state = name;
+  } else {
+    const text = input.state?.trim() ?? '';
+    if (text.length > 0) {
+      body.state = text;
+    }
+    if (input.images && input.images.length > 0) {
+      const encoded: string[] = [];
+      for (const file of input.images.slice(0, 4)) {
+        const mime = file.type || 'image/png';
+        encoded.push(`data:${mime};base64,${await fileToBase64(file)}`);
+      }
+      body.images = encoded;
+    }
+  }
+
+  const answer = await request<{
+    answers?: Record<string, Record<string, unknown>>;
+    state_text?: string;
+  }>(PLAYGROUND.decisions, {
+    method: 'POST',
+    body,
+    signal,
+  });
+  return {
+    answers: answer?.answers ?? {},
+    state_text: typeof answer?.state_text === 'string' ? answer.state_text : undefined,
+    total_ms: performance.now() - sentAt,
   };
 }

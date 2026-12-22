@@ -354,3 +354,68 @@ host:
     });
     assert!(video_callbacks_policy(&bad_secret).is_err());
 }
+
+#[test]
+fn video_manifest_required_inputs_must_be_subset_of_inputs() {
+    let valid_yaml = r#"
+kind: custom_engine
+schema_version: 1
+api: videos
+inputs: [audio, image, text]
+required_inputs: [audio, image]
+args: ["--host", "{host}", "--port", "{port}", "--model-dir", "{model_dir}"]
+health: /health
+"#;
+    let parsed = CustomManifest::parse(valid_yaml).expect("valid required_inputs");
+    assert_eq!(
+        parsed.video_required_inputs(),
+        vec![VideoInputKind::Image, VideoInputKind::Audio]
+    );
+
+    // Ensure the host/engines schema admits `required_inputs` inside custom manifests.
+    let engines_doc = serde_json::json!({
+        "schema_version": 1,
+        "kind": "engines",
+        "runtime_profiles": {
+            "vidu-s3-mini": {
+                "engine": "custom",
+                "executable": "/opt/vidu/serve",
+                "custom": {
+                    "manifest": serde_json::to_value(&parsed).unwrap(),
+                    "manifest_digest": parsed.digest(),
+                    "installation_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "installation_files": 1,
+                    "installation_bytes": 100
+                }
+            }
+        }
+    });
+    keystone_config::validate(
+        &engines_doc.to_string(),
+        keystone_config::ConfigKind::Engines,
+    )
+    .expect("engines schema admits required_inputs");
+
+    // Refused when required_inputs names a modality not in inputs.
+    let not_subset = r#"
+kind: custom_engine
+schema_version: 1
+api: videos
+inputs: [text, image]
+required_inputs: [audio]
+args: ["--host", "{host}", "--port", "{port}", "--model-dir", "{model_dir}"]
+health: /health
+"#;
+    assert!(CustomManifest::parse(not_subset).is_err());
+
+    // Refused on non-video manifests.
+    let non_video = r#"
+kind: custom_engine
+schema_version: 1
+api: chat
+required_inputs: [text]
+args: ["--host", "{host}", "--port", "{port}", "--model-dir", "{model_dir}"]
+health: /health
+"#;
+    assert!(CustomManifest::parse(non_video).is_err());
+}

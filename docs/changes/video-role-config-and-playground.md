@@ -1,7 +1,9 @@
-# Status: Video role configuration and Web UI Playground — 2026-12-22 (branch `feat/video-role-config-and-ui`)
+# Status: Video role configuration, multimodal Playground, and Image/Voice ADRs — 2026-12-22 (branch `feat/video-role-config-and-ui`)
 
-Completes the role-configuration and Web UI Playground integration for
-asynchronous custom-engine video models (ADR 0053, ADR 0040 §12).
+Completes server/standalone role configuration for video models (ADR 0053),
+evolves the Web UI Playground to cover all five current Keystone APIs cleanly
+with shared media primitives (ADR 0040 §12), and drafts proposed ADRs for
+future Image (`api: images`) and Audio/Voice (`api: audio`) APIs.
 
 - **Role configuration for `video_artifacts` and `video_callbacks`:** Added
   `video_artifacts` (`ttl_seconds`, `max_artifact_bytes`, `max_total_bytes`)
@@ -11,32 +13,43 @@ asynchronous custom-engine video models (ADR 0053, ADR 0040 §12).
   `keystone config show` defaults, `--set` / `KEYSTONE_SET__…` overrides, and
   standalone preflight validation, and wired the parsed policies into
   `VideoServiceConfig` in both standalone and server startup (replacing
-  `VideoServiceConfig::default()`).
-- **Snapshot metadata and Playground video proxy:** Added optional
-  `video_inputs` to `DeploymentSnapshot` (omitted for non-video deployments so
-  existing snapshot payloads stay unchanged) and added browser-session
-  Playground proxy routes (`POST /management/v1/playground/videos`,
-  `GET/DELETE /management/v1/playground/videos/{id}`, and
-  `GET /management/v1/playground/videos/{id}/content`) with strict job ID
-  validation and session-revocation cancellation.
-- **Web UI Video Playground:** Added `Video.svelte` and `playground.ts`
-  helpers (`submitVideo`, `pollVideo`, `deleteVideo`, `fetchVideoBlob`) routed
-  from `Playground.svelte` when `deployment.api === 'videos'`. Supports JSON
-  and multipart file uploads (`image`, `audio`, `video` inputs shown only when
-  declared by the custom engine), progress polling, cancellation, inline MP4
-  playback, download, artifact deletion, and user-facing video refusal wording
-  in `vocabulary.ts`.
-- **Tests:** Added Rust unit/integration tests in `keystone-config`
-  (`server_and_standalone_role_config_parse_video_artifacts_and_callbacks`) and
-  `keystone-management`
-  (`browser_session_proxies_video_lifecycle_and_rejects_bad_ids`), plus Web UI
-  Vitest coverage in `web/tests/playground.test.ts` and
-  `web/tests/vocabulary.test.ts`.
-- **Qualification note:** CPU, Fake-engine and jsdom tests are not live
-  qualification. A live browser session check against a real `api: videos`
-  custom engine on a GPU host (verifying multipart upload, polling, playback
-  and `video_artifacts` / `video_callbacks` role settings end-to-end) remains
-  needed.
+  `VideoServiceConfig::default()`). Reconciled `docs/operations/data-retention.md`
+  with the actual `512 MiB` / `10 GiB` defaults.
+- **Explicit `required_inputs` and snapshot capabilities:** Added optional
+  `required_inputs` to `api: videos` custom manifests (canonicalized, verified
+  subset of `inputs`, enforced by the video router before activation), and
+  projected `video_inputs`, `video_required_inputs`, `extraction_inputs`, and
+  `extraction_field_types` additively onto `DeploymentSnapshot` (omitted when
+  empty so existing snapshots stay unchanged).
+- **Playground proxy, CSRF, and CSP:** Added browser-session proxy routes for
+  `/management/v1/playground/videos*` and `/management/v1/playground/embeddings`
+  with strict job ID validation and KTD7 session-revocation cancellation;
+  allowed `multipart/form-data` exclusively on
+  `POST /management/v1/playground/videos` in `compose.rs` while keeping
+  `X-Keystone-UI: 1`, `Origin`, and `Sec-Fetch-Site: same-origin` enforced;
+  and updated the Web UI CSP to allow `img-src 'self' data: blob:` and
+  `media-src 'self' blob:` for attachment previews and inline video playback.
+- **Unified Web UI Playground:** Grouped the model selector by task (**Chat**,
+  **Create**, **Analyze**), routed all five APIs explicitly (`chat`,
+  `decisions`, `embeddings`, `extractions`, `videos`, plus an unsupported-API
+  fallback), added shared `AttachmentBar` (drag-and-drop + inline image/audio/
+  video previews + required badges), `AudioRecorder` (mic capture over HTTPS /
+  `localhost` with upload fallback), and `videoJobs.ts` (session-persisted
+  active/recent jobs), upgraded `Video.svelte` (fixed numeric duration parsing,
+  `cancelling` tracking, transient poll backoff + manual refresh, required-input
+  validation), and added `Embeddings.svelte` (batch vectors + cosine similarity)
+  and `Extraction.svelte` (field builder + text/image/PDF inputs).
+- **Proposed ADRs:** Added [ADR 0055](../design/adr/0055-image-generation.md)
+  (`api: images`) and [ADR 0056](../design/adr/0056-audio-and-realtime-voice.md)
+  (`api: audio` TTS, STT, and realtime duplex voice) for owner review.
+- **Tests:** Added Rust tests in `keystone-config`, `keystone-management`, and
+  `keystone-webui`, plus Web UI Vitest coverage in `web/tests/playground.test.ts`
+  and `web/tests/vocabulary.test.ts`.
+- **Qualification note:** CPU, Fake-engine, and jsdom tests are not live
+  qualification. Live browser testing was exercised against a real GB10
+  Vidu-S3 Avatar Mini deployment for the video upload/poll/stage/playback flow;
+  full live qualification across all five APIs (including `embeddings`,
+  `extractions`, and `video_callbacks`) remains needed.
 
 # Release note: Video
 
@@ -46,8 +59,13 @@ asynchronous custom-engine video models (ADR 0053, ADR 0040 §12).
   timeouts, retries and HMAC signing secret file), including `--set`,
   `KEYSTONE_SET__…`, preflight validation and `keystone config show`
   ([Configuration](../operations/configuration.md#video-artifacts-and-callbacks)).
-- **Video Playground in the web UI.** Selecting an `api: videos` model in
-  **Playground** lets a signed-in browser upload the image, audio or video
-  inputs the engine declares, track generation progress, cancel a running job,
-  play or download the finished MP4, and delete the staged artifact
-  ([The web UI](../guide/web-ui.md#what-you-can-do)).
+- **Mandatory input hints for custom video engines.** Custom `api: videos`
+  manifests can now declare optional `required_inputs` (a subset of `inputs`),
+  validated before job creation and highlighted in the Web UI Playground.
+- **Multimodal Web UI Playground.** **Playground** now groups models by task
+  (**Chat**, **Create**, **Analyze**) and supports all five Keystone APIs:
+  chat, decisions, embeddings (with cosine similarity), structured extractions
+  (text, up to 4 images, or PDF), and videos (drag-and-drop image/audio/video
+  attachments with previews, microphone recording over HTTPS or `localhost`,
+  resilient progress polling, session-tracked recent jobs, inline MP4 playback,
+  download, cancel and delete) ([The web UI](../guide/web-ui.md#what-you-can-do)).

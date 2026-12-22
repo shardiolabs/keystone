@@ -18,6 +18,7 @@ pub fn router(inference: Router) -> Router {
     Router::new()
         .route("/management/v1/playground/chat/completions", post(chat))
         .route("/management/v1/playground/systemone", post(decision))
+        .route("/management/v1/playground/embeddings", post(embeddings))
         .route("/management/v1/playground/videos", post(videos_create))
         .route(
             "/management/v1/playground/videos/{id}",
@@ -51,6 +52,21 @@ async fn decision(
     request: Request,
 ) -> Response {
     forward(inference, principal, request, Method::POST, "/v1/systemone").await
+}
+
+async fn embeddings(
+    State(inference): State<Router>,
+    Extension(principal): Extension<Principal>,
+    request: Request,
+) -> Response {
+    forward(
+        inference,
+        principal,
+        request,
+        Method::POST,
+        "/v1/embeddings",
+    )
+    .await
 }
 
 async fn videos_create(

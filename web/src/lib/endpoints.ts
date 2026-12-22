@@ -14,6 +14,7 @@ export const SESSIONS = {
 export const PLAYGROUND = {
   chat: '/management/v1/playground/chat/completions',
   decisions: '/management/v1/playground/systemone',
+  embeddings: '/management/v1/playground/embeddings',
   videos: '/management/v1/playground/videos',
   video: (id: string) => `/management/v1/playground/videos/${encodeURIComponent(id)}`,
   videoContent: (id: string) => `/management/v1/playground/videos/${encodeURIComponent(id)}/content`,

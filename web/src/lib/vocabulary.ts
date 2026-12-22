@@ -873,8 +873,8 @@ export const ROUTER_REFUSALS: Record<string, Refusal> = {
     action: 'Send it without the cache setting.',
   },
   api_mismatch: {
-    reason: 'This model answers a different kind of request (chat or decisions).',
-    action: 'Use the playground tab that matches the model.',
+    reason: 'This model answers a different kind of request.',
+    action: 'Choose a model that supports this kind of request.',
   },
   unsupported: {
     reason: 'The model’s engine cannot answer this kind of request.',

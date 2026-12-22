@@ -21,6 +21,19 @@ export type EngineName = 'vllm' | 'sglang' | 'tensorfold' | 'llamacpp' | 'custom
 
 export type VideoInputKind = 'text' | 'image' | 'audio' | 'video';
 
+export type ExtractionInputKind = 'text' | 'image' | 'pdf';
+
+export type ExtractionFieldType =
+  | 'text'
+  | 'number'
+  | 'date'
+  | 'time'
+  | 'datetime'
+  | 'duration'
+  | 'list'
+  | 'estimate'
+  | 'forecast';
+
 export interface DevelopmentControls {
   state: 'exposed' | 'not_exposed' | 'unknown';
   engine?: EngineName;
@@ -297,6 +310,9 @@ export interface DeploymentSnapshot {
   parsers?: Parsers;
   api?: 'decisions' | 'embeddings' | 'extractions' | 'videos';
   video_inputs?: VideoInputKind[];
+  video_required_inputs?: VideoInputKind[];
+  extraction_inputs?: ExtractionInputKind[];
+  extraction_field_types?: ExtractionFieldType[];
   topology?: unknown;
   // ADR 0040 §8: supported-action hints; absent for a kind the lifecycle
   // actions refuse whatever its state.

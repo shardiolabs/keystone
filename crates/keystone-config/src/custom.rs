@@ -277,6 +277,16 @@ pub struct CustomManifest {
         deserialize_with = "deserialize_inputs"
     )]
     pub inputs: Option<Vec<ManifestInputKind>>,
+    /// ADR 0053 §2: optional subset of `inputs` that every `POST /v1/videos`
+    /// request must supply (for example `[image, audio]` for an audio-driven
+    /// talking avatar). Omitted for non-video APIs and optional for videos so
+    /// existing manifest digests stay unchanged.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_inputs"
+    )]
+    pub required_inputs: Option<Vec<ManifestInputKind>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -365,6 +375,19 @@ impl CustomManifest {
             return Vec::new();
         }
         self.inputs
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter_map(|kind| kind.as_video())
+            .collect()
+    }
+
+    /// ADR 0053 §2: declared required video input kinds in canonical order.
+    pub fn video_required_inputs(&self) -> Vec<crate::videos::VideoInputKind> {
+        if self.api != DeploymentApi::Videos {
+            return Vec::new();
+        }
+        self.required_inputs
             .as_deref()
             .unwrap_or(&[])
             .iter()
@@ -495,6 +518,36 @@ impl CustomManifest {
             (_, Some(_)) => {
                 return Err(ManifestError::invalid(
                     "`inputs` is only accepted with api: extractions or api: videos",
+                ));
+            }
+            (_, None) => {}
+        }
+        match (self.api, &self.required_inputs) {
+            (DeploymentApi::Videos, Some(required)) => {
+                if required.is_empty()
+                    || required
+                        .iter()
+                        .enumerate()
+                        .any(|(index, input)| required[..index].contains(input))
+                {
+                    return Err(ManifestError::invalid(
+                        "`required_inputs` must contain non-empty, distinct input kinds",
+                    ));
+                }
+                let allowed = self.inputs.as_deref().unwrap_or(&[]);
+                if required
+                    .iter()
+                    .any(|input| input.as_video().is_none() || !allowed.contains(input))
+                {
+                    return Err(ManifestError::invalid(
+                        "`required_inputs` with api: videos must be a subset of `inputs`",
+                    ));
+                }
+            }
+            (DeploymentApi::Videos, None) => {}
+            (_, Some(_)) => {
+                return Err(ManifestError::invalid(
+                    "`required_inputs` is only accepted with api: videos",
                 ));
             }
             (_, None) => {}
