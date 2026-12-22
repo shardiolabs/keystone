@@ -1907,3 +1907,74 @@ fn live_resident_requires_paired_residents_before_physical_refusal_and_admits_wh
         "arm_initialize_with_residents must admit beside paired 60 GiB resident"
     );
 }
+
+// T14 T16: full host + evictable resident + pending remote model source must NOT
+// advertise `needs_room` / `plan_available: true`, matching real `start --evict`'s
+// `check_start_materialization` preflight (`ModelSourcePending`).
+#[test]
+fn pending_model_source_on_full_host_makes_eviction_unavailable_matching_start_evict() {
+    let (db, mut cfg, host) = fixture();
+    for phase in ["cold", "ready", "parking", "wake"] {
+        cfg["resources"][phase]["allocations"][0]["bytes"] = json!("20GiB");
+    }
+    cfg["resources"]["parked"]["allocations"][0]["bytes"] = json!("2GiB");
+    let eff = keystone_config::effective::resolve_effective(&cfg, &host).unwrap();
+    let host_name = eff.host.name.clone();
+    let sample = obs("unified", 64 << 30, 56 << 30, 1_000);
+    db.store
+        .import_resource_policy(&db.session, &eff.host, std::slice::from_ref(&sample), 1_000)
+        .unwrap();
+
+    let resident = create_dep(&db, "k-res-ms", cfg.clone(), "res-ms", "/rms", &host, 1_000);
+    let pending = create_dep(&db, "k-pend-ms", cfg, "pend-ms", "/pms", &host, 1_000);
+    db.bring_ready(
+        &DeploymentFence {
+            deployment_id: resident.deployment_id.clone(),
+            revision: resident.revision,
+            generation: resident.generation,
+        },
+        &host_name,
+        std::slice::from_ref(&sample),
+        1_000,
+        9600,
+    );
+
+    // Record a pending remote model source for `pending`.
+    db.conn()
+        .execute(
+            "INSERT INTO model_sources(deployment_id,revision,host_id,source_key,state,bytes_done,bytes_total,reason,terminal,updated_at_ms)
+             VALUES(?1,?2,?3,'sources/weights','pending',0,1000,NULL,0,1000)",
+            rusqlite::params![&pending.deployment_id, pending.revision, &host_name],
+        )
+        .unwrap();
+
+    // Real `start --evict` preflight refuses with `ModelSourcePending` before evicting.
+    assert!(matches!(
+        db.store
+            .check_start_materialization(&pending.deployment_id, pending.revision),
+        Err(LifecycleError::ModelSourcePending)
+    ));
+
+    // Read-only query preserves ordinary Start's `insufficient_capacity`, never
+    // reports `needs_room`, and marks both candidate and deployment eviction
+    // projections unavailable with `model_source_pending`.
+    let q = db
+        .store
+        .deployment_admission(
+            &pending.deployment_id,
+            &input_with(&host_name, vec![sample], 1_500),
+        )
+        .unwrap();
+    assert_eq!(q.verdict, AdmissionVerdict::DoesNotFit, "{q:?}");
+    assert_eq!(q.reason.as_deref(), Some("insufficient_capacity"));
+    assert!(!q.with_eviction.plan_available);
+    assert_eq!(
+        q.with_eviction.reason.as_deref(),
+        Some("model_source_pending")
+    );
+    assert!(!q.instances[0].candidates[0].with_eviction.plan_available);
+    assert_eq!(
+        q.instances[0].candidates[0].with_eviction.reason.as_deref(),
+        Some("model_source_pending")
+    );
+}

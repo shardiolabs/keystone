@@ -1231,24 +1231,55 @@ fn evaluate_instance(
         }
     }
 
+    // Real `start --evict` runs `check_start_materialization` (including
+    // `model_sources::admit_start`) before releasing any victim. Pre-compute
+    // any model-source blocker so eviction projections refuse with the exact
+    // materialization code even when ordinary placement is refused.
+    let model_source_blocker: Option<(&'static str, String)> = if !is_wake {
+        crate::model_sources::admit_start(tx, deployment_id, revision)
+            .err()
+            .map(|err| match err {
+                LifecycleError::ModelSourcePending => (
+                    "model_source_pending",
+                    "declared remote model source is not yet verified on disk".to_owned(),
+                ),
+                LifecycleError::ModelSourceFailed => (
+                    "model_source_failed",
+                    "declared remote model source failed verification".to_owned(),
+                ),
+                other => ("lifecycle_conflict", other.to_string()),
+            })
+    } else {
+        None
+    };
+
     // Pass only fresh host observations to eviction-room planning (mirroring
     // `switching::plan_in`, which receives fresh paired observations or `None`).
     // When a host has settled live/parked residents and no paired resident
     // samples, omit it from `planning_obs` so eviction falls back to ledger
     // room instead of double-counting un-evicted residents with zero floors.
     let floor_eligible_owners = settled_floor_eligible_owners(tx)?;
+    let owner_on_host = |host_id: &str| match group_hosts {
+        Some(hosts) => hosts
+            .iter()
+            .position(|h| h == host_id)
+            .map(|rank| crate::groups::member_owner_id(deployment_id, instance, rank as u32))
+            .unwrap_or_else(|| owner.clone()),
+        None => owner.clone(),
+    };
     let mut planning_obs: switching::PlanningObservations = BTreeMap::new();
     for (h, o) in &input.observations {
         let Some(policy) = read_selected_policy(tx, h).ok().flatten() else {
             continue;
         };
+        let self_owner = owner_on_host(h);
         let has_unpaired_live_resident = o.residents.is_empty()
             && evict_hosts.iter().any(|c| {
                 c.host_id == *h
                     && c.ledger
                         .owners
                         .keys()
-                        .any(|id| id != &owner && floor_eligible_owners.contains(id))
+                        .any(|id| id != &self_owner && floor_eligible_owners.contains(id))
             });
         if has_unpaired_live_resident {
             continue;
@@ -1275,14 +1306,7 @@ fn evaluate_instance(
     for (idx, c_no_reclaim) in hosts_no_reclaim.iter().enumerate() {
         let c_with_reclaim = &hosts_with_reclaim[idx];
         let c_evict = &evict_hosts[idx];
-        let cand_owner = match group_hosts {
-            Some(hosts) => hosts
-                .iter()
-                .position(|h| h == &c_no_reclaim.host_id)
-                .map(|rank| crate::groups::member_owner_id(deployment_id, instance, rank as u32))
-                .unwrap_or_else(|| owner.clone()),
-            None => owner.clone(),
-        };
+        let cand_owner = owner_on_host(&c_no_reclaim.host_id);
         let (cand_report, victim_owner_ids) = evaluate_candidate_host(
             tx,
             ledger_full,
@@ -1297,6 +1321,9 @@ fn evaluate_instance(
             } else {
                 placement_spec.max_per_host
             },
+            model_source_blocker
+                .as_ref()
+                .map(|(code, detail)| (*code, detail.as_str())),
             c_no_reclaim,
             c_with_reclaim,
             c_evict,
@@ -1362,6 +1389,9 @@ fn evaluate_instance(
             instance,
             is_wake,
             &observed_state,
+            model_source_blocker
+                .as_ref()
+                .map(|(code, detail)| (*code, detail.as_str())),
             &hosts_no_reclaim,
             &hosts_with_reclaim,
             &owners,
@@ -1548,41 +1578,51 @@ fn evaluate_instance(
             let is_gate = keystone_config::lmcache::PLACEMENT_REFUSALS.contains(&code)
                 || keystone_config::tensorfold_native::PLACEMENT_REFUSALS.contains(&code)
                 || placement::PLACEMENT_REFUSALS.contains(&code);
-            let (verdict, with_eviction) =
-                if let Some((_, _, _, evict_host, proj, victim_owners)) = best_eviction {
-                    for vo in victim_owners {
-                        evict_assumed_released.insert(vo);
-                    }
-                    let (raw, _) = frozen_on_device(
-                        tx,
-                        deployment_id,
-                        revision,
-                        Some(&evict_host),
-                        proj.device.as_deref(),
-                    )?;
-                    let e = decode_effective_snapshot(&raw)
-                        .map_err(|_| AdmissionQueryError::CorruptData)?;
-                    let steady = super::startup::prospective_steady(
-                        tx,
-                        deployment_id,
-                        revision,
-                        instance,
-                        &evict_host,
-                        &e,
-                    )?;
-                    evict_assumed_charges.push((evict_host, owner, steady));
-                    (AdmissionVerdict::NeedsRoom, proj)
+            let (verdict, with_eviction) = if let Some((ms_code, ms_detail)) = &model_source_blocker
+            {
+                let v = if code == "checkpoint_digest_pending" {
+                    AdmissionVerdict::Unknown
                 } else {
-                    let v = if code == "checkpoint_digest_pending" {
-                        AdmissionVerdict::Unknown
-                    } else {
-                        AdmissionVerdict::DoesNotFit
-                    };
-                    (
-                        v,
-                        EvictionProjection::unavailable(code, Some(detail.clone())),
-                    )
+                    AdmissionVerdict::DoesNotFit
                 };
+                (
+                    v,
+                    EvictionProjection::unavailable(*ms_code, Some(ms_detail.clone())),
+                )
+            } else if let Some((_, _, _, evict_host, proj, victim_owners)) = best_eviction {
+                for vo in victim_owners {
+                    evict_assumed_released.insert(vo);
+                }
+                let (raw, _) = frozen_on_device(
+                    tx,
+                    deployment_id,
+                    revision,
+                    Some(&evict_host),
+                    proj.device.as_deref(),
+                )?;
+                let e = decode_effective_snapshot(&raw)
+                    .map_err(|_| AdmissionQueryError::CorruptData)?;
+                let steady = super::startup::prospective_steady(
+                    tx,
+                    deployment_id,
+                    revision,
+                    instance,
+                    &evict_host,
+                    &e,
+                )?;
+                evict_assumed_charges.push((evict_host, owner, steady));
+                (AdmissionVerdict::NeedsRoom, proj)
+            } else {
+                let v = if code == "checkpoint_digest_pending" {
+                    AdmissionVerdict::Unknown
+                } else {
+                    AdmissionVerdict::DoesNotFit
+                };
+                (
+                    v,
+                    EvictionProjection::unavailable(code, Some(detail.clone())),
+                )
+            };
             Ok(InstanceEval {
                 report: InstanceAdmissionReport {
                     instance_index: instance,
@@ -1709,6 +1749,7 @@ fn finalize_group_instance(
     instance: u32,
     is_wake: bool,
     observed_state: &str,
+    model_source_blocker: Option<(&'static str, &str)>,
     members_no_reclaim: &[HostCandidate],
     members_with_reclaim: &[HostCandidate],
     owners: &BTreeMap<String, String>,
@@ -1860,7 +1901,13 @@ fn finalize_group_instance(
                     }
                 }
             }
-            let (verdict, with_eviction) = if all_hosts_evictable && !victims.is_empty() {
+            let (verdict, with_eviction) = if let Some((ms_code, ms_detail)) = model_source_blocker
+            {
+                (
+                    AdmissionVerdict::DoesNotFit,
+                    EvictionProjection::unavailable(ms_code, Some(ms_detail.to_owned())),
+                )
+            } else if all_hosts_evictable && !victims.is_empty() {
                 (
                     AdmissionVerdict::NeedsRoom,
                     EvictionProjection {
@@ -1972,6 +2019,7 @@ fn evaluate_candidate_host(
     owner: &str,
     is_wake: bool,
     max_per_host: Option<u32>,
+    model_source_blocker: Option<(&'static str, &str)>,
     c: &HostCandidate,
     c_with_reclaim: &HostCandidate,
     c_evict: &HostCandidate,
@@ -2210,31 +2258,32 @@ fn evaluate_candidate_host(
     // Evaluate physical admission on actual host ledger (with forecast removal
     // of reclaimable parked owners when SPEC §6.5 W5 reclamation applies).
     // If no paired `ProcessResident` sample exists while other settled live/parked
-    // residents occupy a physically failing domain, do not emit a false definite
-    // `insufficient_memory` refusal (which would double-count their live memory
-    // against `available_bytes` because `resident_floors` returned empty); report
-    // `unknown` (`admission_evidence_missing`, `observations.<domain>.residents`).
+    // residents occupy a physically failing domain AND the shortfall does not
+    // exceed the maximum floor credit those residents could provide, do not emit
+    // a false definite `insufficient_memory` refusal (which would double-count
+    // their live memory against `available_bytes`); report `unknown`
+    // (`admission_evidence_missing`, `observations.<domain>.residents`).
     // An `Admitted` outcome without resident floors remains strictly conservative
-    // and sound.
-    let domains_with_unpaired_live_residents: BTreeSet<String> = if residents.is_empty() {
-        phys_ledger
-            .owners
-            .iter()
-            .filter(|(id, fp)| {
-                id.as_str() != owner
-                    && floor_eligible_owners.contains(id.as_str())
-                    && matches!(fp.phase, ResourcePhase::Ready | ResourcePhase::Parked)
-            })
-            .flat_map(|(_, fp)| {
-                fp.allocations
-                    .iter()
-                    .filter(|a| a.bytes > 0)
-                    .map(|a| a.domain.clone())
-            })
-            .collect()
-    } else {
-        BTreeSet::new()
-    };
+    // and sound; a shortfall exceeding all unpaired resident allocations remains
+    // a definite refusal.
+    let mut unpaired_live_resident_bytes: BTreeMap<String, i64> = BTreeMap::new();
+    if residents.is_empty() {
+        for (id, fp) in &phys_ledger.owners {
+            if id.as_str() != owner
+                && floor_eligible_owners.contains(id.as_str())
+                && matches!(fp.phase, ResourcePhase::Ready | ResourcePhase::Parked)
+            {
+                for a in &fp.allocations {
+                    if a.bytes > 0 {
+                        let slot = unpaired_live_resident_bytes
+                            .entry(a.domain.clone())
+                            .or_insert(0);
+                        *slot = slot.saturating_add(a.bytes);
+                    }
+                }
+            }
+        }
+    }
 
     let raw_physical_outcome = match &policy {
         Some(policy) => evaluate_physical_admission(
@@ -2260,19 +2309,24 @@ fn evaluate_candidate_host(
         PhysicalAdmissionOutcome::Refused {
             code: "insufficient_memory",
             ..
-        } if !domains_with_unpaired_live_residents.is_empty() => {
-            let failing_phys_domains: Vec<String> = domains
+        } if !unpaired_live_resident_bytes.is_empty() => {
+            let failing_phys: Vec<(String, Option<i64>)> = domains
                 .iter()
                 .filter(|d| d.physical_fits == Some(false))
-                .map(|d| d.domain.clone())
+                .map(|d| (d.domain.clone(), d.physical_shortfall_bytes))
                 .collect();
-            let definite_failure = failing_phys_domains
-                .iter()
-                .any(|d| !domains_with_unpaired_live_residents.contains(d));
-            if !failing_phys_domains.is_empty() && !definite_failure {
+            let could_be_saved = |domain: &str, shortfall: Option<i64>| {
+                let max_credit = unpaired_live_resident_bytes
+                    .get(domain)
+                    .copied()
+                    .unwrap_or(0);
+                max_credit > 0 && shortfall.is_some_and(|s| s <= max_credit)
+            };
+            let definite_failure = failing_phys.iter().any(|(d, s)| !could_be_saved(d, *s));
+            if !failing_phys.is_empty() && !definite_failure {
                 for dom in &mut domains {
                     if dom.physical_fits == Some(false)
-                        && domains_with_unpaired_live_residents.contains(&dom.domain)
+                        && could_be_saved(&dom.domain, dom.physical_shortfall_bytes)
                     {
                         dom.physical_fits = None;
                     }
@@ -2280,9 +2334,9 @@ fn evaluate_candidate_host(
                 PhysicalAdmissionOutcome::Unknown {
                     code: ADMISSION_EVIDENCE_MISSING,
                     detail: "physical admission cannot credit resident floors without paired resident samples".into(),
-                    missing_fields: failing_phys_domains
+                    missing_fields: failing_phys
                         .iter()
-                        .map(|d| format!("observations.{d}.residents"))
+                        .map(|(d, _)| format!("observations.{d}.residents"))
                         .collect(),
                 }
             } else {
@@ -2298,37 +2352,47 @@ fn evaluate_candidate_host(
     };
 
     // Evaluate with-eviction projection using the EXACT shared `evaluate_host_eviction`.
-    let eviction_outcome = evaluate_host_eviction(
-        c_evict,
-        owner,
-        is_wake,
-        max_per_host,
-        true,
-        &offered.candidates,
-        &offered_owners,
-        &offered.parkable,
-        &occupants,
-        &room,
-    );
-    let (with_eviction, victim_owner_ids) = match eviction_outcome {
-        HostEvictionOutcome::FitsWithoutEviction => (
-            EvictionProjection::no_eviction_needed(
-                physical_fits,
-                Some(host_id.clone()),
-                chosen_device.map(str::to_owned),
-            ),
+    // Real `start --evict` runs `check_start_materialization` before releasing
+    // any victim, so a pending or failed model source makes eviction unavailable.
+    let (with_eviction, victim_owner_ids) = if let Some((ms_code, ms_detail)) = model_source_blocker
+    {
+        (
+            EvictionProjection::unavailable(ms_code, Some(ms_detail.to_owned())),
             Vec::new(),
-        ),
-        HostEvictionOutcome::Evict { device, victims } => {
-            build_eviction_projection(tx, host_id, device, &victims, c_evict, &offered)?
+        )
+    } else {
+        let eviction_outcome = evaluate_host_eviction(
+            c_evict,
+            owner,
+            is_wake,
+            max_per_host,
+            true,
+            &offered.candidates,
+            &offered_owners,
+            &offered.parkable,
+            &occupants,
+            &room,
+        );
+        match eviction_outcome {
+            HostEvictionOutcome::FitsWithoutEviction => (
+                EvictionProjection::no_eviction_needed(
+                    physical_fits,
+                    Some(host_id.clone()),
+                    chosen_device.map(str::to_owned),
+                ),
+                Vec::new(),
+            ),
+            HostEvictionOutcome::Evict { device, victims } => {
+                build_eviction_projection(tx, host_id, device, &victims, c_evict, &offered)?
+            }
+            HostEvictionOutcome::Refused(refusal) => (
+                EvictionProjection::unavailable(
+                    refusal.code(),
+                    Some(refusal_detail(c, owner, refusal)),
+                ),
+                Vec::new(),
+            ),
         }
-        HostEvictionOutcome::Refused(refusal) => (
-            EvictionProjection::unavailable(
-                refusal.code(),
-                Some(refusal_detail(c, owner, refusal)),
-            ),
-            Vec::new(),
-        ),
     };
 
     // Combine ledger result, queue limit, and physical admission into candidate verdict.
