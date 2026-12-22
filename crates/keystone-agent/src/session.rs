@@ -1239,9 +1239,12 @@ async fn connect_once(
             _ = hold_changed.notified(), if fence.is_some() && server_held_start => {
                 if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
                     let key = (report.held, report.hold_revision, report.effect_fingerprint.clone());
-                    if last_hold_sent.as_ref() != Some(&key) {
+                    if last_hold_sent.as_ref() != Some(&key)
+                        && reports
+                            .try_send(frame(agent_to_server::Msg::HostHoldReport(report)))
+                            .is_ok()
+                    {
                         last_hold_sent = Some(key);
-                        let _ = reports.try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
                     }
                 }
                 continue;
@@ -1321,9 +1324,12 @@ async fn connect_once(
                 if server_held_start {
                     if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
                         let key = (report.held, report.hold_revision, report.effect_fingerprint.clone());
-                        if last_hold_sent.as_ref() != Some(&key) {
+                        if last_hold_sent.as_ref() != Some(&key)
+                            && reports
+                                .try_send(frame(agent_to_server::Msg::HostHoldReport(report)))
+                                .is_ok()
+                        {
                             last_hold_sent = Some(key);
-                            let _ = reports.try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
                         }
                     }
                 }
@@ -1342,9 +1348,12 @@ async fn connect_once(
                 if fence.is_some() && server_held_start {
                     if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
                         let key = (report.held, report.hold_revision, report.effect_fingerprint.clone());
-                        if last_hold_sent.as_ref() != Some(&key) {
+                        if last_hold_sent.as_ref() != Some(&key)
+                            && reports
+                                .try_send(frame(agent_to_server::Msg::HostHoldReport(report)))
+                                .is_ok()
+                        {
                             last_hold_sent = Some(key);
-                            let _ = reports.try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
                         }
                     }
                 }
@@ -1563,10 +1572,12 @@ async fn connect_once(
                             report.hold_revision,
                             report.effect_fingerprint.clone(),
                         );
-                        if last_hold_sent.as_ref() != Some(&key) {
+                        if last_hold_sent.as_ref() != Some(&key)
+                            && reports
+                                .try_send(frame(agent_to_server::Msg::HostHoldReport(report)))
+                                .is_ok()
+                        {
                             last_hold_sent = Some(key);
-                            let _ = reports
-                                .try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
                         }
                     }
                 }
@@ -1647,13 +1658,17 @@ async fn connect_once(
                     .map_err(end("outbound report queue is full"))?;
                 if send_report {
                     if let Some(report) = build_host_hold_report(&host, execution.as_deref()) {
-                        last_hold_sent = Some((
+                        let key = (
                             report.held,
                             report.hold_revision,
                             report.effect_fingerprint.clone(),
-                        ));
-                        let _ =
-                            reports.try_send(frame(agent_to_server::Msg::HostHoldReport(report)));
+                        );
+                        if reports
+                            .try_send(frame(agent_to_server::Msg::HostHoldReport(report)))
+                            .is_ok()
+                        {
+                            last_hold_sent = Some(key);
+                        }
                     }
                 }
             }

@@ -22,14 +22,24 @@ pub const PUBLISH_BOUND: Duration = Duration::from_secs(30);
 /// deployments first).
 pub const RETIRE_BOUND: Duration = Duration::from_secs(960);
 
+/// Probe callback that measures an engine executable's real build fingerprint
+/// once a held host boot is resumed (ADR 0047 §1).
+pub type EngineVersionProbe = Arc<
+    dyn Fn(keystone_config::engine_policy::Engine, &std::path::Path) -> Result<String, String>
+        + Send
+        + Sync,
+>;
+
 pub struct HostControl {
     /// The role's host.yaml.
     document: PathBuf,
     /// The role's engines.yaml, resolved by the same rule as `keystone engine`
     /// (ADR 0018 §2).
     engines: PathBuf,
-    /// The document the role started with. Only runtime profiles change live.
-    running: HostConfig,
+    /// The document the role started with. Only runtime profiles change live;
+    /// boot-deferred `held:unprobed` placeholders are replaced in place after
+    /// Resume without changing any non-profile setting (ADR 0018 §3).
+    running: std::sync::RwLock<HostConfig>,
     updates: Arc<ProfileUpdates>,
     journal: Arc<HostJournal>,
     /// One add, remove, or resume at a time; `list` and `hold_status` never wait.
@@ -44,6 +54,9 @@ pub struct HostControl {
     /// Serializes local host Resume attempts so exact-snapshot prepare/commit
     /// stays atomic against concurrent local callers.
     resume_lock: tokio::sync::Mutex<()>,
+    /// ADR 0047 §1: real version probe used after Resume to replace
+    /// `held:unprobed` placeholders inside `running`.
+    reprobe_version: Option<EngineVersionProbe>,
 }
 
 fn refused(code: &str, message: impl Into<String>) -> Value {
@@ -68,7 +81,7 @@ impl HostControl {
         Arc::new(Self {
             document,
             engines,
-            running,
+            running: std::sync::RwLock::new(running),
             updates,
             journal,
             mutation: tokio::sync::Mutex::new(()),
@@ -76,6 +89,7 @@ impl HostControl {
             execution: None,
             local_admin_token: None,
             resume_lock: tokio::sync::Mutex::new(()),
+            reprobe_version: None,
         })
     }
 
@@ -93,10 +107,38 @@ impl HostControl {
         execution: Option<Arc<crate::native_execution::NativeHostExecution>>,
         local_admin_token: Option<String>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        Self::with_hold_and_probe(
             document,
             engines,
             running,
+            updates,
+            journal,
+            hold,
+            execution,
+            local_admin_token,
+            None,
+        )
+    }
+
+    /// ADR 0047 §1: construct a host control handler with a real engine version
+    /// probe used after Resume to replace boot-deferred `held:unprobed`
+    /// placeholders in place without mutating non-profile start settings.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_hold_and_probe(
+        document: PathBuf,
+        engines: PathBuf,
+        running: HostConfig,
+        updates: Arc<ProfileUpdates>,
+        journal: Arc<HostJournal>,
+        hold: Arc<keystone_domain::hold::HoldGate>,
+        execution: Option<Arc<crate::native_execution::NativeHostExecution>>,
+        local_admin_token: Option<String>,
+        reprobe_version: Option<EngineVersionProbe>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            document,
+            engines,
+            running: std::sync::RwLock::new(running),
             updates,
             journal,
             mutation: tokio::sync::Mutex::new(()),
@@ -104,6 +146,7 @@ impl HostControl {
             execution,
             local_admin_token,
             resume_lock: tokio::sync::Mutex::new(()),
+            reprobe_version,
         })
     }
 
@@ -305,10 +348,15 @@ impl HostControl {
 
     /// The document on disk, measured against the accepted set's inventory.
     async fn measured(&self) -> Result<ProfileSet, Value> {
+        let running = self
+            .running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         // Owner decision 2026-09-25: the generic overrides the host started
         // with apply to the reloaded document too.
         let loaded =
-            HostConfig::load_with_overrides(&self.document, &self.engines, &self.running.overrides)
+            HostConfig::load_with_overrides(&self.document, &self.engines, &running.overrides)
                 .map_err(invalid)?;
         // SPEC R01/T68, ADR 0038: reload names skipped inline and registered
         // profiles while continuing to publish every available engine.
@@ -336,14 +384,43 @@ impl HostControl {
         // environment, document, defaults) and change only with a restart,
         // like every setting outside runtime_profiles.
         let mut document = loaded.document;
-        keystone_config::engine_settings::carry_start_settings(
-            &self.running.document,
-            &mut document,
-        );
+        keystone_config::engine_settings::carry_start_settings(&running.document, &mut document);
+        // ADR 0047 §1: if `running` already replaced a boot-deferred
+        // `held:unprobed` placeholder with a real probed fingerprint, carry
+        // that probed fingerprint forward whenever the on-disk document still
+        // holds the placeholder so reloads never revert to `held:unprobed`.
+        if let (Some(running_profiles), Some(doc_profiles)) = (
+            running
+                .document
+                .get("runtime_profiles")
+                .and_then(Value::as_object),
+            document
+                .get_mut("runtime_profiles")
+                .and_then(Value::as_object_mut),
+        ) {
+            for (name, profile) in doc_profiles.iter_mut() {
+                if profile.get("build_fingerprint").and_then(Value::as_str) == Some("held:unprobed")
+                {
+                    if let Some(probed_fp) = running_profiles
+                        .get(name)
+                        .and_then(|p| p.get("build_fingerprint"))
+                        .and_then(Value::as_str)
+                        .filter(|fp| *fp != "held:unprobed")
+                    {
+                        if let Some(obj) = profile.as_object_mut() {
+                            obj.insert(
+                                "build_fingerprint".into(),
+                                Value::String(probed_fp.to_owned()),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         let mut config = HostConfig::parse(&document.to_string()).map_err(invalid)?;
         config.held_out_profiles = loaded.held_out_profiles;
         // ADR 0018 §3: everything outside runtime_profiles needs a restart.
-        if !only_profiles_differ(&self.running.document, &config.document) {
+        if !only_profiles_differ(&running.document, &config.document) {
             return Err(refused(
                 "publish_rejected",
                 "the document changed outside runtime_profiles; only runtime profiles change live; restart the role to apply the rest",
@@ -355,31 +432,191 @@ impl HostControl {
             .map_err(|_| refused("internal", "measuring the profiles failed"))
     }
 
-    /// ADR 0047 §1: publish freshly probed host profiles after Resume replaces
-    /// boot-deferred `held:unprobed` placeholders.
-    pub async fn publish_reprobed(&self, config: HostConfig) {
+    /// ADR 0047 §1: replace boot-deferred `held:unprobed` build fingerprints in
+    /// `self.running` using the real engine version probe, then re-measure and
+    /// publish through the ordinary ADR 0018 §3 profile path (preserving every
+    /// non-profile start setting such as `device_inventory_digest`). Returns
+    /// `true` once all unprobed placeholders are replaced and published (or
+    /// staged for the next session when disconnected).
+    pub async fn reprobe_unprobed_profiles(&self) -> bool {
+        let Some(probe) = self.reprobe_version.clone() else {
+            return true;
+        };
         let _guard = self.mutation.lock().await;
+        if self.hold.is_held() {
+            return false;
+        }
+        let running = self
+            .running
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let to_probe: Vec<(String, keystone_config::engine_policy::Engine, PathBuf)> = running
+            .document
+            .get("runtime_profiles")
+            .and_then(Value::as_object)
+            .map(|profiles| {
+                profiles
+                    .iter()
+                    .filter_map(|(name, p)| {
+                        if p.get("build_fingerprint").and_then(Value::as_str)
+                            != Some("held:unprobed")
+                        {
+                            return None;
+                        }
+                        let engine = p
+                            .get("engine")
+                            .and_then(Value::as_str)
+                            .and_then(keystone_config::engine_policy::Engine::from_name)?;
+                        let exe = p.get("executable").and_then(Value::as_str)?;
+                        Some((name.clone(), engine, PathBuf::from(exe)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if to_probe.is_empty() {
+            return true;
+        }
+        let probed = tokio::task::spawn_blocking(move || {
+            let mut results = Vec::with_capacity(to_probe.len());
+            for (name, engine, exe) in to_probe {
+                match (probe)(engine, &exe) {
+                    Ok(fp) => results.push((name, fp)),
+                    Err(err) => return Err((name, err)),
+                }
+            }
+            Ok(results)
+        })
+        .await;
+        let probed = match probed {
+            Ok(Ok(results)) => results,
+            Ok(Err((name, err))) => {
+                keystone_domain::role_log::notice(
+                    keystone_domain::role_log::Level::Warning,
+                    &format!(
+                        "post-resume version probe failed for profile `{name}`: {err}; profile remains held:unprobed"
+                    ),
+                );
+                return false;
+            }
+            Err(_) => {
+                keystone_domain::role_log::notice(
+                    keystone_domain::role_log::Level::Warning,
+                    "post-resume version probe task failed; profile remains held:unprobed",
+                );
+                return false;
+            }
+        };
+        let mut updated_doc = running.document.clone();
+        if let Some(profiles) = updated_doc
+            .get_mut("runtime_profiles")
+            .and_then(Value::as_object_mut)
+        {
+            for (name, fp) in &probed {
+                if let Some(profile) = profiles.get_mut(name).and_then(Value::as_object_mut) {
+                    profile.insert("build_fingerprint".into(), Value::String(fp.clone()));
+                }
+            }
+        }
+        let mut updated_running = match HostConfig::parse(&updated_doc.to_string()) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                keystone_domain::role_log::notice(
+                    keystone_domain::role_log::Level::Warning,
+                    &format!(
+                        "post-resume host document parse failed ({}: {}); profile remains held:unprobed",
+                        err.path, err.detail
+                    ),
+                );
+                return false;
+            }
+        };
+        updated_running.overrides = running.overrides.clone();
+        updated_running.held_out_profiles = running.held_out_profiles.clone();
+        *self.running.write().unwrap_or_else(|e| e.into_inner()) = updated_running.clone();
+
         let accepted = self.updates.profiles().accepted();
-        let base = accepted.inventory.clone();
-        let Ok(set) = tokio::task::spawn_blocking(move || ProfileSet::measure(config, &base)).await
-        else {
-            return;
+        let set = match self.measured().await {
+            Ok(set) => set,
+            Err(_) => {
+                let base = accepted.inventory.clone();
+                match tokio::task::spawn_blocking(move || {
+                    ProfileSet::measure(updated_running, &base)
+                })
+                .await
+                {
+                    Ok(set) => set,
+                    Err(_) => {
+                        keystone_domain::role_log::notice(
+                            keystone_domain::role_log::Level::Warning,
+                            "post-resume profile measurement failed",
+                        );
+                        return false;
+                    }
+                }
+            }
         };
         if set.fingerprint == accepted.fingerprint
             && set.config.held_out_profiles == accepted.config.held_out_profiles
         {
-            return;
+            return true;
         }
         let dropped = removed_profiles(&accepted.config.document, &set.config.document);
         match self.updates.publish(set, PUBLISH_BOUND).await {
             PublishOutcome::Accepted | PublishOutcome::RestartRequired => {
                 self.hold.notify_changed();
+                true
             }
             PublishOutcome::NotConnected => {
-                let _ = self.hold_for_next_session(&dropped).await;
+                let res = self.hold_for_next_session(&dropped).await;
+                if res["ok"] != true {
+                    let cur = self
+                        .running
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    let base = self.updates.profiles().accepted().inventory.clone();
+                    if let Ok(fallback_set) =
+                        tokio::task::spawn_blocking(move || ProfileSet::measure(cur, &base)).await
+                    {
+                        let profiles = self.updates.profiles();
+                        let id = format!("local-{}", ulid::Ulid::new());
+                        if profiles.stage(&id, fallback_set).is_ok() {
+                            profiles.settle(&id, true);
+                            self.hold.notify_changed();
+                            return true;
+                        }
+                    }
+                    keystone_domain::role_log::notice(
+                        keystone_domain::role_log::Level::Warning,
+                        &format!("post-resume profile staging failed while offline: {res}"),
+                    );
+                    return false;
+                }
                 self.hold.notify_changed();
+                true
             }
-            _ => {}
+            PublishOutcome::Rejected(reason) => {
+                keystone_domain::role_log::notice(
+                    keystone_domain::role_log::Level::Warning,
+                    &format!("post-resume profile publication rejected by server: {reason}"),
+                );
+                false
+            }
+            PublishOutcome::SessionEnded => {
+                keystone_domain::role_log::notice(
+                    keystone_domain::role_log::Level::Warning,
+                    "post-resume profile publication interrupted by session end; will retry",
+                );
+                false
+            }
+            PublishOutcome::Busy => {
+                keystone_domain::role_log::notice(
+                    keystone_domain::role_log::Level::Warning,
+                    "post-resume profile publication deferred because another publication is in progress",
+                );
+                false
+            }
         }
     }
 

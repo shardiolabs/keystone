@@ -9330,7 +9330,7 @@ mod tests {
         let session = executor.journal.connect().unwrap();
         executor.connected(session).unwrap();
 
-        let (mut launch_cmd, _launch_plan) = launch_with(&deployment, &policy, "");
+        let (mut launch_cmd, launch_plan) = launch_with(&deployment, &policy, "");
         launch_cmd.identity.payload_digest = launch_cmd.canonical_digest();
 
         // 1. Fresh LaunchSingle while held -> refused `startup_held` (with cap),
@@ -9351,6 +9351,92 @@ mod tests {
             .expect("legacy LaunchSingle while held must downgrade cleanly");
         assert_eq!(legacy_res.state, "completed");
         assert_eq!(legacy_res.refused, "unauthorized");
+
+        // 1b. Held group Prepare & group Launch -> typed completed refusals on
+        //     both supporting (`startup_held`) and legacy servers
+        //     (`group_profile_mismatch` / `unauthorized`), zero session flap.
+        {
+            use keystone_domain::group::{
+                member_id, GroupEngine, GroupPlan, GroupTopology, MemberKey, MemberPlan, MemberRole,
+            };
+            let mk_member = |rank: u32, host: &str, addr: &str| MemberPlan {
+                member: MemberKey {
+                    host_id: host.into(),
+                    member_id: member_id(rank),
+                },
+                rank,
+                role: if rank == 0 {
+                    MemberRole::Head
+                } else {
+                    MemberRole::Worker
+                },
+                profile_name: "local".into(),
+                profile_fingerprint: "vllm-build-1".into(),
+                checkpoint_fingerprint:
+                    "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
+                model_path: root.path().join("models/toy").display().to_string(),
+                devices: vec!["gpu0".into()],
+                peer_address: addr.parse().unwrap(),
+                service_port: (rank == 0).then(closed_port),
+                worker_port: None,
+            };
+            let gplan = GroupPlan::new(
+                GroupEngine::Vllm,
+                vec![
+                    mk_member(0, "host", "198.51.100.10"),
+                    mk_member(1, "host-b", "198.51.100.11"),
+                ],
+                GroupTopology {
+                    tensor_parallel: 2,
+                    pipeline_parallel: 1,
+                    local_ranks: 1,
+                },
+                closed_port(),
+                1,
+            )
+            .unwrap();
+            let prep_cmd = MemberCommand {
+                identity: checkpoint_identity("cmd-prep", "prepared"),
+                action: MemberAction::Prepare(gplan.clone()),
+            };
+            executor.server_ready(&keystone_protocol::capabilities::server_capabilities());
+            let r = executor
+                .execute(session, prep_cmd.clone())
+                .await
+                .expect("held Prepare must not fail session");
+            assert_eq!(r.state, "completed");
+            assert_eq!(r.refused, keystone_domain::hold::STARTUP_HELD_CODE);
+            executor.server_ready(&[]);
+            let r_leg = executor
+                .execute(session, prep_cmd)
+                .await
+                .expect("legacy held Prepare must downgrade cleanly");
+            assert_eq!(r_leg.state, "completed");
+            assert_eq!(r_leg.refused, "group_profile_mismatch");
+
+            let mut gl_cmd = MemberCommand {
+                identity: checkpoint_identity("cmd-group-launch", "reserved"),
+                action: MemberAction::Launch {
+                    plan: gplan,
+                    member: launch_plan,
+                },
+            };
+            gl_cmd.identity.payload_digest = gl_cmd.canonical_digest();
+            executor.server_ready(&keystone_protocol::capabilities::server_capabilities());
+            let gl = executor
+                .execute(session, gl_cmd.clone())
+                .await
+                .expect("held group Launch must not fail session");
+            assert_eq!(gl.state, "completed");
+            assert_eq!(gl.refused, keystone_domain::hold::STARTUP_HELD_CODE);
+            executor.server_ready(&[]);
+            let gl_leg = executor
+                .execute(session, gl_cmd)
+                .await
+                .expect("legacy held group Launch must downgrade cleanly");
+            assert_eq!(gl_leg.state, "completed");
+            assert_eq!(gl_leg.refused, "unauthorized");
+        }
 
         // 2. B2: DigestCheckpoint, MaterializeSource, Probe, Park, Restore all
         //    return wire-valid completed results without ending the session

@@ -102,7 +102,7 @@ struct Harness {
     source_calls: Arc<AtomicUsize>,
     engine_calls: Arc<AtomicUsize>,
     owner: SharedCoordinatorState,
-    host_doc: Arc<Mutex<Value>>,
+    host_doc: Arc<std::sync::RwLock<Value>>,
     deployment_id: String,
     fence: keystone_store::lifecycle::DeploymentFence,
     revision: i64,
@@ -149,9 +149,10 @@ async fn held_harness() -> Harness {
     ))
     .unwrap();
     let host = document["input"]["host"].clone();
-    let host_doc = Arc::new(Mutex::new(host.clone()));
-    let configuration =
-        Arc::new(SharedConfigurationSource::new(owner.clone(), host, "owner").unwrap());
+    let host_doc = Arc::new(std::sync::RwLock::new(host));
+    let configuration = Arc::new(
+        SharedConfigurationSource::new_shared(owner.clone(), host_doc.clone(), "owner").unwrap(),
+    );
     let switcher = Arc::new(keystone_controller::switching::Switcher::new(
         worker.commands(),
         Default::default(),
@@ -184,7 +185,7 @@ async fn held_harness() -> Harness {
                 host_id: "lab".into(),
                 document: {
                     let host_doc = host_doc.clone();
-                    Arc::new(move || host_doc.lock().unwrap().clone())
+                    Arc::new(move || host_doc.read().unwrap().clone())
                 },
                 installations,
                 domains: Arc::new(|| Box::pin(async { Vec::new() })),
@@ -673,7 +674,7 @@ async fn standalone_hold_view_computes_registration_match_from_embedded_host() {
 
     // 2. Matching executable + build_fingerprint on standalone host doc -> `match`.
     {
-        let mut doc = h.host_doc.lock().unwrap();
+        let mut doc = h.host_doc.write().unwrap();
         let profiles = doc["runtime_profiles"].as_object_mut().unwrap();
         for profile in profiles.values_mut() {
             profile["executable"] = json!("/bin/true");
@@ -684,8 +685,91 @@ async fn standalone_hold_view_computes_registration_match_from_embedded_host() {
 
     // 3. Profile removed from standalone host doc -> `missing`.
     {
-        let mut doc = h.host_doc.lock().unwrap();
+        let mut doc = h.host_doc.write().unwrap();
         doc["runtime_profiles"] = json!({});
     }
     assert_eq!(query_match().await.as_deref(), Some("missing"));
+}
+
+// T14 T24 (ADR 0047 N3, I4): Deploying against a boot-deferred `held:unprobed`
+// profile is refused HTTP 409 `startup_held` so the placeholder never freezes
+// into a revision; accepting a valid deployment invalidates any active prepare
+// seal.
+#[tokio::test]
+async fn deploy_against_unprobed_held_profile_is_refused_and_config_accept_invalidates_seal() {
+    let h = held_harness().await;
+    let golden: Value = serde_json::from_str(include_str!(
+        "../../keystone-config/tests/fixtures/effective-vllm-golden.json"
+    ))
+    .unwrap();
+    let mut dep = golden["input"]["deployment"].clone();
+    dep["name"] = json!("fresh-held-dep");
+    dep["routes"] = json!(["fresh-held-route"]);
+
+    // 1. Mark standalone host profile as `held:unprobed` -> deploy refused 409 startup_held.
+    let saved_profiles = {
+        let mut doc = h.host_doc.write().unwrap();
+        let saved = doc["runtime_profiles"].clone();
+        for profile in doc["runtime_profiles"]
+            .as_object_mut()
+            .unwrap()
+            .values_mut()
+        {
+            profile["build_fingerprint"] = json!("held:unprobed");
+        }
+        saved
+    };
+    let send_deploy = |key: &str, dep_val: &Value| {
+        let router = h.router.clone();
+        let body = json!({"config": dep_val, "activate": false}).to_string();
+        let key = key.to_owned();
+        async move {
+            let mut req = Request::builder()
+                .method(Method::POST)
+                .uri("/management/v1/deployments")
+                .header(header::AUTHORIZATION, format!("Bearer {ADMIN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("idempotency-key", key)
+                .body(Body::from(body))
+                .unwrap();
+            req.extensions_mut().insert(MockConnectInfo(ManagementPeer {
+                peer: "127.0.0.1:41022".parse().unwrap(),
+                local: Some("127.0.0.1:8080".parse().unwrap()),
+            }));
+            let resp = router.oneshot(req).await.unwrap();
+            let st = resp.status();
+            let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let val: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+            (st, val)
+        }
+    };
+    let (st, refused) = send_deploy("deploy-unprobed-1", &dep).await;
+    assert_eq!(st, StatusCode::CONFLICT, "refused={refused}");
+    assert_eq!(refused["error"]["code"], STARTUP_HELD_CODE);
+    assert_eq!(refused["error"]["retryable"], false);
+
+    // 2. Restore real fingerprints, seal hold gate, deploy -> accepted and seal invalidated!
+    {
+        let mut doc = h.host_doc.write().unwrap();
+        doc["runtime_profiles"] = saved_profiles;
+    }
+    let now = keystone_protocol::now_unix_ms();
+    h.hold
+        .prepare_seal(
+            "prep-deploy",
+            h.hold.boot_id(),
+            1,
+            "sha256:abc",
+            "sha256:abc",
+            now + 30_000,
+            now,
+        )
+        .unwrap();
+    assert!(h.hold.is_sealed(now));
+    let (st2, accepted) = send_deploy("deploy-probed-2", &dep).await;
+    assert_eq!(st2, StatusCode::ACCEPTED, "accepted={accepted}");
+    assert!(
+        !h.hold.is_sealed(now),
+        "accepting a deployment configuration must invalidate active prepare seal"
+    );
 }

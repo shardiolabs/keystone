@@ -560,6 +560,39 @@ fn a_park_waits_for_leases_and_closes_unarmed_at_its_deadline() {
     assert!(lab.instance(&a.deployment_id).1);
 }
 
+// ADR 0047 §4: while a role is held, `expire_planned_residency` expires
+// planned park/restore runs past their original deadline without arming them.
+#[test]
+fn expire_planned_residency_cancels_expired_planned_park_without_arming() {
+    let lab = Lab::new(|_| {});
+    let a = lab.deploy("a", |_| {});
+    lab.ready(&a, 1_000, 10);
+    let park = lab.park(&a, "p-held", 1_100);
+    // Before deadline: nothing expires, run stays planned.
+    assert!(!lab
+        .store
+        .expire_planned_residency(&lab.session, 1_500)
+        .unwrap());
+    // At/after deadline: cancels unarmed with `park_deadline`.
+    assert!(lab
+        .store
+        .expire_planned_residency(&lab.session, 61_200)
+        .unwrap());
+    let (state, code): (String, Option<String>) = lab
+        .store
+        .conn
+        .query_row(
+            "SELECT state,error_code FROM operations WHERE id=?1",
+            [&park.operation_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (state.as_str(), code.as_deref()),
+        ("failed", Some("park_deadline"))
+    );
+}
+
 // SPEC §6.5, T26 T27: max_parked is enforced by stopping the least recently
 // parked instance first, never a Ready one.
 #[test]

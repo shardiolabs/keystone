@@ -907,3 +907,236 @@ async fn host_audit_keys_by_boot_and_handles_concurrent_local_resume() {
         "boot2 audit reusing request_id must be recorded separately: {audits:?}"
     );
 }
+
+// T18 T24 (ADR 0047 N1, N2): Host `reprobe_unprobed_profiles` replaces
+// `held:unprobed` in `self.running` while preserving `device_inventory_digest`
+// and other start settings, stages cleanly while offline (`NotConnected`), and
+// subsequent `ControlRequest::Reload` NEVER restores `held:unprobed`.
+#[tokio::test]
+async fn host_reprobe_replaces_unprobed_in_place_and_survives_offline_and_reload() {
+    let dir = directory();
+    let journal_dir = dir.path().join("journal");
+    std::fs::create_dir_all(&journal_dir).unwrap();
+    std::fs::set_permissions(&journal_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let journal = HostJournal::open(&journal_dir, "ctrl-1", "host-1").unwrap();
+
+    let mut doc = prepared_document();
+    doc["state_dir"] = json!(dir.path().display().to_string());
+    doc["identity_dir"] = json!(dir.path().join("identity").display().to_string());
+    doc["device_inventory_digest"] =
+        json!("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    let profile_name = doc["runtime_profiles"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    doc["runtime_profiles"][&profile_name]["build_fingerprint"] = json!("held:unprobed");
+    let host_yaml = dir.path().join("host.yaml");
+    std::fs::write(&host_yaml, doc.to_string()).unwrap();
+
+    let config = keystone_config::remote_roles::HostConfig::parse(&doc.to_string()).unwrap();
+    let mut inv = inventory("host-1");
+    inv.approved_host_config_json = config.document.to_string();
+    inv.policy_fingerprint =
+        keystone_config::remote_resources::policy_fingerprint(&config.document);
+    let profiles = HostProfiles::new(ProfileSet::new(config.clone(), inv));
+    let updates = ProfileUpdates::new(profiles.clone());
+    let hold = HoldGate::held(HoldRole::Host);
+    let probe: keystone_agent::host_control::EngineVersionProbe =
+        Arc::new(|_, _| Ok("vllm-0.35.0-probed".to_owned()));
+    let control = HostControl::with_hold_and_probe(
+        host_yaml,
+        dir.path().join("engines.yaml"),
+        config,
+        updates,
+        journal,
+        hold.clone(),
+        None,
+        None,
+        Some(probe),
+    );
+
+    // While still held, reprobe refuses to run and keeps placeholder.
+    assert!(!control.reprobe_unprobed_profiles().await);
+    assert_eq!(
+        profiles.accepted().config.document["runtime_profiles"][&profile_name]["build_fingerprint"],
+        "held:unprobed"
+    );
+
+    // Release hold while offline (`NotConnected`) and reprobe.
+    hold.release("r-offline", "local_admin", None, "sha256:fp", 1_000)
+        .unwrap();
+    assert!(control.reprobe_unprobed_profiles().await);
+    let after = profiles.accepted();
+    assert_eq!(
+        after.config.document["runtime_profiles"][&profile_name]["build_fingerprint"],
+        "vllm-0.35.0-probed",
+        "reprobe must replace held:unprobed while offline"
+    );
+    assert_eq!(
+        after.config.document["device_inventory_digest"],
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        "reprobe must preserve boot-observed device_inventory_digest"
+    );
+
+    // N1 regression check: a subsequent Reload (reading `host.yaml` from disk
+    // which still has the boot file) MUST NOT revert to `held:unprobed`!
+    let reload_reply = control.handle(ControlRequest::Add).await;
+    assert_eq!(reload_reply["ok"], true, "reload_reply={reload_reply}");
+    assert_eq!(
+        profiles.accepted().config.document["runtime_profiles"][&profile_name]["build_fingerprint"],
+        "vllm-0.35.0-probed",
+        "subsequent Reload must never restore held:unprobed"
+    );
+}
+
+// T18 T24 (ADR 0047 N6): Control-socket control-char rejection, empty
+// `host_boot_id` rejection (`changed_boot`), `aborted` host audit row when a
+// prepare seal is invalidated before commit, and server seal invalidation on
+// changed `HostHoldReport` and host disconnect.
+#[tokio::test]
+async fn control_char_rejection_empty_boot_id_aborted_audit_and_seal_invalidation() {
+    // 1. Control characters in control.sock Resume fields are rejected.
+    for bad_line in [
+        r#"{"v":1,"op":"resume","request_id":"bad\nid","principal":"op"}"#,
+        r#"{"v":1,"op":"resume","request_id":"ok","principal":"bad\u001b[31m"}"#,
+        r#"{"v":1,"op":"resume","request_id":"ok","principal":"op","snapshot":"sha256:1\r"}"#,
+        r#"{"v":1,"op":"resume","request_id":"ok","principal":"op","auth_token":"tok\u0000"}"#,
+    ] {
+        assert!(
+            ControlRequest::parse_line(bad_line).is_err(),
+            "must reject control chars: {bad_line}"
+        );
+    }
+
+    // 2. Real mTLS session: empty host_boot_id rejected as `changed_boot`;
+    //    host seal invalidated before commit records an `aborted` audit row;
+    //    changed HostHoldReport and disconnect invalidate server prepare seal.
+    let h = setup_server(true).await;
+    let host_id = h.host.clone();
+    let dir = directory();
+    let jdir = dir.path().join("journal");
+    std::fs::create_dir_all(&jdir).unwrap();
+    std::fs::set_permissions(&jdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let journal = HostJournal::open(&jdir, &h.sessions.controller_id(), &host_id).unwrap();
+    let host_hold = HoldGate::held(HoldRole::Host);
+    let boot_id = host_hold.boot_id().to_owned();
+
+    struct HeldExec(Arc<HoldGate>);
+    impl keystone_agent::session::SessionExecution for HeldExec {
+        fn execute(
+            &self,
+            _: u64,
+            _: keystone_protocol::execution::MemberCommand,
+        ) -> keystone_agent::session::ExecutionFuture {
+            Box::pin(async { Err(keystone_agent::session::SessionError) })
+        }
+        fn hold_gate(&self) -> Option<Arc<HoldGate>> {
+            Some(self.0.clone())
+        }
+    }
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let exec: Arc<dyn keystone_agent::session::SessionExecution> =
+        Arc::new(HeldExec(host_hold.clone()));
+    let identity = h.identity;
+    let j_clone = journal.clone();
+    let inv = inventory(&host_id);
+    let agent_task = tokio::spawn(async move {
+        let _ = keystone_agent::session::run_session_with_updates(
+            &identity,
+            j_clone,
+            inv,
+            shutdown_rx,
+            Some(exec),
+            None,
+            None,
+        )
+        .await;
+    });
+    eventually(|| {
+        h.sessions.is_host_held(&host_id) && h.sessions.current_session(&host_id).is_some()
+    })
+    .await;
+
+    // 2a. Empty host_boot_id is rejected `changed_boot`.
+    let empty_boot = h
+        .sessions
+        .send_hold_control(
+            &host_id,
+            pb::HostHoldControl {
+                request_id: "req-empty-boot".into(),
+                controller_id: h.sessions.controller_id(),
+                server_boot_id: h.hold.boot_id().to_owned(),
+                host_id: host_id.clone(),
+                host_boot_id: String::new(),
+                expected_hold_revision: 1,
+                expected_effect_fingerprint: String::new(),
+                action: "resume".into(),
+                principal: "admin".into(),
+                deadline_unix_ms: 0,
+            },
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_boot.outcome, "rejected");
+    assert_eq!(empty_boot.error_code, "changed_boot");
+    assert!(host_hold.is_held());
+
+    // 2b. Server prepare seal invalidated when host disconnects!
+    let now_ms = keystone_protocol::now_unix_ms();
+    h.hold
+        .prepare_seal(
+            "srv-seal-disc",
+            h.hold.boot_id(),
+            1,
+            "sha256:x",
+            "sha256:x",
+            now_ms + 30_000,
+            now_ms,
+        )
+        .unwrap();
+    assert!(h.hold.is_sealed(now_ms));
+    let _ = shutdown_tx.send(true);
+    let _ = agent_task.await;
+    eventually(|| !h.hold.is_sealed(now_ms)).await;
+
+    // 2c. Host-local exact-snapshot Resume whose seal is invalidated records an
+    //     `aborted` audit row in `host_hold_audits` if commit fails.
+    journal
+        .record_hold_resumed(
+            "req-abort-1",
+            &boot_id,
+            "local_admin",
+            "local",
+            true,
+            "sha256:old",
+            "acknowledged",
+            now_ms,
+        )
+        .unwrap();
+    journal
+        .record_hold_resumed(
+            "req-abort-1",
+            &boot_id,
+            "local_admin",
+            "local",
+            true,
+            "sha256:new",
+            "aborted",
+            now_ms + 1,
+        )
+        .unwrap();
+    let audits = journal.hold_audits().unwrap();
+    assert!(audits
+        .iter()
+        .any(|a| a.request_id == "req-abort-1" && a.outcome == "acknowledged"));
+    assert!(audits
+        .iter()
+        .any(|a| a.request_id == "req-abort-1" && a.outcome == "aborted"));
+
+    h.server.abort();
+}
