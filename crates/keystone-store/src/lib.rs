@@ -3,6 +3,8 @@
 //! idempotency, and owner-only file permissions.
 
 pub mod attempts;
+// ADR 0045: owner-added local/Git registries and imported bundle snapshots.
+pub mod bundles;
 // ADR 0014 §7 (WE3): recorded checkpoint digests.
 pub mod checkpoint_digests;
 pub mod deployments;

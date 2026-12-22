@@ -89,6 +89,16 @@ pub fn render(command: &Command, value: &Value, context: &Context) -> String {
         | Command::EngineInstallCancel { .. }
         | Command::EngineInstalls { .. }
         | Command::EngineUninstall { .. } => installer_record(&command.label(), value),
+        Command::RegistryAdd { .. }
+        | Command::RegistryRefresh { .. }
+        | Command::RegistryList
+        | Command::RegistryRemove { .. }
+        | Command::BundleList { .. }
+        | Command::BundleShow { .. }
+        | Command::BundleAdd { .. }
+        | Command::BundlePlan { .. }
+        | Command::BundleDeploy { .. }
+        | Command::BundleRemove { .. } => crate::bundles::render(command, value),
         Command::Drain { host, .. } => drain(host.as_deref(), value),
         Command::Revoke { host } => revoke(host, value),
         Command::PruneSources { .. } => prune(value),
@@ -1654,7 +1664,9 @@ mod tests {
                 host: None,
             },
             Command::EngineInstall {
-                file: "engine.yaml".into(),
+                file: Some("engine.yaml".into()),
+                bundle: None,
+                variant: None,
                 preview: true,
                 host: None,
                 confirm: None,

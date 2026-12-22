@@ -1133,6 +1133,39 @@ pub(crate) fn management_context(
     Ok((target.endpoint, target.token, target.journal_root))
 }
 
+/// SPEC §6.4 / ADR 0045: reuse the shared management wait loop (bounded
+/// transient retries, failure-reason extraction, and gave-up detection) for
+/// `keystone bundle deploy --activate --wait`.
+pub(crate) async fn wait_for_activation(
+    state_dir: &Path,
+    config: Option<&Path>,
+    deployment_id: &str,
+    operation_id: &str,
+    deadline_ms: i64,
+) -> Result<Value, StructuredError> {
+    let (endpoint, token, _) = management_context(state_dir, config)?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .map_err(|_| error("internal", "Cannot build management client"))?;
+    let mgmt = Management {
+        client,
+        token,
+        endpoint,
+        journal: None,
+        initialize_timeout_ms: None,
+        evict: false,
+        wait_start: true,
+    };
+    let receipt = json!({
+        "deployment_id": deployment_id,
+        "operation_id": operation_id,
+    });
+    mgmt.wait_all(receipt, deadline_ms).await
+}
+
 /// Local administrator client for unjournaled management routes. Never
 /// persist or replay a one-time inference key response (ADR 0050).
 pub(crate) struct RoleClient {

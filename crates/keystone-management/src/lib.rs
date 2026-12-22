@@ -32,6 +32,8 @@ mod action_hints;
 pub mod actions;
 // ADR 0048: read-only start-admission query routes.
 pub mod admission;
+// ADR 0045: owner-added local/Git registries and distributable model bundles.
+pub mod bundles;
 pub mod check;
 // ADR 0047: held-start inspection and explicit Resume routes.
 pub mod configuration;

@@ -18,13 +18,15 @@ pub(super) async fn execute(
     use serde_json::json;
     match command {
         Command::EngineInstall {
-            file,
+            file: Some(file),
+            bundle: None,
             preview: true,
             host: None,
             confirm: None,
             yes: false,
             python_version,
             python_executable,
+            ..
         } => {
             let spec = engine_install::load(file).map_err(install_error)?;
             // Owner rule 2026-09-25: a flag wins over its variable.
@@ -40,7 +42,71 @@ pub(super) async fn execute(
             serde_json::to_value(plan).map_err(|e| error("internal", e.to_string()))
         }
         Command::EngineInstall {
-            file,
+            file: None,
+            bundle: Some(bundle_id),
+            variant,
+            host,
+            confirm,
+            yes,
+            ..
+        } => {
+            // ADR 0044 §3 gate: bundle-sourced installation runs through the
+            // server-enforced `/bundles/{id}/install[/preview]` routes. Management
+            // reads ONLY the verified retained snapshot, discloses source, unsigned
+            // status, and host-user-credentials risk in plain words, and binds the
+            // typed confirmation phrase `<engine>:<bundle_id>` server-side.
+            if *yes && confirm.is_none() {
+                return Err(error(
+                    "confirmation_required",
+                    "--yes requires --confirm DIGEST",
+                ));
+            }
+            let confirm = confirm.as_deref().map(validate_digest).transpose()?;
+            let api = crate::client::RoleClient::new(state_dir, config)?;
+            let encoded_id = segment(bundle_id)?;
+            let host_name = host.as_deref().unwrap_or("standalone");
+            if let Some(digest) = confirm {
+                let inputs_url = match variant {
+                    Some(v) => format!(
+                        "/bundles/{encoded_id}/engine-inputs?variant={}",
+                        segment(v)?
+                    ),
+                    None => format!("/bundles/{encoded_id}/engine-inputs"),
+                };
+                let bundle_inputs = api.request(Method::GET, &inputs_url, None).await?;
+                let disclosure = bundle_inputs["disclosure"]
+                    .as_str()
+                    .ok_or_else(|| error("internal", "bundle engine inputs missing disclosure"))?;
+                let confirm_phrase = bundle_inputs["confirm_phrase"].as_str().ok_or_else(|| {
+                    error("internal", "bundle engine inputs missing confirm_phrase")
+                })?;
+                confirm_bundle_install(confirm_phrase, disclosure, *yes)?;
+                api.request(
+                    Method::POST,
+                    &format!("/bundles/{encoded_id}/install"),
+                    Some(json!({
+                        "host": host_name,
+                        "variant": variant,
+                        "digest": digest.as_ref(),
+                        "confirm_phrase": confirm_phrase,
+                    })),
+                )
+                .await
+            } else {
+                api.request(
+                    Method::POST,
+                    &format!("/bundles/{encoded_id}/install/preview"),
+                    Some(json!({
+                        "host": host_name,
+                        "variant": variant,
+                    })),
+                )
+                .await
+            }
+        }
+        Command::EngineInstall {
+            file: Some(file),
+            bundle: None,
             host,
             confirm,
             yes,
@@ -255,6 +321,73 @@ fn confirm_name(name: &str, yes: bool, installation: bool) -> Result<(), Structu
         return Err(error(
             "declined",
             "confirmation did not match; nothing was started",
+        ));
+    }
+    Ok(())
+}
+
+fn confirm_bundle_install(
+    confirm_phrase: &str,
+    disclosure: &str,
+    yes: bool,
+) -> Result<(), StructuredError> {
+    use std::io::IsTerminal;
+    let is_tty = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let mut stderr = std::io::stderr();
+    confirm_bundle_install_io(
+        confirm_phrase,
+        disclosure,
+        yes,
+        is_tty,
+        &mut std::io::stdin().lock(),
+        &mut stderr,
+    )
+}
+
+/// ADR 0044 §3 terminal confirmation gate for bundle-sourced engine installation.
+///
+/// Always sanitizes `disclosure` and `confirm_phrase` through `terminal_text`,
+/// writes the disclosure to `output` even under `--yes`, and requires the caller
+/// to type the exact multi-part confirmation phrase when interactive.
+pub fn confirm_bundle_install_io(
+    confirm_phrase: &str,
+    disclosure: &str,
+    yes: bool,
+    is_tty: bool,
+    input: &mut impl std::io::BufRead,
+    output: &mut impl std::io::Write,
+) -> Result<(), StructuredError> {
+    let safe_disclosure = crate::output::terminal_text(disclosure);
+    let safe_phrase = crate::output::terminal_text(confirm_phrase);
+    writeln!(output, "{safe_disclosure}").map_err(|e| error("not_interactive", e.to_string()))?;
+    output
+        .flush()
+        .map_err(|e| error("not_interactive", e.to_string()))?;
+    if yes {
+        return Ok(());
+    }
+    if !is_tty {
+        return Err(error(
+            "not_interactive",
+            "confirmation requires a terminal, or --yes with --confirm DIGEST",
+        ));
+    }
+    write!(
+        output,
+        "Type {safe_phrase} to confirm the reviewed bundle installation plan: "
+    )
+    .map_err(|e| error("not_interactive", e.to_string()))?;
+    output
+        .flush()
+        .map_err(|e| error("not_interactive", e.to_string()))?;
+    let mut answer = String::new();
+    input
+        .read_line(&mut answer)
+        .map_err(|e| error("not_interactive", e.to_string()))?;
+    if answer.trim() != confirm_phrase {
+        return Err(error(
+            "declined",
+            "confirmation phrase did not match; nothing was started",
         ));
     }
     Ok(())

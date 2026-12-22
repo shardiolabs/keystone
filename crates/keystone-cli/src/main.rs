@@ -247,6 +247,27 @@ fn main() -> ExitCode {
             format,
         );
     }
+    // ADR 0045: owner-added local/Git registries and distributable model bundles.
+    if keystone_cli::bundles::is_bundle_or_registry_command(&invocation.command) {
+        let runtime = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime,
+            Err(_) => return ExitCode::from(output::ExitCode::INTERNAL.0 as u8),
+        };
+        return match runtime.block_on(keystone_cli::bundles::execute(
+            &invocation.command,
+            invocation.config.as_deref(),
+            &state_root,
+        )) {
+            Ok(value) => {
+                emit(&invocation.command, &value, format, &context);
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                output::print_error(&error, format);
+                ExitCode::from(error.exit_code().0 as u8)
+            }
+        };
+    }
     // ADR 0018 / ADR 0044: local registration or read-only installation preview.
     if keystone_cli::engine::is_engine_command(&invocation.command) {
         let runtime = match tokio::runtime::Runtime::new() {

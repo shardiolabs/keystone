@@ -6,6 +6,7 @@
 //! engine.
 mod install;
 mod target;
+pub use install::confirm_bundle_install_io;
 pub use target::{absolute, named_role_document, resolve_target, role_engines, RoleKind, Target};
 
 use crate::grammar::{Command, DeepParkChoice, DriftChoice};
