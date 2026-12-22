@@ -1536,4 +1536,72 @@ async fn callback_signing_fails_closed_concurrency_is_bounded_and_failures_deliv
 
     wh_task.abort();
     engine.shutdown();
+
+    // 4. Restart recovery schedules a callback for orphaned active jobs settled on startup.
+    let dir_rec = TempDir::new("cb-recovery");
+    let rec_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rec_addr = rec_listener.local_addr().unwrap();
+    let rec_sink = Arc::clone(&rec_payloads);
+    let rec_app = Router::new().route(
+        "/rec",
+        post(move |body: axum::body::Bytes| {
+            let rec_sink = Arc::clone(&rec_sink);
+            async move {
+                if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                    rec_sink.lock().unwrap().push(v);
+                }
+                StatusCode::OK
+            }
+        }),
+    );
+    let rec_task = tokio::spawn(async move {
+        let _ = axum::serve(rec_listener, rec_app).await;
+    });
+    let rec_store = Store::open(&dir_rec.path().join("srv.sqlite3")).unwrap();
+    rec_store
+        .reserve_and_create_video_job(
+            &NewVideoJob {
+                id: "vid_01ORPHANCALLBACK0000000".into(),
+                deployment_id: "dep-video".into(),
+                model: VIDEO_ROUTE.into(),
+                owner_key_id: None,
+                reserved_artifact_bytes: 1024,
+                callback_url: Some(format!("http://{rec_addr}/rec")),
+            },
+            10_000_000,
+            1_000,
+        )
+        .unwrap();
+    let rec_artifacts = VideoArtifactStore::open(dir_rec.path().join("video_artifacts")).unwrap();
+    let rec_service = Arc::new(
+        VideoService::new(
+            Arc::new(Mutex::new(rec_store)),
+            rec_artifacts,
+            VideoServiceConfig {
+                callbacks: VideoCallbacksPolicy {
+                    enabled: true,
+                    allowed_hosts: vec!["127.0.0.1".into()],
+                    allow_http_loopback: true,
+                    max_attempts: 1,
+                    ..VideoCallbacksPolicy::default()
+                },
+                callback_backoff_base: Duration::from_millis(10),
+                ..VideoServiceConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    rec_service.spawn_recovery_callbacks();
+    for _ in 0..50 {
+        if !rec_payloads.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rec_seen = rec_payloads.lock().unwrap().clone();
+    assert_eq!(rec_seen.len(), 1);
+    assert_eq!(rec_seen[0]["event"], "video.failed");
+    assert_eq!(rec_seen[0]["error"]["code"], "controller_restarted");
+    rec_task.abort();
 }

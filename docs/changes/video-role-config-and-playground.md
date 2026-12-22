@@ -18,8 +18,10 @@ future Image (`api: images`) and Audio/Voice (`api: audio`) APIs.
   allowlist validation, terminal callback scheduling across all failure paths,
   clearing `callback_url` after terminal delivery, and code-keyed public video
   errors. Reconciled `docs/operations/data-retention.md` and
-  `docs/operations/configuration.md` with the actual `512 MiB` / `4 GiB` / 24h
-  limits.
+  `docs/operations/configuration.md` with the actual `512 MiB` default / `2 GiB`
+  per-artifact ceiling / `4 GiB` default total quota / 24h max TTL limits and
+  the `--set` CLI exclusion for `signing_secret_file` (allowed in the role
+  document or via `KEYSTONE_SET__…`).
 - **Explicit `required_inputs` and snapshot capabilities:** Added optional
   `required_inputs` to `api: videos` custom manifests (canonicalized, verified
   subset of `inputs`, enforced by the video router before activation), and

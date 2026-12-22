@@ -1188,14 +1188,15 @@ video_callbacks:
   signing_secret_file: /etc/keystone/video-callback-secret   # optional private 0600/0400 absolute file path
 ```
 
-Every scalar field except `signing_secret_file` can also be set for one run
-with `--set` or `KEYSTONE_SET__…` (for example,
-`--set server.video_artifacts.ttl_seconds=1800` on standalone or
+Every scalar field can be set via `KEYSTONE_SET__…` environment overrides, and
+every non-secret scalar field can also be set for one run with `--set` (for
+example, `--set server.video_artifacts.ttl_seconds=1800` on standalone or
 `--set video_callbacks.enabled=true` on a server), and inspected with
-`keystone config show`. `signing_secret_file` must be declared in the role
-document itself, must be a regular single-link file owned by the service user
-or root with no group/world permissions (`0600` or `0400`), and fails closed if
-unreadable or empty.
+`keystone config show`. `signing_secret_file` is refused on `--set` (it must be
+declared in the role document or via `KEYSTONE_SET__…`), must be a regular
+single-link file owned by the service user or root with mode `0600` or `0400`
+(no execute, group, or world permissions), and fails closed if unreadable or
+empty.
 
 **Refused at start.** A `ttl_seconds` outside `60` to `86400`, a zero byte
 limit or `max_artifact_bytes` above `2GiB`, `max_total_bytes` smaller than

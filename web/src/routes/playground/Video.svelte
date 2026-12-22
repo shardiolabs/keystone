@@ -94,6 +94,7 @@
   let destroyed = false;
   let viewController = new AbortController();
   let activeViewToken = 0;
+  let activePollSeq = 0;
   let pollTimer: ReturnType<typeof setTimeout> | null = null;
   let elapsedTimer: ReturnType<typeof setInterval> | null = null;
   let startedAt = 0;
@@ -219,9 +220,15 @@
     if (!isCurrentView(token, id, signal)) {
       return;
     }
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer);
+      pollTimer = null;
+    }
+    activePollSeq += 1;
+    const pollSeq = activePollSeq;
     try {
       const latest = await pollVideo(id, signal);
-      if (!isCurrentView(token, id, signal)) {
+      if (!isCurrentView(token, id, signal) || pollSeq !== activePollSeq) {
         return;
       }
       pollFailures = 0;
@@ -236,7 +243,7 @@
         await loadCompletedVideo(id, token, signal);
       }
     } catch (caught) {
-      if (!isCurrentView(token, id, signal)) {
+      if (!isCurrentView(token, id, signal) || pollSeq !== activePollSeq) {
         return;
       }
       const err = playgroundError(caught);
@@ -313,14 +320,16 @@
         schedulePoll(created.id, token, signal);
       }
     } catch (caught) {
-      clearTimers();
       if (destroyed || signal.aborted || token !== activeViewToken) {
         return;
       }
+      clearTimers();
       error = playgroundError(caught);
       offerStart = error.code === 'deployment_stopped';
     } finally {
-      submitting = false;
+      if (token === activeViewToken) {
+        submitting = false;
+      }
     }
   }
 

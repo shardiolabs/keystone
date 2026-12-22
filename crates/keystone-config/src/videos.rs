@@ -724,7 +724,9 @@ pub fn load_signing_secret_file(path: &str) -> Result<String, String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // O_NOFOLLOW rejects symlinks; O_NONBLOCK prevents opening a FIFO from
+        // blocking before metadata().is_file() rejects non-regular files.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts
         .open(p)
@@ -752,9 +754,9 @@ pub fn load_signing_secret_file(path: &str) -> Result<String, String> {
                 "video_callbacks.signing_secret_file `{path}` must be owned by root or uid {euid}"
             ));
         }
-        if meta.mode() & 0o077 != 0 {
+        if meta.mode() & 0o177 != 0 {
             return Err(format!(
-                "video_callbacks.signing_secret_file `{path}` must not be accessible by group or others (expected mode 0600 or 0400)"
+                "video_callbacks.signing_secret_file `{path}` must be non-executable and inaccessible to group/others (expected mode 0600 or 0400)"
             ));
         }
     }

@@ -2,7 +2,7 @@
 //! bounded per-deployment execution, private artifact staging with immediate
 //! GPU lease release, TTL sweeping, and decoupled callback delivery.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -67,6 +67,8 @@ pub struct VideoService {
     semaphores: Mutex<HashMap<(String, u32), Arc<Semaphore>>>,
     callback_semaphore: Arc<Semaphore>,
     cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
+    scheduled_callbacks: Mutex<HashSet<String>>,
+    recovery_callbacks: Mutex<Vec<String>>,
 }
 
 impl VideoService {
@@ -88,12 +90,16 @@ impl VideoService {
         }
         artifacts.sweep_orphan_temps();
         let now_ms = now_unix_ms();
+        let mut recovery_callbacks = Vec::new();
         if let Ok(guard) = store.lock() {
             if let Ok(active) = guard.list_active_video_jobs() {
                 for job in active {
                     match job.status {
                         VideoJobStatus::Cancelling => {
                             let _ = guard.finish_video_job_cancelled(&job.id, now_ms);
+                            if job.callback_url.is_some() {
+                                recovery_callbacks.push(job.id);
+                            }
                         }
                         VideoJobStatus::Queued | VideoJobStatus::InProgress => {
                             let _ = guard.fail_video_job(
@@ -102,6 +108,9 @@ impl VideoService {
                                 video_callbacks::public_video_error_message("controller_restarted"),
                                 now_ms,
                             );
+                            if job.callback_url.is_some() {
+                                recovery_callbacks.push(job.id);
+                            }
                         }
                         _ => {}
                     }
@@ -122,11 +131,26 @@ impl VideoService {
             semaphores: Mutex::new(HashMap::new()),
             callback_semaphore,
             cancellations: Mutex::new(HashMap::new()),
+            scheduled_callbacks: Mutex::new(HashSet::new()),
+            recovery_callbacks: Mutex::new(recovery_callbacks),
         })
     }
 
+    /// Schedule outbound callbacks for any orphaned active jobs settled during
+    /// startup restart recovery. Idempotent; safe to call on service startup.
+    pub fn spawn_recovery_callbacks(self: &Arc<Self>) {
+        let ids: Vec<String> = self
+            .recovery_callbacks
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
+        for job_id in ids {
+            spawn_callback_if_configured(self, &job_id);
+        }
+    }
+
     /// Spawn the background TTL sweeper that deletes expired artifacts and frees
-    /// reserved disk quota.
+    /// reserved disk quota, and deliver any startup-reconciled job callbacks.
     pub fn spawn_sweeper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let (_tx, rx) = watch::channel(false);
         self.spawn_sweeper_until(rx)
@@ -137,6 +161,7 @@ impl VideoService {
         self: &Arc<Self>,
         mut cancel: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
+        self.spawn_recovery_callbacks();
         let service = Arc::clone(self);
         let interval = self.config.sweep_interval.max(Duration::from_millis(50));
         tokio::spawn(async move {
@@ -559,9 +584,11 @@ pub(crate) async fn delete_video(
                     })?
                     .is_some()
             };
+            // Never schedule callbacks from DELETE directly: the job worker is
+            // the single owner of callback scheduling after releasing any GPU
+            // lease or queue permit.
             service.signal_cancellation(&row.id);
             if cancelled {
-                spawn_callback_if_configured(service, &row.id);
                 "cancelled"
             } else {
                 if let Ok(store) = service.store.lock() {
@@ -887,15 +914,17 @@ async fn execute_with_lease(
 
     if !create_resp.status().is_success() {
         let status = create_resp.status();
-        let detail = create_resp.text().await.unwrap_or_default();
         let code = if status.is_client_error() {
             "engine_rejected"
         } else {
             "engine_error"
         };
-        let msg = extract_engine_message(&detail)
-            .unwrap_or_else(|| format!("engine rejected video job with HTTP {status}"));
-        finish_failed(service, job_id, code, &msg);
+        finish_failed(
+            service,
+            job_id,
+            code,
+            video_callbacks::public_video_error_message(code),
+        );
         return LeaseEnd::Completed;
     }
 
@@ -1257,6 +1286,14 @@ fn job_is_cancelled_or_cancelling(service: &VideoService, job_id: &str) -> bool 
 }
 
 fn spawn_callback_if_configured(service: &Arc<VideoService>, job_id: &str) {
+    {
+        let Ok(mut scheduled) = service.scheduled_callbacks.lock() else {
+            return;
+        };
+        if !scheduled.insert(job_id.to_owned()) {
+            return;
+        }
+    }
     let event = service
         .store
         .lock()
@@ -1365,10 +1402,12 @@ fn is_safe_job_id(id: &str) -> bool {
 }
 
 fn job_json(row: &VideoJobRow) -> serde_json::Value {
-    let error = match (&row.error_code, &row.error_message) {
-        (Some(code), Some(message)) => serde_json::json!({ "code": code, "message": message }),
-        (Some(code), None) => serde_json::json!({ "code": code, "message": code }),
-        _ => serde_json::Value::Null,
+    let error = match &row.error_code {
+        Some(code) => serde_json::json!({
+            "code": code,
+            "message": video_callbacks::public_video_error_message(code),
+        }),
+        None => serde_json::Value::Null,
     };
     let mut keystone = serde_json::json!({
         "callback_status": row.callback_status.map(|s| s.as_str()).unwrap_or("none"),
@@ -1398,14 +1437,6 @@ fn job_json(row: &VideoJobRow) -> serde_json::Value {
         "error": error,
         "keystone": keystone,
     })
-}
-
-fn extract_engine_message(body: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    v.get("error")
-        .and_then(|e| e.get("message").and_then(serde_json::Value::as_str))
-        .or_else(|| v.get("message").and_then(serde_json::Value::as_str))
-        .map(|s| s.chars().take(512).collect())
 }
 
 fn video_error(

@@ -28,6 +28,7 @@ pub fn public_video_error_message(code: &str) -> &'static str {
         "video_job_timeout" => "video generation exceeded the job timeout",
         "controller_restarted" => "video job was interrupted by a controller restart",
         "artifact_too_large" => "generated video exceeded the configured artifact size limit",
+        "engine_rejected" => "video engine rejected the request",
         "engine_error" => "video engine reported a generation failure",
         "internal" => "internal error while processing the video job",
         _ => "video generation failed",

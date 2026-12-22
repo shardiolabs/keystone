@@ -493,8 +493,14 @@ video_callbacks:
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(load_signing_secret_file(secret_path.to_str().unwrap()).is_err());
+        for bad_mode in [0o644, 0o700, 0o500] {
+            std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(bad_mode))
+                .unwrap();
+            assert!(
+                load_signing_secret_file(secret_path.to_str().unwrap()).is_err(),
+                "mode {bad_mode:o} must be rejected"
+            );
+        }
         std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     assert_eq!(
