@@ -946,3 +946,771 @@ fn parked_wake_replaces_own_charge_and_cold_start_reclaims_parked_owner() {
         .unwrap();
     assert!(woken.is_some());
 }
+
+// T14 T16 T30: multi-instance (`instances: 2`) accounting and multi-host
+// `no_host_fits` (mixed `host_ineligible` + `insufficient_capacity`) match real Start.
+#[test]
+fn multi_instance_and_multi_host_no_host_fits_match_real_start() {
+    use keystone_config::effective::{compose_current_resource_controls, normalize_host_policy};
+    use keystone_config::remote_resources::scope_host_document;
+    use keystone_store::managed_configuration::HostTarget;
+
+    // Part A: multi-instance (instances: 2) on one 32 GiB host.
+    // Two 14 GiB instances fit (28 <= 32); two 20 GiB instances overflow on instance 1 (40 > 32).
+    {
+        let (db, mut cfg_fit, host) = fixture();
+        cfg_fit["instances"] = json!(2);
+        for phase in ["cold", "ready", "parking", "wake"] {
+            cfg_fit["resources"][phase]["allocations"][0]["bytes"] = json!("14GiB");
+        }
+        cfg_fit["resources"]["parked"]["allocations"][0]["bytes"] = json!("2GiB");
+        let eff = keystone_config::effective::resolve_effective(&cfg_fit, &host).unwrap();
+        let host_name = eff.host.name.clone();
+        let sample = obs("unified", 64 << 30, 60 << 30, 1_000);
+        db.store
+            .import_resource_policy(&db.session, &eff.host, std::slice::from_ref(&sample), 1_000)
+            .unwrap();
+        let rec_fit = create_dep(
+            &db, "k-mi-fit", cfg_fit, "two-fit", "/two-fit", &host, 1_000,
+        );
+        let q_fit = db
+            .store
+            .deployment_admission(
+                &rec_fit.deployment_id,
+                &input_with(&host_name, vec![sample.clone()], 1_500),
+            )
+            .unwrap();
+        assert_eq!(q_fit.verdict, AdmissionVerdict::Fits, "{q_fit:?}");
+        assert_eq!(q_fit.instances.len(), 2);
+        assert!(q_fit
+            .instances
+            .iter()
+            .all(|i| i.verdict == AdmissionVerdict::Fits));
+
+        let mut cfg_over = serde_json::from_str::<Value>(GOLDEN).unwrap()["deployment"].clone();
+        cfg_over["instances"] = json!(2);
+        for phase in ["cold", "ready", "parking", "wake"] {
+            cfg_over["resources"][phase]["allocations"][0]["bytes"] = json!("20GiB");
+        }
+        cfg_over["resources"]["parked"]["allocations"][0]["bytes"] = json!("2GiB");
+        let rec_over = create_dep(
+            &db,
+            "k-mi-over",
+            cfg_over,
+            "two-over",
+            "/two-over",
+            &host,
+            1_000,
+        );
+        let q_over = db
+            .store
+            .deployment_admission(
+                &rec_over.deployment_id,
+                &input_with(&host_name, vec![sample], 1_500),
+            )
+            .unwrap();
+        // Real `accept_scoped_start_command(StartScope::All)` starts instance 0
+        // and leaves instance 1 stopped (partial start succeeds); the query
+        // mirrors that exact aggregate outcome while reporting instance 1's
+        // `insufficient_capacity` and `same_deployment` hypothetical charge.
+        assert_eq!(q_over.verdict, AdmissionVerdict::Fits, "{q_over:?}");
+        assert_eq!(q_over.instances[0].verdict, AdmissionVerdict::Fits);
+        assert_eq!(q_over.instances[1].verdict, AdmissionVerdict::DoesNotFit);
+        assert_eq!(
+            q_over.instances[1].reason.as_deref(),
+            Some("insufficient_capacity")
+        );
+        assert_eq!(
+            q_over.instances[1].candidates[0]
+                .resident_owners
+                .iter()
+                .find(|o| o.owner_id == rec_over.deployment_id)
+                .and_then(|o| o.nonreleasable_reason),
+            Some("same_deployment")
+        );
+        let real = db.store.accept_scoped_start_command(
+            &db.session,
+            "owner",
+            &rec_over.deployment_id,
+            StartScope::All,
+            rec_over.revision,
+            "start-two-over",
+            1_500,
+            101_500,
+            None,
+        );
+        assert!(
+            real.is_ok(),
+            "partial start should succeed for instance 0 (matching query Fits), got {real:?}"
+        );
+    }
+
+    // Part B: two-host `no_host_fits` (host-a ineligible, host-b insufficient_capacity).
+    {
+        let (db, mut config, mut host) = fixture();
+        host["resource_policy"]["domains"]["unified"]["managed_limit"] = json!("16GiB");
+        for phase in ["cold", "ready", "parking", "wake"] {
+            config["resources"][phase]["allocations"][0]["bytes"] = json!("20GiB");
+        }
+        config["resources"]["parked"]["allocations"][0]["bytes"] = json!("2GiB");
+        config.as_object_mut().unwrap().remove("host");
+        config["devices"] = json!([{ "sharing": "shared" }]);
+        for phase in ["cold", "ready", "parking", "wake"] {
+            config["resources"][phase]["devices"] = json!([{ "sharing": "shared" }]);
+        }
+        config["placement"] = json!({"hosts": ["spark-a", "spark-b"]});
+        let policy = normalize_host_policy(&host).unwrap();
+        let mut targets = Vec::new();
+        for (id, name) in [("host-a", "spark-a"), ("host-b", "spark-b")] {
+            db.conn()
+                .execute(
+                    "INSERT INTO enrolled_hosts(host_id,host_name,key_digest,revoked) VALUES(?1,?2,'key',0)",
+                    rusqlite::params![id, name],
+                )
+                .unwrap();
+            db.store
+                .import_remote_resource_policy(
+                    &db.session,
+                    id,
+                    &policy,
+                    &[obs("unified", 64 << 30, 60 << 30, 1_000)],
+                    1_000,
+                )
+                .unwrap();
+            let trusted = scope_host_document(id, &host).unwrap();
+            let stored = db.store.resource_policy(id).unwrap().unwrap();
+            targets.push(HostTarget {
+                host_id: id.into(),
+                host_name: name.into(),
+                trusted_host: compose_current_resource_controls(
+                    &trusted,
+                    &stored.context,
+                    &stored.controls,
+                )
+                .unwrap(),
+                scoped: true,
+                observations: Vec::new(),
+            });
+        }
+        let rec = db
+            .store
+            .create_managed_configuration_on_hosts(
+                &db.session,
+                "owner",
+                "k-2h",
+                &json!({"config": config}).to_string(),
+                &targets,
+                &[],
+                1_000,
+            )
+            .unwrap();
+        let mut eligible = BTreeSet::new();
+        eligible.insert("host-b".to_owned());
+        let mut observations = BTreeMap::new();
+        observations.insert(
+            "host-b".to_owned(),
+            CachedHostObservation {
+                samples: vec![obs("host-b::unified", 64 << 30, 60 << 30, 1_000)],
+                residents: Vec::new(),
+            },
+        );
+        let mut ineligible_hosts = BTreeMap::new();
+        ineligible_hosts.insert("host-a".to_owned(), "host is offline".into());
+        let inp = AdmissionQueryInput {
+            now_ms: 1_500,
+            eligible_hosts: Some(eligible.clone()),
+            ineligible_hosts,
+            observations,
+            protected: BTreeSet::new(),
+            activity: BTreeMap::new(),
+        };
+        let q = db
+            .store
+            .deployment_admission(&rec.deployment_id, &inp)
+            .unwrap();
+        assert_eq!(q.verdict, AdmissionVerdict::DoesNotFit, "{q:?}");
+        assert_eq!(q.reason.as_deref(), Some("no_host_fits"));
+        let cands = &q.instances[0].candidates;
+        assert_eq!(cands.len(), 2);
+        let cand_a = cands.iter().find(|c| c.host_id == "host-a").unwrap();
+        let cand_b = cands.iter().find(|c| c.host_id == "host-b").unwrap();
+        assert_eq!(cand_a.reason.as_deref(), Some("host_ineligible"));
+        assert_eq!(cand_a.ineligible_reason.as_deref(), Some("host is offline"));
+        assert_eq!(cand_b.reason.as_deref(), Some("insufficient_capacity"));
+
+        let real = db.store.accept_scoped_start_command(
+            &db.session,
+            "owner",
+            &rec.deployment_id,
+            StartScope::All,
+            rec.revision,
+            "start-2h",
+            1_500,
+            101_500,
+            Some(&eligible),
+        );
+        assert!(
+            matches!(
+                real,
+                Err(LifecycleError::CapacityBeyondLimit(_))
+                    | Err(LifecycleError::CapacityBlocked(_))
+                    | Err(LifecycleError::PlacementRefused(_))
+            ),
+            "expected refusal on 2-host no_host_fits, got {real:?}"
+        );
+    }
+}
+
+// T14 T16 T30: measured startup peak sets `selected_provenance: measured` and
+// uses the measured bytes for admission while keeping the raw `startup.estimate`
+// formula unchanged.
+#[test]
+fn measured_startup_peak_sets_measured_provenance_while_keeping_raw_estimate() {
+    use keystone_config::effective::StartupProvenance;
+
+    let vllm: Value = serde_json::from_str(VLLM_GOLDEN).unwrap();
+    let host = vllm["input"]["host"].clone();
+    let mut dep = vllm["input"]["deployment"].clone();
+    dep.as_object_mut().unwrap().remove("resources");
+    dep["engine_config"]["memory"] = json!({"request": "10GiB", "kv_cache": "2GiB"});
+
+    let db = TestDb::open();
+    let eff = keystone_config::effective::resolve_effective(&dep, &host).unwrap();
+    let host_name = eff.host.name.clone();
+    let sample = obs("unified", 128 << 30, 100 << 30, 1_000);
+    db.store
+        .import_resource_policy(&db.session, &eff.host, std::slice::from_ref(&sample), 1_000)
+        .unwrap();
+    let rec = create_dep(&db, "k-meas", dep, "measured-model", "/meas", &host, 1_000);
+    db.store
+        .record_checkpoint_digest(
+            &db.session,
+            &rec.deployment_id,
+            1,
+            &host_name,
+            "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+            8_i64 << 30,
+            1_000,
+        )
+        .unwrap();
+
+    // Start, record a measured peak of 15 GiB, then stop and release cleanly.
+    let accepted = db
+        .store
+        .accept_start(
+            &db.session,
+            &DeploymentFence {
+                deployment_id: rec.deployment_id.clone(),
+                revision: rec.revision,
+                generation: rec.generation,
+            },
+            1_000,
+            101_000,
+        )
+        .unwrap();
+    let policy = db.store.resource_policy(&host_name).unwrap().unwrap();
+    let limits = db.limits(&host_name);
+    db.store
+        .arm_step(
+            &db.session,
+            &accepted.step_id,
+            AdmissionContext::new(
+                std::slice::from_ref(&sample),
+                &limits,
+                1_000,
+                policy.controls.observation_ttl_ms,
+                policy.controls.max_parked as usize,
+            ),
+        )
+        .unwrap();
+    let exec = db
+        .store
+        .initialize_execution(&db.session, &accepted.step_id)
+        .unwrap();
+    let ids = vec![
+        ProcessIdentity {
+            role: "api".into(),
+            pid: 7100,
+            boot_id: "boot-1".into(),
+            start_ticks: 1,
+        },
+        ProcessIdentity {
+            role: "worker-0".into(),
+            pid: 7101,
+            boot_id: "boot-1".into(),
+            start_ticks: 1,
+        },
+    ];
+    db.store
+        .record_owned_launch(
+            &db.session,
+            &accepted.step_id,
+            &OwnedLaunchReceipt {
+                binding_id: exec.binding_id.clone(),
+                incarnation: exec.incarnation.clone(),
+                identities: ids.clone(),
+                observed_at_ms: 1_050,
+                receipt: "ready".into(),
+            },
+            1_050,
+        )
+        .unwrap();
+    db.store
+        .complete_step(
+            &db.session,
+            &accepted.step_id,
+            &CompletionEvidence {
+                token: exec.token,
+                identities: ids,
+                observed_at_ms: 1_100,
+                control_receipt: Some("ready".into()),
+                milestones: vec![
+                    Milestone::AllocationsRestored,
+                    Milestone::WeightsUsable,
+                    Milestone::CacheValid,
+                    Milestone::ModelUsable,
+                ],
+            },
+            1_100,
+            policy.controls.observation_ttl_ms,
+        )
+        .unwrap();
+    let mut peaks = BTreeMap::new();
+    peaks.insert("unified".to_owned(), 15_i64 << 30);
+    assert!(db
+        .store
+        .record_startup_peak(&db.session, &accepted.step_id, &peaks, 1_150)
+        .unwrap());
+
+    // Cleanly stop so the deployment is stopped again and eligible for a cold start.
+    db.conn()
+        .execute_batch(
+            "UPDATE runtime_bindings SET state='released';
+             DELETE FROM resource_owners;
+             UPDATE deployment_instances SET desired_state='stopped', observed_state='stopped', dispatch_enabled=0, admission_enabled=0;",
+        )
+        .unwrap();
+
+    let q = db
+        .store
+        .deployment_admission(
+            &rec.deployment_id,
+            &input_with(
+                &host_name,
+                vec![obs("unified", 128 << 30, 100 << 30, 1_500)],
+                1_600,
+            ),
+        )
+        .unwrap();
+    assert_eq!(q.verdict, AdmissionVerdict::Fits, "{q:?}");
+    let cand = &q.instances[0].candidates[0];
+    assert_eq!(
+        cand.startup.selected_provenance,
+        StartupProvenance::Measured
+    );
+    assert!(!cand.startup.whole_host_substituted);
+    assert!(cand.startup.selected_startup_bytes >= (15_i64 << 30));
+    assert!(cand
+        .startup
+        .measurement
+        .matched_domains
+        .contains(&"unified".to_owned()));
+    // Raw estimate remains distinct from the measured startup reservation.
+    let raw_est = cand.domains[0]
+        .estimated_startup_bytes
+        .expect("raw formula estimate preserved");
+    assert_ne!(raw_est, cand.startup.selected_startup_bytes);
+}
+
+// T14 T16 T30: nonreleasable owners (`warm_residency`, `explicit_activation`,
+// `uncertain_state`, `engine_install_job`) are classified accurately and refuse eviction.
+#[test]
+fn nonreleasable_owners_warm_explicit_uncertain_and_engine_install_refuse_eviction() {
+    // 1. Warm residency & explicit activation victims.
+    for (lifecycle_patch, expected_reason) in [
+        (json!({"warm": true}), "warm_residency"),
+        (json!({"activation": "explicit"}), "explicit_activation"),
+    ] {
+        let (db, mut victim_cfg, host) = fixture();
+        for phase in ["cold", "ready", "parking", "wake"] {
+            victim_cfg["resources"][phase]["allocations"][0]["bytes"] = json!("20GiB");
+        }
+        victim_cfg["resources"]["parked"]["allocations"][0]["bytes"] = json!("2GiB");
+        victim_cfg["lifecycle"] = lifecycle_patch;
+        let mut target_cfg = serde_json::from_str::<Value>(GOLDEN).unwrap()["deployment"].clone();
+        for phase in ["cold", "ready", "parking", "wake"] {
+            target_cfg["resources"][phase]["allocations"][0]["bytes"] = json!("20GiB");
+        }
+        target_cfg["resources"]["parked"]["allocations"][0]["bytes"] = json!("2GiB");
+
+        let eff = keystone_config::effective::resolve_effective(&victim_cfg, &host).unwrap();
+        let host_name = eff.host.name.clone();
+        let sample = obs("unified", 64 << 30, 56 << 30, 1_000);
+        db.store
+            .import_resource_policy(&db.session, &eff.host, std::slice::from_ref(&sample), 1_000)
+            .unwrap();
+        let v = create_dep(&db, "k-v", victim_cfg, "victim", "/v", &host, 1_000);
+        let t = create_dep(&db, "k-t", target_cfg, "target", "/t", &host, 1_000);
+        db.bring_ready(
+            &DeploymentFence {
+                deployment_id: v.deployment_id.clone(),
+                revision: v.revision,
+                generation: v.generation,
+            },
+            &host_name,
+            std::slice::from_ref(&sample),
+            1_000,
+            8000,
+        );
+
+        let q = db
+            .store
+            .deployment_admission(
+                &t.deployment_id,
+                &input_with(&host_name, vec![sample], 1_500),
+            )
+            .unwrap();
+        assert_eq!(q.verdict, AdmissionVerdict::DoesNotFit, "{q:?}");
+        assert!(!q.with_eviction.plan_available);
+        let row = q.instances[0].candidates[0]
+            .resident_owners
+            .iter()
+            .find(|o| o.deployment_id.as_deref() == Some(v.deployment_id.as_str()))
+            .expect("victim listed in resident_owners");
+        assert!(!row.releasable);
+        assert_eq!(row.nonreleasable_reason, Some(expected_reason));
+    }
+
+    // 2. Uncertain run & engine-install reservation (`install_operation_id`).
+    {
+        let (db, mut cfg, host) = fixture();
+        for phase in ["cold", "ready", "parking", "wake"] {
+            cfg["resources"][phase]["allocations"][0]["bytes"] = json!("20GiB");
+        }
+        cfg["resources"]["parked"]["allocations"][0]["bytes"] = json!("2GiB");
+        let eff = keystone_config::effective::resolve_effective(&cfg, &host).unwrap();
+        let host_name = eff.host.name.clone();
+        let sample = obs("unified", 64 << 30, 56 << 30, 1_000);
+        db.store
+            .import_resource_policy(&db.session, &eff.host, std::slice::from_ref(&sample), 1_000)
+            .unwrap();
+        let v = create_dep(
+            &db,
+            "k-u",
+            cfg.clone(),
+            "uncertain-victim",
+            "/u",
+            &host,
+            1_000,
+        );
+        let t = create_dep(&db, "k-t2", cfg, "target2", "/t2", &host, 1_000);
+        db.bring_ready(
+            &DeploymentFence {
+                deployment_id: v.deployment_id.clone(),
+                revision: v.revision,
+                generation: v.generation,
+            },
+            &host_name,
+            std::slice::from_ref(&sample),
+            1_000,
+            8200,
+        );
+        // Mark victim's run uncertain -> must classify as `uncertain_state`.
+        db.conn()
+            .execute(
+                "UPDATE lifecycle_runs SET state='uncertain' WHERE deployment_id=?1",
+                [&v.deployment_id],
+            )
+            .unwrap();
+        let q = db
+            .store
+            .deployment_admission(
+                &t.deployment_id,
+                &input_with(&host_name, vec![sample.clone()], 1_500),
+            )
+            .unwrap();
+        assert_eq!(q.verdict, AdmissionVerdict::DoesNotFit);
+        assert!(!q.with_eviction.plan_available);
+        let row = q.instances[0].candidates[0]
+            .resident_owners
+            .iter()
+            .find(|o| o.deployment_id.as_deref() == Some(v.deployment_id.as_str()))
+            .unwrap();
+        assert_eq!(row.nonreleasable_reason, Some("uncertain_state"));
+
+        // Replace victim owner with an engine-install reservation -> `engine_install_job`.
+        let op_id = "01JINSTALL0000000000000001";
+        let owner_id = format!("engine-install:{host_name}:{op_id}");
+        let fp: String = db
+            .conn()
+            .query_row(
+                "SELECT footprint_json FROM resource_owners WHERE deployment_id=?1",
+                [&v.deployment_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "DELETE FROM resource_owners WHERE deployment_id=?1",
+                [&v.deployment_id],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO engine_install_charges(host_id,operation_id,memory,disk,verified_end,retained_disk)
+                 VALUES (?1,?2,?3,1048576,0,0)",
+                rusqlite::params![&host_name, op_id, 20_i64 << 30],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO resource_owners(owner_id,footprint_json,install_host_id,install_operation_id)
+                 VALUES (?1,?2,?3,?4)",
+                rusqlite::params![&owner_id, &fp, &host_name, op_id],
+            )
+            .unwrap();
+        let q_inst = db
+            .store
+            .deployment_admission(
+                &t.deployment_id,
+                &input_with(&host_name, vec![sample], 1_500),
+            )
+            .unwrap();
+        assert_eq!(q_inst.verdict, AdmissionVerdict::DoesNotFit);
+        assert!(!q_inst.with_eviction.plan_available);
+        let inst_row = q_inst.instances[0].candidates[0]
+            .resident_owners
+            .iter()
+            .find(|o| o.owner_id == owner_id)
+            .expect("engine-install owner listed");
+        assert_eq!(inst_row.kind, "engine_install");
+        assert!(!inst_row.releasable);
+        assert_eq!(inst_row.nonreleasable_reason, Some("engine_install_job"));
+    }
+}
+
+// T14 T16: gated host (`lmcache_unavailable:host_off`) refuses direct admission
+// and eviction projection with the exact gate code.
+#[test]
+fn gated_host_refuses_direct_admission_and_eviction_projection() {
+    let (db, mut dep, mut host) = fixture();
+    host["runtime_profiles"]["local"]["build_fingerprint"] = json!("0.32.0");
+    host["runtime_profiles"]["local"]["lmcache"] =
+        json!({"version": "0.5.6", "digest": format!("sha256:{}", "0".repeat(64))});
+    host["resource_policy"]["domains"]["unified"]["host_kv_limit"] = json!("8GiB");
+    dep["residency"] = json!("restart_only");
+    dep["lmcache"] = json!("required");
+    let eff = keystone_config::effective::resolve_effective(&dep, &host).unwrap();
+    let host_name = eff.host.name.clone();
+    let sample = obs("unified", 64 << 30, 60 << 30, 1_000);
+    db.store
+        .import_resource_policy(&db.session, &eff.host, std::slice::from_ref(&sample), 1_000)
+        .unwrap();
+    let rec = create_dep(&db, "k-gate", dep, "lmcache-dep", "/lmc", &host, 1_000);
+    // Record standalone host setting `lmcache: off` so the host carries
+    // placement gate `lmcache_unavailable:host_off`.
+    db.conn()
+        .execute(
+            "INSERT OR REPLACE INTO embedded_host_settings(host_id,lmcache,retention,recorded_at_ms)
+             VALUES(?1,'off','standard',1000)",
+            rusqlite::params![&host_name],
+        )
+        .unwrap();
+
+    let q = db
+        .store
+        .deployment_admission(
+            &rec.deployment_id,
+            &input_with(&host_name, vec![sample], 1_500),
+        )
+        .unwrap();
+    assert_eq!(q.verdict, AdmissionVerdict::DoesNotFit, "{q:?}");
+    assert_eq!(q.reason.as_deref(), Some("lmcache_unavailable:host_off"));
+    assert!(!q.with_eviction.plan_available);
+    assert_eq!(
+        q.instances[0].candidates[0].reason.as_deref(),
+        Some("lmcache_unavailable:host_off")
+    );
+    let real = db.store.accept_scoped_start_command(
+        &db.session,
+        "owner",
+        &rec.deployment_id,
+        StartScope::All,
+        rec.revision,
+        "start-gate",
+        1_500,
+        101_500,
+        None,
+    );
+    assert!(
+        matches!(real, Err(LifecycleError::PlacementRefused(ref msg)) if msg.contains("lmcache_unavailable:host_off")),
+        "expected lmcache_unavailable:host_off from real Start, got {real:?}"
+    );
+}
+
+// T10 T14 T16: Start precondition parity for `stopping_owned`, running deployment
+// with pending checkpoint digest, and uncertain `initialize` join.
+#[test]
+fn start_precondition_parity_stopping_owned_running_with_pending_digest_and_uncertain_init_join() {
+    let (db, config, host) = fixture();
+    let eff = keystone_config::effective::resolve_effective(&config, &host).unwrap();
+    let host_name = eff.host.name.clone();
+    let sample = obs("unified", 64 << 30, 60 << 30, 1_000);
+    db.store
+        .import_resource_policy(&db.session, &eff.host, std::slice::from_ref(&sample), 1_000)
+        .unwrap();
+
+    // 1. Already-running deployment with a pending checkpoint digest reports
+    //    `deployment_already_running` (NOT `checkpoint_digest_pending`), matching Start.
+    let running = create_dep(
+        &db,
+        "k-run-dig",
+        config.clone(),
+        "run-dig",
+        "/rd",
+        &host,
+        1_000,
+    );
+    db.bring_ready(
+        &DeploymentFence {
+            deployment_id: running.deployment_id.clone(),
+            revision: running.revision,
+            generation: running.generation,
+        },
+        &host_name,
+        std::slice::from_ref(&sample),
+        1_000,
+        9000,
+    );
+    db.conn()
+        .execute(
+            "INSERT OR REPLACE INTO checkpoint_digests(deployment_id,revision,host_id,state,provisional,updated_at_ms)
+             VALUES (?1,?2,?3,'pending',1,1000)",
+            rusqlite::params![&running.deployment_id, running.revision, &host_name],
+        )
+        .unwrap();
+    let q_run = db
+        .store
+        .deployment_admission(
+            &running.deployment_id,
+            &input_with(&host_name, vec![sample.clone()], 1_500),
+        )
+        .unwrap();
+    assert_eq!(q_run.verdict, AdmissionVerdict::DoesNotFit);
+    assert_eq!(q_run.reason.as_deref(), Some("deployment_already_running"));
+    assert!(matches!(
+        db.store.accept_scoped_start_command(
+            &db.session,
+            "owner",
+            &running.deployment_id,
+            StartScope::All,
+            running.revision,
+            "start-run-dig",
+            1_500,
+            101_500,
+            None,
+        ),
+        Err(LifecycleError::AlreadyRunning)
+    ));
+
+    // 2. `stopping_owned` (unreleased binding with recorded identities + desired='stopped'
+    //    + admin_stopped=1) reports `runtime_retained`, matching `accept_scoped_start_command`.
+    db.conn()
+        .execute(
+            "UPDATE deployments SET admin_stopped=1 WHERE id=?1",
+            [&running.deployment_id],
+        )
+        .unwrap();
+    db.conn()
+        .execute(
+            "UPDATE deployment_instances SET desired_state='stopped', dispatch_enabled=0, admission_enabled=0
+              WHERE deployment_id=?1",
+            [&running.deployment_id],
+        )
+        .unwrap();
+    let q_stop = db
+        .store
+        .deployment_admission(
+            &running.deployment_id,
+            &input_with(&host_name, vec![sample.clone()], 1_500),
+        )
+        .unwrap();
+    assert_eq!(q_stop.verdict, AdmissionVerdict::DoesNotFit);
+    assert_eq!(q_stop.reason.as_deref(), Some("runtime_retained"));
+    assert!(matches!(
+        db.store.accept_scoped_start_command(
+            &db.session,
+            "owner",
+            &running.deployment_id,
+            StartScope::All,
+            running.revision,
+            "start-stopping-owned",
+            1_500,
+            101_500,
+            None,
+        ),
+        Err(LifecycleError::RuntimeRetained)
+    ));
+
+    // 3. Uncertain `initialize` run on the same runtime revision joins (`fits` / `join_initialize`),
+    //    matching `placement::prepare`.
+    let joining = create_dep(&db, "k-join", config, "join-uncertain", "/ju", &host, 1_000);
+    let started = db
+        .store
+        .accept_scoped_start_command(
+            &db.session,
+            "owner",
+            &joining.deployment_id,
+            StartScope::All,
+            joining.revision,
+            "start-join-initial",
+            1_000,
+            101_000,
+            None,
+        )
+        .unwrap();
+    let policy = db.store.resource_policy(&host_name).unwrap().unwrap();
+    let limits = db.limits(&host_name);
+    db.store
+        .arm_step(
+            &db.session,
+            started.step_id(),
+            AdmissionContext::new(
+                std::slice::from_ref(&sample),
+                &limits,
+                1_050,
+                policy.controls.observation_ttl_ms,
+                policy.controls.max_parked as usize,
+            ),
+        )
+        .unwrap();
+    assert!(db
+        .store
+        .mark_initialize_uncertain(&db.session, started.step_id(), 1_100)
+        .unwrap());
+    let q_join = db
+        .store
+        .deployment_admission(
+            &joining.deployment_id,
+            &input_with(&host_name, vec![sample], 1_500),
+        )
+        .unwrap();
+    assert_eq!(q_join.verdict, AdmissionVerdict::Fits, "{q_join:?}");
+    assert_eq!(q_join.instances[0].intended_transition, "join_initialize");
+    let real_join = db.store.accept_scoped_start_command(
+        &db.session,
+        "owner",
+        &joining.deployment_id,
+        StartScope::All,
+        joining.revision,
+        "start-join-uncertain",
+        1_500,
+        101_500,
+        None,
+    );
+    assert!(
+        real_join.is_ok(),
+        "real Start joins uncertain init: {real_join:?}"
+    );
+    assert!(real_join.unwrap().joined());
+}

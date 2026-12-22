@@ -508,7 +508,7 @@ pub fn startup_estimate(
                             },
                             StartupProvenance::Default,
                         )
-                    } else if let Some(w) = weights_bytes {
+                    } else if let Some((w, _)) = known_weights {
                         let computed = pool_placeholder_bytes(effective, Some(w))
                             .map(|est| est.max(alloc.bytes))
                             .unwrap_or(alloc.bytes);

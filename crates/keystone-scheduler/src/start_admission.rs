@@ -18,7 +18,9 @@ use crate::placement::{
     candidate_fits, fits, fits_group, place, HostCandidate, HostRefusal, Placement, Strategy,
     Unplaceable,
 };
-use crate::residency::{admit_phase, validate_admission_context, AdmissionContext};
+use crate::residency::{
+    admit_phase, compute_domain_physical_check, validate_admission_context, AdmissionContext,
+};
 use crate::switching::{choose_victims_within, Release, Victim, VictimCandidate};
 
 /// ADR 0048 §3: closed query codes for evidence gaps when evaluating start
@@ -54,15 +56,16 @@ pub enum PlacementOutcome {
 }
 
 /// Evaluate single-host placement for one instance: try as the ledger stands,
-/// then retry with parked capacity counted as reclaimable (SPEC §6.5 / W5).
-pub fn evaluate_placement(
+/// then lazily build and retry with parked capacity counted as reclaimable
+/// (SPEC §6.5 / W5) only when pass 1 fails.
+pub fn evaluate_placement<E>(
     hosts_without_reclaim: &[HostCandidate],
-    hosts_with_reclaim: &[HostCandidate],
+    hosts_with_reclaim: impl FnOnce() -> Result<Vec<HostCandidate>, E>,
     owner: &str,
     strategy: Strategy,
     max_per_host: Option<u32>,
     preferred: Option<&str>,
-) -> PlacementOutcome {
+) -> Result<PlacementOutcome, E> {
     match place(
         hosts_without_reclaim,
         owner,
@@ -70,32 +73,35 @@ pub fn evaluate_placement(
         max_per_host,
         preferred,
     ) {
-        Ok(placement) => PlacementOutcome::Admitted {
+        Ok(placement) => Ok(PlacementOutcome::Admitted {
             placement,
             reclaims_parked: false,
-        },
-        Err(initial) => match place(hosts_with_reclaim, owner, strategy, max_per_host, preferred) {
-            Ok(placement) => PlacementOutcome::Admitted {
-                placement,
-                reclaims_parked: true,
-            },
-            Err(reclaimed) => {
-                let code = initial.code();
-                let reason = if reclaimed.code() == code {
-                    reclaimed.reason(hosts_with_reclaim, owner)
-                } else {
-                    code.to_owned()
-                };
-                PlacementOutcome::Refused {
-                    code,
-                    detail: reclaimed.detail(hosts_with_reclaim, owner),
-                    reason,
-                    beyond_limits: reclaimed.beyond_limits(hosts_with_reclaim),
-                    initial,
-                    reclaimed,
+        }),
+        Err(initial) => {
+            let reclaimed_hosts = hosts_with_reclaim()?;
+            match place(&reclaimed_hosts, owner, strategy, max_per_host, preferred) {
+                Ok(placement) => Ok(PlacementOutcome::Admitted {
+                    placement,
+                    reclaims_parked: true,
+                }),
+                Err(reclaimed) => {
+                    let code = initial.code();
+                    let reason = if reclaimed.code() == code {
+                        reclaimed.reason(&reclaimed_hosts, owner)
+                    } else {
+                        code.to_owned()
+                    };
+                    Ok(PlacementOutcome::Refused {
+                        code,
+                        detail: reclaimed.detail(&reclaimed_hosts, owner),
+                        reason,
+                        beyond_limits: reclaimed.beyond_limits(&reclaimed_hosts),
+                        initial,
+                        reclaimed,
+                    })
                 }
             }
-        },
+        }
     }
 }
 
@@ -116,39 +122,43 @@ pub enum GroupPlacementOutcome {
     },
 }
 
-/// Evaluate fixed-host group placement: try as the ledger stands, then retry
-/// with parked capacity counted as reclaimable (ADR 0028 §5, SPEC §6.5 / W5).
-pub fn evaluate_group_placement(
+/// Evaluate fixed-host group placement: try as the ledger stands, then lazily
+/// build and retry with parked capacity counted as reclaimable (ADR 0028 §5,
+/// SPEC §6.5 / W5) only when pass 1 fails.
+pub fn evaluate_group_placement<E>(
     members_without_reclaim: &[HostCandidate],
-    members_with_reclaim: &[HostCandidate],
+    members_with_reclaim: impl FnOnce() -> Result<Vec<HostCandidate>, E>,
     owners: &BTreeMap<String, String>,
     head_owner: &str,
-) -> GroupPlacementOutcome {
+) -> Result<GroupPlacementOutcome, E> {
     match fits_group(members_without_reclaim, owners) {
-        Ok(()) => GroupPlacementOutcome::Admitted {
+        Ok(()) => Ok(GroupPlacementOutcome::Admitted {
             reclaims_parked: false,
-        },
-        Err(initial) => match fits_group(members_with_reclaim, owners) {
-            Ok(()) => GroupPlacementOutcome::Admitted {
-                reclaims_parked: true,
-            },
-            Err(reclaimed) => {
-                let code = initial.code();
-                let reason = if reclaimed.code() == code {
-                    reclaimed.reason(members_with_reclaim, head_owner)
-                } else {
-                    code.to_owned()
-                };
-                GroupPlacementOutcome::Refused {
-                    code,
-                    detail: reclaimed.detail(members_with_reclaim, head_owner),
-                    reason,
-                    beyond_limits: reclaimed.beyond_limits(members_with_reclaim),
-                    initial,
-                    reclaimed,
+        }),
+        Err(initial) => {
+            let reclaimed_members = members_with_reclaim()?;
+            match fits_group(&reclaimed_members, owners) {
+                Ok(()) => Ok(GroupPlacementOutcome::Admitted {
+                    reclaims_parked: true,
+                }),
+                Err(reclaimed) => {
+                    let code = initial.code();
+                    let reason = if reclaimed.code() == code {
+                        reclaimed.reason(&reclaimed_members, head_owner)
+                    } else {
+                        code.to_owned()
+                    };
+                    Ok(GroupPlacementOutcome::Refused {
+                        code,
+                        detail: reclaimed.detail(&reclaimed_members, head_owner),
+                        reason,
+                        beyond_limits: reclaimed.beyond_limits(&reclaimed_members),
+                        initial,
+                        reclaimed,
+                    })
                 }
             }
-        },
+        }
     }
 }
 
@@ -306,21 +316,28 @@ pub enum HostEvictionOutcome {
 }
 
 /// Evaluate whether `candidate` can host `owner` without eviction or via the
-/// real `--evict` victim policy. Identical rules to `switching::plan_in`.
+/// real `--evict` victim policy. When `respect_gate` is `false` (used by
+/// `switching::plan_in` so a gated host with room falls through to `prepare`'s
+/// `PlacementRefused` error class), `candidate.gate` is left to placement;
+/// when `true` (used by the read-only admission query), a gated host refuses
+/// eviction with its gate code because releasing victims cannot clear a gate.
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_host_eviction(
     candidate: &HostCandidate,
     owner: &str,
     wake: bool,
     max_per_host: Option<u32>,
+    respect_gate: bool,
     offered: &[VictimCandidate],
     offered_owners: &BTreeSet<String>,
     parkable: &BTreeMap<String, bool>,
     occupants: &[String],
     room: &dyn Fn(&LedgerSnapshot) -> bool,
 ) -> HostEvictionOutcome {
-    if let Some(code) = candidate.gate {
-        return HostEvictionOutcome::Refused(HostRefusal::Gate(code));
+    if respect_gate {
+        if let Some(code) = candidate.gate {
+            return HostEvictionOutcome::Refused(HostRefusal::Gate(code));
+        }
     }
     if !candidate.eligible {
         return HostEvictionOutcome::Refused(HostRefusal::Ineligible);
@@ -623,10 +640,15 @@ fn footprint_amount(footprint: &PhaseFootprint, domain: &str) -> (i64, i64) {
 }
 
 /// Compute per-domain ledger and physical metrics for `owner` transitioning to
-/// `next`. Never double-counts `owner`'s own existing parked reservation.
+/// `next`, delegating physical headroom arithmetic directly to
+/// [`compute_domain_physical_check`] (the exact helper [`admit_phase`] uses)
+/// so per-domain metrics and physical admission verdicts cannot contradict.
+/// `ledger_placement` supplies the placement view (steady view + pending);
+/// `ledger_physical` supplies the actual physical-admission ledger.
 #[allow(clippy::too_many_arguments)]
 pub fn domain_admission_metrics(
-    ledger: &LedgerSnapshot,
+    ledger_placement: &LedgerSnapshot,
+    ledger_physical: &LedgerSnapshot,
     owner: &str,
     next: &PhaseFootprint,
     limits: &[MemoryLimit],
@@ -636,7 +658,7 @@ pub fn domain_admission_metrics(
     ttl_ms: i64,
 ) -> Vec<DomainAdmissionMetrics> {
     let mut out = Vec::with_capacity(limits.len());
-    let replaced_parked = ledger
+    let replaced_parked = ledger_placement
         .owners
         .get(owner)
         .filter(|f| f.phase == keystone_domain::resources::ResourcePhase::Parked);
@@ -648,7 +670,7 @@ pub fn domain_admission_metrics(
             .unwrap_or(0);
         let mut already_held_bytes = 0_i64;
         let mut already_held_host_kv_bytes = 0_i64;
-        for (id, other) in &ledger.owners {
+        for (id, other) in &ledger_placement.owners {
             if id == owner {
                 continue;
             }
@@ -689,46 +711,42 @@ pub fn domain_admission_metrics(
                         None,
                     )
                 } else {
-                    let floor_for = |id: &str| {
-                        resident_floors
-                            .iter()
-                            .find(|f| f.owner == id && f.domain == limit.domain)
-                            .map(|f| f.bytes)
-                            .unwrap_or(0)
-                    };
-                    let own = candidate_bytes.saturating_sub(floor_for(owner)).max(0);
-                    let mut remaining = own;
-                    for (id, other) in &ledger.owners {
-                        if id == owner {
-                            continue;
+                    match compute_domain_physical_check(
+                        ledger_physical,
+                        owner,
+                        next,
+                        limit,
+                        o,
+                        resident_floors,
+                    ) {
+                        Ok(check) => {
+                            let fits_phys = check.total <= limit.managed_bytes
+                                && check.total <= check.ceiling
+                                && limit.host_kv_bytes.is_none_or(|x| check.kv <= x)
+                                && limit.parked_bytes.is_none_or(|x| check.parked <= x)
+                                && check.physical_shortfall == 0;
+                            (
+                                Some(o.capacity_bytes),
+                                Some(o.available_bytes),
+                                Some(o.sampled_at_ms),
+                                age,
+                                Some(true),
+                                Some(check.required_free),
+                                Some(check.physical_shortfall),
+                                Some(fits_phys),
+                            )
                         }
-                        let (b, _) = footprint_amount(other, &limit.domain);
-                        remaining =
-                            remaining.saturating_add(b.saturating_sub(floor_for(id)).max(0));
+                        Err(_) => (
+                            Some(o.capacity_bytes),
+                            Some(o.available_bytes),
+                            Some(o.sampled_at_ms),
+                            age,
+                            Some(true),
+                            None,
+                            None,
+                            None,
+                        ),
                     }
-                    let held = resident_floors
-                        .iter()
-                        .filter(|f| f.domain == limit.domain)
-                        .fold(0_i64, |sum, f| sum.saturating_add(f.bytes));
-                    let required = limit.required_free(o.capacity_bytes, o.available_bytes, held);
-                    let ceiling = o.capacity_bytes.saturating_sub(limit.free_reserve_bytes);
-                    let left = o.available_bytes.saturating_sub(remaining);
-                    let short = if own > 0 {
-                        required.saturating_sub(left).max(0)
-                    } else {
-                        0
-                    };
-                    let fits_phys = total <= ceiling && short == 0;
-                    (
-                        Some(o.capacity_bytes),
-                        Some(o.available_bytes),
-                        Some(o.sampled_at_ms),
-                        age,
-                        Some(true),
-                        Some(required),
-                        Some(short),
-                        Some(fits_phys),
-                    )
                 }
             }
         };
@@ -818,8 +836,9 @@ mod tests {
             bytes: 50,
             sampled_at_ms: 1000,
         }];
-        let metrics =
-            domain_admission_metrics(&ledger, "dep:0", &next, &limits, &obs, &floors, 1500, 5000);
+        let metrics = domain_admission_metrics(
+            &ledger, &ledger, "dep:0", &next, &limits, &obs, &floors, 1500, 5000,
+        );
         assert_eq!(metrics.len(), 1);
         let m = &metrics[0];
         assert_eq!(m.already_held_bytes, 50);

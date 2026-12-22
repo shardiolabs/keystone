@@ -19,7 +19,7 @@ use keystone_domain::resources::{
     LedgerSnapshot, MemoryObservation, PhaseFootprint, ProcessResident, ResourcePhase,
 };
 use keystone_scheduler::placement::{
-    candidate_fits, fits, HostCandidate, HostRefusal, Unplaceable,
+    evaluate_candidate_ledger, fits, HostCandidate, HostRefusal, Unplaceable,
 };
 use keystone_scheduler::residency::AdmissionContext;
 use keystone_scheduler::start_admission::{
@@ -389,7 +389,8 @@ impl crate::Store {
     ) -> Result<DeploymentAdmissionReport, AdmissionQueryError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
         let meta = read_snapshot_meta(&tx)?;
-        evaluate_one_deployment(&tx, &meta, deployment_id, input)
+        let ledger_full = read_snapshot(&tx).map_err(|_| AdmissionQueryError::CorruptData)?;
+        evaluate_one_deployment(&tx, &meta, &ledger_full, deployment_id, input)
     }
 
     /// ADR 0048 §4: evaluate start admission for every non-deleted deployment
@@ -400,13 +401,20 @@ impl crate::Store {
     ) -> Result<AllDeploymentsAdmissionReport, AdmissionQueryError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
         let meta = read_snapshot_meta(&tx)?;
+        let ledger_full = read_snapshot(&tx).map_err(|_| AdmissionQueryError::CorruptData)?;
         let ids: Vec<String> = tx
             .prepare("SELECT id FROM deployments WHERE kind!='deleted' ORDER BY id")?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         let mut deployments = Vec::with_capacity(ids.len());
         for id in ids {
-            deployments.push(evaluate_one_deployment(&tx, &meta, &id, input)?);
+            deployments.push(evaluate_one_deployment(
+                &tx,
+                &meta,
+                &ledger_full,
+                &id,
+                input,
+            )?);
         }
         Ok(AllDeploymentsAdmissionReport {
             api_version: "1",
@@ -424,6 +432,7 @@ impl crate::Store {
 fn evaluate_one_deployment(
     tx: &Transaction<'_>,
     meta: &SnapshotMeta,
+    ledger_full: &LedgerSnapshot,
     deployment_id: &str,
     input: &AdmissionQueryInput,
 ) -> Result<DeploymentAdmissionReport, AdmissionQueryError> {
@@ -498,63 +507,17 @@ fn evaluate_one_deployment(
             Vec::new(),
         ));
     }
-
-    // Check checkpoint digest & model sources (exact gates Start runs before placement).
-    if let Err(err) = crate::checkpoint_digests::admit_start(tx, deployment_id, revision) {
-        return Ok(match err {
-            LifecycleError::CheckpointDigestPending => make_refusal(
-                AdmissionVerdict::Unknown,
-                "checkpoint_digest_pending",
-                "checkpoint digest or weight sizing is still pending".into(),
-                vec!["checkpoint_digest".into()],
-            ),
-            LifecycleError::CheckpointMismatch => make_refusal(
-                AdmissionVerdict::DoesNotFit,
-                "checkpoint_mismatch",
-                "checkpoint digest does not match declared or recorded digest".into(),
-                Vec::new(),
-            ),
-            LifecycleError::CheckpointUnusable(reason) => make_refusal(
-                AdmissionVerdict::DoesNotFit,
-                "insufficient_device_memory",
-                reason,
-                Vec::new(),
-            ),
-            LifecycleError::CheckpointUnusableConfig(reason) => make_refusal(
-                AdmissionVerdict::DoesNotFit,
-                "checkpoint_unusable",
-                reason,
-                Vec::new(),
-            ),
-            other => make_refusal(
-                AdmissionVerdict::DoesNotFit,
-                "lifecycle_conflict",
-                other.to_string(),
-                Vec::new(),
-            ),
-        });
-    }
-    if let Err(err) = crate::model_sources::admit_start(tx, deployment_id, revision) {
-        return Ok(match err {
-            LifecycleError::ModelSourcePending => make_refusal(
-                AdmissionVerdict::Unknown,
-                "model_source_pending",
-                "declared remote model source is not yet verified on disk".into(),
-                vec!["model_sources".into()],
-            ),
-            LifecycleError::ModelSourceFailed => make_refusal(
-                AdmissionVerdict::DoesNotFit,
-                "model_source_failed",
-                "declared remote model source failed verification".into(),
-                Vec::new(),
-            ),
-            other => make_refusal(
-                AdmissionVerdict::DoesNotFit,
-                "lifecycle_conflict",
-                other.to_string(),
-                Vec::new(),
-            ),
-        });
+    // SPEC §6.3 / T10: a Start must not join an initialization already being
+    // killed with recorded owned processes (exact parity with
+    // `accept_scoped_start_command`).
+    if super::receipt::has_stopping_owned(tx, deployment_id, None)? {
+        return Ok(make_refusal(
+            AdmissionVerdict::DoesNotFit,
+            "runtime_retained",
+            "deployment has a stopping runtime with owned processes; retry after cleanup completes"
+                .into(),
+            Vec::new(),
+        ));
     }
 
     // Group shape if this revision is a multi-node group.
@@ -573,11 +536,28 @@ fn evaluate_one_deployment(
         .map_err(|_| AdmissionQueryError::CorruptData)?
         .unwrap_or_default();
 
-    // Multi-instance simulation within one deployment: track hypothetical
-    // pending steady charges for earlier placed instances of THIS deployment
-    // (purely in memory, mirroring `accept_scoped_start_in_transaction`), and
-    // assumed charges/releases for the `--evict` projection (mirroring
-    // `plan_start_in`).
+    // Multi-instance simulation within one deployment: evaluate parked wakes
+    // before cold starts (mirroring `switching::plan_start_in`), while keeping
+    // the output `instances` array ordered by `instance_index`.
+    let mut eval_order: Vec<(bool, u32)> = Vec::with_capacity(targets.len());
+    for &inst in &targets {
+        let parked_wake: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM deployment_instances i
+              WHERE i.deployment_id=?1 AND i.instance_index=?2 AND i.observed_state='parked'
+                AND EXISTS(SELECT 1 FROM runtime_bindings b
+                             WHERE b.deployment_id=i.deployment_id
+                               AND b.instance_index=i.instance_index
+                               AND b.state!='released'))",
+            params![deployment_id, inst],
+            |r| r.get(0),
+        )?;
+        eval_order.push((!parked_wake, inst));
+    }
+    eval_order.sort();
+
+    // Track hypothetical pending steady charges for earlier placed instances of
+    // THIS deployment (purely in memory, mirroring `accept_scoped_start_in_transaction`),
+    // and assumed charges/releases for the `--evict` projection (mirroring `plan_start_in`).
     let mut hypothetical_pending: Vec<(String, String, PhaseFootprint)> = Vec::new();
     let mut evict_assumed_charges: Vec<(String, String, PhaseFootprint)> = Vec::new();
     let mut evict_assumed_released: BTreeSet<String> = BTreeSet::new();
@@ -592,9 +572,10 @@ fn evaluate_one_deployment(
     let mut all_eviction_plans_available = true;
     let mut first_eviction_failure: Option<(String, Option<String>)> = None;
 
-    for &instance in &targets {
+    for &(_, instance) in &eval_order {
         let eval = evaluate_instance(
             tx,
+            ledger_full,
             deployment_id,
             revision,
             instance,
@@ -653,6 +634,7 @@ fn evaluate_one_deployment(
         }
         instance_reports.push(eval.report);
     }
+    instance_reports.sort_by_key(|r| r.instance_index);
 
     // Determine intended_transition summary.
     let mut has_cold = false;
@@ -874,6 +856,7 @@ struct InstanceEval {
 #[allow(clippy::too_many_arguments)]
 fn evaluate_instance(
     tx: &Transaction<'_>,
+    ledger_full: &LedgerSnapshot,
     deployment_id: &str,
     revision: i64,
     instance: u32,
@@ -907,15 +890,8 @@ fn evaluate_instance(
         .optional()?;
 
     if let Some((kind, state, run_rev)) = open_run {
-        if state == "uncertain" {
-            return Ok(blocked_instance(
-                instance,
-                "uncertain",
-                "runtime_retained",
-                "instance has an uncertain lifecycle run; cleanup must be verified first",
-                InstanceStartOutcome::RuntimeRetained,
-            ));
-        }
+        // Mirror `placement::prepare`: an in-flight `initialize` of the same
+        // runtime revision joins even when `r.state == 'uncertain'`.
         if kind == "initialize" {
             let same_runtime = crate::instances::runtime_revision(tx, deployment_id, run_rev)?
                 == crate::instances::runtime_revision(tx, deployment_id, revision)?;
@@ -923,7 +899,11 @@ fn evaluate_instance(
                 return Ok(InstanceEval {
                     report: InstanceAdmissionReport {
                         instance_index: instance,
-                        current_state: "starting".into(),
+                        current_state: if state == "uncertain" {
+                            "uncertain".into()
+                        } else {
+                            "starting".into()
+                        },
                         intended_transition: "join_initialize",
                         verdict: AdmissionVerdict::Fits,
                         admitted_now: Some(true),
@@ -947,9 +927,22 @@ fn evaluate_instance(
             }
             return Ok(blocked_instance(
                 instance,
-                "starting",
+                if state == "uncertain" {
+                    "uncertain"
+                } else {
+                    "starting"
+                },
                 "runtime_retained",
                 "an initialization of an earlier revision is still in flight",
+                InstanceStartOutcome::RuntimeRetained,
+            ));
+        }
+        if state == "uncertain" {
+            return Ok(blocked_instance(
+                instance,
+                "uncertain",
+                "runtime_retained",
+                "instance has an uncertain lifecycle run; cleanup must be verified first",
                 InstanceStartOutcome::RuntimeRetained,
             ));
         }
@@ -1030,6 +1023,110 @@ fn evaluate_instance(
             "instance still holds a retained runtime binding",
             InstanceStartOutcome::RuntimeRetained,
         ));
+    }
+
+    // For a cold start (after join/already-running/retained checks, matching
+    // `placement::prepare` and `accept_start_in_transaction`), check unsettled
+    // group plans, checkpoint digests, and model sources.
+    if !is_wake {
+        let unsettled: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM group_plans WHERE deployment_id=?1 AND instance_index=?2 AND state!='settled')",
+            params![deployment_id, instance],
+            |r| r.get(0),
+        )?;
+        if unsettled {
+            return Ok(blocked_instance(
+                instance,
+                &observed_state,
+                "runtime_retained",
+                "instance has an unsettled group plan; cleanup must settle before relaunch",
+                InstanceStartOutcome::RuntimeRetained,
+            ));
+        }
+        let custom_gate = |verdict: AdmissionVerdict,
+                           reason: &str,
+                           detail: String,
+                           missing_fields: Vec<String>| {
+            InstanceEval {
+                report: InstanceAdmissionReport {
+                    instance_index: instance,
+                    current_state: observed_state.clone(),
+                    intended_transition: "cold_start",
+                    verdict,
+                    admitted_now: verdict.admitted_now(),
+                    reason: Some(reason.to_owned()),
+                    detail: Some(bound_bytes(&detail, 512)),
+                    missing_fields: missing_fields.clone(),
+                    selected_host: None,
+                    selected_device: None,
+                    reclaims_parked: false,
+                    candidates: Vec::new(),
+                    with_eviction: EvictionProjection::unavailable(reason, Some(detail.clone())),
+                },
+                start_outcome: InstanceOutcomeKind::Custom {
+                    verdict,
+                    reason: reason.to_owned(),
+                    detail: Some(bound_bytes(&detail, 512)),
+                    missing_fields,
+                },
+            }
+        };
+        if let Err(err) = crate::checkpoint_digests::admit_start(tx, deployment_id, revision) {
+            return Ok(match err {
+                LifecycleError::CheckpointDigestPending => custom_gate(
+                    AdmissionVerdict::Unknown,
+                    "checkpoint_digest_pending",
+                    "checkpoint digest or weight sizing is still pending".into(),
+                    vec!["checkpoint_digest".into()],
+                ),
+                LifecycleError::CheckpointMismatch => custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    "checkpoint_mismatch",
+                    "checkpoint digest does not match declared or recorded digest".into(),
+                    Vec::new(),
+                ),
+                LifecycleError::CheckpointUnusable(reason) => custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    "insufficient_device_memory",
+                    reason,
+                    Vec::new(),
+                ),
+                LifecycleError::CheckpointUnusableConfig(reason) => custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    "checkpoint_unusable",
+                    reason,
+                    Vec::new(),
+                ),
+                other => custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    "lifecycle_conflict",
+                    other.to_string(),
+                    Vec::new(),
+                ),
+            });
+        }
+        if let Err(err) = crate::model_sources::admit_start(tx, deployment_id, revision) {
+            return Ok(match err {
+                LifecycleError::ModelSourcePending => custom_gate(
+                    AdmissionVerdict::Unknown,
+                    "model_source_pending",
+                    "declared remote model source is not yet verified on disk".into(),
+                    vec!["model_sources".into()],
+                ),
+                LifecycleError::ModelSourceFailed => custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    "model_source_failed",
+                    "declared remote model source failed verification".into(),
+                    Vec::new(),
+                ),
+                other => custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    "lifecycle_conflict",
+                    other.to_string(),
+                    Vec::new(),
+                ),
+            });
+        }
     }
 
     let owner = instance_owner_id(deployment_id, instance);
@@ -1140,13 +1237,35 @@ fn evaluate_instance(
                 c.instances_here += 1;
             }
         }
+        if c.occupied && !evict_assumed_released.is_empty() {
+            let occupants = host_occupants(tx, &c.host_id, deployment_id, instance)?;
+            if occupants.iter().all(|o| evict_assumed_released.contains(o)) {
+                c.occupied = false;
+            }
+        }
     }
 
-    let planning_obs: switching::PlanningObservations = input
-        .observations
-        .iter()
-        .map(|(h, o)| (h.clone(), (o.samples.clone(), o.residents.clone())))
-        .collect();
+    // Pass only fresh host observations to eviction-room planning (mirroring
+    // `switching::plan_in`, which receives fresh observations or `None`).
+    let mut planning_obs: switching::PlanningObservations = BTreeMap::new();
+    for (h, o) in &input.observations {
+        let Some(policy) = read_selected_policy(tx, h).ok().flatten() else {
+            continue;
+        };
+        let ttl = policy.controls.observation_ttl_ms;
+        let fresh: Vec<MemoryObservation> = o
+            .samples
+            .iter()
+            .filter(|s| {
+                let age = input.now_ms.saturating_sub(s.sampled_at_ms);
+                age >= 0 && age <= ttl
+            })
+            .cloned()
+            .collect();
+        if !fresh.is_empty() {
+            planning_obs.insert(h.clone(), (fresh, o.residents.clone()));
+        }
+    }
     let activity_fn = |d: &str, g: i64| input.last_activity(d, g);
 
     // Evaluate each candidate host in detail.
@@ -1165,6 +1284,7 @@ fn evaluate_instance(
         };
         let (cand_report, victim_owner_ids) = evaluate_candidate_host(
             tx,
+            ledger_full,
             deployment_id,
             revision,
             instance,
@@ -1247,7 +1367,7 @@ fn evaluate_instance(
 
     let placement_outcome = evaluate_placement(
         &hosts_no_reclaim,
-        &hosts_with_reclaim,
+        || Ok::<_, AdmissionQueryError>(hosts_with_reclaim.clone()),
         &owner,
         placement::strategy(placement_spec),
         if is_wake {
@@ -1256,7 +1376,7 @@ fn evaluate_instance(
             placement_spec.max_per_host
         },
         last_host.as_deref(),
-    );
+    )?;
 
     match placement_outcome {
         PlacementOutcome::Admitted {
@@ -1487,7 +1607,14 @@ fn finalize_group_instance(
     head_owner: &str,
     candidate_reports: Vec<CandidateAdmissionReport>,
 ) -> InstanceEval {
-    match evaluate_group_placement(members_no_reclaim, members_with_reclaim, owners, head_owner) {
+    match evaluate_group_placement(
+        members_no_reclaim,
+        || Ok::<_, std::convert::Infallible>(members_with_reclaim.to_vec()),
+        owners,
+        head_owner,
+    )
+    .unwrap()
+    {
         GroupPlacementOutcome::Admitted { reclaims_parked } => {
             if let Some(unknown) = candidate_reports
                 .iter()
@@ -1693,6 +1820,7 @@ fn blocked_instance(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_candidate_host(
     tx: &Transaction<'_>,
+    ledger_full: &LedgerSnapshot,
     deployment_id: &str,
     revision: i64,
     instance: u32,
@@ -1771,9 +1899,8 @@ fn evaluate_candidate_host(
     let residents: Vec<ProcessResident> = cached.map(|o| o.residents.clone()).unwrap_or_default();
 
     // Build ledger and resident floors for physical admission parity with `arm_step`.
-    let ledger_full = read_snapshot(tx).map_err(|_| AdmissionQueryError::CorruptData)?;
-    let mut scoped_actual =
-        scoped_to_domain_hosts(tx, &ledger_full, c.limits.iter().map(|l| l.domain.as_str()))
+    let scoped_actual =
+        scoped_to_domain_hosts(tx, ledger_full, c.limits.iter().map(|l| l.domain.as_str()))
             .map_err(|_| AdmissionQueryError::CorruptData)?;
     let floors = match &policy {
         Some(policy) => {
@@ -1783,49 +1910,56 @@ fn evaluate_candidate_host(
     };
 
     // Determine the exact candidate footprint (selected device if multi-GPU fits),
-    // mirroring `evaluate_placement`: try without reclaiming parked capacity,
-    // then fall back to counting reclaimable parked capacity (SPEC §6.5 / W5).
-    let eval_ledger = |cand: &HostCandidate| {
-        if let Some(code) = cand.gate {
-            Err(HostRefusal::Gate(code))
-        } else if !cand.eligible {
-            Err(HostRefusal::Ineligible)
-        } else if !is_wake && max_per_host.is_some_and(|max| cand.instances_here >= max) {
-            Err(HostRefusal::MaxPerHost)
-        } else if cand.occupied {
-            Err(HostRefusal::Occupied)
-        } else if cand.whole_host && cand.ledger.owners.keys().any(|other| other != owner) {
-            Err(HostRefusal::RequiresEmptyHost)
-        } else {
-            candidate_fits(cand, owner)
-        }
-    };
-    let (ledger_result, active_candidate, reclaims_parked_here) = match eval_ledger(c) {
-        Ok(ok) => (Ok(ok), c, false),
-        Err(initial_err) => match eval_ledger(c_with_reclaim) {
-            Ok(ok) => (Ok(ok), c_with_reclaim, true),
-            Err(_) => (Err(initial_err), c, false),
-        },
-    };
+    // mirroring `evaluate_placement` via the shared `evaluate_candidate_ledger`:
+    // try without reclaiming parked capacity, then fall back to counting
+    // reclaimable parked capacity (SPEC §6.5 / W5).
+    let effective_max_per_host = if is_wake { None } else { max_per_host };
+    let (ledger_result, active_candidate, reclaims_parked_here) =
+        match evaluate_candidate_ledger(c, owner, effective_max_per_host) {
+            Ok(ok) => (Ok(ok), c, false),
+            Err(initial_err) => {
+                match evaluate_candidate_ledger(c_with_reclaim, owner, effective_max_per_host) {
+                    Ok(ok) => (Ok(ok), c_with_reclaim, true),
+                    Err(_) => (Err(initial_err), c, false),
+                }
+            }
+        };
     let chosen_device = ledger_result.as_ref().ok().and_then(|(_, d)| d.as_deref());
     let chosen_footprint = selected_footprint(active_candidate, chosen_device)?;
 
-    // Also include candidate's pending steady/cold context for physical metrics.
-    // Note: `c.ledger` already has `steady_view` + pending charges; for physical
-    // admission (`admit_phase`), `arm_step` checks against `scoped_actual`
-    // (actual durable ledger on the host's domains).
-    let _ = &mut scoped_actual;
+    // Inspect reclaimable parked owners once so both physical-admission
+    // evaluation and per-domain metrics use the exact same forecast.
+    let reclaimable_parked: BTreeSet<String> = super::park::reclaimable_parked_owners(tx)?
+        .into_iter()
+        .collect();
+    let mut phys_ledger = scoped_actual;
+    let mut phys_obs = observations;
+    let mut phys_floors = floors;
+    if reclaims_parked_here {
+        for parked_owner in &reclaimable_parked {
+            if phys_ledger.owners.contains_key(parked_owner) {
+                keystone_scheduler::sequence::forecast_removal(
+                    &mut phys_ledger,
+                    &mut phys_obs,
+                    &mut phys_floors,
+                    parked_owner,
+                );
+            }
+        }
+    }
+
     let ttl_ms = policy
         .as_ref()
         .map(|p| p.controls.observation_ttl_ms)
         .unwrap_or(0);
     let domain_metrics = domain_admission_metrics(
-        &c.ledger,
+        &active_candidate.ledger,
+        &phys_ledger,
         owner,
         chosen_footprint,
         &c.limits,
-        &observations,
-        &floors,
+        &phys_obs,
+        &phys_floors,
         input.now_ms,
         ttl_ms,
     );
@@ -1899,9 +2033,6 @@ fn evaluate_candidate_host(
 
     // Inspect EVERY resident owner on this host's domains (Ready, parked,
     // starting, stopping, uncertain, group member, independent/cache/install).
-    let reclaimable_parked: BTreeSet<String> = super::park::reclaimable_parked_owners(tx)?
-        .into_iter()
-        .collect();
     let (resident_owners, blocking_owners) = collect_resident_owners(
         tx,
         &c.ledger,
@@ -1931,41 +2062,22 @@ fn evaluate_candidate_host(
             }
         };
 
-    // Evaluate physical admission on actual host ledger when ledger placement succeeds.
-    // When SPEC §6.5 (W5) parked reclamation is needed, forecast removal of
-    // reclaimable parked owners restoring only verified resident floors (never
-    // unverified ledger reservations), matching `placement::check_fit`.
+    // Evaluate physical admission on actual host ledger (with forecast removal
+    // of reclaimable parked owners when SPEC §6.5 W5 reclamation applies).
     let physical_outcome = match &policy {
-        Some(policy) => {
-            let mut phys_ledger = scoped_actual.clone();
-            let mut phys_obs = observations.clone();
-            let mut phys_floors = floors.clone();
-            if reclaims_parked_here {
-                for parked_owner in &reclaimable_parked {
-                    if phys_ledger.owners.contains_key(parked_owner) {
-                        keystone_scheduler::sequence::forecast_removal(
-                            &mut phys_ledger,
-                            &mut phys_obs,
-                            &mut phys_floors,
-                            parked_owner,
-                        );
-                    }
-                }
-            }
-            evaluate_physical_admission(
-                &phys_ledger,
-                owner,
-                chosen_footprint,
-                AdmissionContext::new(
-                    &phys_obs,
-                    &c.limits,
-                    input.now_ms,
-                    policy.controls.observation_ttl_ms,
-                    c.max_parked,
-                )
-                .with_resident_floors(&phys_floors),
+        Some(policy) => evaluate_physical_admission(
+            &phys_ledger,
+            owner,
+            chosen_footprint,
+            AdmissionContext::new(
+                &phys_obs,
+                &c.limits,
+                input.now_ms,
+                policy.controls.observation_ttl_ms,
+                c.max_parked,
             )
-        }
+            .with_resident_floors(&phys_floors),
+        ),
         None => PhysicalAdmissionOutcome::Unknown {
             code: ADMISSION_EVIDENCE_MISSING,
             detail: "host has no published resource policy".into(),
@@ -1984,6 +2096,7 @@ fn evaluate_candidate_host(
         owner,
         is_wake,
         max_per_host,
+        true,
         &offered.candidates,
         &offered_owners,
         &offered.parkable,
@@ -2157,6 +2270,9 @@ fn collect_resident_owners(
         };
 
         let is_self = owner_id == candidate_owner;
+        let is_same_dep = dep_id.as_deref() == Some(target_deployment)
+            || owner_id == target_deployment
+            || owner_id.starts_with(&format!("deployment:{target_deployment}/"));
         let state = if let (Some(did), Some(idx)) = (&dep_id, inst_idx) {
             let has_uncertain: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM lifecycle_runs WHERE deployment_id=?1 AND instance_index=?2 AND state='uncertain')",
@@ -2176,6 +2292,8 @@ fn collect_resident_owners(
             }
         } else if install_op.is_some() {
             "installing".to_owned()
+        } else if is_same_dep {
+            "planned".to_owned()
         } else {
             "retained".to_owned()
         };
@@ -2188,7 +2306,7 @@ fn collect_resident_owners(
             (true, Some("parked_reclaimable"))
         } else if install_op.is_some() {
             (false, Some("engine_install_job"))
-        } else if dep_id.as_deref() == Some(target_deployment) {
+        } else if is_same_dep {
             (false, Some("same_deployment"))
         } else if offered.uncertain.contains(owner_id) || state == "uncertain" {
             (false, Some("uncertain_state"))
@@ -2257,10 +2375,16 @@ fn classify_nonreleasable_instance(
     let exempt: Option<String> = tx
         .query_row(
             "SELECT CASE
-               WHEN EXISTS(SELECT 1 FROM effective_revisions e JOIN deployments d ON d.id=e.deployment_id AND e.revision=d.revision
-                            WHERE d.id=?1 AND json_extract(e.effective_json,'$.lifecycle.warm')=1) THEN 'warm_residency'
-               WHEN EXISTS(SELECT 1 FROM effective_revisions e JOIN deployments d ON d.id=e.deployment_id AND e.revision=d.revision
-                            WHERE d.id=?1 AND json_extract(e.effective_json,'$.lifecycle.activation')='explicit') THEN 'explicit_activation'
+               WHEN EXISTS(SELECT 1 FROM deployment_revision_instances w
+                             JOIN deployments wd ON wd.id=w.deployment_id AND wd.revision=w.revision
+                            WHERE w.deployment_id=?1 AND w.warm=1) THEN 'warm_residency'
+               WHEN EXISTS(SELECT 1 FROM deployment_revision_instances x
+                             JOIN deployments xd ON xd.id=x.deployment_id AND xd.revision=x.revision
+                            WHERE x.deployment_id=?1 AND x.activation='explicit')
+                 OR EXISTS(SELECT 1 FROM host_effective_revisions xh
+                             JOIN deployments xd ON xd.id=xh.deployment_id AND xd.revision=xh.revision
+                             JOIN host_activation_policies xp ON xp.host_id=xh.host_id
+                            WHERE xh.deployment_id=?1 AND xh.outcome='resolved') THEN 'explicit_activation'
                ELSE NULL
              END",
             [deployment_id],

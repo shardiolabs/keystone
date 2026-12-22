@@ -37,7 +37,7 @@ fn s(v: &Value) -> String {
 }
 
 fn domain_label(domain: &str, memory: &str) -> String {
-    let local = keystone_domain::resources::local_domain(domain);
+    let local = one_line(keystone_domain::resources::local_domain(domain));
     match memory {
         "distinct" => format!("Host RAM ({local})"),
         "device" => format!("GPU ({local})"),
@@ -145,9 +145,9 @@ pub fn render_deployment(value: &Value) -> String {
                                 .map(format_bytes)
                                 .unwrap_or_else(|| "unknown".into());
                             let prov = match d["selected_provenance"].as_str() {
-                                Some("whole_host") => "solo first start",
-                                Some(other) => other,
-                                None => "unknown",
+                                Some("whole_host") => "solo first start".to_owned(),
+                                Some(other) => one_line(other),
+                                None => "unknown".to_owned(),
                             };
                             let _ = writeln!(
                                 out,
@@ -382,7 +382,11 @@ fn exit_code_for_refusal(reason: Option<&str>) -> ExitCode {
         "category_limit" => ExitCode::CATEGORY_LIMIT,
         "host_ineligible" => ExitCode::HOST_INELIGIBLE,
         "still_stopping" => ExitCode::STILL_STOPPING,
-        "engine_unavailable_in_release" => ExitCode::ENGINE_UNSUPPORTED,
+        code if code == keystone_config::registration::RETIRED_ENGINE_CODE
+            || code.starts_with("engine_unavailable_in_release") =>
+        {
+            ExitCode::ENGINE_UNSUPPORTED
+        }
         "deployment_already_running"
         | "runtime_retained"
         | "lifecycle_conflict"

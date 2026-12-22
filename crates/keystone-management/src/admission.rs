@@ -5,8 +5,8 @@
 //!
 //! Strictly no-effect: reads one coherent SQLite `Deferred` snapshot together
 //! with already-cached physical observations, host eligibility and router
-//! activity. Never triggers sampling, source pinning, hashing, reservations,
-//! journal writes, host RPCs or engine launches.
+//! activity. Never triggers sampling, source pinning, hashing, drain/retirement
+//! expiry writes, reservations, journal writes, host RPCs or engine launches.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -19,14 +19,17 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use keystone_controller::agent_sessions::AgentSessions;
+use keystone_controller::agent_sessions::{AgentSessions, RawHostSession};
 use keystone_domain::resources::MemoryObservation;
 use keystone_store::ordinary_lifecycle::admission_query::{
     AdmissionQueryError, AdmissionQueryInput, CachedHostObservation,
 };
 use tokio::sync::Semaphore;
 
-use crate::{actions::OwnedActionSource, error, method_denied};
+use crate::{
+    actions::{ActionSource, OwnedActionSource},
+    error, method_denied,
+};
 
 struct AdmissionState {
     actions: Arc<OwnedActionSource>,
@@ -63,18 +66,60 @@ async fn authenticate(request: Request, next: Next) -> Response {
     }
 }
 
+/// Distinct from Axum's `"Route not found"` fallback so clients can tell a
+/// missing/deleted deployment apart from an older role lacking the route.
+fn deployment_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "api_version": "1",
+            "error": {
+                "code": "not_found",
+                "message": "Deployment not found",
+                "retryable": false
+            }
+        })),
+    )
+        .into_response()
+}
+
+struct InMemorySnapshot {
+    now_ms: i64,
+    raw_sessions: Option<Vec<RawHostSession>>,
+    activity: BTreeMap<(String, i64), i64>,
+    protected: BTreeSet<String>,
+}
+
+fn capture_in_memory(state: &AdmissionState) -> Result<InMemorySnapshot, AdmissionQueryError> {
+    let commands = state.actions.commands();
+    let now_ms = commands
+        .now_ms()
+        .map_err(|_| AdmissionQueryError::CorruptData)?;
+    // Capture in-memory session state BEFORE acquiring `owned_state` lock so
+    // we never lock `AgentSessions` inside `owned_state` and never trigger
+    // drain/retirement expiry SQLite writes (ADR 0048 §2).
+    let raw_sessions = state.sessions.as_ref().map(|s| s.raw_session_snapshot());
+    let activity = commands.activity_snapshot();
+    let protected = state
+        .actions
+        .switcher()
+        .map(|s| s.protected_deployments())
+        .unwrap_or_default();
+    Ok(InMemorySnapshot {
+        now_ms,
+        raw_sessions,
+        activity,
+        protected,
+    })
+}
+
 async fn all_deployments(State(state): State<Arc<AdmissionState>>) -> Response {
     let Ok(permit) = state.reads.clone().try_acquire_owned() else {
         return error(StatusCode::TOO_MANY_REQUESTS, "queue_full", true);
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let commands = state.actions.commands();
-        let now_ms = commands
-            .now_ms()
-            .map_err(|_| AdmissionQueryError::CorruptData)?;
-        let (eligible_hosts, ineligible_hosts) = commands.eligibility();
-        let activity = commands.activity_snapshot();
+        let mem = capture_in_memory(&state)?;
         let owner = state
             .actions
             .configuration()
@@ -83,18 +128,17 @@ async fn all_deployments(State(state): State<Arc<AdmissionState>>) -> Response {
             .map_err(|_| AdmissionQueryError::CorruptData)?;
         let input = build_cached_input(
             &owner,
-            now_ms,
-            eligible_hosts,
-            ineligible_hosts,
-            activity,
-            state.sessions.as_deref(),
+            mem.now_ms,
+            mem.raw_sessions.as_deref(),
+            mem.activity,
+            mem.protected,
         );
         owner.store().all_deployments_admission(&input)
     })
     .await
     {
         Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(AdmissionQueryError::NotFound)) => error(StatusCode::NOT_FOUND, "not_found", false),
+        Ok(Err(AdmissionQueryError::NotFound)) => deployment_not_found(),
         _ => error(StatusCode::INTERNAL_SERVER_ERROR, "internal", false),
     }
 }
@@ -111,12 +155,7 @@ async fn one_deployment(
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let commands = state.actions.commands();
-        let now_ms = commands
-            .now_ms()
-            .map_err(|_| AdmissionQueryError::CorruptData)?;
-        let (eligible_hosts, ineligible_hosts) = commands.eligibility();
-        let activity = commands.activity_snapshot();
+        let mem = capture_in_memory(&state)?;
         let owner = state
             .actions
             .configuration()
@@ -125,36 +164,50 @@ async fn one_deployment(
             .map_err(|_| AdmissionQueryError::CorruptData)?;
         let input = build_cached_input(
             &owner,
-            now_ms,
-            eligible_hosts,
-            ineligible_hosts,
-            activity,
-            state.sessions.as_deref(),
+            mem.now_ms,
+            mem.raw_sessions.as_deref(),
+            mem.activity,
+            mem.protected,
         );
         owner.store().deployment_admission(&id, &input)
     })
     .await
     {
         Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(AdmissionQueryError::NotFound)) => error(StatusCode::NOT_FOUND, "not_found", false),
+        Ok(Err(AdmissionQueryError::NotFound)) => deployment_not_found(),
         _ => error(StatusCode::INTERNAL_SERVER_ERROR, "internal", false),
     }
 }
 
-/// Gather already-collected controller observations under the same owned-state
-/// lock as the SQLite read transaction, with zero network, host, source, or
-/// store-write I/O.
+/// Gather already-collected controller observations and strictly read-only
+/// drain/eligibility state under the same owned-state lock as the SQLite read
+/// transaction, with zero network, host, source, or store-write I/O.
 fn build_cached_input(
     owner: &keystone_controller::ownership::OwnedCoordinatorState,
     now_ms: i64,
-    eligible_hosts: Option<BTreeSet<String>>,
-    ineligible_hosts: BTreeMap<String, String>,
+    raw_sessions: Option<&[RawHostSession]>,
     activity: BTreeMap<(String, i64), i64>,
-    sessions: Option<&AgentSessions>,
+    protected: BTreeSet<String>,
 ) -> AdmissionQueryInput {
     let store = owner.store();
     let cache = owner.observations();
-    let mut host_ids: BTreeSet<String> = BTreeSet::new();
+
+    // Pure SELECT of pending drains: never calls `expire_host_drain_intents`
+    // or `expire_profile_retirements` (zero SQLite writes or events).
+    let (eligible_hosts, ineligible_hosts, session_views) = match raw_sessions {
+        Some(raw) => {
+            let pending = store.hosts_with_pending_drain().ok();
+            let (eligible, ineligible) = AgentSessions::evaluate_eligibility(raw, pending.as_ref());
+            let views: BTreeMap<String, _> = raw
+                .iter()
+                .map(|s| (s.host_id.clone(), s.view.clone()))
+                .collect();
+            (Some(eligible), ineligible, views)
+        }
+        None => (None, BTreeMap::new(), BTreeMap::new()),
+    };
+
+    let mut host_ids: BTreeSet<String> = session_views.keys().cloned().collect();
     if let Ok(enrolled) = store.enrolled_hosts() {
         for h in enrolled {
             host_ids.insert(h.host_id);
@@ -174,7 +227,7 @@ fn build_cached_input(
         // For enrolled remote hosts, incorporate fresher domain readings already
         // published on the live host session (matching `desktop.rs`), without
         // sending any probe to the host.
-        if let Some(session) = sessions.and_then(|s| s.inspect(&host_id)) {
+        if let Some(session) = session_views.get(&host_id) {
             let mut merged_from_session = false;
             for domain_key in policy.controls.domains.keys() {
                 let local = keystone_domain::resources::local_domain(domain_key);
@@ -234,7 +287,7 @@ fn build_cached_input(
         eligible_hosts,
         ineligible_hosts,
         observations,
-        protected: BTreeSet::new(),
+        protected,
         activity,
     }
 }

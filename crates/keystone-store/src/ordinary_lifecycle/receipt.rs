@@ -328,6 +328,27 @@ pub(super) fn check_request(
     Ok(())
 }
 
+/// SPEC §6.3 / T10: whether an instance (or any instance of `deployment`) holds
+/// an unreleased runtime binding with recorded process identities while its
+/// desired state is already stopped (shared by Start acceptance and the
+/// read-only admission query).
+pub(crate) fn has_stopping_owned(
+    tx: &Transaction<'_>,
+    deployment: &str,
+    instance: Option<u32>,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runtime_bindings b
+           JOIN deployment_instances i ON i.deployment_id=b.deployment_id AND i.instance_index=b.instance_index
+           JOIN deployments d ON d.id=i.deployment_id
+          WHERE b.deployment_id=?1 AND (?2 IS NULL OR b.instance_index=?2)
+            AND b.state!='released' AND b.identities_json!='[]'
+            AND i.desired_state='stopped' AND (d.admin_stopped=1 OR i.operator_stopped=1))",
+        params![deployment, instance],
+        |r| r.get(0),
+    )
+}
+
 impl crate::Store {
     /// Read an exact scoped receipt in a read-only transaction. Current session
     /// validation precedes history lookup, including when the receipt is absent.
@@ -467,16 +488,7 @@ impl crate::Store {
             super::placement::StartScope::Instance(i) => Some(i),
             _ => None,
         };
-        let stopping_owned: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runtime_bindings b
-               JOIN deployment_instances i ON i.deployment_id=b.deployment_id AND i.instance_index=b.instance_index
-               JOIN deployments d ON d.id=i.deployment_id
-              WHERE b.deployment_id=?1 AND (?2 IS NULL OR b.instance_index=?2)
-                AND b.state!='released' AND b.identities_json!='[]'
-                AND i.desired_state='stopped' AND (d.admin_stopped=1 OR i.operator_stopped=1))",
-            params![deployment, instance], |r| r.get(0),
-        )?;
-        if stopping_owned {
+        if has_stopping_owned(&tx, deployment, instance)? {
             return Err(LifecycleError::RuntimeRetained);
         }
         // T10: before any process is recorded, Start can safely keep the

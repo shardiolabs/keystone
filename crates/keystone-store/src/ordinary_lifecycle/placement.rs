@@ -767,15 +767,14 @@ pub(crate) fn prepare(
         .unwrap_or_default();
     let owner = instance_owner_id(deployment_id, instance);
     let hosts_no_reclaim = candidates(tx, deployment_id, current, instance, eligible, false)?;
-    let hosts_with_reclaim = candidates(tx, deployment_id, current, instance, eligible, true)?;
     let chosen = match evaluate_placement(
         &hosts_no_reclaim,
-        &hosts_with_reclaim,
+        || candidates(tx, deployment_id, current, instance, eligible, true),
         &owner,
         strategy(&spec),
         spec.max_per_host,
         last_host.as_deref(),
-    ) {
+    )? {
         PlacementOutcome::Admitted { placement, .. } => placement,
         PlacementOutcome::Refused {
             code,
@@ -1016,7 +1015,7 @@ fn prepare_group(
         reason,
         beyond_limits,
         ..
-    } = evaluate_group_placement(&members(false)?, &members(true)?, &owners, &head)
+    } = evaluate_group_placement(&members(false)?, || members(true), &owners, &head)?
     {
         return Ok(Prepared::Unplaceable(code, detail, reason, beyond_limits));
     }

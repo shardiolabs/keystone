@@ -1346,21 +1346,18 @@ fn plan_in(
             parkable,
             full,
             ..
-        } = if c.gate.is_none()
-            && c.eligible
-            && (wake || spec.max_per_host.is_none_or(|max| c.instances_here < max))
-        {
+        } = if c.eligible && (wake || spec.max_per_host.is_none_or(|max| c.instances_here < max)) {
             offer_victims(tx, c, target, protected, activity)?
         } else {
             Offered::default()
         };
-        let occupants = if c.gate.is_none() && c.eligible && c.occupied {
+        let occupants = if c.eligible && c.occupied {
             host_occupants(tx, &c.host_id, target, instance)?
         } else {
             Vec::new()
         };
         let offered_owners: BTreeSet<String> = by_owner.keys().cloned().collect();
-        let floors = if c.gate.is_none() && c.eligible {
+        let floors = if c.eligible {
             planning_floors(tx, c, &owner, observed)?
         } else {
             None
@@ -1376,6 +1373,7 @@ fn plan_in(
             &owner,
             wake,
             spec.max_per_host,
+            false,
             &offered,
             &offered_owners,
             &parkable,

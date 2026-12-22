@@ -68,16 +68,20 @@ keystone check deployments
 ```
 
 `check deployment` queries `GET /management/v1/deployments/<id>/admission`
-using cached memory observations and the same placement, resource and eviction
-rules as `start deployment`. It reserves, stops, downloads and starts nothing,
-reports both the ordinary Start verdict (`fits`, `needs_room`, `does_not_fit`
-or `unknown`) and a separate `--evict` projection, and exposes the raw
-pre-measurement startup estimate (`startup.estimate`) beside the selected
-reservation. `check deployments` evaluates each deployment independently
-against the same snapshot; several `fits` rows do not promise those models can
-all be resident together. The CLI exits `0` when every checked ordinary Start
-is admitted, `6` when any ordinary Start is indeterminate (`unknown`), and the
-ordinary refusal exit (such as `4` for resource admission) otherwise.
+using already-cached memory observations (within the host's observation TTL)
+and the same placement, resource and eviction rules as `start deployment`. It
+reserves, stops, downloads, probes and starts nothing, reports both the
+ordinary Start verdict (`fits`, `needs_room`, `does_not_fit` or `unknown`) and
+a separate `--evict` projection, and exposes the raw pre-measurement startup
+estimate (`startup.estimate`) beside the selected reservation. Because it
+never triggers a fresh hardware sample, an idle host whose last cached
+observation is older than its TTL reports `unknown` (`admission_evidence_stale`,
+exit `6`) rather than guessing physical headroom. `check deployments` evaluates
+each deployment independently against the same snapshot; several `fits` rows do
+not promise those models can all be resident together. The CLI exits `0` when
+every checked ordinary Start is admitted, `6` when any ordinary Start is
+indeterminate (`unknown`), and the ordinary refusal exit (such as `4` for
+resource admission) otherwise.
 
 Add a field to choose something yourself, for example:
 

@@ -99,7 +99,8 @@ async fn cli_check_exit_codes_and_older_role_404_handling() {
                         {"id": "dep-fits", "name": "fits-model"},
                         {"id": "dep-room", "name": "room-model"},
                         {"id": "dep-unk", "name": "unk-model"},
-                        {"id": "dep-old", "name": "old-model"}
+                        {"id": "dep-old", "name": "old-model"},
+                        {"id": "dep-missing", "name": "missing-model"}
                     ]
                 }))
             }),
@@ -154,6 +155,14 @@ async fn cli_check_exit_codes_and_older_role_404_handling() {
                             "reason": "admission_evidence_stale",
                             "instances": [],
                             "with_eviction": {"plan_available": false, "admitted_now": false, "victims": []}
+                        })),
+                    )
+                        .into_response(),
+                    "dep-missing" => (
+                        StatusCode::NOT_FOUND,
+                        Json(json!({
+                            "api_version": "1",
+                            "error": {"code": "not_found", "message": "Deployment not found", "retryable": false}
                         })),
                     )
                         .into_response(),
@@ -254,6 +263,15 @@ async fn cli_check_exit_codes_and_older_role_404_handling() {
     assert_eq!(
         out.status.code(),
         Some(5),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 4b. Current role returning 404 "Deployment not found" -> exit 2 (not_found), not unsupported.
+    let out = run(&["check", "deployment", "missing-model", "--json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
         "stderr: {}",
         String::from_utf8_lossy(&out.stderr)
     );
