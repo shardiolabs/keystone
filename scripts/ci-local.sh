@@ -21,7 +21,7 @@ CI_STEPS=(fmt name clippy unit runtime shellcheck installer changes web)
 DEEP_STEPS=(core workspace)
 STEPS=("${CI_STEPS[@]}")
 CORE_PKGS=(-p keystone-adapters -p keystone-store -p keystone-controller -p keystone-management -p harness)
-SHELL_FILES=(packaging/release.sh packaging/install.sh scripts/ci-local.sh scripts/verify-packaging.sh scripts/check-release-clean.sh scripts/test-install.sh scripts/check-name.sh scripts/assemble-changes.sh scripts/test-assemble-changes.sh scripts/release-notes-body.sh)
+SHELL_FILES=(packaging/release.sh packaging/install.sh scripts/ci-local.sh scripts/verify-packaging.sh scripts/check-release-clean.sh scripts/test-install.sh scripts/check-name.sh scripts/assemble-changes.sh scripts/test-assemble-changes.sh scripts/release-notes-body.sh scripts/live/batch-priority-check.sh)
 
 cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/keystone-ci"
 ORIG_TARGET_DIR="${CARGO_TARGET_DIR:-}"

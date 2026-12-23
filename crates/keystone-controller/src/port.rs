@@ -69,6 +69,8 @@ pub struct RuntimeEndpoint {
     /// partitioning during readiness (for engines like `llamacpp` whose
     /// support depends on the launched server build).
     pub cache_salt_supported: bool,
+    /// ADR 0057: true when this launch enabled engine-level priority scheduling.
+    pub priority_scheduling: bool,
 }
 
 /// ADR 0013 §10 (unit I3): one instance of a deployment that holds a runtime,

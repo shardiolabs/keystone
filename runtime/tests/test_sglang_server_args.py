@@ -1235,6 +1235,33 @@ class LocalTensorParallelTests(LaunchFixture, unittest.TestCase):
         with self.assertRaises(entry.LaunchError):
             self.build(self.argv(public), self.payloads(public))
 
+    def test_priority_scheduling_sets_low_priority_first_and_reserves_flag(self):
+        class PriorityArgs(SyntheticArgs):
+            __struct_fields__ = SyntheticArgs.__struct_fields__ + (
+                "enable_priority_scheduling",
+                "schedule_low_priority_values_first",
+            )
+
+            @classmethod
+            def add_cli_args(cls, parser):
+                super().add_cli_args(parser)
+                parser.add_argument("--enable-priority-scheduling", action="store_true")
+                parser.add_argument("--schedule-low-priority-values-first", action="store_true")
+
+        public = tp_public()
+        public["settings"]["priority_scheduling"] = True
+        spec = self.build(self.argv(public), self.payloads(public))
+        checked = construct(spec, self.placement(), PriorityArgs)
+        self.assertIs(checked._native.enable_priority_scheduling, True)
+        self.assertIs(checked._native.schedule_low_priority_values_first, True)
+
+        for extras in (["--enable-priority-scheduling"], ["--schedule-low-priority-values-first"]):
+            bad = tp_public()
+            bad["settings"]["extra_args"] = extras
+            bad_spec = self.build(self.argv(bad), self.payloads(bad))
+            with self.subTest(extras=extras), self.assertRaises(mapping.ServerArgsError):
+                construct(bad_spec, self.placement(), PriorityArgs)
+
 
 if __name__ == "__main__":
     unittest.main()

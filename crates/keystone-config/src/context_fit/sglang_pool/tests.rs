@@ -77,6 +77,7 @@ fn settings(request: i64, kv: i64, weights: Option<i64>) -> SglangLaunchSettings
         memory_saver: true,
         cpu_weight_backup: false,
         weight_restore: "disk_reload".into(),
+        priority_scheduling: false,
         extra_args: Vec::new(),
         provenance: Default::default(),
     }

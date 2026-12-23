@@ -110,7 +110,7 @@ pub struct LiveForwarders {
     cache: Mutex<HashMap<CacheKey, Arc<dyn ChatForward>>>,
 }
 
-type CacheKey = (String, Option<i64>, String, RequestIdLane, bool);
+type CacheKey = (String, Option<i64>, String, RequestIdLane, bool, bool);
 
 /// SPEC §17: the cache is bounded. Past this many entries it is emptied, which
 /// only costs rebuilding a forwarder; every entry is re-validated per request.
@@ -153,6 +153,7 @@ impl LiveForwarders {
             runtime.incarnation.clone(),
             request_ids,
             runtime.cache_salt_supported,
+            runtime.priority_scheduling,
         );
         let mut cache = self.cache();
         if let Some(existing) = cache.get(&key) {
@@ -162,7 +163,7 @@ impl LiveForwarders {
             .endpoint
             .parse()
             .map_err(|_| ForwarderError::Endpoint(deployment.to_string()))?;
-        let forwarder = keystone_adapters::forward::engine_forwarder_on(
+        let forwarder = keystone_adapters::forward::engine_forwarder_with_priority(
             base,
             runtime.served_model.clone(),
             runtime.engine_key.clone(),
@@ -177,8 +178,9 @@ impl LiveForwarders {
                 runtime.revision,
             ),
             request_ids,
+            runtime.priority_scheduling,
         );
-        cache.retain(|(cached, cached_generation, _, _, _), _| {
+        cache.retain(|(cached, cached_generation, _, _, _, _), _| {
             cached != deployment || *cached_generation != generation
         });
         if cache.len() >= MAX_CACHED_FORWARDERS {

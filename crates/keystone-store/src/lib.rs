@@ -3,6 +3,9 @@
 //! idempotency, and owner-only file permissions.
 
 pub mod attempts;
+// ADR 0057: private bounded staging and durable state for batch files and jobs.
+pub mod batch_files;
+pub mod batch_jobs;
 // ADR 0045: owner-added local/Git registries and imported bundle snapshots.
 pub mod bundles;
 // ADR 0014 §7 (WE3): recorded checkpoint digests.

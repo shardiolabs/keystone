@@ -32,12 +32,15 @@ pub(crate) mod trace;
 pub mod video_callbacks;
 pub mod video_request;
 pub mod videos;
+// ADR 0057: standalone Files (`/v1/files`) and Batch (`/v1/batches`) API.
+pub mod batches;
 
 pub use switch::WakeJoin;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -80,10 +83,11 @@ pub struct RouterDeps {
 struct AppState {
     deps: RouterDeps,
     videos: Option<Arc<videos::VideoService>>,
+    batches: Option<Arc<batches::BatchService>>,
 }
 
 pub fn serve_router(deps: RouterDeps) -> axum::Router {
-    serve_router_inner(deps, None)
+    serve_router_inner(deps, None, None)
 }
 
 /// Build the inference router with ADR 0053 asynchronous video generation
@@ -92,11 +96,37 @@ pub fn serve_router_with_videos(
     deps: RouterDeps,
     video_service: Arc<videos::VideoService>,
 ) -> axum::Router {
-    serve_router_inner(deps, Some(video_service))
+    serve_router_inner(deps, Some(video_service), None)
 }
 
-fn serve_router_inner(deps: RouterDeps, videos: Option<Arc<videos::VideoService>>) -> axum::Router {
-    let state = AppState { deps, videos };
+/// Build the inference router with ADR 0057 standalone Batch/Files API
+/// (`/v1/files*`, `/v1/batches*`) enabled and backed by `batch_service`.
+pub fn serve_router_with_batches(
+    deps: RouterDeps,
+    batch_service: Arc<batches::BatchService>,
+) -> axum::Router {
+    serve_router_inner(deps, None, Some(batch_service))
+}
+
+/// Build the inference router with both video and batch services enabled.
+pub fn serve_router_with_services(
+    deps: RouterDeps,
+    video_service: Option<Arc<videos::VideoService>>,
+    batch_service: Option<Arc<batches::BatchService>>,
+) -> axum::Router {
+    serve_router_inner(deps, video_service, batch_service)
+}
+
+fn serve_router_inner(
+    deps: RouterDeps,
+    videos: Option<Arc<videos::VideoService>>,
+    batches: Option<Arc<batches::BatchService>>,
+) -> axum::Router {
+    let state = AppState {
+        deps,
+        videos,
+        batches,
+    };
     axum::Router::new()
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
@@ -111,6 +141,26 @@ fn serve_router_inner(deps: RouterDeps, videos: Option<Arc<videos::VideoService>
             get(videos_get_handler).delete(videos_delete_handler),
         )
         .route("/v1/videos/{id}/content", get(videos_content_handler))
+        // ADR 0057: standalone Files and Batch inference endpoints.
+        .route(
+            "/v1/files",
+            post(files_upload_handler).get(files_list_handler),
+        )
+        .route(
+            "/v1/files/{id}",
+            get(files_get_handler).delete(files_delete_handler),
+        )
+        .route("/v1/files/{id}/content", get(files_content_handler))
+        .route(
+            "/v1/batches",
+            post(batches_create_handler).get(batches_list_handler),
+        )
+        .route(
+            "/v1/batches/{id}",
+            get(batches_get_handler).delete(batches_delete_handler),
+        )
+        .route("/v1/batches/{id}/results", get(batches_results_handler))
+        .route("/v1/batches/{id}/cancel", post(batches_cancel_handler))
         .layer(axum::middleware::map_response(retry_after))
         .with_state(state)
 }
@@ -255,10 +305,25 @@ struct Received {
     /// The size of the body as received.
     body_bytes: usize,
     endpoint: endpoint::Endpoint,
+    /// ADR 0057: scheduling priority parsed from `X-Keystone-Priority`.
+    priority: admission::RequestPriority,
     resolved: Option<(
         keystone_store::deployments::DeploymentRow,
         keystone_config::effective::DeploymentApi,
     )>,
+}
+
+/// SPEC §10 (T19): shared inference request body limit used by both sync
+/// `receive()` and batch item validation/execution.
+pub(crate) fn inference_body_limit(
+    deps: &RouterDeps,
+) -> Result<usize, (StatusCode, Json<serde_json::Value>)> {
+    Ok(deps
+        .controller
+        .inference_body_limit()
+        .map_err(chat::map_controller)?
+        .unwrap_or(deps.limits.max_buffered_bytes_total)
+        .min(keystone_config::inference_limits::MAX_BODY_BYTES as usize))
 }
 
 /// Authenticate, check the caller's request ID, read the body under its
@@ -289,17 +354,14 @@ async fn receive(
     // SPEC §10 (owner decision 2026-10-19): a malformed `X-Request-Id` is the
     // client's error, refused before the body is read.
     ids.check()?;
+    // ADR 0057: parse optional `X-Keystone-Priority` before reading body.
+    let priority = admission::parse_priority(headers)?;
     // SPEC §10 (T19): the body is read under the router's configured bound
     // and no other. axum's implicit 2 MiB `Bytes` limit would refuse a
     // multimodal body the configured bound admits (with a plain-text 413) and
     // ignore a smaller one. An oversized declared length is refused before
     // any of it is read; the request is buffered once, then parsed.
-    let limit = deps
-        .controller
-        .inference_body_limit()
-        .map_err(chat::map_controller)?
-        .unwrap_or(deps.limits.max_buffered_bytes_total)
-        .min(keystone_config::inference_limits::MAX_BODY_BYTES as usize);
+    let limit = inference_body_limit(deps)?;
     let too_large = || {
         err_json(
             "request_too_large",
@@ -406,6 +468,7 @@ async fn receive(
         model,
         body_bytes,
         endpoint,
+        priority,
         resolved,
     })
 }
@@ -440,6 +503,7 @@ async fn chat_completion(
         model,
         body_bytes,
         endpoint: _,
+        priority,
         resolved: _,
     } = receive(deps, headers, ids, body, endpoint).await?;
     if v["stream"].as_bool() == Some(true) {
@@ -449,7 +513,7 @@ async fn chat_completion(
         // slot in arrival order within its deadline. Accounting is registered
         // before the response is built; the stream guard releases when the
         // backend stream ends.
-        let (deployment_id, guard, view) = chat::admit_timed(
+        let (deployment_id, guard, view) = chat::admit_timed_with_priority(
             deps,
             endpoint,
             &model,
@@ -457,6 +521,7 @@ async fn chat_completion(
             received,
             &mut timing,
             ids,
+            priority,
         )
         .await?;
         // ADR 0013 §10 (I3): choose an instance; SPEC §10: its durable lease is
@@ -480,7 +545,15 @@ async fn chat_completion(
         // in the stream's timing comment.
         let header = timing.header_enabled().then(|| timing.header_value());
         let bounds = stream::StreamBounds::for_request(received, &deps.inflight.waiting.limits());
-        let sse = stream::stream_planned_timed(first, Some(plan), v, guard, timing, bounds);
+        let sse = stream::stream_planned_timed_with_priority(
+            first,
+            Some(plan),
+            v,
+            guard,
+            timing,
+            bounds,
+            priority,
+        );
         // ADR 0037 §3: the stream ends the request span at its last byte.
         if let Some(trace) = ids.trace() {
             trace.defer();
@@ -491,7 +564,7 @@ async fn chat_completion(
         }
         return Ok(response);
     }
-    let (mut answer, timing) = chat::dispatch_timed(
+    let (mut answer, timing) = chat::dispatch_timed_with_priority(
         deps,
         endpoint,
         &model,
@@ -500,6 +573,7 @@ async fn chat_completion(
         received,
         timing,
         ids.clone(),
+        priority,
     )
     .await?;
     // ADR 0037 §5: the answer's token counts and finish reasons.
@@ -534,7 +608,7 @@ async fn decision(
     let endpoint = endpoint::Endpoint::Decisions;
     let received = receive(deps, headers, ids, body, endpoint).await?;
     let endpoint = received.endpoint;
-    let (mut answer, timing) = chat::dispatch_resolved_timed(
+    let (mut answer, timing) = chat::dispatch_resolved_timed_with_priority(
         deps,
         endpoint,
         &received.model,
@@ -544,6 +618,7 @@ async fn decision(
         received.timing,
         ids.clone(),
         received.resolved,
+        received.priority,
     )
     .await?;
     trace::record_answer(ids, &answer);
@@ -576,7 +651,7 @@ async fn embedding(
 ) -> Result<axum::response::Response, (StatusCode, Json<serde_json::Value>)> {
     let endpoint = endpoint::Endpoint::Embeddings;
     let received = receive(deps, headers, ids, body, endpoint).await?;
-    embeddings::dispatch(
+    embeddings::dispatch_with_priority(
         deps,
         &received.model,
         received.request,
@@ -584,6 +659,7 @@ async fn embedding(
         received.at,
         received.timing,
         ids.clone(),
+        received.priority,
     )
     .await
 }
@@ -662,6 +738,166 @@ async fn videos_delete_handler(
     let ids = Arc::new(request_id::RequestIds::read(&headers));
     let outcome = match require_video_service(&state) {
         Ok(service) => videos::delete_video(&state.deps, service, &headers, &id).await,
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+fn require_batch_service(
+    state: &AppState,
+) -> Result<&Arc<batches::BatchService>, (StatusCode, Json<serde_json::Value>)> {
+    state.batches.as_ref().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "code": "batch_service_unavailable",
+                "message": "asynchronous batch inference service is not configured on this router"
+            })),
+        )
+    })
+}
+
+async fn files_upload_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => batches::upload_file(&state.deps, service, &headers, body).await,
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+async fn files_list_handler(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => batches::list_files(&state.deps, service, &headers, &query).await,
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+async fn files_get_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => batches::get_file(&state.deps, service, &headers, &id).await,
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+async fn files_content_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => batches::get_file_content(&state.deps, service, &headers, &id).await,
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+async fn files_delete_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => batches::delete_file(&state.deps, service, &headers, &id).await,
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+async fn batches_create_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => batches::create_batch(&state.deps, service, &headers, body).await,
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+async fn batches_list_handler(
+    State(state): State<AppState>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => batches::list_batches(&state.deps, service, &headers, &query).await,
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+async fn batches_get_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => batches::get_batch(&state.deps, service, &headers, &id).await,
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+async fn batches_results_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => {
+            batches::get_batch_results(&state.deps, service, &headers, &id, &query).await
+        }
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+async fn batches_cancel_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => batches::cancel_batch(&state.deps, service, &headers, &id).await,
+        Err(err) => Err(err),
+    };
+    ids.stamp(outcome)
+}
+
+async fn batches_delete_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let ids = Arc::new(request_id::RequestIds::read(&headers));
+    let outcome = match require_batch_service(&state) {
+        Ok(service) => batches::delete_batch(&state.deps, service, &headers, &id).await,
         Err(err) => Err(err),
     };
     ids.stamp(outcome)

@@ -416,6 +416,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 // ADR 0024: `auto` (default), `none`, or a parser name.
                 ("tool_call_parser", SCALAR),
                 ("reasoning_parser", SCALAR),
+                // ADR 0057: opt-in vLLM priority scheduling (`--scheduling-policy priority`).
+                ("priority_scheduling", SCALAR),
             ]),
         ),
         (
@@ -426,6 +428,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 ("tokenizer_workers", SCALAR),
                 ("tool_call_parser", SCALAR),
                 ("reasoning_parser", SCALAR),
+                // ADR 0057: opt-in SGLang priority scheduling (`--enable-priority-scheduling`).
+                ("priority_scheduling", SCALAR),
             ]),
         ),
         // ADR 0023 §4: TensorFold's own typed fields.

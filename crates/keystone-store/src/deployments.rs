@@ -842,6 +842,25 @@ impl crate::Store {
         Ok(engine.flatten())
     }
 
+    /// ADR 0057: whether the frozen revision enabled engine-level priority scheduling.
+    pub fn revision_priority_scheduling(
+        &self,
+        deployment_id: &str,
+        revision: i64,
+    ) -> Result<bool, StoreError> {
+        let enabled: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT CASE WHEN json_valid(effective_json) \
+                   AND json_extract(effective_json,'$.engine_config.priority_scheduling') = 1 \
+                   THEN 1 ELSE 0 END \
+                 FROM effective_revisions WHERE deployment_id=?1 AND revision=?2",
+            )?
+            .query_row(params![deployment_id, revision], |row| row.get(0))
+            .optional()?;
+        Ok(enabled == Some(1))
+    }
+
     /// All enabled routes for `/v1/models` (F1 design §5), each with the API
     /// its deployment's current revision serves (ADR 0030 §5): enabled routes
     /// are listed without waking anything.
@@ -1967,5 +1986,29 @@ mod tests {
             .unwrap();
         s.set_admission_enabled("d", false).unwrap();
         assert_eq!(instance_admission(&s), vec![(0, 0), (1, 0)]);
+    }
+
+    /// ADR 0057 (M-10): `revision_priority_scheduling` reads only the queried
+    /// frozen revision's `$.engine_config.priority_scheduling` boolean.
+    #[test]
+    fn revision_priority_scheduling_reads_frozen_revision_setting() {
+        let store = Store::open_in_memory().unwrap();
+        let accepted = store.accept_deployment(req("prio", "prio")).unwrap();
+        let id = accepted.deployment_id.to_string();
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO effective_revisions VALUES \
+                    ('{id}', 1, '{{\"engine_config\":{{\"engine\":\"sglang\"}}}}', 'f1'), \
+                    ('{id}', 2, '{{\"engine_config\":{{\"engine\":\"sglang\",\"priority_scheduling\":false}}}}', 'f2'), \
+                    ('{id}', 3, '{{\"engine_config\":{{\"engine\":\"sglang\",\"priority_scheduling\":true}}}}', 'f3'), \
+                    ('{id}', 4, 'not json', 'f4');"
+            ))
+            .unwrap();
+        assert!(!store.revision_priority_scheduling(&id, 1).unwrap());
+        assert!(!store.revision_priority_scheduling(&id, 2).unwrap());
+        assert!(store.revision_priority_scheduling(&id, 3).unwrap());
+        assert!(!store.revision_priority_scheduling(&id, 4).unwrap());
+        assert!(!store.revision_priority_scheduling(&id, 99).unwrap());
     }
 }

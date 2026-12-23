@@ -9,7 +9,7 @@ use std::future::Future;
 use axum::http::StatusCode;
 use axum::Json;
 
-use crate::admission::StaticStreamGuard;
+use crate::admission::{RequestPriority, StaticStreamGuard};
 use crate::balance::InstanceView;
 use crate::endpoint::Endpoint;
 use crate::forwarders::ForwarderError;
@@ -64,6 +64,7 @@ pub async fn resolve_timed(
         tokio::time::Instant::now(),
         timing,
         &crate::request_id::RequestIds::untracked(),
+        RequestPriority::Interactive,
     )
     .await
     .map(|(deployment, _)| deployment)
@@ -97,6 +98,7 @@ async fn resolve_held(
     received: tokio::time::Instant,
     timing: &mut RequestTiming,
     ids: &crate::request_id::RequestIds,
+    priority: RequestPriority,
 ) -> Result<(String, Resolution), (StatusCode, Json<serde_json::Value>)> {
     let row = match resolved {
         Some((row, api)) => {
@@ -180,7 +182,7 @@ async fn resolve_held(
     }
     // SPEC §17: the W10 wait, measured from entering the queue.
     let waited = std::time::Instant::now();
-    let ticket = match enter_queue(deps, &deployment_id, body_bytes) {
+    let ticket = match enter_queue(deps, &deployment_id, body_bytes, priority) {
         Ok(ticket) => ticket,
         Err(refusal) => {
             activation_wait.fail(code_of(&refusal));
@@ -290,15 +292,16 @@ fn join_activation(
     )
 }
 
-/// SPEC §10 step 1 (T19): hold a place in the bounded waiting queue.
+/// SPEC §10 step 1 (T19) / ADR 0057: hold a place in the bounded waiting queue.
 fn enter_queue(
     deps: &RouterDeps,
     deployment_id: &str,
     body_bytes: usize,
+    priority: RequestPriority,
 ) -> Result<crate::queue::WaitTicket, (StatusCode, Json<serde_json::Value>)> {
     deps.inflight
         .waiting
-        .enter(deployment_id, body_bytes)
+        .enter_with_priority(deployment_id, body_bytes, priority)
         .map_err(|refusal| match refusal {
             crate::queue::WaitRefusal::Full => err(
                 "queue_full",
@@ -348,14 +351,41 @@ pub async fn admit_timed(
     ids: &crate::request_id::RequestIds,
 ) -> Result<(String, StaticStreamGuard, Option<InstanceView>), (StatusCode, Json<serde_json::Value>)>
 {
-    admit_resolved_timed(
-        deps, endpoint, model, body_bytes, received, timing, ids, None,
+    admit_resolved_timed_with_priority(
+        deps,
+        endpoint,
+        model,
+        body_bytes,
+        received,
+        timing,
+        ids,
+        None,
+        RequestPriority::Interactive,
+    )
+    .await
+}
+
+/// ADR 0057: as [`admit_timed`], under explicit `priority`.
+#[allow(clippy::too_many_arguments)]
+pub async fn admit_timed_with_priority(
+    deps: &RouterDeps,
+    endpoint: Endpoint,
+    model: &str,
+    body_bytes: usize,
+    received: tokio::time::Instant,
+    timing: &mut RequestTiming,
+    ids: &crate::request_id::RequestIds,
+    priority: RequestPriority,
+) -> Result<(String, StaticStreamGuard, Option<InstanceView>), (StatusCode, Json<serde_json::Value>)>
+{
+    admit_resolved_timed_with_priority(
+        deps, endpoint, model, body_bytes, received, timing, ids, None, priority,
     )
     .await
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn admit_resolved_timed(
+async fn admit_resolved_timed_with_priority(
     deps: &RouterDeps,
     endpoint: Endpoint,
     model: &str,
@@ -367,10 +397,11 @@ async fn admit_resolved_timed(
         keystone_store::deployments::DeploymentRow,
         keystone_config::effective::DeploymentApi,
     )>,
+    priority: RequestPriority,
 ) -> Result<(String, StaticStreamGuard, Option<InstanceView>), (StatusCode, Json<serde_json::Value>)>
 {
     let (deployment_id, resolution) = resolve_held(
-        deps, model, endpoint, resolved, body_bytes, received, timing, ids,
+        deps, model, endpoint, resolved, body_bytes, received, timing, ids, priority,
     )
     .await?;
     let (ticket, view) = match resolution {
@@ -378,7 +409,10 @@ async fn admit_resolved_timed(
         Resolution::Waited(ticket, queue_wait) => (Some((ticket, *queue_wait)), None),
     };
     let max = request_limit(deps, &deployment_id)?;
-    if let Some(guard) = deps.inflight.try_guard_arc(&deployment_id, max) {
+    if let Some(guard) = deps
+        .inflight
+        .try_guard_arc_with_priority(&deployment_id, max, priority)
+    {
         // ADR 0037 §3: a waiting request's queue wait ends with its slot.
         if let Some((_, mut queue_wait)) = ticket {
             queue_wait.set(keystone_trace::Attr::Outcome(
@@ -399,14 +433,14 @@ async fn admit_resolved_timed(
             ));
         }
         None => {
-            let ticket = enter_queue(deps, &deployment_id, body_bytes)?;
+            let ticket = enter_queue(deps, &deployment_id, body_bytes, priority)?;
             (ticket, ids.span(keystone_trace::Name::QueueWait))
         }
     };
     let deadline = received + deps.inflight.waiting.limits().deadline;
     match deps
         .inflight
-        .acquire_arc(&deployment_id, max, deadline)
+        .acquire_arc_with_priority(&deployment_id, max, deadline, priority)
         .await
     {
         Some(guard) => {
@@ -511,15 +545,46 @@ pub async fn dispatch_timed(
     (keystone_adapters::answer::EngineAnswer, RequestTiming),
     (StatusCode, Json<serde_json::Value>),
 > {
-    dispatch_resolved_timed(
-        deps, endpoint, model, body, body_bytes, received, timing, ids, None,
+    dispatch_resolved_timed_with_priority(
+        deps,
+        endpoint,
+        model,
+        body,
+        body_bytes,
+        received,
+        timing,
+        ids,
+        None,
+        RequestPriority::Interactive,
+    )
+    .await
+}
+
+/// ADR 0057: as [`dispatch_timed`], under explicit `priority`.
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_timed_with_priority(
+    deps: &RouterDeps,
+    endpoint: Endpoint,
+    model: &str,
+    body: keystone_adapters::request::InferenceRequest,
+    body_bytes: usize,
+    received: tokio::time::Instant,
+    timing: RequestTiming,
+    ids: std::sync::Arc<crate::request_id::RequestIds>,
+    priority: RequestPriority,
+) -> Result<
+    (keystone_adapters::answer::EngineAnswer, RequestTiming),
+    (StatusCode, Json<serde_json::Value>),
+> {
+    dispatch_resolved_timed_with_priority(
+        deps, endpoint, model, body, body_bytes, received, timing, ids, None, priority,
     )
     .await
 }
 
 /// ADR 0041 §3: reuse the frozen deployment selected during System One validation.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn dispatch_resolved_timed(
+pub(crate) async fn dispatch_resolved_timed_with_priority(
     deps: &RouterDeps,
     endpoint: Endpoint,
     model: &str,
@@ -532,12 +597,13 @@ pub(crate) async fn dispatch_resolved_timed(
         keystone_store::deployments::DeploymentRow,
         keystone_config::effective::DeploymentApi,
     )>,
+    priority: RequestPriority,
 ) -> Result<
     (keystone_adapters::answer::EngineAnswer, RequestTiming),
     (StatusCode, Json<serde_json::Value>),
 > {
     // SPEC §10 step 1 and T19: resolve, wait if needed, take an in-flight slot.
-    let (deployment_id, guard, view) = admit_resolved_timed(
+    let (deployment_id, guard, view) = admit_resolved_timed_with_priority(
         deps,
         endpoint,
         model,
@@ -546,6 +612,7 @@ pub(crate) async fn dispatch_resolved_timed(
         &mut timing,
         &ids,
         resolved,
+        priority,
     )
     .await?;
     // ADR 0013 §10 (I3): choose an instance, open its lease and resolve its
@@ -597,7 +664,8 @@ pub(crate) async fn dispatch_resolved_timed(
             // request ID, which the forwarder sends to the engine.
             let mut observer = crate::stream::ProgressOnly::new(progress.clone())
                 .carrying(attempt.request_id())
-                .tracing(trace_headers.clone());
+                .tracing(trace_headers.clone())
+                .with_priority(priority);
             let discard = observer.discard_switch();
             // ADR 0028 §11: a request to a group's head is watched for its
             // first token; the watch holds nothing of the response.

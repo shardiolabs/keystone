@@ -1044,20 +1044,40 @@ async fn serve_server(
         .map_err(|_| unavailable())?,
     );
     supervision.supervise(video_service.spawn_sweeper_until(supervision.cancel_signal()));
+    // ADR 0057: standalone batch inference and file staging (`/v1/files`, `/v1/batches`).
+    let batch_store = keystone_store::Store::open(&config.state_dir.join("srv.sqlite3"))
+        .map_err(|_| unavailable())?;
+    let batch_files =
+        keystone_store::batch_files::BatchFileStore::open(config.state_dir.join("batch_files"))
+            .map_err(|_| unavailable())?;
+    let batch_service = Arc::new(
+        keystone_router::batches::BatchService::new(
+            Arc::new(Mutex::new(batch_store)),
+            batch_files,
+            keystone_router::batches::BatchServiceConfig {
+                callbacks: config.video_callbacks.clone(),
+                ..keystone_router::batches::BatchServiceConfig::default()
+            },
+        )
+        .map_err(|_| unavailable())?,
+    );
+    supervision.supervise(batch_service.spawn_sweeper_until(supervision.cancel_signal()));
     // ADR 0040 §12 / KTD13: both inference entrances share one shutdown
     // gate, lifecycle, activation join and metrics; only the key check differs.
     let admission = crate::shutdown::Admission::new();
-    let inference = admission.gate(keystone_router::serve_router_with_videos(
+    let inference = admission.gate(keystone_router::serve_router_with_services(
         deps.clone(),
-        video_service.clone(),
+        Some(video_service.clone()),
+        Some(batch_service.clone()),
     ));
     let playground = keystone_management::playground::router(admission.gate(
-        keystone_router::serve_router_with_videos(
+        keystone_router::serve_router_with_services(
             keystone_router::RouterDeps {
                 inference_keys: None,
                 ..deps
             },
-            video_service,
+            Some(video_service),
+            Some(batch_service),
         ),
     ));
     // SPEC §4.3: the explicit drain of an enrolled host. Owner decision 4: an

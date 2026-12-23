@@ -97,6 +97,7 @@ pub fn vllm_launch_settings() -> LaunchSettings {
         tool_call_parser: None,
         reasoning_parser: None,
         enable_sleep_mode: false,
+        priority_scheduling: false,
         extra_args: Vec::new(),
         provenance: [
             ("enable_sleep_mode".to_owned(), SettingSource::Derived),
@@ -145,6 +146,7 @@ pub fn sglang_launch_settings() -> SglangLaunchSettings {
         memory_saver: true,
         cpu_weight_backup: false,
         weight_restore: "disk_reload".into(),
+        priority_scheduling: false,
         extra_args: Vec::new(),
         provenance: [
             ("cuda_graphs", SettingSource::KeystoneDefault),

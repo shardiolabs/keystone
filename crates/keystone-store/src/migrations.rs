@@ -146,6 +146,8 @@ pub const MIGRATIONS: &[&str] = &[
     crate::engine_isolation::SCHEMA,
     // ADR 0045 §§1–3: local/Git registries and immutable imported bundle metadata.
     crate::bundles::SCHEMA,
+    // ADR 0057: durable batch files, batches, and per-item tracking.
+    crate::batch_jobs::SCHEMA,
 ];
 
 /// The newest schema version this binary knows how to read and write.
