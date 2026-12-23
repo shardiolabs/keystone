@@ -48,7 +48,7 @@ Reference: [CLI](/docs/reference/cli/), [configuration files](configuration.md),
 [data retention](../operations/data-retention.md),
 [installer options](installer.md), [exit codes and errors](errors.md).
 
-What changed in the latest release: [release notes for 0.5.2](../operations/release-notes-0.5.2.md).
+What changed in the latest release: [release notes for 0.6.0](../operations/release-notes-0.6.0.md).
 
 Keystone 0.3.0 can [prepare an engine after explicit confirmation](engines.md#prepare-an-engine).
 Manual vLLM, SGLang or TensorFold installations, llama.cpp builds and other servers

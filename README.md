@@ -116,7 +116,7 @@ keystone start standalone          # inference on 0.0.0.0:8443, API key required
 ```
 
 ```text
-keystone 0.4.0 standalone ready
+keystone 0.6.0 standalone ready
 
   Inference     0.0.0.0:8443 (API key required)
   Management    127.0.0.1:7443
@@ -241,7 +241,7 @@ keystone park deployment <name>
 ```text
 $ keystone list hosts
 NAME      STATE    ELIGIBLE   VERSION   COMPATIBILITY   GPU (FREE / TOTAL)    RAM (FREE / TOTAL)    ENGINES
-gpu-box   online   yes        0.4.0        supported       12.3 GiB / 16.0 GiB   34.2 GiB / 61.2 GiB   vllm
+gpu-box   online   yes        0.6.0        supported       12.3 GiB / 16.0 GiB   34.2 GiB / 61.2 GiB   vllm
 
 $ keystone list deployments
 NAME           STATE    READY   REVISION   HOSTS

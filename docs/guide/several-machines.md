@@ -58,7 +58,7 @@ keystone start server --config ~/server.yaml
 ```
 
 ```text
-keystone 0.4.0 server ready
+keystone 0.6.0 server ready
 
   Inference     0.0.0.0:8443 (API key required)
   Management    127.0.0.1:7443
@@ -142,7 +142,7 @@ keystone start host --config ~/host.yaml
 ```
 
 ```text
-keystone 0.4.0 host ready
+keystone 0.6.0 host ready
 
   Engines       none: run `keystone engine add <path>`
   Ingress       100.64.0.21:8444
@@ -194,7 +194,7 @@ keystone list engines
 
 ```text
 NAME      STATE    ELIGIBLE   VERSION   COMPATIBILITY   GPU (FREE / TOTAL)    RAM (FREE / TOTAL)    ENGINES
-gpu-box   online   yes        0.4.0     supported       12.6 GiB / 16.0 GiB   34.2 GiB / 61.2 GiB   vllm
+gpu-box   online   yes        0.6.0     supported       12.6 GiB / 16.0 GiB   34.2 GiB / 61.2 GiB   vllm
 HOST      PROFILE   ENGINE   VERSION   CUSTOM   DEEP PARK   STATE    DEPLOYMENTS
 gpu-box   vllm      vllm     0.31.0    no       enabled     online   -
 ```
@@ -212,14 +212,14 @@ Host doctor gpu-box: ok
   Checks          6 pass, 0 warn, 0 fail
   Online          yes
   Eligible        yes
-  Version         0.4.0
+  Version         0.6.0
   Compatibility   supported
 
 Checks
 
   enrollment              [PASS] Host enrollment is active.
   connectivity            [PASS] Host is online, reconciled, and eligible for placement.
-  version_compatibility   [PASS] Host version is compatible with the server (host 0.4.0, server 0.4.0).
+  version_compatibility   [PASS] Host version is compatible with the server (host 0.6.0, server 0.6.0).
   development_controls    [PASS] No development controls are exposed.
   memory_domains          [PASS] Observed 1 host domain(s) and 1 device domain(s).
   engine_profiles         [PASS] 1 registered engine profile(s) verified.
