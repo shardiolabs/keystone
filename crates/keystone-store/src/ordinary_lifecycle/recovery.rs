@@ -430,6 +430,19 @@ impl crate::Store {
         // SPEC §10: dispatch stays closed while a crashed session's requests may
         // still be running on the engine.
         super::retired_leases::require_settled(&tx, s, &p)?;
+        // SPEC §§6.1, 10: an async readiness probe started before a park,
+        // restore, or stop was accepted must never clear HostSession closure
+        // or reopen dispatch while that lifecycle run is open on the instance.
+        let open_run: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_runs
+              WHERE deployment_id=?1 AND instance_index=?2
+                AND state IN ('queued','running','uncertain'))",
+            params![p.deployment_id, p.instance_index],
+            |r| r.get(0),
+        )?;
+        if open_run {
+            return Err(LifecycleError::Conflict);
+        }
         // W10 gap (a): this evidence clears the host-session closure only; a
         // switch drain or an engine exit keeps the gate closed.
         crate::switch_state::clear_closure(
@@ -1075,5 +1088,60 @@ mod tests {
             ),
             Err(LifecycleError::Conflict)
         ));
+    }
+
+    // T18 T20 T33 (SPEC §§6.1, 10): an async probe arriving after a park is
+    // accepted on a Ready remote launch must neither reopen dispatch nor clear
+    // a recorded HostSession closure while the park run is open.
+    #[test]
+    fn reverify_remote_dispatch_refuses_during_open_park_and_preserves_host_closure() {
+        let (store, session, fence, execution) = ready_remote();
+        let step = execution.token.step_id.clone();
+        let now = execution.issued_at_ms + 1_000;
+        assert!(store.suspend_remote_dispatch(&session, &step).unwrap());
+        assert!(!dispatch(&store, &fence.deployment_id));
+        assert!(crate::switch_state::has_closure(
+            &store.conn,
+            &fence.deployment_id,
+            0,
+            fence.generation,
+            crate::switch_state::ClosureReason::HostSession,
+        )
+        .unwrap());
+
+        store
+            .accept_park_command(
+                &session,
+                "operator",
+                &fence.deployment_id,
+                fence.revision,
+                "park-remote",
+                now,
+                now + 60_000,
+            )
+            .unwrap();
+        let probe = RemoteReadinessEvidence {
+            binding_id: execution.binding_id.clone(),
+            incarnation: execution.incarnation.clone(),
+            identities: group(),
+            observed_at_ms: now + 10,
+            receipt: "authenticated host fresh native model probe".into(),
+        };
+        assert!(matches!(
+            store.reverify_remote_dispatch(&session, &step, &probe, now + 10),
+            Err(LifecycleError::Conflict)
+        ));
+        assert!(!dispatch(&store, &fence.deployment_id));
+        assert!(
+            crate::switch_state::has_closure(
+                &store.conn,
+                &fence.deployment_id,
+                0,
+                fence.generation,
+                crate::switch_state::ClosureReason::HostSession,
+            )
+            .unwrap(),
+            "refused reverify must not clear HostSession closure"
+        );
     }
 }
