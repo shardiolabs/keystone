@@ -1457,6 +1457,7 @@ fn extraction_startup_evidence_belongs_to_successful_extraction_launch_only() {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        host_staged_tables: false,
         kernel_build_policy: None,
     };
     let command = with_action(MemberAction::LaunchSingle(plan.clone()));
@@ -1574,6 +1575,7 @@ fn cache_salt_supported_roundtrips_and_requires_usable_launch() {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        host_staged_tables: false,
         kernel_build_policy: None,
     };
     let command = with_action(MemberAction::LaunchSingle(plan));

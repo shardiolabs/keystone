@@ -2078,7 +2078,9 @@ fn resolve_with(
     let host_staged_ple = table_cache.is_none()
         && device_sizing.is_some()
         && has_distinct_system
-        && crate::engine_policy::host_staged_tables(raw_profile.engine, &engine_args);
+        && !facts.legacy_no_host_staged_tables
+        && (facts.snapshot_host_staged_tables
+            || crate::engine_policy::host_staged_tables(raw_profile.engine, &engine_args));
     let mut disk_tables = None;
     let mut host_tables_bytes = 0_i64;
     // ADR 0029 §9: a llama.cpp launch loads the GGUF it renders (all its
@@ -2114,6 +2116,7 @@ fn resolve_with(
                 checkpoint_weights_bytes: sizing.checkpoint_weights_bytes,
                 tables,
                 cache_bytes,
+                host_staged: false,
             });
             Some(memory)
         }
@@ -2144,12 +2147,13 @@ fn resolve_with(
                 checkpoint_weights_bytes: weights,
                 tables,
                 cache_bytes,
+                host_staged: false,
             });
             Some(memory)
         }
-        // Discrete GPU host-RAM PLE staging (vLLM 0.35.0+ `qwen4_exp`
-        // `host_staged_embedding`, SGLang `--ple-offload-embedding` without
-        // `--ple-offload-backend file`): the PLE table sits in the distinct
+        // Discrete GPU host-RAM PLE staging (vLLM `qwen4_exp`
+        // `host_staged_embedding`, SGLang `--ple-offload-embedding` /
+        // `--ple-offload-backend pinned`): the PLE table sits in the distinct
         // `system` host RAM domain rather than GPU VRAM, while the full
         // checkpoint stays recorded in `disk_tables.checkpoint_weights_bytes`
         // for verification and exact snapshot re-resolution.
@@ -2163,11 +2167,24 @@ fn resolve_with(
                 0,
             )
             .ok_or_else(overflow)?;
-            host_tables_bytes = tables.bytes.clamp(0, weights.max(0));
+            let whole_share = keystone_domain::member_weights::member_weights_bytes(
+                weights,
+                facts.layout.as_ref(),
+                tensor_parallel,
+                pipeline_parallel,
+            )
+            .ok_or_else(overflow)?;
+            let max_tables = tables.bytes.clamp(0, weights.max(0));
+            host_tables_bytes = whole_share
+                .saturating_sub(memory)
+                .max(0)
+                .saturating_mul(i64::from(ranks.max(1)))
+                .min(max_tables);
             disk_tables = Some(keystone_domain::disk_tables::DiskTables {
                 checkpoint_weights_bytes: weights,
                 tables,
                 cache_bytes,
+                host_staged: true,
             });
             Some(memory)
         }
@@ -2258,13 +2275,14 @@ fn resolve_with(
             .filter(|_| !sglang_speculative)
             .map(|_| (sizing.weights_bytes, core::system_parked_limit(&host)));
         // TensorFold, llama.cpp and custom engines default to restart_only.
-        crate::deployment_defaults::default_residency(
+        crate::deployment_defaults::default_residency_with_host_tables(
             raw_profile.security.deep_park.is_enabled()
                 && !matches!(
                     raw_profile.engine,
                     Engine::Tensorfold | Engine::Llamacpp | Engine::Custom
                 ),
             discrete,
+            host_tables_bytes,
         )
     });
     // ADR 0028 §2: a group's shape and residency must fit the profile's engine.
@@ -2638,6 +2656,9 @@ fn resolve_with(
         request_deadline_ms,
     };
     core::validate_recipe_resources(&recipe, &host)?;
+    if host_tables_bytes > 0 {
+        core::check_deep_park_host_tables_room(&recipe, &host)?;
+    }
     if !facts.accepted_revision {
         core::validate_device_coverage(&recipe.resources)?;
     }

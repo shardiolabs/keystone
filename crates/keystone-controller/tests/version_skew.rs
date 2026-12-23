@@ -297,6 +297,7 @@ fn launch() -> MemberAction {
         checkpoint_tables: None,
         checkpoint_gguf: None,
         vllm_device_request_no_floor: false,
+        host_staged_tables: false,
         kernel_build_policy: None,
         startup_bytes: Some(2 << 30),
         startup_host_bytes: None,
@@ -681,7 +682,9 @@ async fn new_memory_and_graph_semantics_are_refused_before_any_host_request() {
     let h = enrolled().await;
     let mut declared = all();
     declared.retain(|c| {
-        c != capabilities::VLLM_DEVICE_REQUEST_NO_FLOOR && c != capabilities::CUDA_GRAPH_PHASES
+        c != capabilities::VLLM_DEVICE_REQUEST_NO_FLOOR
+            && c != capabilities::CUDA_GRAPH_PHASES
+            && c != capabilities::HOST_STAGED_TABLES
     });
     let own = Version::parse(BINARY_VERSION).unwrap();
     let n_minus_1 = format!("{}.{}.11", own.major, own.minor - 1);
@@ -690,12 +693,15 @@ async fn new_memory_and_graph_semantics_are_refused_before_any_host_request() {
     for missing in [
         capabilities::VLLM_DEVICE_REQUEST_NO_FLOOR,
         capabilities::CUDA_GRAPH_PHASES,
+        capabilities::HOST_STAGED_TABLES,
     ] {
         let MemberAction::LaunchSingle(mut plan) = launch() else {
             unreachable!()
         };
         if missing == capabilities::VLLM_DEVICE_REQUEST_NO_FLOOR {
             plan.vllm_device_request_no_floor = true;
+        } else if missing == capabilities::HOST_STAGED_TABLES {
+            plan.host_staged_tables = true;
         } else {
             let mut deployment: Value = serde_json::from_str(&plan.deployment_config).unwrap();
             deployment["engine_config"]["cuda_graphs"] = json!({"prefill": false, "decode": true});

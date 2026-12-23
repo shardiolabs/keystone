@@ -296,10 +296,17 @@ pub struct CheckpointFacts {
     /// snapshot no longer states. Never set for a resolution from source.
     pub member_of: Option<crate::topology::Topology>,
     /// ADR 0014 amendment A20 (owner decision 2026-10-09): the tables the
-    /// host found in the checkpoint's safetensors headers. Used only when the
-    /// engine's arguments keep them on disk
-    /// (`engine_policy::disk_table_cache_bytes`).
+    /// host found in the checkpoint's safetensors headers. Used when the
+    /// engine's arguments keep them on disk (`disk_table_cache_bytes`) or
+    /// stage them in host RAM on a discrete GPU (`host_staged_tables`).
     pub disk_tables: Option<keystone_domain::disk_tables::CheckpointTables>,
+    /// Preserves an older server/agent plan that did not deduct host-staged
+    /// tables on a discrete GPU. Never set for a new resolution.
+    pub legacy_no_host_staged_tables: bool,
+    /// A stored snapshot explicitly recorded `disk_tables.host_staged: true`;
+    /// re-resolve with host-staged tables regardless of future flag-default
+    /// changes. Never set for a resolution from source.
+    pub snapshot_host_staged_tables: bool,
     /// ADR 0029 §9: a llama.cpp launch's GGUF facts, measured by the host
     /// beside the weights (`context_fit::llamacpp::measure`): the bytes it
     /// loads and its header's cache shape. `None` for any other engine.

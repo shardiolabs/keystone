@@ -84,6 +84,7 @@ fn launch(id: &str, deployment: &str, instance: u32, generation: i64, slot: u8) 
             checkpoint_tables: None,
             checkpoint_gguf: None,
             vllm_device_request_no_floor: false,
+            host_staged_tables: false,
             kernel_build_policy: None,
             unified_total_bytes: None,
             startup_bytes: None,

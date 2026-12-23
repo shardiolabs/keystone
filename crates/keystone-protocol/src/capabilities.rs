@@ -248,6 +248,11 @@ pub const KERNEL_BUILD_PHASE_V1: &str =
 /// ADR 0051 §5: required, opt-in Linux Landlock ABI 3+ filesystem confinement
 /// (`engine_isolation: files`) via the single-threaded launcher shim.
 pub const ENGINE_ISOLATION_V1: &str = "engine_isolation_v1";
+/// Discrete-GPU host-RAM-staged PLE tables (`DiskTables.host_staged`):
+/// deducts `checkpoint_tables` from discrete GPU VRAM and charges them to the
+/// distinct `system` host RAM domain. Older hosts would charge the full
+/// checkpoint to GPU VRAM and reject or silently diverge from server sizing.
+pub const HOST_STAGED_TABLES: &str = "host_staged_tables";
 
 /// ADR 0018: bounds on the new messages' strings and lists.
 pub const MAX_REQUEST_ID: usize = 64;
@@ -360,6 +365,7 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (HELD_START_V1, Direction::ServerToHost),
     (KERNEL_BUILD_PHASE_V1, Direction::ServerToHost),
     (ENGINE_ISOLATION_V1, Direction::ServerToHost),
+    (HOST_STAGED_TABLES, Direction::ServerToHost),
 ];
 
 /// What this build's agent declares: it implements every feature it knows.
@@ -543,6 +549,9 @@ pub fn required(command: &pb::ExecuteMember) -> Vec<&'static str> {
 fn launch_feature_needs(plan: &pb::SingleLaunchPlan, needs: &mut Vec<&'static str>) {
     if plan.vllm_device_request_no_floor {
         needs.push(VLLM_DEVICE_REQUEST_NO_FLOOR);
+    }
+    if plan.host_staged_tables {
+        needs.push(HOST_STAGED_TABLES);
     }
     if cuda_graph_phases_required(&plan.deployment_config) {
         needs.push(CUDA_GRAPH_PHASES);

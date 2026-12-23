@@ -202,7 +202,7 @@ of every request). Keystone renders engine tracing from the host's
 | Tracing | `--enable-trace`, `--otlp-traces-endpoint`, `--otlp-service-name`, `--trace-modules` | reserved | Keystone renders the first three on SGLang 0.5.22 or newer when the host sets `observability.tracing.engines: on`; `--trace-modules` keeps SGLang's default ([Engine tracing](engines.md#engine-tracing)). Refused whatever the host approves, including an earlier approval of `--otlp-traces-endpoint`; `keystone engine flags` lists them as owned. |
 | Local media files | `--allow-local-media-files`, `--no-allow-local-media-files` | reserved | SGLang 1.0.0 enables local filesystem media reads by default; Keystone pins `allow_local_media_files=False`. |
 | Remote media allowlist | `--allowed-media-domains` | approval | Restricts remote HTTP(S) media downloads to named domains; requires host approval. |
-| Engine JSON configs | `--engram-config`, `--moe-ascend-ops-config` | approval | JSON configuration values that no check reads. |
+| Engine JSON configs | `--engram-config`, `--moe-ascend-ops-config` | approval | JSON configuration values (`--engram-config` is also read by host-staged PLE memory accounting on discrete GPUs; unrecognized or unparseable values disable VRAM deduction fail-closed). |
 
 **`--enable-linear-replayssm-spec`.** This option exists in SGLang 0.5.21.
 It was checked in the published wheel

@@ -100,6 +100,7 @@ fn launch_plan() -> pb::SingleLaunchPlan {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        host_staged_tables: false,
     }
 }
 

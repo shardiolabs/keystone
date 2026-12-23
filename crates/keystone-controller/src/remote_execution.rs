@@ -671,6 +671,9 @@ impl EngineAdapter for RemoteEngine {
         if plan.vllm_device_request_no_floor {
             needs.push(capabilities::VLLM_DEVICE_REQUEST_NO_FLOOR);
         }
+        if plan.host_staged_tables {
+            needs.push(capabilities::HOST_STAGED_TABLES);
+        }
         // #236: scalar graphs remain compatible with N-1; phase objects do not.
         if capabilities::cuda_graph_phases_required(&plan.deployment_config) {
             needs.push(capabilities::CUDA_GRAPH_PHASES);
@@ -1780,6 +1783,12 @@ fn remote_launch(
             keystone_domain::launch::LaunchSettings::Vllm(settings)
                 if settings.device_request_floor_pct == Some(0)
         ),
+        host_staged_tables: work
+            .effective()
+            .engine_config
+            .memory()
+            .disk_tables
+            .is_some_and(|recorded| recorded.host_staged),
         // ADR 0049 §§3, 5, 6: attach build-phase policy when the engine family
         // supports build-phase tracking and the target host negotiated
         // `kernel_build_phase_v1` + `stop_during_initialize`, including other
@@ -2184,6 +2193,7 @@ mod tests {
                 checkpoint_tables: None,
                 checkpoint_gguf: None,
                 vllm_device_request_no_floor: false,
+                host_staged_tables: false,
                 kernel_build_policy: None,
                 startup_bytes: None,
                 startup_host_bytes: None,

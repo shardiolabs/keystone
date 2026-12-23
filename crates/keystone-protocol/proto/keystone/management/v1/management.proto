@@ -686,6 +686,12 @@ message SingleLaunchPlan {
   // ADR 0014 A25 / T52: the observed unified domain capacity used by the
   // admitted fixed share. Absent on discrete cards and non-share launches.
   optional int64 unified_total_bytes = 22;
+  // ADR 0014 amendment A20 / discrete host-staged PLE tables (additive):
+  // true when `checkpoint_tables` are staged in a discrete host's `system`
+  // RAM domain rather than GPU VRAM (`DiskTables.host_staged == true`).
+  // False/absent preserves legacy full-VRAM resolution and encodes zero bytes.
+  // True requires capability `host_staged_tables`.
+  bool host_staged_tables = 23;
 }
 // ADR 0033 §§3, 6: the ports and the charge of one launch's LMCache server.
 message LmcacheGrant {
