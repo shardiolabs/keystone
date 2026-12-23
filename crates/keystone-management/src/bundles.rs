@@ -1560,6 +1560,7 @@ fn extract_variant_engine_files(
 #[allow(clippy::result_large_err)]
 async fn upload_host_install_bytes(
     host_admin: &Arc<dyn HostAdminSource>,
+    principal: &crate::ui_sessions::Principal,
     host: &str,
     bytes: &[u8],
 ) -> Result<String, Response> {
@@ -1573,10 +1574,13 @@ async fn upload_host_install_bytes(
             "hex": hex::encode(chunk),
             "complete": offset + chunk.len() == bytes.len(),
         });
-        host_admin
-            .execute(host.to_owned(), Operation::EngineInstall(payload))
-            .await
-            .map_err(|f| f.response())?;
+        crate::host_admin::execute_value(
+            host_admin.clone(),
+            principal,
+            host.to_owned(),
+            Operation::EngineInstall(payload),
+        )
+        .await?;
     }
     Ok(digest)
 }
@@ -1584,6 +1588,7 @@ async fn upload_host_install_bytes(
 async fn bundle_install_preview(
     State(state): State<Arc<BundleState>>,
     Path(id): Path<String>,
+    axum::Extension(principal): axum::Extension<crate::ui_sessions::Principal>,
     request: Request,
 ) -> Response {
     if let Err(err) = validate_bundle_id(&id) {
@@ -1622,32 +1627,36 @@ async fn bundle_install_preview(
         Err(resp) => return resp,
     };
     let spec_digest =
-        match upload_host_install_bytes(&state.host_admin, &body.host, &spec_bytes).await {
+        match upload_host_install_bytes(&state.host_admin, &principal, &body.host, &spec_bytes)
+            .await
+        {
             Ok(d) => d,
             Err(resp) => return resp,
         };
     let mut uploaded_files = Vec::with_capacity(extra_files.len());
     for (fpath, bytes) in &extra_files {
-        let digest = match upload_host_install_bytes(&state.host_admin, &body.host, bytes).await {
-            Ok(d) => d,
-            Err(resp) => return resp,
-        };
+        let digest =
+            match upload_host_install_bytes(&state.host_admin, &principal, &body.host, bytes).await
+            {
+                Ok(d) => d,
+                Err(resp) => return resp,
+            };
         uploaded_files.push(json!({"path": fpath, "digest": digest}));
     }
-    let host_plan = match state
-        .host_admin
-        .execute(
-            body.host.clone(),
-            Operation::EngineInstall(json!({
-                "action": "preview",
-                "spec_digest": spec_digest,
-                "files": uploaded_files,
-            })),
-        )
-        .await
+    let host_plan = match crate::host_admin::execute_value(
+        state.host_admin.clone(),
+        &principal,
+        body.host.clone(),
+        Operation::EngineInstall(json!({
+            "action": "preview",
+            "spec_digest": spec_digest,
+            "files": uploaded_files,
+        })),
+    )
+    .await
     {
         Ok(plan) => plan,
-        Err(failure) => return failure.response(),
+        Err(resp) => return resp,
     };
     let Some(host_plan_digest) = host_plan["digest"].as_str() else {
         return api_error(
@@ -1719,6 +1728,7 @@ async fn bundle_install_preview(
 async fn bundle_install_start(
     State(state): State<Arc<BundleState>>,
     Path(id): Path<String>,
+    axum::Extension(principal): axum::Extension<crate::ui_sessions::Principal>,
     request: Request,
 ) -> Response {
     if let Err(err) = validate_bundle_id(&id) {
@@ -1767,11 +1777,28 @@ async fn bundle_install_start(
         );
     }
 
+    let current_source_summary = retained.verified.lock.source.summary();
     let owner = state.owner.clone();
     let lookup_digest = norm_digest.as_ref().to_owned();
+    let bid = id.clone();
+    let bdigest = retained.verified.lock.bundle_digest.clone();
+    let vid = variant.id.clone();
+    let hid = host_ctx.host_id.clone();
+    let src_summary = current_source_summary.clone();
+    let now = now_ms();
+    // Atomically verify 24h expiry + binding columns and delete the single-use
+    // preview inside one Immediate transaction so concurrent starts cannot race.
     let preview = match tokio::task::spawn_blocking(move || {
         let guard = owner.lock().map_err(|_| StoreError::Conflict)?;
-        guard.store().get_bundle_install_preview(&lookup_digest)
+        guard.store().consume_bundle_install_preview(
+            &lookup_digest,
+            &bid,
+            &bdigest,
+            &vid,
+            &hid,
+            &src_summary,
+            now,
+        )
     })
     .await
     {
@@ -1779,7 +1806,7 @@ async fn bundle_install_start(
         Ok(Ok(None)) => return api_error(
             StatusCode::CONFLICT,
             "confirmation_stale",
-            "No retained bundle installation preview matches this digest; request a fresh preview",
+            "No unexpired retained bundle installation preview matches this digest, snapshot, variant, or host; request a fresh preview",
         ),
         _ => {
             return api_error(
@@ -1790,7 +1817,6 @@ async fn bundle_install_start(
         }
     };
 
-    let current_source_summary = retained.verified.lock.source.summary();
     let recomputed = bundle_install_confirmation_digest(
         &id,
         &retained.verified.lock.bundle_digest,
@@ -1800,13 +1826,7 @@ async fn bundle_install_start(
         &host_ctx.host_id,
         &preview.host_plan_digest,
     );
-    if preview.bundle_id != id
-        || preview.variant_id != variant.id
-        || preview.host_id != host_ctx.host_id
-        || preview.bundle_digest != retained.verified.lock.bundle_digest
-        || preview.source_summary != current_source_summary
-        || recomputed != norm_digest.as_ref()
-    {
+    if recomputed != norm_digest.as_ref() {
         return api_error(
             StatusCode::CONFLICT,
             "confirmation_stale",
@@ -1815,32 +1835,23 @@ async fn bundle_install_start(
     }
 
     let files: Value = serde_json::from_str(&preview.files_json).unwrap_or_else(|_| json!([]));
-    let mut started = match state
-        .host_admin
-        .execute(
-            body.host.clone(),
-            Operation::EngineInstall(json!({
-                "action": "start",
-                "digest": preview.host_plan_digest,
-                "confirm_name": preview.engine,
-                "spec_digest": preview.spec_digest,
-                "files": files,
-            })),
-        )
-        .await
+    let mut started = match crate::host_admin::execute_value(
+        state.host_admin.clone(),
+        &principal,
+        body.host.clone(),
+        Operation::EngineInstall(json!({
+            "action": "start",
+            "digest": preview.host_plan_digest,
+            "confirm_name": preview.engine,
+            "spec_digest": preview.spec_digest,
+            "files": files,
+        })),
+    )
+    .await
     {
         Ok(res) => res,
-        Err(failure) => return failure.response(),
+        Err(resp) => return resp,
     };
-
-    let owner = state.owner.clone();
-    let del_digest = preview.digest.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        if let Ok(guard) = owner.lock() {
-            let _ = guard.store().delete_bundle_install_preview(&del_digest);
-        }
-    })
-    .await;
 
     let disclosure = bundle_standard_install_disclosure(&id, &current_source_summary);
     if let Some(obj) = started.as_object_mut() {
@@ -1853,7 +1864,7 @@ async fn bundle_install_start(
         obj.insert("source_summary".into(), json!(current_source_summary));
         obj.insert("disclosure".into(), json!(disclosure));
     }
-    Json(started).into_response()
+    (StatusCode::ACCEPTED, Json(started)).into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -2552,13 +2563,13 @@ async fn build_bundle_plan(
             .derived_approvals
             .paths
             .iter()
-            .filter(|p| !prof.approved_paths.contains(p.as_str()))
+            .filter(|p| !path_approved(&prof.approved_paths, p))
             .collect();
         let missing_env: Vec<&String> = locked_variant
             .derived_approvals
             .env
             .iter()
-            .filter(|e| !prof.approved_env.contains(e.as_str()))
+            .filter(|e| !env_approved(&prof.approved_env, e))
             .collect();
         let missing_remote =
             locked_variant.derived_approvals.remote_code && !prof.allow_remote_code;
@@ -2828,5 +2839,68 @@ async fn evaluate_bundle_fit(
             "reason": "fit_unavailable",
             "limit": null,
         }),
+    }
+}
+
+/// Honor trailing-`*` globs in `approved_env` while never treating
+/// Keystone-owned names as approved (matching `keystone_config::engine_env`).
+fn env_approved(approved: &BTreeSet<String>, name: &str) -> bool {
+    if keystone_config::engine_env::is_owned(name) {
+        return false;
+    }
+    approved.iter().any(|pat| {
+        if let Some(prefix) = pat.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else {
+            pat == name
+        }
+    })
+}
+
+/// Match `approved_paths` by exact string or clean directory prefix while
+/// rejecting `..` components on either side (note: portable bundle paths are
+/// relative whereas host `approved_paths` are absolute).
+fn path_approved(approved: &BTreeSet<String>, candidate: &str) -> bool {
+    let cand_path = std::path::Path::new(candidate);
+    if cand_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    approved.iter().any(|root| {
+        let root_path = std::path::Path::new(root);
+        !root_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            && (root == candidate || cand_path.starts_with(root_path))
+    })
+}
+
+#[cfg(test)]
+mod approval_matching_tests {
+    use super::*;
+
+    #[test]
+    fn env_and_path_approval_matching_respects_owned_names_and_parent_dir() {
+        let envs: BTreeSet<String> = ["VLLM_*", "K*", "P*", "EXACT_VAR"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(env_approved(&envs, "VLLM_LOGGING_LEVEL"));
+        assert!(env_approved(&envs, "EXACT_VAR"));
+        assert!(!env_approved(&envs, "OTHER_VAR"));
+        // Keystone-owned names are never approved even under wide globs.
+        assert!(!env_approved(&envs, "KEYSTONE_TOKEN"));
+        assert!(!env_approved(&envs, "PATH"));
+
+        let paths: BTreeSet<String> = ["/opt/models", "models", "/bad/../root"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(path_approved(&paths, "/opt/models/qwen"));
+        assert!(path_approved(&paths, "models/sub"));
+        assert!(!path_approved(&paths, "models/../../etc/passwd"));
+        assert!(!path_approved(&paths, "/bad/../root/file"));
     }
 }

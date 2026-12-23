@@ -15,7 +15,8 @@
 //! (matching `status deployment` and `inspect host`), even when checks report
 //! `warn` or `fail`; scripts should inspect `--format json` `.status`. Fails
 //! non-zero when the host is not found (`not_found`, exit 2), management is
-//! unreachable (exit 13), or authentication fails (exit 3).
+//! unreachable or answers HTTP 503 (`management_unavailable`, exit 13), or
+//! authentication fails (`unauthorized`, exit 3).
 
 use serde_json::{json, Value};
 

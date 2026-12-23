@@ -135,6 +135,28 @@ impl Failure {
     }
 }
 
+/// Run a host-admin operation under the same ADR 0040 §6 revocation boundary as
+/// [`execute`], returning the JSON payload so composite callers (such as bundle
+/// installation preview/start) can inspect or wrap it.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn execute_value(
+    source: Arc<dyn HostAdminSource>,
+    principal: &crate::ui_sessions::Principal,
+    host: String,
+    operation: Operation,
+) -> Result<Value, Response> {
+    let work = tokio::spawn(async move { source.execute(host, operation).await });
+    tokio::select! {
+        biased;
+        _ = principal.revoked() => Err(crate::error(StatusCode::UNAUTHORIZED, "unauthenticated", false)),
+        result = work => match result {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(failure)) => Err(failure.response()),
+            Err(_) => Err(crate::error(StatusCode::INTERNAL_SERVER_ERROR, "internal", false)),
+        },
+    }
+}
+
 pub(crate) async fn execute(
     source: Arc<dyn HostAdminSource>,
     principal: crate::ui_sessions::Principal,
@@ -148,16 +170,9 @@ pub(crate) async fn execute(
     } else {
         StatusCode::OK
     };
-    // ADR 0040 §6 / KTD7: revocation ends the wait, not a dispatched operation.
-    let work = tokio::spawn(async move { source.execute(host, operation).await });
-    tokio::select! {
-        biased;
-        _ = principal.revoked() => crate::error(StatusCode::UNAUTHORIZED, "unauthenticated", false),
-        result = work => match result {
-            Ok(Ok(value)) => (status, Json(value)).into_response(),
-            Ok(Err(failure)) => failure.response(),
-            Err(_) => crate::error(StatusCode::INTERNAL_SERVER_ERROR, "internal", false),
-        },
+    match execute_value(source, &principal, host, operation).await {
+        Ok(value) => (status, Json(value)).into_response(),
+        Err(response) => response,
     }
 }
 

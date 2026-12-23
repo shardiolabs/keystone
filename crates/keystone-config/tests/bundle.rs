@@ -370,6 +370,22 @@ fn rejects_non_portable_deployments_and_disallowed_git_transports() {
         assert_eq!(err.code, expected_code, "for {yaml}");
     }
 
+    // Model names containing literal `..` (not a `..` parent component) remain portable.
+    files.insert(
+        "deployment.yaml".to_owned(),
+        b"name: ok\nengine: vllm\nmodel:\n  path: qwen-v1..2\n".to_vec(),
+    );
+    let ok_content = build_content_json(&files);
+    verify_bundle_payload(&manifest_bytes, &ok_content, &files, |d| {
+        BundleProvenance::Local {
+            content_digest: d,
+            attribution_repository: None,
+            observed_git_head: None,
+            observed_git_dirty: None,
+        }
+    })
+    .expect("literal .. inside filename component must not be rejected as parent escape");
+
     // Reserved filename `bundle.lock.json` is rejected in content.json.
     let reserved_lock = serde_json::json!([
         {"path": "bundle.lock.json", "bytes": 2, "sha256": "a".repeat(64)}

@@ -125,8 +125,12 @@ fn openat_dir(parent: &File, name: &str) -> Result<File, BundleError> {
         let err = io::Error::last_os_error();
         let code = if err.raw_os_error() == Some(libc::ELOOP) {
             "bundle_symlink_refused"
-        } else {
+        } else if err.kind() == io::ErrorKind::NotFound {
+            "not_found"
+        } else if err.raw_os_error() == Some(libc::ENOTDIR) {
             "unsafe_bundle_entry"
+        } else {
+            "local_source_unreadable"
         };
         return Err(BundleError::new(
             code,
@@ -1507,10 +1511,13 @@ fn write_private_file_under(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
+const STALE_STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+
 fn sweep_stale_staging_dirs(snapshots_root: &Path) {
     let Ok(entries) = fs::read_dir(snapshots_root) else {
         return;
     };
+    let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -1521,9 +1528,50 @@ fn sweep_stale_staging_dirs(snapshots_root: &Path) {
         }
         if let Ok(meta) = fs::symlink_metadata(entry.path()) {
             if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
-                let _ = fs::remove_dir_all(entry.path());
+                // Only sweep staging directories older than 1 hour so concurrent
+                // imports never remove an active sibling's staging directory.
+                let is_stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= STALE_STAGING_MAX_AGE);
+                if is_stale {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
             }
         }
+    }
+}
+
+/// Classify corruption errors that `write_immutable_snapshot` may safely
+/// recover from by replacing an existing content snapshot atomically.
+///
+/// Symlink/hardlink/type-substitution refusals (`bundle_symlink_refused`,
+/// `bundle_hardlink_refused`, `unsafe_bundle_entry`) and transient/permission
+/// I/O errors (`snapshot_io_error`, `local_source_unreadable`) stay fail-closed
+/// so tampering or transient I/O faults never silently delete state.
+fn is_recoverable_snapshot_corruption(err: &BundleError) -> bool {
+    matches!(
+        err.code,
+        "bundle_snapshot_corrupt"
+            | "bundle_content_mismatch"
+            | "not_found"
+            | "invalid_bundle"
+            | "invalid_content_manifest"
+            | "bundle_manifest_too_large"
+            | "bundle_payload_too_large"
+            | "bundle_payload_too_many_files"
+    )
+}
+
+fn map_snapshot_open_err(err: BundleError, context: String) -> BundleError {
+    if matches!(
+        err.code,
+        "not_found" | "unsafe_bundle_entry" | "bundle_symlink_refused"
+    ) {
+        BundleError::new("bundle_snapshot_corrupt", context)
+    } else {
+        BundleError::new("snapshot_io_error", format!("{context}: {}", err.message))
     }
 }
 
@@ -1580,8 +1628,10 @@ pub fn write_immutable_snapshot(
     sweep_stale_staging_dirs(&snapshots_root);
     let final_dir = snapshots_root.join(hex_digest);
 
-    // If an existing content snapshot is present, verify it; if corrupt, remove
-    // and replace atomically so corruption cannot permanently block re-import.
+    // If an existing content snapshot is present, verify it; only remove and
+    // replace atomically when verification proves corruption (content/missing/
+    // invalid/unsafe-entry errors), never on transient I/O errors that could
+    // disrupt another live reader.
     let existing_valid = if fs::symlink_metadata(&final_dir).is_ok() {
         match verify_and_read_snapshot(
             state_dir,
@@ -1590,10 +1640,11 @@ pub fn write_immutable_snapshot(
             &verified.lock.source,
         ) {
             Ok(_) => true,
-            Err(_) => {
+            Err(err) if is_recoverable_snapshot_corruption(&err) => {
                 let _ = remove_snapshot_dir(state_dir, &snapshot_rel);
                 false
             }
+            Err(err) => return Err(err),
         }
     } else {
         false
@@ -1657,27 +1708,37 @@ pub fn verify_and_read_snapshot(
 ) -> Result<RetainedSnapshot, BundleError> {
     let hex = validate_snapshot_rel(snapshot_rel)?;
     // Walk `bundles` -> `snapshots` -> `<hex>` with O_NOFOLLOW at every component.
-    let state_fd = open_root_dir(state_dir).map_err(|_| {
-        BundleError::new(
-            "bundle_snapshot_corrupt",
-            "state directory is unavailable or unsafe",
-        )
+    // A missing/unreadable state directory is an I/O error (`snapshot_io_error`);
+    // missing or non-directory snapshot entries under `state_dir` are
+    // `bundle_snapshot_corrupt` while EACCES/EIO stay `snapshot_io_error`.
+    let state_fd = open_root_dir(state_dir).map_err(|e| {
+        if e.code == "bundle_symlink_refused" {
+            BundleError::new(
+                "bundle_snapshot_corrupt",
+                "state directory is a symlink and cannot safely host snapshots",
+            )
+        } else {
+            BundleError::new(
+                "snapshot_io_error",
+                format!("state directory is unavailable: {}", e.message),
+            )
+        }
     })?;
-    let bundles_fd = openat_dir(&state_fd, "bundles").map_err(|_| {
-        BundleError::new(
-            "bundle_snapshot_corrupt",
+    let bundles_fd = openat_dir(&state_fd, "bundles").map_err(|e| {
+        map_snapshot_open_err(
+            e,
             format!("retained bundle snapshot is unavailable: {snapshot_rel}"),
         )
     })?;
-    let snapshots_fd = openat_dir(&bundles_fd, "snapshots").map_err(|_| {
-        BundleError::new(
-            "bundle_snapshot_corrupt",
+    let snapshots_fd = openat_dir(&bundles_fd, "snapshots").map_err(|e| {
+        map_snapshot_open_err(
+            e,
             format!("retained bundle snapshot is unavailable: {snapshot_rel}"),
         )
     })?;
-    let root_dir = openat_dir(&snapshots_fd, hex).map_err(|_| {
-        BundleError::new(
-            "bundle_snapshot_corrupt",
+    let root_dir = openat_dir(&snapshots_fd, hex).map_err(|e| {
+        map_snapshot_open_err(
+            e,
             format!("retained bundle snapshot is unavailable: {snapshot_rel}"),
         )
     })?;

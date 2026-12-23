@@ -214,6 +214,26 @@ Host doctor gpu-box: ok
   Eligible        yes
   Version         0.4.0
   Compatibility   supported
+
+Checks
+
+  enrollment              [PASS] Host enrollment is active.
+  connectivity            [PASS] Host is online, reconciled, and eligible for placement.
+  version_compatibility   [PASS] Host version is compatible with the server (host 0.4.0, server 0.4.0).
+  development_controls    [PASS] No development controls are exposed.
+  memory_domains          [PASS] Observed 1 host domain(s) and 1 device domain(s).
+  engine_profiles         [PASS] 1 registered engine profile(s) verified.
+
+Memory domains
+
+  host    host: 48.0 GiB free / 64.0 GiB total (host)
+  gpu-0   device: 22.0 GiB free / 24.0 GiB total (GPU-1234)
+
+Engine profiles
+
+  vllm   vllm 0.35.0 (fingerprint: measured)
+
+Non-destructive check only; park/restore and live engine qualification require explicit operations.
 ```
 
 `keystone doctor host <name>` inspects the host's published inventory
@@ -221,8 +241,9 @@ Host doctor gpu-box: ok
 domains, registered engine fingerprints, group networking, and tracing) without
 starting engines or mutating state. Like `status` and `inspect`, it exits `0`
 when the report succeeds (even when checks report `warn` or `fail`), and
-exits non-zero when the host is not found or the management API cannot be
-reached; pass `--format json` in scripts to check `.status`.
+exits non-zero when the host is not found (exit `2`), authentication fails
+(exit `3`), or the management API is unreachable or returns HTTP 503 (exit
+`13`); pass `--format json` in scripts to check `.status`.
 
 ### Starting held and resuming explicitly
 

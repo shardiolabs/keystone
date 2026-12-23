@@ -563,7 +563,7 @@ async fn registries_bundle_import_plan_disclosure_deploy_and_grant_default_deny(
     assert_eq!(st, StatusCode::CONFLICT, "{stale_inst}");
     assert_eq!(stale_inst["error"]["code"], "confirmation_stale");
 
-    // Exact bundle-bound digest + multi-part phrase starts the install job via host_admin.
+    // Exact bundle-bound digest + multi-part phrase starts the install job via host_admin (202 Accepted).
     let (st, started) = call_json(
         &router,
         Method::POST,
@@ -577,13 +577,30 @@ async fn registries_bundle_import_plan_disclosure_deploy_and_grant_default_deny(
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::OK, "{started}");
+    assert_eq!(st, StatusCode::ACCEPTED, "{started}");
     assert_eq!(started["operation_id"], "op-bundle-install-1");
     assert_eq!(mock_host_admin.starts.lock().unwrap().len(), 1);
     assert_eq!(
         mock_host_admin.starts.lock().unwrap()[0]["confirm_name"],
         "vllm"
     );
+
+    // Reusing the already-consumed single-use preview digest is refused (409 confirmation_stale).
+    let (st, replay_err) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{encoded_id}/install"),
+        ADMIN,
+        Some(json!({
+            "host": "standalone",
+            "variant": "x86-discrete",
+            "digest": install_digest,
+            "confirm_phrase": "vllm:example-publisher/model-small",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{replay_err}");
+    assert_eq!(replay_err["error"]["code"], "confirmation_stale");
 
     // 4b. Engine-inputs handoff also carries disclosure + multi-part confirm_phrase.
     let (st, inputs) = call_json(
@@ -965,12 +982,13 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
     inst.check(keystone_config::effective::InstallationDrift::Warn);
     assert_eq!(inst.view()["state"], "measured");
 
-    // 2c. I5: Approvals configured under `runtime_profiles.<name>.security.*` satisfy
-    // `approvals_requested` without false missing-approval flags.
+    // 2c. I5 + N5: Approvals configured under `runtime_profiles.<name>.security.*`
+    // (including trailing-`*` env globs like `VLLM_*`) satisfy `approvals_requested`
+    // without false missing-approval flags.
     host_doc.write().unwrap()["runtime_profiles"]["local"]["security"] = json!({
         "approved_options": ["--max-num-seqs"],
         "approved_paths": [],
-        "approved_env": ["VLLM_LOGGING_LEVEL"],
+        "approved_env": ["VLLM_*"],
         "trust_remote_code": true,
     });
     let approved_bundle_dir = dir.path().join("approved-bundle");
