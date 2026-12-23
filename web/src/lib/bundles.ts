@@ -289,6 +289,55 @@ export interface BundlePlanView {
   };
 }
 
+export interface HostInstallDownload {
+  origin: string;
+  identity: string;
+  bytes: number | null;
+  expected_sha256: string | null;
+  hash_status: string;
+  destination: string;
+}
+
+export interface HostInstallInvocation {
+  argv: string[];
+  cwd: string;
+  env: Record<string, string>;
+}
+
+export interface HostInstallPatch {
+  path: string;
+  sha256: string;
+  strip: number;
+  targets: string[];
+}
+
+export interface HostInstallLimits {
+  memory: number;
+  swap: number;
+  cpus: number;
+  timeout: number;
+  disk: number;
+  processes: number;
+}
+
+export interface HostInstallPlan {
+  schema_version?: number;
+  spec_digest?: string;
+  operation?: string | null;
+  lock_digest?: string | null;
+  mode?: string;
+  destination?: string;
+  downloads?: HostInstallDownload[];
+  invocations?: HostInstallInvocation[];
+  patches?: HostInstallPatch[];
+  limits?: HostInstallLimits;
+  memory_enforcement?: string;
+  network_during_build?: boolean;
+  dependency_resolution?: string;
+  warnings?: string[];
+  digest?: string;
+}
+
 export interface BundleInstallPreviewResponse {
   digest: string;
   host_digest: string;
@@ -304,7 +353,7 @@ export interface BundleInstallPreviewResponse {
   source_summary: string;
   disclosure: string;
   confirm_phrase: string;
-  plan: Record<string, unknown>;
+  plan: HostInstallPlan;
 }
 
 export interface BundleInstallStartResponse {
@@ -502,6 +551,7 @@ export async function deployBundle(
     confirm: string;
     deployment_name?: string;
     activate: boolean;
+    idempotency_key?: string;
   },
 ): Promise<BundleDeployResponse> {
   return request<BundleDeployResponse>(BUNDLES.deploy(id), {
@@ -516,6 +566,7 @@ export async function deployBundle(
           ? input.deployment_name.trim()
           : null,
       activate: input.activate,
+      idempotency_key: input.idempotency_key ?? null,
     },
   });
 }

@@ -1,9 +1,11 @@
 // T80, T81, T82 / ADR 0045 (S7): shared Web UI for registries & bundles.
 // Verifies unsigned & provenance display, cross-registry collision preservation,
-// inert rendering of hostile markup/images (no auto-fetch, no HTML injection),
-// outside_keystone deploy/install refusal, evidence limitations, and three
-// strictly separate confirmation flows (install, register-and-approve, deploy).
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+// inert rendering of hostile markup/images across both list and detail views,
+// full ADR 0044 §3 InstallPlan fields in Step 1 confirmation, real `planned`
+// install state polling & empty-body cancel, unmount/switch cleanup, explicit
+// replacement confirmation, idempotent deploy retry, confirmation_stale
+// invalidation, dirty-input gating, and outside_keystone refusal.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { button, dialog, open, role, setUp, snapshotWith, tearDown, tick } from './fixtures';
 import { json, managementError } from './helpers';
 
@@ -77,6 +79,53 @@ function sampleEngine() {
   };
 }
 
+function sampleHostInstallPlan(extraWarnings: string[] = []) {
+  return {
+    schema_version: 1,
+    spec_digest: '2'.repeat(64),
+    mode: 'standard',
+    destination: '/home/owner/.local/share/keystone/engine-installs/01JTEST',
+    downloads: [
+      {
+        origin: 'https://pypi.org/simple',
+        identity: 'vllm==0.35.0',
+        bytes: 524_288_000,
+        expected_sha256: 'e'.repeat(64),
+        hash_status: 'pinned',
+        destination: 'wheels/vllm.whl',
+      },
+    ],
+    patches: [
+      {
+        path: 'patches/fix.patch',
+        sha256: 'f'.repeat(64),
+        strip: 1,
+        targets: ['vllm/worker.py'],
+      },
+    ],
+    invocations: [
+      {
+        argv: ['/usr/bin/python3', '-m', 'pip', 'install', 'vllm==0.35.0'],
+        cwd: '/home/owner/.local/share/keystone/engine-installs/01JTEST',
+        env: { PIP_DISABLE_PIP_VERSION_CHECK: '1' },
+      },
+    ],
+    limits: {
+      memory: 8 * 1024 * 1024 * 1024,
+      swap: 0,
+      cpus: 2,
+      timeout: 1800,
+      disk: 16 * 1024 * 1024 * 1024,
+      processes: 256,
+    },
+    memory_enforcement: 'cgroup_v2',
+    network_during_build: true,
+    dependency_resolution: 'standard_index',
+    warnings: ['cgroup memory ceiling unavailable; running with bounded parallelism only', ...extraWarnings],
+    digest: 'sha256:' + 'f'.repeat(64),
+  };
+}
+
 function samplePlan(overrides: Partial<Record<string, unknown>> = {}) {
   return {
     plan_digest: 'sha256:' + '1'.repeat(64),
@@ -124,7 +173,7 @@ function samplePlan(overrides: Partial<Record<string, unknown>> = {}) {
       unsigned: true,
       source_summary: 'git https://example.org/bundles.git@1cfa9a720891',
       disclosure:
-        'Standard mode runs build code from bundle example/small as the host user with access to that user\'s files and Keystone\'s own credentials. Source: git https://example.org/bundles.git@1cfa9a720891. Trust status: unsigned.',
+        "Standard mode runs build code from bundle example/small as the host user with access to that user's files and Keystone's own credentials. Source: git https://example.org/bundles.git@1cfa9a720891. Trust status: unsigned.",
       confirm_phrase: 'vllm:example/small',
       command: 'keystone engine install --bundle example/small --variant x86-discrete --host lab',
     },
@@ -155,7 +204,7 @@ function samplePlan(overrides: Partial<Record<string, unknown>> = {}) {
       catalog_path: 'evidence/drafters.yaml',
       catalog_sha256: '3'.repeat(64),
       disclaimer:
-        'A content hash authenticates the recorded claim\'s bytes, not whether the experiment ran or quality approval.',
+        "A content hash authenticates the recorded claim's bytes, not whether the experiment ran or quality approval.",
       measurements: [
         {
           id: 'm1',
@@ -200,8 +249,8 @@ beforeEach(setUp);
 afterEach(tearDown);
 
 describe('bundles and registries screen (ADR 0045 S7)', () => {
-  it('renders unsigned provenance, collisions, and hostile text strictly as inert text without remote fetches', async () => {
-    const hostileDesc =
+  it('renders unsigned provenance, collisions, and hostile text strictly as inert text across list and detail views', async () => {
+    const hostile =
       '<script>window.__xss=1</script><img src="https://evil.example/pixel.png">![track](https://evil.example/md.png)';
     const api = role({
       snapshots: [snapshotWith([])],
@@ -211,7 +260,21 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
         if (call.url === '/management/v1/registries') return json({ registries: sampleRegistries() });
         if (call.url === '/management/v1/bundles') {
           return json({
-            imported: [],
+            imported: [
+              {
+                id: 'example/small',
+                registry_name: 'official-git',
+                source_kind: 'git',
+                bundle_digest: DIGEST_A,
+                manifest_sha256: 'e'.repeat(64),
+                unsigned: true,
+                publisher_claim: `pub-${hostile}`,
+                description: `desc-${hostile}`,
+                source: { kind: 'git', repository: 'https://example.org/bundles.git', commit: '1cfa9a72' },
+                variants: [{ id: 'x86-discrete', management: 'managed' }],
+                imported_at_ms: Date.now() - 10_000,
+              },
+            ],
             discovered: [
               {
                 selector: 'official-git/example/small',
@@ -225,7 +288,7 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
                 id: 'example/small',
                 path: 'small',
                 publisher_claim: '<b>evil-pub</b>',
-                description: hostileDesc,
+                description: hostile,
                 bundle_digest: DIGEST_A,
                 unsigned: true,
                 has_managed_variant: true,
@@ -275,6 +338,56 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
             ],
           });
         }
+        if (call.url === '/management/v1/bundles/example%2Fsmall/plan') {
+          return json({
+            plan: samplePlan({
+              publisher_claim: `plan-pub-${hostile}`,
+              evidence: {
+                catalog_path: 'evidence/drafters.yaml',
+                catalog_sha256: '3'.repeat(64),
+                disclaimer: `disclaimer-${hostile}`,
+                measurements: [
+                  {
+                    id: 'm1',
+                    engine: 'vllm',
+                    engine_build: '0.35.0',
+                    method: 'none',
+                    availability: 'measured_only',
+                    native_only: true,
+                    target_hf: 'example/small',
+                    device: 'RTX 4090',
+                    context: '4096',
+                    concurrency: 1,
+                    workload: 'chat',
+                    uncertainty: '±2%',
+                    quality: 'unknown',
+                    source: 'lab',
+                    variant_mismatches: [`mismatch-${hostile}`],
+                  },
+                ],
+              },
+            }),
+          });
+        }
+        if (call.url === '/management/v1/bundles/example%2Fsmall/install/preview') {
+          return json({
+            digest: INSTALL_DIGEST,
+            host_digest: 'sha256:' + 'f'.repeat(64),
+            bundle_id: 'example/small',
+            bundle_digest: DIGEST_A,
+            variant: 'x86-discrete',
+            host: 'lab',
+            engine: 'vllm',
+            spec_path: 'engine.yaml',
+            unsigned: true,
+            publisher_claim: 'example',
+            source: { kind: 'git', repository: 'https://example.org/bundles.git', commit: '1cfa9a72' },
+            source_summary: 'git https://example.org/bundles.git@1cfa9a72',
+            disclosure: `disclosure-${hostile}`,
+            confirm_phrase: 'vllm:example/small',
+            plan: sampleHostInstallPlan([`warn-${hostile}`]),
+          });
+        }
       },
     });
 
@@ -283,20 +396,29 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
     // Unsigned status, collision notice, stale local listing & CLI guidance shown.
     expect(document.body.textContent).toContain('unsigned');
     expect(document.body.textContent).toContain('Cross-registry bundle ID collisions (never merged)');
-    expect(document.body.textContent).toContain('official-git');
-    expect(document.body.textContent).toContain('local-dev');
     expect(document.body.textContent).toContain('keystone registry refresh local-dev');
     expect(document.body.textContent).toContain('keystone bundle add local-dev/example/small');
 
-    // Hostile HTML/markdown is inert text: zero injected <script> or remote <img> elements,
-    // and zero requests to evil.example!
-    expect(document.body.textContent).toContain('<script>window.__xss=1</script>');
-    expect(document.querySelectorAll('main script')).toHaveLength(0);
-    expect(document.querySelectorAll('main img[src*="evil.example"]')).toHaveLength(0);
+    // Also route hostile text through BundleDetail plan & install preview modal.
+    button('Plan & act').click();
+    await tick();
+    button('Plan bundle').click();
+    await tick();
+    button('Preview engine install').click();
+    await tick();
+
+    // Hostile HTML/markdown is strictly inert text across both list and detail:
+    // zero injected <script> or remote <img> elements and zero requests to evil.example!
+    expect(document.body.textContent).toContain('disclaimer-<script>window.__xss=1</script>');
+    expect(dialog().textContent).toContain('warn-<script>window.__xss=1</script>');
+    expect(document.querySelectorAll('main script, dialog script')).toHaveLength(0);
+    expect(document.querySelectorAll('main img[src*="evil.example"], dialog img[src*="evil.example"]')).toHaveLength(0);
     expect(api.calls.some((c) => c.url.includes('evil.example'))).toBe(false);
   });
 
-  it('enforces three separate confirmation flows: install (typed phrase), register handoff, and deploy (plan digest)', async () => {
+  it('enforces three separate confirmation flows, full InstallPlan preview, planned->installed polling, dirty-input gating, and stale/idempotent deploy', async () => {
+    vi.useFakeTimers();
+    let pollCount = 0;
     let deployAttempt = 0;
     const api = role({
       snapshots: [snapshotWith([])],
@@ -371,19 +493,15 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
             source: { kind: 'git', repository: 'https://example.org/bundles.git', commit: '1cfa9a72' },
             source_summary: 'git https://example.org/bundles.git@1cfa9a72',
             disclosure:
-              'Standard mode runs build code from bundle example/small as the host user with access to that user\'s files and Keystone\'s own credentials. Source: git https://example.org/bundles.git@1cfa9a72. Trust status: unsigned.',
+              "Standard mode runs build code from bundle example/small as the host user with access to that user's files and Keystone's own credentials. Source: git https://example.org/bundles.git@1cfa9a72. Trust status: unsigned.",
             confirm_phrase: 'vllm:example/small',
-            plan: {
-              engine: 'vllm',
-              mode: 'standard',
-              warnings: ['cgroup memory ceiling unavailable; running with bounded parallelism only'],
-            },
+            plan: sampleHostInstallPlan(),
           });
         }
         if (call.url === '/management/v1/bundles/example%2Fsmall/install' && call.method === 'POST') {
           return json({
             operation_id: 'op-install-1',
-            state: 'running',
+            state: 'planned',
             engine: 'vllm',
             bundle_id: 'example/small',
             bundle_digest: DIGEST_A,
@@ -393,17 +511,30 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
           });
         }
         if (call.url === '/management/v1/operations/op-install-1?host=lab' && call.method === 'GET') {
+          pollCount += 1;
+          if (pollCount === 1) {
+            // Real initial persisted state is `planned`: polling must continue and Cancel must appear!
+            return json({ operation_id: 'op-install-1', state: 'planned' });
+          }
+          if (pollCount === 2) {
+            return json({ operation_id: 'op-install-1', state: 'downloading' });
+          }
           return json({
             operation_id: 'op-install-1',
             state: 'installed',
             registration_available: true,
-            registration_command: "keystone engine add '/home/owner/.local/share/keystone/engine-installs/op-install-1/venv' --name engine-op-install-1",
+            registration_command:
+              "keystone engine add '/home/owner/.local/share/keystone/engine-installs/op-install-1/venv' --name engine-op-install-1",
             registration_instructions: 'Run on the installation host as the installation user.',
           });
         }
         if (call.url === '/management/v1/bundles/example%2Fsmall/deploy' && call.method === 'POST') {
           deployAttempt += 1;
           if (deployAttempt === 1) {
+            // Lost network response: retry must reuse the EXACT same idempotency_key!
+            return Promise.reject(new TypeError('Failed to fetch'));
+          }
+          if (deployAttempt === 2) {
             return managementError(409, 'confirmation_stale');
           }
           return json(
@@ -439,7 +570,7 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
     expect(document.body.textContent).toContain('A licence declaration does not grant access to gated weights.');
     expect(document.body.textContent).toContain('Open Engines page to register and approve');
 
-    // Step 1: Preview engine install -> typed confirmation requires FULL <engine>:<bundle_id>.
+    // Step 1: Preview engine install -> full ADR 0044 §3 InstallPlan fields + typed <engine>:<bundle_id>.
     button('Preview engine install').click();
     await tick();
     const installDlg = dialog();
@@ -447,6 +578,13 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
     expect(installDlg.textContent).toContain('credentials');
     expect(installDlg.textContent).toContain('unsigned');
     expect(installDlg.textContent).toContain('vllm:example/small');
+    expect(installDlg.textContent).toContain('/home/owner/.local/share/keystone/engine-installs/01JTEST');
+    expect(installDlg.textContent).toContain('vllm==0.35.0');
+    expect(installDlg.textContent).toContain('https://pypi.org/simple');
+    expect(installDlg.textContent).toContain('patches/fix.patch');
+    expect(installDlg.textContent).toContain('/usr/bin/python3 -m pip install vllm==0.35.0');
+    expect(installDlg.textContent).toContain('cgroup_v2');
+    expect(installDlg.textContent).toContain('standard_index');
     expect(installDlg.textContent).toContain('bounded parallelism only');
 
     const startBtn = button('Start engine install', installDlg);
@@ -477,50 +615,328 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
     });
     expect(api.posts().some((p) => p.url.endsWith('/deploy'))).toBe(false);
     expect(api.posts().some((p) => p.url.includes('/engines'))).toBe(false);
-    expect(document.body.textContent).toContain('op-install-1');
+
+    // First poll saw `planned` -> stays active and shows Cancel install!
+    expect(document.body.textContent).toContain('planned');
+    expect(button('Cancel install').disabled).toBe(false);
+
+    // Advance timer: downloading -> installed with registration handoff!
+    await vi.advanceTimersByTimeAsync(3000);
+    await tick();
+    expect(document.body.textContent).toContain('downloading');
+    await vi.advanceTimersByTimeAsync(3000);
+    await tick();
     expect(document.body.textContent).toContain('installed');
     expect(document.body.textContent).toContain('keystone engine add');
 
-    // Step 3: Separate Deploy confirmation dialog bound to plan.deploy_digest.
-    button('Review & confirm deploy').click();
+    // Mutating a plan input after planning disables BOTH Preview engine install & Review & confirm deploy!
+    const activateCheckbox = document.querySelector<HTMLInputElement>('article.detail input[type="checkbox"]')!;
+    activateCheckbox.checked = true;
+    activateCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
     await tick();
-    const deployDlg = dialog();
-    expect(deployDlg.textContent).toContain(DEPLOY_DIGEST);
-    expect(deployDlg.textContent).toContain('vllm-035');
-    button('Deploy stopped', deployDlg).click();
-    await tick();
+    expect(button('Preview engine install').disabled).toBe(true);
+    expect(button('Review & confirm deploy').disabled).toBe(true);
 
-    // First attempt returns 409 confirmation_stale; UI surfaces refusal cleanly.
-    expect(document.body.textContent).toContain('server says confirmation_stale');
-
-    // Refresh plan and re-confirm deploy -> succeeds cleanly.
-    button('Refresh plan').click();
+    // Restore checkbox and re-plan cleanly.
+    activateCheckbox.checked = false;
+    activateCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
     await tick();
+    expect(button('Review & confirm deploy').disabled).toBe(false);
+
+    // Step 3: Deploy attempt 1 fails with lost response; attempt 2 reuses SAME idempotency_key and gets 409 confirmation_stale.
     button('Review & confirm deploy').click();
     await tick();
     button('Deploy stopped', dialog()).click();
     await tick();
 
+    button('Review & confirm deploy').click();
+    await tick();
+    button('Deploy stopped', dialog()).click();
+    await tick();
+
+    const deployPosts = api.posts().filter((p) => p.url === '/management/v1/bundles/example%2Fsmall/deploy');
+    expect(deployPosts).toHaveLength(2);
+    const key1 = JSON.parse(deployPosts[0].body!).idempotency_key;
+    const key2 = JSON.parse(deployPosts[1].body!).idempotency_key;
+    expect(typeof key1).toBe('string');
+    expect(key1.length).toBeGreaterThan(10);
+    expect(key2).toBe(key1);
+
+    // 409 confirmation_stale disables Review & confirm deploy until Refresh plan is run!
+    expect(document.body.textContent).toContain('Plan confirmation is stale');
+    expect(button('Review & confirm deploy').disabled).toBe(true);
+
+    // Refresh plan -> new idempotency key -> confirm deploy succeeds cleanly!
+    button('Refresh plan').click();
+    await tick();
+    expect(button('Review & confirm deploy').disabled).toBe(false);
+    button('Review & confirm deploy').click();
+    await tick();
+    button('Deploy stopped', dialog()).click();
+    await tick();
+
+    const deployPostsAfter = api.posts().filter((p) => p.url === '/management/v1/bundles/example%2Fsmall/deploy');
+    expect(deployPostsAfter).toHaveLength(3);
+    expect(JSON.parse(deployPostsAfter[2].body!).idempotency_key).not.toBe(key1);
     expect(document.body.textContent).toContain('dep-bundle-1');
     expect(document.body.textContent).toContain('Deployment is stopped.');
 
-    // Switching to outside_keystone variant disables deploy & install and explains reason.
-    const variantSelect = document.querySelector<HTMLSelectElement>('article.detail select:nth-of-type(1)')
-      ? document.querySelectorAll<HTMLSelectElement>('article.detail select')[1]
-      : null;
-    expect(variantSelect).not.toBeNull();
-    variantSelect!.value = 'native-only';
-    variantSelect!.dispatchEvent(new Event('change', { bubbles: true }));
+    // Switching to outside_keystone variant hides BOTH install & deploy buttons while preserving install job notice!
+    const variantSelect = document.querySelectorAll<HTMLSelectElement>('article.detail select')[1];
+    variantSelect.value = 'native-only';
+    variantSelect.dispatchEvent(new Event('change', { bubbles: true }));
     await tick();
     button('Refresh plan').click();
     await tick();
 
     expect(document.body.textContent).toContain('Outside Keystone — cannot be deployed through Keystone.');
     expect(document.body.textContent).toContain('docs/native.md');
-    expect(document.querySelectorAll('button')).not.toBeNull();
-    expect(
-      Array.from(document.querySelectorAll('button')).some((b) => b.textContent?.includes('Review & confirm deploy')),
-    ).toBe(false);
+    expect(document.body.textContent).toContain('op-install-1');
+    const allBtnTexts = Array.from(document.querySelectorAll('button'), (b) => b.textContent?.trim() ?? '');
+    expect(allBtnTexts).not.toContain('Preview engine install');
+    expect(allBtnTexts).not.toContain('Review & confirm deploy');
+  });
+
+  it('requires explicit confirmation to replace an already-imported bundle and keeps direct-Git replace isolated', async () => {
+    const api = role({
+      snapshots: [snapshotWith([])],
+      route(call) {
+        if (call.url === '/management/v1/hosts') return json({ hosts: [sampleHost()] });
+        if (call.url === '/management/v1/engines') return json({ engines: [sampleEngine()] });
+        if (call.url === '/management/v1/registries') return json({ registries: sampleRegistries() });
+        if (call.url === '/management/v1/bundles' && call.method === 'GET') {
+          return json({
+            imported: [
+              {
+                id: 'example/small',
+                registry_name: 'official-git',
+                source_kind: 'git',
+                bundle_digest: DIGEST_A,
+                manifest_sha256: 'e'.repeat(64),
+                unsigned: true,
+                publisher_claim: 'example',
+                description: 'Already imported',
+                source: { kind: 'git', repository: 'https://example.org/bundles.git', commit: '1cfa9a72' },
+                variants: [{ id: 'x86-discrete', management: 'managed' }],
+                imported_at_ms: Date.now() - 10_000,
+              },
+            ],
+            discovered: [
+              {
+                selector: 'official-git/example/small',
+                registry: 'official-git',
+                registry_kind: 'git',
+                registry_source: 'https://example.org/bundles.git',
+                pinned_commit: '1cfa9a72',
+                observed_head: null,
+                age_ms: 120_000,
+                stale: false,
+                id: 'example/small',
+                path: 'small',
+                publisher_claim: 'example',
+                description: 'Updated version',
+                bundle_digest: DIGEST_B,
+                unsigned: true,
+                has_managed_variant: true,
+                has_outside_variant: false,
+                variants: [{ id: 'x86-discrete', management: 'managed', os: 'linux', arch: 'x86_64' }],
+                license_bundle: 'Apache-2.0',
+                license_model: 'Apache-2.0',
+              },
+              {
+                selector: 'official-git/example/fresh',
+                registry: 'official-git',
+                registry_kind: 'git',
+                registry_source: 'https://example.org/bundles.git',
+                pinned_commit: '1cfa9a72',
+                observed_head: null,
+                age_ms: 120_000,
+                stale: false,
+                id: 'example/fresh',
+                path: 'fresh',
+                publisher_claim: 'example',
+                description: 'Brand new',
+                bundle_digest: DIGEST_B,
+                unsigned: true,
+                has_managed_variant: true,
+                has_outside_variant: false,
+                variants: [{ id: 'x86-discrete', management: 'managed', os: 'linux', arch: 'x86_64' }],
+                license_bundle: 'Apache-2.0',
+                license_model: 'Apache-2.0',
+              },
+            ],
+            collisions: [],
+          });
+        }
+        if (call.url === '/management/v1/bundles' && call.method === 'POST') {
+          const body = JSON.parse(call.body!);
+          return json(
+            { bundle: { id: body.registry?.bundle_id ?? 'example/direct', bundle_digest: DIGEST_B } },
+            201,
+          );
+        }
+      },
+    });
+
+    await open('/bundles');
+
+    // Even if user checks "Replace existing snapshot for this direct Git import",
+    // clicking Import on a discovered bundle MUST send replace: false!
+    const gitReplaceBox = document.querySelector<HTMLInputElement>('section.block input[type="checkbox"]')!;
+    gitReplaceBox.checked = true;
+    gitReplaceBox.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+
+    button('Import').click();
+    await tick();
+    const firstImport = api.posts().find((p) => p.url === '/management/v1/bundles');
+    expect(JSON.parse(firstImport!.body!)).toEqual({
+      registry: { name: 'official-git', bundle_id: 'example/fresh' },
+      replace: false,
+    });
+
+    // Already-imported bundle offers "Replace snapshot…" which requires explicit confirmation!
+    button('Replace snapshot…').click();
+    await tick();
+    const replaceDlg = dialog();
+    expect(replaceDlg.textContent).toContain('Replace imported snapshot for example/small?');
+    expect(replaceDlg.textContent).toContain(DIGEST_A);
+    expect(replaceDlg.textContent).toContain(DIGEST_B);
+    button('Replace snapshot', replaceDlg).click();
+    await tick();
+
+    const bundlePosts = api.posts().filter((p) => p.url === '/management/v1/bundles');
+    expect(bundlePosts).toHaveLength(2);
+    expect(JSON.parse(bundlePosts[1].body!)).toEqual({
+      registry: { name: 'official-git', bundle_id: 'example/small' },
+      replace: true,
+    });
+  });
+
+  it('sends an empty POST body on cancel, stops polling on close/unmount, and supports standalone empty-host fallback', async () => {
+    vi.useFakeTimers();
+    let opPollCalls = 0;
+    const api = role({
+      snapshots: [snapshotWith([])],
+      route(call) {
+        // Standalone fallback: empty hosts list, engines still populate datalist!
+        if (call.url === '/management/v1/hosts') return json({ hosts: [] });
+        if (call.url === '/management/v1/engines') return json({ engines: [sampleEngine()] });
+        if (call.url === '/management/v1/registries') return json({ registries: sampleRegistries() });
+        if (call.url === '/management/v1/bundles' && call.method === 'GET') {
+          return json({
+            imported: [
+              {
+                id: 'example/small',
+                registry_name: 'official-git',
+                source_kind: 'git',
+                bundle_digest: DIGEST_A,
+                manifest_sha256: 'e'.repeat(64),
+                unsigned: true,
+                publisher_claim: 'example',
+                description: 'Compact bundle',
+                source: { kind: 'git', repository: 'https://example.org/bundles.git', commit: '1cfa9a72' },
+                variants: [{ id: 'x86-discrete', management: 'managed' }],
+                imported_at_ms: Date.now() - 10_000,
+              },
+            ],
+            discovered: [],
+            collisions: [],
+          });
+        }
+        if (call.url === '/management/v1/bundles/example%2Fsmall/plan') {
+          return json({ plan: samplePlan({ host: 'standalone' }) });
+        }
+        if (call.url === '/management/v1/bundles/example%2Fsmall/install/preview') {
+          return json({
+            digest: INSTALL_DIGEST,
+            host_digest: 'sha256:' + 'f'.repeat(64),
+            bundle_id: 'example/small',
+            bundle_digest: DIGEST_A,
+            variant: 'x86-discrete',
+            host: 'standalone',
+            engine: 'vllm',
+            spec_path: 'engine.yaml',
+            unsigned: true,
+            publisher_claim: 'example',
+            source: { kind: 'git', repository: 'https://example.org/bundles.git', commit: '1cfa9a72' },
+            source_summary: 'git https://example.org/bundles.git@1cfa9a72',
+            disclosure: 'Standard mode disclosure (unsigned, host user credentials).',
+            confirm_phrase: 'vllm:example/small',
+            plan: sampleHostInstallPlan(),
+          });
+        }
+        if (call.url === '/management/v1/bundles/example%2Fsmall/install') {
+          return json({
+            operation_id: 'op-cancel-1',
+            state: 'planned',
+            engine: 'vllm',
+            bundle_id: 'example/small',
+            bundle_digest: DIGEST_A,
+            unsigned: true,
+            source_summary: 'git https://example.org/bundles.git@1cfa9a72',
+            disclosure: 'Standard mode disclosure',
+          });
+        }
+        if (call.url === '/management/v1/operations/op-cancel-1?host=standalone' && call.method === 'GET') {
+          opPollCalls += 1;
+          return json({ operation_id: 'op-cancel-1', state: 'planned' });
+        }
+        if (call.url === '/management/v1/operations/op-cancel-1/cancel?host=standalone' && call.method === 'POST') {
+          return json({ operation_id: 'op-cancel-1', state: 'cancelled' });
+        }
+      },
+    });
+
+    await open('/bundles');
+    button('Plan & act').click();
+    await tick();
+
+    // Standalone empty-host fallback still exposes non-retiring engine profile options.
+    const datalistOptions = Array.from(document.querySelectorAll('#bundle-host-profiles option'), (o) =>
+      o.getAttribute('value'),
+    );
+    expect(datalistOptions).toContain('vllm-035');
+
+    button('Plan bundle').click();
+    await tick();
+    button('Preview engine install').click();
+    await tick();
+    const dlg = dialog();
+    const input = dlg.querySelector<HTMLInputElement>('input')!;
+    input.value = 'vllm:example/small';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+    button('Start engine install', dlg).click();
+    await tick();
+
+    // Cancel sends an empty POST body.
+    button('Cancel install').click();
+    await tick();
+    const cancelCall = api.calls.find(
+      (c) => c.method === 'POST' && c.url === '/management/v1/operations/op-cancel-1/cancel?host=standalone',
+    );
+    expect(cancelCall).toBeDefined();
+    expect(cancelCall!.body).toBeNull();
+    expect(document.body.textContent).toContain('cancelled');
+
+    // Start another install and close detail while polling is active: no further polls may fire!
+    button('Preview engine install').click();
+    await tick();
+    const dlg2 = dialog();
+    const input2 = dlg2.querySelector<HTMLInputElement>('input')!;
+    input2.value = 'vllm:example/small';
+    input2.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+    button('Start engine install', dlg2).click();
+    await tick();
+    const callsBeforeClose = opPollCalls;
+
+    button('Close').click();
+    await tick();
+    await vi.advanceTimersByTimeAsync(12_000);
+    await tick();
+    expect(opPollCalls).toBe(callsBeforeClose);
   });
 
   it('supports Git registry refresh diff and confirmed registry removal without mutating snapshots', async () => {
@@ -561,108 +977,18 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
     button('Refresh pin').click();
     await tick();
     expect(document.body.textContent).toContain('example/new');
-    expect(document.body.textContent).toContain('Imported bundle snapshots, installed engines, and deployments were not modified.');
+    expect(document.body.textContent).toContain(
+      'Imported bundle snapshots, installed engines, and deployments were not modified.',
+    );
 
     document.querySelector<HTMLButtonElement>('[aria-label="Remove registry official-git"]')!.click();
     await tick();
     expect(dialog().textContent).toContain('Remove registry official-git?');
     button('Remove registry', dialog()).click();
     await tick();
-    expect(api.calls.some((c) => c.method === 'DELETE' && c.url === '/management/v1/registries/official-git')).toBe(true);
-    expect(document.body.textContent).toContain('Removed discovery registration only');
-  });
-
-  it('sends an empty POST body when cancelling an active bundle engine installation', async () => {
-    const api = role({
-      snapshots: [snapshotWith([])],
-      route(call) {
-        if (call.url === '/management/v1/hosts') return json({ hosts: [sampleHost()] });
-        if (call.url === '/management/v1/engines') return json({ engines: [sampleEngine()] });
-        if (call.url === '/management/v1/registries') return json({ registries: sampleRegistries() });
-        if (call.url === '/management/v1/bundles' && call.method === 'GET') {
-          return json({
-            imported: [
-              {
-                id: 'example/small',
-                registry_name: 'official-git',
-                source_kind: 'git',
-                bundle_digest: DIGEST_A,
-                manifest_sha256: 'e'.repeat(64),
-                unsigned: true,
-                publisher_claim: 'example',
-                description: 'Compact bundle',
-                source: { kind: 'git', repository: 'https://example.org/bundles.git', commit: '1cfa9a72' },
-                variants: [{ id: 'x86-discrete', management: 'managed' }],
-                imported_at_ms: Date.now() - 10_000,
-              },
-            ],
-            discovered: [],
-            collisions: [],
-          });
-        }
-        if (call.url === '/management/v1/bundles/example%2Fsmall/plan') return json({ plan: samplePlan() });
-        if (call.url === '/management/v1/bundles/example%2Fsmall/install/preview') {
-          return json({
-            digest: INSTALL_DIGEST,
-            host_digest: 'sha256:' + 'f'.repeat(64),
-            bundle_id: 'example/small',
-            bundle_digest: DIGEST_A,
-            variant: 'x86-discrete',
-            host: 'lab',
-            engine: 'vllm',
-            spec_path: 'engine.yaml',
-            unsigned: true,
-            publisher_claim: 'example',
-            source: { kind: 'git', repository: 'https://example.org/bundles.git', commit: '1cfa9a72' },
-            source_summary: 'git https://example.org/bundles.git@1cfa9a72',
-            disclosure: 'Standard mode disclosure (unsigned, host user credentials).',
-            confirm_phrase: 'vllm:example/small',
-            plan: { engine: 'vllm', mode: 'standard' },
-          });
-        }
-        if (call.url === '/management/v1/bundles/example%2Fsmall/install') {
-          return json({
-            operation_id: 'op-cancel-1',
-            state: 'running',
-            engine: 'vllm',
-            bundle_id: 'example/small',
-            bundle_digest: DIGEST_A,
-            unsigned: true,
-            source_summary: 'git https://example.org/bundles.git@1cfa9a72',
-            disclosure: 'Standard mode disclosure',
-          });
-        }
-        if (call.url === '/management/v1/operations/op-cancel-1?host=lab' && call.method === 'GET') {
-          return json({ operation_id: 'op-cancel-1', state: 'running' });
-        }
-        if (call.url === '/management/v1/operations/op-cancel-1/cancel?host=lab' && call.method === 'POST') {
-          return json({ operation_id: 'op-cancel-1', state: 'cancelled' });
-        }
-      },
-    });
-
-    await open('/bundles');
-    button('Plan & act').click();
-    await tick();
-    button('Plan bundle').click();
-    await tick();
-    button('Preview engine install').click();
-    await tick();
-    const dlg = dialog();
-    const input = dlg.querySelector<HTMLInputElement>('input')!;
-    input.value = 'vllm:example/small';
-    input.dispatchEvent(new Event('input', { bubbles: true }));
-    await tick();
-    button('Start engine install', dlg).click();
-    await tick();
-
-    button('Cancel install').click();
-    await tick();
-    const cancelCall = api.calls.find(
-      (c) => c.method === 'POST' && c.url === '/management/v1/operations/op-cancel-1/cancel?host=lab',
+    expect(api.calls.some((c) => c.method === 'DELETE' && c.url === '/management/v1/registries/official-git')).toBe(
+      true,
     );
-    expect(cancelCall).toBeDefined();
-    expect(cancelCall!.body).toBeNull();
-    expect(document.body.textContent).toContain('cancelled');
+    expect(document.body.textContent).toContain('Removed discovery registration only');
   });
 });

@@ -15,12 +15,18 @@
     type BundleInstallPreviewResponse,
     type BundleInstallStartResponse,
     type BundlePlanView,
+    type HostInstallLimits,
     type ImportedBundleSummary,
     type InstallOperationStatus,
   } from '../../lib/bundles';
+  import { newIdempotencyKey } from '../../lib/idempotency';
   import { lostResponse } from '../../lib/operate';
   import type { EngineRow, HostRow } from '../../lib/reads';
   import { href, link } from '../../lib/router';
+
+  // Real active states from crates/keystone-agent/src/engine_install/mod.rs (`State`).
+  const ACTIVE_INSTALL_STATES = new Set(['planned', 'downloading', 'building']);
+  const MAX_CONSECUTIVE_POLL_ERRORS = 3;
 
   let {
     bundle,
@@ -46,14 +52,19 @@
   let plannedKey = $state<string | null>(null);
   let plannedName = $state<string | undefined>(undefined);
   let plannedActivate = $state(false);
+  let planStale = $state(false);
+  let deployIdempotencyKey = $state<string | null>(null);
 
   // Step 1: separate bundle engine install preview + typed confirmation modal.
   let installPreview = $state<BundleInstallPreviewResponse | null>(null);
   let installStarted = $state<BundleInstallStartResponse | null>(null);
   let installHost = $state<string | null>(null);
   let installOp = $state<InstallOperationStatus | null>(null);
+  let installPollError = $state<string | null>(null);
   let installPollTimer: ReturnType<typeof setInterval> | null = null;
   let pollGeneration = 0;
+  let requestGeneration = 0;
+  let destroyed = false;
 
   // Step 3: separate deploy confirmation modal.
   let deployDialogOpen = $state(false);
@@ -67,13 +78,18 @@
     }
   }
 
-  onDestroy(() => stopInstallPoll());
+  onDestroy(() => {
+    destroyed = true;
+    requestGeneration += 1;
+    stopInstallPoll();
+  });
 
-  // Initialize sensible defaults whenever the selected bundle or host list changes.
+  // Initialize variant when mounted or if parent swaps bundle prop without {#key}.
   let lastBundleId = $state<string | null>(null);
   $effect(() => {
     if (bundle.id !== lastBundleId) {
       lastBundleId = bundle.id;
+      requestGeneration += 1;
       stopInstallPoll();
       selectedVariant = bundle.variants?.[0]?.id ?? '';
       selectedEngine = '';
@@ -83,10 +99,13 @@
       plannedKey = null;
       plannedName = undefined;
       plannedActivate = false;
+      planStale = false;
+      deployIdempotencyKey = null;
       installPreview = null;
       installStarted = null;
       installHost = null;
       installOp = null;
+      installPollError = null;
       deployDialogOpen = false;
       deployResult = null;
       error = null;
@@ -97,6 +116,16 @@
     if (!selectedHost && hosts.length > 0) {
       selectedHost = hosts[0].host_id;
     }
+  });
+
+  // Clear previous deploy completion banner if host or variant changes.
+  let lastDeployContext = $state<string | null>(null);
+  $effect(() => {
+    const ctx = `${selectedHost}|${selectedVariant}`;
+    if (lastDeployContext !== null && lastDeployContext !== ctx) {
+      deployResult = null;
+    }
+    lastDeployContext = ctx;
   });
 
   const effectiveHost = $derived(selectedHost || 'standalone');
@@ -111,9 +140,13 @@
       activate: activateAfterDeploy,
     }),
   );
-  const planDirty = $derived(plan !== null && plannedKey !== currentInputKey);
+  const planDirty = $derived(plan !== null && (planStale || plannedKey !== currentInputKey));
 
-  const hostProfiles = $derived(engines.filter((e) => e.host_id === selectedHost && !e.retiring));
+  const hostProfiles = $derived(
+    selectedHost
+      ? engines.filter((e) => e.host_id === selectedHost && !e.retiring)
+      : engines.filter((e) => !e.retiring),
+  );
 
   const deployEngineName = $derived.by(() => {
     if (!plan) return '';
@@ -129,91 +162,132 @@
       deployEngineName.length > 0,
   );
 
-  async function runAction(fn: () => Promise<void>): Promise<void> {
-    if (busy) return;
+  const installIsActive = $derived.by(() => {
+    if (!installStarted?.operation_id) return false;
+    const state = installOp?.state ?? installStarted.state ?? 'planned';
+    return ACTIVE_INSTALL_STATES.has(state);
+  });
+
+  async function runAction(fn: (reqGen: number) => Promise<void>): Promise<void> {
+    if (busy || destroyed) return;
+    const reqGen = ++requestGeneration;
     busy = true;
     error = null;
     try {
-      await fn();
+      await fn(reqGen);
     } catch (e) {
+      if (destroyed || reqGen !== requestGeneration) return;
       error = e instanceof ApiError ? e : lostResponse();
     } finally {
-      busy = false;
+      if (!destroyed && reqGen === requestGeneration) {
+        busy = false;
+      }
     }
   }
 
   function refreshPlan(): Promise<void> {
-    return runAction(async () => {
+    const bundleId = bundle.id;
+    const host = effectiveHost;
+    const variant = selectedVariant || undefined;
+    const engine = selectedEngine.trim() || undefined;
+    const reqName = deploymentName.trim() || undefined;
+    const reqActivate = activateAfterDeploy;
+    const key = currentInputKey;
+    return runAction(async (reqGen) => {
       installPreview = null;
       deployDialogOpen = false;
-      const reqName = deploymentName.trim() || undefined;
-      const reqActivate = activateAfterDeploy;
-      const key = currentInputKey;
-      const result = await planBundle(bundle.id, {
-        host: effectiveHost,
-        variant: selectedVariant || undefined,
-        engine: selectedEngine.trim() || undefined,
+      const result = await planBundle(bundleId, {
+        host,
+        variant,
+        engine,
         deployment_name: reqName,
         activate: reqActivate,
       });
+      if (destroyed || reqGen !== requestGeneration) return;
       plan = result;
       plannedKey = key;
       plannedName = reqName;
       plannedActivate = reqActivate;
+      planStale = false;
+      deployIdempotencyKey = newIdempotencyKey();
     });
   }
 
   function openInstallPreview(): Promise<void> {
-    return runAction(async () => {
-      installStarted = null;
-      installHost = null;
-      installOp = null;
-      stopInstallPoll();
-      installPreview = await previewBundleInstall(bundle.id, {
-        host: effectiveHost,
-        variant: plan?.variant.id ?? (selectedVariant || undefined),
-      });
+    const bundleId = bundle.id;
+    const host = effectiveHost;
+    const variant = plan?.variant.id ?? (selectedVariant || undefined);
+    return runAction(async (reqGen) => {
+      const preview = await previewBundleInstall(bundleId, { host, variant });
+      if (destroyed || reqGen !== requestGeneration) return;
+      installPreview = preview;
     });
   }
 
-  const ACTIVE_INSTALL_STATES = new Set(['queued', 'running', 'building', 'downloading']);
+  function startInstallPolling(opId: string, opHost: string): void {
+    stopInstallPoll();
+    if (destroyed) return;
+    const gen = pollGeneration;
+    let consecutiveErrors = 0;
+
+    const pollOnce = async () => {
+      if (destroyed || gen !== pollGeneration) return;
+      try {
+        const status = await readInstallOperation(opId, opHost);
+        if (destroyed || gen !== pollGeneration) return;
+        consecutiveErrors = 0;
+        installPollError = null;
+        installOp = status;
+        if (status.state && !ACTIVE_INSTALL_STATES.has(status.state)) {
+          stopInstallPoll();
+        }
+      } catch (e) {
+        if (destroyed || gen !== pollGeneration) return;
+        consecutiveErrors += 1;
+        const fatalStatus =
+          e instanceof ApiError && [400, 401, 403, 404, 410].includes(e.status);
+        if (fatalStatus || consecutiveErrors >= MAX_CONSECUTIVE_POLL_ERRORS) {
+          installPollError =
+            e instanceof ApiError && e.message
+              ? `Stopped polling installation status: ${e.message}`
+              : 'Stopped polling installation status after repeated read errors.';
+          stopInstallPoll();
+        }
+      }
+    };
+
+    void pollOnce().then(() => {
+      if (destroyed || gen !== pollGeneration) return;
+      if (!installOp?.state || ACTIVE_INSTALL_STATES.has(installOp.state)) {
+        installPollTimer = setInterval(() => {
+          void pollOnce();
+        }, 3000);
+      }
+    });
+  }
 
   function confirmInstall(): void {
     const preview = installPreview;
     if (!preview) return;
+    const bundleId = bundle.id;
     installPreview = null;
-    void runAction(async () => {
-      const started = await startBundleInstall(bundle.id, {
+    void runAction(async (reqGen) => {
+      stopInstallPoll();
+      installStarted = null;
+      installHost = null;
+      installOp = null;
+      installPollError = null;
+      const started = await startBundleInstall(bundleId, {
         host: preview.host,
         variant: preview.variant,
         digest: preview.digest,
         confirm_phrase: preview.confirm_phrase,
       });
+      if (destroyed || reqGen !== requestGeneration) return;
       installStarted = started;
       installHost = preview.host;
       if (started.operation_id) {
-        const opId = started.operation_id;
-        const opHost = preview.host;
-        stopInstallPoll();
-        const gen = pollGeneration;
-        const pollOnce = async () => {
-          try {
-            const status = await readInstallOperation(opId, opHost);
-            if (gen !== pollGeneration) return;
-            installOp = status;
-            if (status.state && !ACTIVE_INSTALL_STATES.has(status.state)) {
-              stopInstallPoll();
-            }
-          } catch {
-            // Keep polling on transient read failure until user navigates away.
-          }
-        };
-        await pollOnce();
-        if (gen === pollGeneration && (!installOp?.state || ACTIVE_INSTALL_STATES.has(installOp.state))) {
-          installPollTimer = setInterval(() => {
-            void pollOnce();
-          }, 3000);
-        }
+        startInstallPolling(started.operation_id, preview.host);
       }
     });
   }
@@ -222,35 +296,73 @@
     const opId = installStarted?.operation_id;
     const opHost = installHost;
     if (!opId || !opHost) return;
-    void runAction(async () => {
+    void runAction(async (reqGen) => {
       stopInstallPoll();
-      installOp = await cancelInstallOperation(opId, opHost);
+      try {
+        const res = await cancelInstallOperation(opId, opHost);
+        if (destroyed || reqGen !== requestGeneration) return;
+        installOp = res;
+        installPollError = null;
+        if (res.state && ACTIVE_INSTALL_STATES.has(res.state)) {
+          startInstallPolling(opId, opHost);
+        }
+      } catch (e) {
+        if (!destroyed && reqGen === requestGeneration) {
+          startInstallPolling(opId, opHost);
+        }
+        throw e;
+      }
     });
   }
 
   function confirmDeploy(): void {
-    if (!plan || !plan.deploy_digest || !deployEngineName) return;
+    if (!plan || !plan.deploy_digest || !deployEngineName || planDirty) return;
+    const bundleId = bundle.id;
     const currentPlan = plan;
     const engine = deployEngineName;
     const confirm = currentPlan.deploy_digest;
     if (!confirm) return;
+    const idemKey = deployIdempotencyKey ?? newIdempotencyKey();
+    deployIdempotencyKey = idemKey;
+    const reqName = plannedName;
+    const reqActivate = plannedActivate;
     deployDialogOpen = false;
-    void runAction(async () => {
-      deployResult = await deployBundle(bundle.id, {
-        variant: currentPlan.variant.id,
-        host: currentPlan.host,
-        engine,
-        confirm,
-        deployment_name: plannedName,
-        activate: plannedActivate,
-      });
+    void runAction(async (reqGen) => {
+      try {
+        const created = await deployBundle(bundleId, {
+          variant: currentPlan.variant.id,
+          host: currentPlan.host,
+          engine,
+          confirm,
+          deployment_name: reqName,
+          activate: reqActivate,
+          idempotency_key: idemKey,
+        });
+        if (destroyed || reqGen !== requestGeneration) return;
+        deployResult = created;
+        deployIdempotencyKey = newIdempotencyKey();
+      } catch (e) {
+        if (!destroyed && reqGen === requestGeneration && e instanceof ApiError && e.code === 'confirmation_stale') {
+          planStale = true;
+          deployIdempotencyKey = null;
+        }
+        throw e;
+      }
     });
   }
 
-  function previewWarnings(preview: BundleInstallPreviewResponse): string[] {
-    const raw = preview.plan?.warnings;
-    if (!Array.isArray(raw)) return [];
-    return raw.filter((item): item is string => typeof item === 'string');
+  function formatBytes(bytes: number | null | undefined): string {
+    if (bytes == null) return 'unknown';
+    const gib = 1024 * 1024 * 1024;
+    const mib = 1024 * 1024;
+    if (bytes >= gib) return `${(bytes / gib).toFixed(2)} GiB`;
+    if (bytes >= mib) return `${(bytes / mib).toFixed(1)} MiB`;
+    return `${bytes} B`;
+  }
+
+  function formatLimits(limits: HostInstallLimits | undefined): string {
+    if (!limits) return 'not reported';
+    return `memory ${formatBytes(limits.memory)}, swap ${formatBytes(limits.swap)}, cpus ${limits.cpus}, timeout ${limits.timeout}s, disk ${formatBytes(limits.disk)}, processes ${limits.processes}`;
   }
 
   function hasAnyApprovals(set: { options: string[]; paths: string[]; env: string[]; remote_code: boolean }): boolean {
@@ -383,7 +495,11 @@
   {/if}
 
   {#if plan}
-    {#if planDirty}
+    {#if planStale}
+      <aside class="notice warn" role="status">
+        Plan confirmation is stale. Refresh the plan to inspect the updated snapshot or host policy before confirming deployment again.
+      </aside>
+    {:else if planDirty}
       <aside class="notice warn" role="status">
         Plan inputs changed. Refresh the plan before confirming deployment so the confirmation digest matches your selection.
       </aside>
@@ -556,38 +672,41 @@
         {:else}
           <p>{plan.install_handoff.disclosure}</p>
           <p class="muted">
-            Spec: <code>{plan.install_handoff.spec_path}</code> ({plan.install_handoff.mode} mode)
+            Spec: <code>{plan.install_handoff.spec_path}</code> (declared spec mode: {plan.install_handoff.mode})
           </p>
           <button type="button" disabled={busy || planDirty} onclick={openInstallPreview}>
             Preview engine install
           </button>
+        {/if}
 
-          {#if installStarted}
-            <aside class="notice" role="status">
-              <strong>Engine install started</strong>
-              {#if installStarted.operation_id}
-                <p>
-                  Operation: <code>{installStarted.operation_id}</code> on <code>{installHost ?? effectiveHost}</code>
-                  — state: <strong>{installOp?.state ?? installStarted.state ?? 'queued'}</strong>
-                </p>
+        {#if installStarted}
+          <aside class="notice" role="status">
+            <strong>Engine install started</strong>
+            {#if installStarted.operation_id}
+              <p>
+                Operation: <code>{installStarted.operation_id}</code> on <code>{installHost ?? effectiveHost}</code>
+                — state: <strong>{installOp?.state ?? installStarted.state ?? 'planned'}</strong>
+              </p>
+            {/if}
+            {#if installPollError}
+              <p class="warn-text">{installPollError}</p>
+            {/if}
+            {#if installOp?.error}
+              <p class="warn-text">Error: <code>{installOp.error}</code></p>
+            {/if}
+            {#if installOp?.registration_available && installOp?.registration_command}
+              <p>Installation finished. Register separately on the installation host (Step 2):</p>
+              <code class="cmd">{installOp.registration_command}</code>
+              {#if installOp.registration_instructions}
+                <p class="muted">{installOp.registration_instructions}</p>
               {/if}
-              {#if installOp?.error}
-                <p class="warn-text">Error: <code>{installOp.error}</code></p>
-              {/if}
-              {#if installOp?.registration_available && installOp?.registration_command}
-                <p>Installation finished. Register separately on the installation host (Step 2):</p>
-                <code class="cmd">{installOp.registration_command}</code>
-                {#if installOp.registration_instructions}
-                  <p class="muted">{installOp.registration_instructions}</p>
-                {/if}
-              {:else if installOp?.registration_unavailable_reason}
-                <p class="muted">Registration handoff unavailable: <code>{installOp.registration_unavailable_reason}</code></p>
-              {/if}
-              {#if installStarted.operation_id && (!installOp?.state || ACTIVE_INSTALL_STATES.has(installOp.state))}
-                <button type="button" disabled={busy} onclick={cancelInstall}>Cancel install</button>
-              {/if}
-            </aside>
-          {/if}
+            {:else if installOp?.registration_unavailable_reason}
+              <p class="muted">Registration handoff unavailable: <code>{installOp.registration_unavailable_reason}</code></p>
+            {/if}
+            {#if installIsActive}
+              <button type="button" disabled={busy} onclick={cancelInstall}>Cancel install</button>
+            {/if}
+          </aside>
         {/if}
       </div>
 
@@ -641,7 +760,7 @@
     </section>
   {/if}
 
-  <!-- Step 1 confirmation modal: server-enforced ADR 0044 §3 disclosure + typed <engine>:<bundle_id> -->
+  <!-- Step 1 confirmation modal: server-enforced ADR 0044 §3 disclosure + full host plan + typed <engine>:<bundle_id> -->
   <ConfirmDialog
     open={installPreview !== null}
     title={`Confirm engine install for ${installPreview?.bundle_id ?? bundle.id}`}
@@ -662,20 +781,80 @@
           <dd><code>{installPreview.host}</code> / <code>{installPreview.variant}</code> / <code>{installPreview.engine}</code></dd>
         </div>
         <div>
-          <dt>Confirmation digest</dt>
-          <dd><code>{installPreview.digest}</code></dd>
+          <dt>Host plan mode &amp; destination</dt>
+          <dd>
+            <strong>{installPreview.plan.mode ?? 'unknown'}</strong>
+            {#if installPreview.plan.destination} — <code>{installPreview.plan.destination}</code>{/if}
+          </dd>
+        </div>
+        <div>
+          <dt>Build network &amp; resolution</dt>
+          <dd>
+            network during build: {installPreview.plan.network_during_build === undefined ? 'unknown' : installPreview.plan.network_during_build ? 'enabled' : 'disabled'};
+            dependency resolution: {installPreview.plan.dependency_resolution ?? 'unknown'};
+            memory enforcement: {installPreview.plan.memory_enforcement ?? 'unknown'}
+          </dd>
+        </div>
+        <div>
+          <dt>Build limits</dt>
+          <dd>{formatLimits(installPreview.plan.limits)}</dd>
+        </div>
+        <div>
+          <dt>Confirmation digest (bundle / host)</dt>
+          <dd><code>{installPreview.digest}</code> / <code>{installPreview.host_digest}</code></dd>
         </div>
       </dl>
-      {#if previewWarnings(installPreview).length > 0}
-        <div class="warn-text">
+
+      {#if installPreview.plan.downloads && installPreview.plan.downloads.length > 0}
+        <div class="plan-sublist">
+          <strong>Planned downloads ({installPreview.plan.downloads.length})</strong>
+          <ul>
+            {#each installPreview.plan.downloads as dl, idx (`${idx}-${dl.origin}-${dl.identity}`)}
+              <li>
+                <code>{dl.identity}</code> from <code>{dl.origin}</code> ({formatBytes(dl.bytes)}, hash: {dl.hash_status}{#if dl.expected_sha256}, sha256: <code>{dl.expected_sha256.slice(0, 16)}…</code>{/if}) → <code>{dl.destination}</code>
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
+
+      {#if installPreview.plan.patches && installPreview.plan.patches.length > 0}
+        <div class="plan-sublist">
+          <strong>Planned patches ({installPreview.plan.patches.length})</strong>
+          <ul>
+            {#each installPreview.plan.patches as patch, idx (`${idx}-${patch.path}`)}
+              <li>
+                <code>{patch.path}</code> (sha256: <code>{patch.sha256.slice(0, 16)}…</code>, strip {patch.strip}, targets: {patch.targets.join(', ') || 'none'})
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
+
+      {#if installPreview.plan.invocations && installPreview.plan.invocations.length > 0}
+        <div class="plan-sublist">
+          <strong>Planned invocations ({installPreview.plan.invocations.length})</strong>
+          <ul>
+            {#each installPreview.plan.invocations as inv, idx (`${idx}-${inv.cwd}`)}
+              <li>
+                <code>{inv.argv.join(' ')}</code> (cwd: <code>{inv.cwd}</code>{#if Object.keys(inv.env).length > 0}, env keys: {Object.keys(inv.env).join(', ')}{/if})
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
+
+      {#if installPreview.plan.warnings && installPreview.plan.warnings.length > 0}
+        <div class="warn-text plan-sublist">
           <strong>Host install warnings:</strong>
           <ul>
-            {#each previewWarnings(installPreview) as warning, idx (`${idx}-${warning}`)}
+            {#each installPreview.plan.warnings as warning, idx (`${idx}-${warning}`)}
               <li>{warning}</li>
             {/each}
           </ul>
         </div>
       {/if}
+
       <p class="muted">
         This confirms only Step 1 (installation). Registration, approvals, and deployment remain separate confirmations.
       </p>
@@ -686,7 +865,7 @@
   <ConfirmDialog
     open={deployDialogOpen}
     title={`Confirm deployment for ${plan?.bundle_id ?? bundle.id}`}
-    confirmLabel={activateAfterDeploy ? 'Deploy and activate' : 'Deploy stopped'}
+    confirmLabel={plannedActivate ? 'Deploy and activate' : 'Deploy stopped'}
     onconfirm={confirmDeploy}
     oncancel={() => (deployDialogOpen = false)}
   >
@@ -702,7 +881,7 @@
         </div>
         <div>
           <dt>Activation</dt>
-          <dd>{activateAfterDeploy ? 'Start immediately after creation' : 'Create stopped'}</dd>
+          <dd>{plannedActivate ? 'Start immediately after creation' : 'Create stopped'}</dd>
         </div>
         <div>
           <dt>Licence</dt>
@@ -767,6 +946,8 @@
   }
   .actions { margin-top: 0.75rem; }
   .plan-section { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--keystone-rule); }
+  .plan-sublist { margin-top: 0.75rem; font-size: 0.875rem; overflow-wrap: anywhere; }
+  .plan-sublist ul { margin: 0.35rem 0 0; padding-left: 1.2rem; }
   .notice {
     margin-top: 0.75rem;
     padding: 0.85rem 1rem;

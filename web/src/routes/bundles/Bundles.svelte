@@ -43,7 +43,8 @@
   let gitUrl = $state('');
   let gitRef = $state('');
   let gitPath = $state('');
-  let replaceExisting = $state(false);
+  // Scoped ONLY to the direct Git URL import form; never governs discovered list clicks.
+  let replaceGitImport = $state(false);
 
   // Feedback notices & inspection / selection state
   let refreshNotice = $state<{ name: string; diff: RegistryRefreshDiff } | null>(null);
@@ -51,9 +52,13 @@
   let inspected = $state<BundleShowResponse | null>(null);
   let activeBundle = $state<ImportedBundleSummary | null>(null);
 
-  // Separate confirmation dialogs for removing a registry or an imported bundle
+  // Separate confirmation dialogs for removing a registry, removing a bundle,
+  // or explicitly replacing an already-imported bundle from a Git registry.
   let registryToRemove = $state<RegistryView | null>(null);
   let bundleToRemove = $state<ImportedBundleSummary | null>(null);
+  let entryToReplace = $state<DiscoveredBundleEntry | null>(null);
+
+  const importedById = $derived(new Map(bundles.imported.map((b) => [b.id, b])));
 
   async function act(run: () => Promise<void>): Promise<void> {
     if (busy) return;
@@ -81,7 +86,12 @@
       hosts = hostList;
       engines = engineList;
       if (activeBundle) {
-        activeBundle = bundleList.imported.find((b) => b.id === activeBundle?.id) ?? null;
+        const refreshed = bundleList.imported.find((b) => b.id === activeBundle?.id);
+        if (refreshed) {
+          activeBundle = refreshed;
+        } else if (!registryFilter) {
+          activeBundle = null;
+        }
       }
       loaded = true;
     });
@@ -147,11 +157,12 @@
         url: gitUrl.trim(),
         ref: gitRef.trim() || undefined,
         path: gitPath.trim() || undefined,
-        replace: replaceExisting,
+        replace: replaceGitImport,
       });
       gitUrl = '';
       gitRef = '';
       gitPath = '';
+      replaceGitImport = false;
       statusMessage = `Imported ${res.bundle.id} into an immutable snapshot (${res.bundle.bundle_digest}).`;
       bundles = await listBundles(registryFilter || undefined);
       activeBundle = bundles.imported.find((b) => b.id === res.bundle.id) ?? activeBundle;
@@ -164,17 +175,24 @@
     });
   }
 
-  function onImportFromRegistry(entry: DiscoveredBundleEntry): Promise<void> {
+  function onImportFromRegistry(entry: DiscoveredBundleEntry, replace = false): Promise<void> {
     return act(async () => {
       const res = await importRegistryBundle({
         registry: entry.registry,
         bundle_id: entry.id,
-        replace: replaceExisting,
+        replace,
       });
       statusMessage = `Imported ${res.bundle.id} from ${entry.registry} (${res.bundle.bundle_digest}).`;
       bundles = await listBundles(registryFilter || undefined);
       activeBundle = bundles.imported.find((b) => b.id === res.bundle.id) ?? activeBundle;
     });
+  }
+
+  function confirmReplaceFromRegistry(): void {
+    const entry = entryToReplace;
+    entryToReplace = null;
+    if (!entry) return;
+    void onImportFromRegistry(entry, true);
   }
 
   function confirmRemoveBundle(): void {
@@ -340,8 +358,8 @@
           <input bind:value={gitPath} placeholder="bundles/small" autocomplete="off" />
         </label>
         <label class="checkbox">
-          <input type="checkbox" bind:checked={replaceExisting} />
-          <span>Replace if already imported</span>
+          <input type="checkbox" bind:checked={replaceGitImport} />
+          <span>Replace existing snapshot for this direct Git import</span>
         </label>
         <button type="submit" class="primary" disabled={busy || !gitUrl.trim()}>
           Import snapshot
@@ -439,9 +457,15 @@
                   Inspect
                 </button>
                 {#if entry.registry_kind === 'git'}
-                  <button type="button" class="primary" disabled={busy} onclick={() => onImportFromRegistry(entry)}>
-                    Import
-                  </button>
+                  {#if importedById.has(entry.id)}
+                    <button type="button" disabled={busy} onclick={() => (entryToReplace = entry)}>
+                      Replace snapshot…
+                    </button>
+                  {:else}
+                    <button type="button" class="primary" disabled={busy} onclick={() => onImportFromRegistry(entry, false)}>
+                      Import
+                    </button>
+                  {/if}
                 {:else}
                   <small class="muted">CLI: <code>keystone bundle add {entry.selector}</code></small>
                 {/if}
@@ -476,11 +500,31 @@
     </section>
 
     {#if activeBundle}
-      <BundleDetail bundle={activeBundle} {hosts} {engines} onclose={() => (activeBundle = null)} />
+      {#key activeBundle.id}
+        <BundleDetail bundle={activeBundle} {hosts} {engines} onclose={() => (activeBundle = null)} />
+      {/key}
     {/if}
   {:else if !error}
     <p class="muted">Reading registries and bundles…</p>
   {/if}
+
+  <ConfirmDialog
+    open={entryToReplace !== null}
+    title={`Replace imported snapshot for ${entryToReplace?.id ?? ''}?`}
+    confirmLabel="Replace snapshot"
+    onconfirm={confirmReplaceFromRegistry}
+    oncancel={() => (entryToReplace = null)}
+  >
+    {#if entryToReplace}
+      <p>
+        Imports <code>{entryToReplace.selector}</code> (<code>{entryToReplace.bundle_digest}</code>) to replace the currently imported snapshot
+        {#if importedById.get(entryToReplace.id)}
+          (<code>{importedById.get(entryToReplace.id)?.bundle_digest}</code>)
+        {/if}.
+      </p>
+      <p class="muted">Existing deployments and installed engines are not modified; old plan confirmation digests become stale.</p>
+    {/if}
+  </ConfirmDialog>
 
   <ConfirmDialog
     open={registryToRemove !== null}
