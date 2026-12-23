@@ -91,6 +91,7 @@
       lastBundleId = bundle.id;
       requestGeneration += 1;
       stopInstallPoll();
+      busy = false;
       selectedVariant = bundle.variants?.[0]?.id ?? '';
       selectedEngine = '';
       deploymentName = '';
@@ -270,26 +271,74 @@
     const preview = installPreview;
     if (!preview) return;
     const bundleId = bundle.id;
+    const previewOpId = preview.plan.operation_id ?? preview.plan.operation ?? null;
     installPreview = null;
     void runAction(async (reqGen) => {
-      stopInstallPoll();
-      installStarted = null;
-      installHost = null;
-      installOp = null;
-      installPollError = null;
-      const started = await startBundleInstall(bundleId, {
-        host: preview.host,
-        variant: preview.variant,
-        digest: preview.digest,
-        confirm_phrase: preview.confirm_phrase,
-      });
-      if (destroyed || reqGen !== requestGeneration) return;
-      installStarted = started;
-      installHost = preview.host;
-      if (started.operation_id) {
-        startInstallPolling(started.operation_id, preview.host);
+      try {
+        const started = await startBundleInstall(bundleId, {
+          host: preview.host,
+          variant: preview.variant,
+          digest: preview.digest,
+          confirm_phrase: preview.confirm_phrase,
+        });
+        if (destroyed || reqGen !== requestGeneration) return;
+        stopInstallPoll();
+        installStarted = started;
+        installHost = preview.host;
+        installOp = null;
+        installPollError = null;
+        const opId = started.operation_id ?? previewOpId;
+        if (opId) {
+          installStarted = { ...started, operation_id: opId };
+          startInstallPolling(opId, preview.host);
+        }
+      } catch (e) {
+        if (destroyed || reqGen !== requestGeneration) return;
+        if (e instanceof ApiError) {
+          throw e;
+        }
+        // Lost response on start: NEVER claim a retry is safe because the server
+        // deletes the bundle preview after start; instead poll the preview's bound
+        // operation_id so status reconciles it (or shows never_started/cancelled).
+        if (previewOpId) {
+          stopInstallPoll();
+          installStarted = {
+            operation_id: previewOpId,
+            state: 'planned',
+            engine: preview.engine,
+            bundle_id: preview.bundle_id,
+            bundle_digest: preview.bundle_digest,
+            unsigned: preview.unsigned,
+            source_summary: preview.source_summary,
+            disclosure: preview.disclosure,
+          };
+          installHost = preview.host;
+          installOp = null;
+          installPollError =
+            'Connection lost while starting the installation. Checking the bound operation status on the host — do not preview a second install until this operation settles.';
+          startInstallPolling(previewOpId, preview.host);
+          return;
+        }
+        throw new ApiError({
+          status: 0,
+          code: 'outcome_unknown',
+          message:
+            'Connection lost while starting the engine installation. Check existing installations on the host before starting another preview.',
+          retryable: false,
+          operationId: null,
+          details: {},
+          envelope: 'none',
+        });
       }
     });
+  }
+
+  function resumeInstallPolling(): void {
+    const opId = installStarted?.operation_id;
+    const opHost = installHost;
+    if (!opId || !opHost) return;
+    installPollError = null;
+    startInstallPolling(opId, opHost);
   }
 
   function cancelInstall(): void {
@@ -342,9 +391,27 @@
         deployResult = created;
         deployIdempotencyKey = newIdempotencyKey();
       } catch (e) {
-        if (!destroyed && reqGen === requestGeneration && e instanceof ApiError && e.code === 'confirmation_stale') {
-          planStale = true;
-          deployIdempotencyKey = null;
+        if (!destroyed && reqGen === requestGeneration && e instanceof ApiError) {
+          if (e.code === 'confirmation_stale') {
+            planStale = true;
+            deployIdempotencyKey = null;
+          } else if (e.code === 'activation_refused' && typeof e.body === 'object' && e.body !== null) {
+            const body = e.body as Record<string, unknown>;
+            if (typeof body.deployment_id === 'string' && typeof body.revision === 'number') {
+              deployResult = {
+                bundle_id: bundleId,
+                bundle_digest: currentPlan.bundle_digest,
+                variant: currentPlan.variant.id,
+                host: currentPlan.host,
+                engine,
+                deployment_id: body.deployment_id,
+                revision: body.revision,
+                activated: false,
+                activation: null,
+              };
+              deployIdempotencyKey = newIdempotencyKey();
+            }
+          }
         }
         throw e;
       }
@@ -466,7 +533,7 @@
           autocomplete="off"
         />
         <datalist id="bundle-host-profiles">
-          {#each hostProfiles as p (p.profile)}
+          {#each hostProfiles as p (`${p.host_id}/${p.profile}`)}
             <option value={p.profile}>{p.profile} ({p.engine})</option>
           {/each}
         </datalist>
@@ -674,7 +741,7 @@
           <p class="muted">
             Spec: <code>{plan.install_handoff.spec_path}</code> (declared spec mode: {plan.install_handoff.mode})
           </p>
-          <button type="button" disabled={busy || planDirty} onclick={openInstallPreview}>
+          <button type="button" disabled={busy || planDirty || installIsActive} onclick={openInstallPreview}>
             Preview engine install
           </button>
         {/if}
@@ -703,9 +770,16 @@
             {:else if installOp?.registration_unavailable_reason}
               <p class="muted">Registration handoff unavailable: <code>{installOp.registration_unavailable_reason}</code></p>
             {/if}
-            {#if installIsActive}
-              <button type="button" disabled={busy} onclick={cancelInstall}>Cancel install</button>
-            {/if}
+            <div class="inline-actions">
+              {#if installPollError && installStarted.operation_id && installHost}
+                <button type="button" disabled={busy} onclick={resumeInstallPolling}>
+                  Check status again
+                </button>
+              {/if}
+              {#if installIsActive}
+                <button type="button" disabled={busy} onclick={cancelInstall}>Cancel install</button>
+              {/if}
+            </div>
           </aside>
         {/if}
       </div>
@@ -785,6 +859,9 @@
           <dd>
             <strong>{installPreview.plan.mode ?? 'unknown'}</strong>
             {#if installPreview.plan.destination} — <code>{installPreview.plan.destination}</code>{/if}
+            {#if installPreview.plan.operation_id ?? installPreview.plan.operation}
+              (operation <code>{installPreview.plan.operation_id ?? installPreview.plan.operation}</code>)
+            {/if}
           </dd>
         </div>
         <div>
@@ -811,7 +888,7 @@
           <ul>
             {#each installPreview.plan.downloads as dl, idx (`${idx}-${dl.origin}-${dl.identity}`)}
               <li>
-                <code>{dl.identity}</code> from <code>{dl.origin}</code> ({formatBytes(dl.bytes)}, hash: {dl.hash_status}{#if dl.expected_sha256}, sha256: <code>{dl.expected_sha256.slice(0, 16)}…</code>{/if}) → <code>{dl.destination}</code>
+                <code>{dl.identity}</code> from <code>{dl.origin}</code> ({formatBytes(dl.bytes)}, hash: {dl.hash_status}{#if dl.expected_sha256}, sha256: <code>{dl.expected_sha256}</code>{/if}) → <code>{dl.destination}</code>
               </li>
             {/each}
           </ul>
@@ -824,7 +901,7 @@
           <ul>
             {#each installPreview.plan.patches as patch, idx (`${idx}-${patch.path}`)}
               <li>
-                <code>{patch.path}</code> (sha256: <code>{patch.sha256.slice(0, 16)}…</code>, strip {patch.strip}, targets: {patch.targets.join(', ') || 'none'})
+                <code>{patch.path}</code> (sha256: <code>{patch.sha256}</code>, strip {patch.strip}, targets: {patch.targets.join(', ') || 'none'})
               </li>
             {/each}
           </ul>
@@ -837,7 +914,7 @@
           <ul>
             {#each installPreview.plan.invocations as inv, idx (`${idx}-${inv.cwd}`)}
               <li>
-                <code>{inv.argv.join(' ')}</code> (cwd: <code>{inv.cwd}</code>{#if Object.keys(inv.env).length > 0}, env keys: {Object.keys(inv.env).join(', ')}{/if})
+                <code>{inv.argv.join(' ')}</code> (cwd: <code>{inv.cwd}</code>{#if Object.keys(inv.env).length > 0}, env: <code>{Object.entries(inv.env).map(([k, v]) => `${k}=${v}`).join(' ')}</code>{/if})
               </li>
             {/each}
           </ul>
@@ -945,6 +1022,7 @@
     padding: 0.45rem 0.65rem;
   }
   .actions { margin-top: 0.75rem; }
+  .inline-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
   .plan-section { margin-top: 1.25rem; padding-top: 1rem; border-top: 1px solid var(--keystone-rule); }
   .plan-sublist { margin-top: 0.75rem; font-size: 0.875rem; overflow-wrap: anywhere; }
   .plan-sublist ul { margin: 0.35rem 0 0; padding-left: 1.2rem; }

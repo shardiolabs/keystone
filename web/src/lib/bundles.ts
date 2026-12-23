@@ -324,6 +324,8 @@ export interface HostInstallPlan {
   schema_version?: number;
   spec_digest?: string;
   operation?: string | null;
+  operation_id?: string | null;
+  host_id?: string | null;
   lock_digest?: string | null;
   mode?: string;
   destination?: string;

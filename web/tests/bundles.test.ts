@@ -83,6 +83,7 @@ function sampleHostInstallPlan(extraWarnings: string[] = []) {
   return {
     schema_version: 1,
     spec_digest: '2'.repeat(64),
+    operation_id: '01JTEST0000000000000000001',
     mode: 'standard',
     destination: '/home/owner/.local/share/keystone/engine-installs/01JTEST',
     downloads: [
@@ -409,6 +410,7 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
 
     // Hostile HTML/markdown is strictly inert text across both list and detail:
     // zero injected <script> or remote <img> elements and zero requests to evil.example!
+    expect((window as unknown as { __xss?: unknown }).__xss).toBeUndefined();
     expect(document.body.textContent).toContain('disclaimer-<script>window.__xss=1</script>');
     expect(dialog().textContent).toContain('warn-<script>window.__xss=1</script>');
     expect(document.querySelectorAll('main script, dialog script')).toHaveLength(0);
@@ -578,11 +580,15 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
     expect(installDlg.textContent).toContain('credentials');
     expect(installDlg.textContent).toContain('unsigned');
     expect(installDlg.textContent).toContain('vllm:example/small');
+    expect(installDlg.textContent).toContain('01JTEST0000000000000000001');
     expect(installDlg.textContent).toContain('/home/owner/.local/share/keystone/engine-installs/01JTEST');
     expect(installDlg.textContent).toContain('vllm==0.35.0');
+    expect(installDlg.textContent).toContain('e'.repeat(64));
     expect(installDlg.textContent).toContain('https://pypi.org/simple');
     expect(installDlg.textContent).toContain('patches/fix.patch');
+    expect(installDlg.textContent).toContain('f'.repeat(64));
     expect(installDlg.textContent).toContain('/usr/bin/python3 -m pip install vllm==0.35.0');
+    expect(installDlg.textContent).toContain('PIP_DISABLE_PIP_VERSION_CHECK=1');
     expect(installDlg.textContent).toContain('cgroup_v2');
     expect(installDlg.textContent).toContain('standard_index');
     expect(installDlg.textContent).toContain('bounded parallelism only');
@@ -681,11 +687,13 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
     expect(document.body.textContent).toContain('dep-bundle-1');
     expect(document.body.textContent).toContain('Deployment is stopped.');
 
-    // Switching to outside_keystone variant hides BOTH install & deploy buttons while preserving install job notice!
+    // Switching to outside_keystone variant hides BOTH install & deploy buttons while preserving install job notice
+    // and clearing the previous deployResult!
     const variantSelect = document.querySelectorAll<HTMLSelectElement>('article.detail select')[1];
     variantSelect.value = 'native-only';
     variantSelect.dispatchEvent(new Event('change', { bubbles: true }));
     await tick();
+    expect(document.body.textContent).not.toContain('dep-bundle-1');
     button('Refresh plan').click();
     await tick();
 
@@ -990,5 +998,151 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
       true,
     );
     expect(document.body.textContent).toContain('Removed discovery registration only');
+  });
+
+  it('recovers lost install-start response via preview operation_id, resumes polling after transient errors, and surfaces stopped deployment on activation_refused', async () => {
+    vi.useFakeTimers();
+    let pollAttempts = 0;
+    let cancelAttempts = 0;
+    role({
+      snapshots: [snapshotWith([])],
+      route(call) {
+        if (call.url === '/management/v1/hosts') return json({ hosts: [sampleHost()] });
+        if (call.url === '/management/v1/engines') return json({ engines: [sampleEngine()] });
+        if (call.url === '/management/v1/registries') return json({ registries: sampleRegistries() });
+        if (call.url === '/management/v1/bundles' && call.method === 'GET') {
+          return json({
+            imported: [
+              {
+                id: 'example/small',
+                registry_name: 'official-git',
+                source_kind: 'git',
+                bundle_digest: DIGEST_A,
+                manifest_sha256: 'e'.repeat(64),
+                unsigned: true,
+                publisher_claim: 'example',
+                description: 'Compact bundle',
+                source: { kind: 'git', repository: 'https://example.org/bundles.git', commit: '1cfa9a72' },
+                variants: [{ id: 'x86-discrete', management: 'managed' }],
+                imported_at_ms: Date.now() - 10_000,
+              },
+            ],
+            discovered: [],
+            collisions: [],
+          });
+        }
+        if (call.url === '/management/v1/bundles/example%2Fsmall/plan') return json({ plan: samplePlan() });
+        if (call.url === '/management/v1/bundles/example%2Fsmall/install/preview') {
+          return json({
+            digest: INSTALL_DIGEST,
+            host_digest: 'sha256:' + 'f'.repeat(64),
+            bundle_id: 'example/small',
+            bundle_digest: DIGEST_A,
+            variant: 'x86-discrete',
+            host: 'lab',
+            engine: 'vllm',
+            spec_path: 'engine.yaml',
+            unsigned: true,
+            publisher_claim: 'example',
+            source: { kind: 'git', repository: 'https://example.org/bundles.git', commit: '1cfa9a72' },
+            source_summary: 'git https://example.org/bundles.git@1cfa9a72',
+            disclosure: 'Standard mode disclosure (unsigned, host user credentials).',
+            confirm_phrase: 'vllm:example/small',
+            plan: sampleHostInstallPlan(),
+          });
+        }
+        if (call.url === '/management/v1/bundles/example%2Fsmall/install') {
+          // Lost network response: UI must attach preview.plan.operation_id and NEVER claim "retry never repeats it".
+          return Promise.reject(new TypeError('Failed to fetch'));
+        }
+        if (call.url === '/management/v1/operations/01JTEST0000000000000000001?host=lab' && call.method === 'GET') {
+          pollAttempts += 1;
+          if (pollAttempts <= 3) {
+            return Promise.reject(new TypeError('temporary disconnect'));
+          }
+          if (pollAttempts === 4) {
+            return json({ operation_id: '01JTEST0000000000000000001', state: 'building' });
+          }
+          return json({
+            operation_id: '01JTEST0000000000000000001',
+            state: 'installed',
+            registration_available: true,
+            registration_command: "keystone engine add '/tmp/venv' --name engine-1",
+          });
+        }
+        if (
+          call.url === '/management/v1/operations/01JTEST0000000000000000001/cancel?host=lab' &&
+          call.method === 'POST'
+        ) {
+          cancelAttempts += 1;
+          return managementError(503, 'agent_unreachable', true);
+        }
+        if (call.url === '/management/v1/bundles/example%2Fsmall/deploy' && call.method === 'POST') {
+          return json(
+            {
+              api_version: '1',
+              deployment_id: 'dep-stopped-409',
+              revision: 1,
+              activated: false,
+              error: {
+                code: 'activation_refused',
+                message: 'Deployment was created stopped, but activation was refused',
+                retryable: false,
+              },
+            },
+            409,
+          );
+        }
+      },
+    });
+
+    await open('/bundles');
+    button('Plan & act').click();
+    await tick();
+    button('Plan bundle').click();
+    await tick();
+
+    // Start install -> network drops during POST.
+    button('Preview engine install').click();
+    await tick();
+    const dlg = dialog();
+    const phraseInput = dlg.querySelector<HTMLInputElement>('input')!;
+    phraseInput.value = 'vllm:example/small';
+    phraseInput.dispatchEvent(new Event('input', { bubbles: true }));
+    await tick();
+    button('Start engine install', dlg).click();
+    await tick();
+
+    expect(document.body.textContent).not.toContain('a retry never repeats it');
+    expect(document.body.textContent).toContain('01JTEST0000000000000000001');
+    expect(button('Preview engine install').disabled).toBe(true);
+
+    // 3 consecutive poll failures stop polling and expose "Check status again".
+    await vi.advanceTimersByTimeAsync(6000);
+    await tick();
+    expect(document.body.textContent).toContain('Stopped polling installation status');
+    expect(button('Check status again').disabled).toBe(false);
+
+    // Clicking "Check status again" resumes polling (`building`)!
+    button('Check status again').click();
+    await tick();
+    expect(document.body.textContent).toContain('building');
+
+    // A failed cancel resumes polling, which then finishes at `installed`!
+    button('Cancel install').click();
+    await tick();
+    expect(cancelAttempts).toBe(1);
+    await vi.advanceTimersByTimeAsync(3000);
+    await tick();
+    expect(document.body.textContent).toContain('installed');
+    expect(document.body.textContent).toContain("keystone engine add '/tmp/venv' --name engine-1");
+
+    // 409 activation_refused surfaces both the refusal AND the created stopped deployment_id!
+    button('Review & confirm deploy').click();
+    await tick();
+    button('Deploy stopped', dialog()).click();
+    await tick();
+    expect(document.body.textContent).toContain('dep-stopped-409');
+    expect(document.body.textContent).toContain('Deployment is stopped.');
   });
 });

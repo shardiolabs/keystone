@@ -516,12 +516,16 @@
     oncancel={() => (entryToReplace = null)}
   >
     {#if entryToReplace}
+      {@const existing = importedById.get(entryToReplace.id)}
       <p>
         Imports <code>{entryToReplace.selector}</code> (<code>{entryToReplace.bundle_digest}</code>) to replace the currently imported snapshot
-        {#if importedById.get(entryToReplace.id)}
-          (<code>{importedById.get(entryToReplace.id)?.bundle_digest}</code>)
+        {#if existing}
+          from <strong>{existing.registry_name ?? existing.source_kind}</strong> (<code>{existing.bundle_digest}</code>)
         {/if}.
       </p>
+      {#if existing && existing.bundle_digest === entryToReplace.bundle_digest}
+        <p class="muted">Content digests are identical; replacing updates only the recorded source provenance.</p>
+      {/if}
       <p class="muted">Existing deployments and installed engines are not modified; old plan confirmation digests become stale.</p>
     {/if}
   </ConfirmDialog>
