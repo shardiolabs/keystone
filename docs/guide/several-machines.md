@@ -216,18 +216,24 @@ Host doctor gpu-box: ok
   Compatibility   supported
 
 Checks
-  [pass] enrollment: Host is enrolled and not revoked
-  [pass] connectivity: Host session is online and responsive
-  [pass] version_compatibility: Host binary 0.4.0 is supported
-  [pass] development_controls: Development controls are not exposed
-  [pass] memory_domains: 1 memory domain reported (24.0 GiB available)
-  [pass] engine_profiles: 1 registered engine profile measured
+
+  enrollment              [PASS] Host enrollment is active.
+  connectivity            [PASS] Host is online, reconciled, and eligible for placement.
+  version_compatibility   [PASS] Host version is compatible with the server (host 0.4.0, server 0.4.0).
+  development_controls    [PASS] No development controls are exposed.
+  memory_domains          [PASS] Observed 1 host domain(s) and 1 device domain(s).
+  engine_profiles         [PASS] 1 registered engine profile(s) verified.
 
 Memory domains
-  gpu0 (device): 24.0 GiB available / 24.0 GiB capacity
+
+  host    host: 48.0 GiB free / 64.0 GiB total (host)
+  gpu-0   device: 22.0 GiB free / 24.0 GiB total (GPU-1234)
 
 Engine profiles
-  vllm-main (vllm, published, measured)
+
+  vllm   vllm 0.35.0 (fingerprint: measured)
+
+Non-destructive check only; park/restore and live engine qualification require explicit operations.
 ```
 
 `keystone doctor host <name>` inspects the host's published inventory

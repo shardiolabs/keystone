@@ -372,36 +372,6 @@ impl crate::Store {
         Ok(())
     }
 
-    pub fn get_bundle_install_preview(
-        &self,
-        digest: &str,
-    ) -> Result<Option<BundleInstallPreviewRecord>, StoreError> {
-        self.conn
-            .query_row(
-                "SELECT digest, bundle_id, bundle_digest, variant_id, host_id, engine,
-                        source_summary, host_plan_digest, spec_digest, files_json, created_at_ms
-                 FROM bundle_install_previews WHERE digest = ?1",
-                [digest],
-                |row| {
-                    Ok(BundleInstallPreviewRecord {
-                        digest: row.get(0)?,
-                        bundle_id: row.get(1)?,
-                        bundle_digest: row.get(2)?,
-                        variant_id: row.get(3)?,
-                        host_id: row.get(4)?,
-                        engine: row.get(5)?,
-                        source_summary: row.get(6)?,
-                        host_plan_digest: row.get(7)?,
-                        spec_digest: row.get(8)?,
-                        files_json: row.get(9)?,
-                        created_at_ms: row.get(10)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(StoreError::from)
-    }
-
     /// Atomically verify expiry (24h TTL) and all binding columns, then delete
     /// the single-use preview inside an `Immediate` transaction so two
     /// concurrent install starts can never both consume the same preview.
@@ -466,14 +436,6 @@ impl crate::Store {
         )?;
         tx.commit()?;
         Ok(Some(rec))
-    }
-
-    pub fn delete_bundle_install_preview(&self, digest: &str) -> Result<(), StoreError> {
-        self.conn.execute(
-            "DELETE FROM bundle_install_previews WHERE digest = ?1",
-            [digest],
-        )?;
-        Ok(())
     }
 
     pub fn list_imported_bundles(&self) -> Result<Vec<ImportedBundleRecord>, StoreError> {
@@ -737,5 +699,103 @@ mod tests {
         assert!(!store
             .is_bundle_snapshot_referenced("bundles/snapshots/111")
             .unwrap());
+    }
+
+    // T82: consume_bundle_install_preview enforces binding rollback, 24h expiry,
+    // and single-use deletion inside one Immediate transaction.
+    #[test]
+    fn consume_bundle_install_preview_enforces_expiry_binding_and_single_use() {
+        let store = Store::open_in_memory().unwrap();
+        let rec = BundleInstallPreviewRecord {
+            digest: "sha256:preview1".to_owned(),
+            bundle_id: "example/a".to_owned(),
+            bundle_digest: "sha256:bundle1".to_owned(),
+            variant_id: "x86-discrete".to_owned(),
+            host_id: "host-a".to_owned(),
+            engine: "vllm".to_owned(),
+            source_summary: "local".to_owned(),
+            host_plan_digest: "sha256:host1".to_owned(),
+            spec_digest: "spec1".to_owned(),
+            files_json: "[]".to_owned(),
+            created_at_ms: 10_000,
+        };
+        store.save_bundle_install_preview(&rec).unwrap();
+
+        // Binding mismatch returns None and rolls back (row stays intact for the right caller).
+        assert!(store
+            .consume_bundle_install_preview(
+                "sha256:preview1",
+                "example/a",
+                "sha256:bundle1",
+                "x86-discrete",
+                "other-host",
+                "local",
+                20_000,
+            )
+            .unwrap()
+            .is_none());
+
+        // Valid binding within 24h returns Some and deletes the row atomically.
+        let consumed = store
+            .consume_bundle_install_preview(
+                "sha256:preview1",
+                "example/a",
+                "sha256:bundle1",
+                "x86-discrete",
+                "host-a",
+                "local",
+                20_000,
+            )
+            .unwrap()
+            .expect("valid preview must be consumed");
+        assert_eq!(consumed.host_plan_digest, "sha256:host1");
+
+        // Second consume of the same digest fails closed (single-use).
+        assert!(store
+            .consume_bundle_install_preview(
+                "sha256:preview1",
+                "example/a",
+                "sha256:bundle1",
+                "x86-discrete",
+                "host-a",
+                "local",
+                20_000,
+            )
+            .unwrap()
+            .is_none());
+
+        // Expired preview (> 24h old) is refused and deleted.
+        let expired = BundleInstallPreviewRecord {
+            digest: "sha256:expired".to_owned(),
+            created_at_ms: 1_000,
+            ..rec
+        };
+        store.save_bundle_install_preview(&expired).unwrap();
+        let after_24h = 1_000 + 24 * 60 * 60 * 1000 + 1;
+        assert!(store
+            .consume_bundle_install_preview(
+                "sha256:expired",
+                "example/a",
+                "sha256:bundle1",
+                "x86-discrete",
+                "host-a",
+                "local",
+                after_24h,
+            )
+            .unwrap()
+            .is_none());
+        // Row was deleted even if checked with an earlier timestamp afterwards.
+        assert!(store
+            .consume_bundle_install_preview(
+                "sha256:expired",
+                "example/a",
+                "sha256:bundle1",
+                "x86-discrete",
+                "host-a",
+                "local",
+                2_000,
+            )
+            .unwrap()
+            .is_none());
     }
 }

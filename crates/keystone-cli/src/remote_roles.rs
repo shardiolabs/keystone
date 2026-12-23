@@ -2667,7 +2667,7 @@ async fn management_call_optional(
             }
             _ => error("Management command rejected"),
         };
-        if matches!(err.code, "not_found" | "unsupported") {
+        if err.retry_after_ms.is_none() && matches!(err.code, "not_found" | "unsupported") {
             return Ok(None);
         }
         return Err(err);

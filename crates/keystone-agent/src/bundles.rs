@@ -1539,6 +1539,32 @@ fn sweep_stale_staging_dirs(snapshots_root: &Path) {
     }
 }
 
+fn is_recoverable_snapshot_corruption(err: &BundleError) -> bool {
+    matches!(
+        err.code,
+        "bundle_snapshot_corrupt"
+            | "bundle_content_mismatch"
+            | "not_found"
+            | "invalid_bundle"
+            | "invalid_content_manifest"
+            | "unsafe_bundle_path"
+            | "unsafe_local_entry"
+            | "bundle_manifest_too_large"
+            | "bundle_payload_too_large"
+            | "bundle_payload_too_many_files"
+    )
+}
+
+fn map_snapshot_open_err(err: BundleError, context: String) -> BundleError {
+    if matches!(
+        err.code,
+        "not_found" | "unsafe_bundle_path" | "unsafe_local_entry"
+    ) {
+        BundleError::new("bundle_snapshot_corrupt", context)
+    } else {
+        BundleError::new("snapshot_io_error", format!("{context}: {}", err.message))
+    }
+}
 /// Verify `staged` bytes and persist them atomically into an immutable
 /// owner-protected content snapshot directory under
 /// `<state_dir>/bundles/snapshots/<hex>`.
@@ -1593,8 +1619,9 @@ pub fn write_immutable_snapshot(
     let final_dir = snapshots_root.join(hex_digest);
 
     // If an existing content snapshot is present, verify it; only remove and
-    // replace atomically when verification proves corruption (never on
-    // transient I/O errors that could disrupt another live reader).
+    // replace atomically when verification proves corruption (content/missing/
+    // invalid/unsafe-entry errors), never on transient I/O errors that could
+    // disrupt another live reader.
     let existing_valid = if fs::symlink_metadata(&final_dir).is_ok() {
         match verify_and_read_snapshot(
             state_dir,
@@ -1603,7 +1630,7 @@ pub fn write_immutable_snapshot(
             &verified.lock.source,
         ) {
             Ok(_) => true,
-            Err(err) if err.code == "bundle_snapshot_corrupt" => {
+            Err(err) if is_recoverable_snapshot_corruption(&err) => {
                 let _ = remove_snapshot_dir(state_dir, &snapshot_rel);
                 false
             }
@@ -1671,27 +1698,26 @@ pub fn verify_and_read_snapshot(
 ) -> Result<RetainedSnapshot, BundleError> {
     let hex = validate_snapshot_rel(snapshot_rel)?;
     // Walk `bundles` -> `snapshots` -> `<hex>` with O_NOFOLLOW at every component.
-    let state_fd = open_root_dir(state_dir).map_err(|_| {
-        BundleError::new(
-            "bundle_snapshot_corrupt",
-            "state directory is unavailable or unsafe",
-        )
+    // Separate transient/permission I/O errors (`snapshot_io_error`) from
+    // missing or unsafe snapshot structure (`bundle_snapshot_corrupt`).
+    let state_fd = open_root_dir(state_dir).map_err(|e| {
+        map_snapshot_open_err(e, "state directory is unavailable or unsafe".to_owned())
     })?;
-    let bundles_fd = openat_dir(&state_fd, "bundles").map_err(|_| {
-        BundleError::new(
-            "bundle_snapshot_corrupt",
+    let bundles_fd = openat_dir(&state_fd, "bundles").map_err(|e| {
+        map_snapshot_open_err(
+            e,
             format!("retained bundle snapshot is unavailable: {snapshot_rel}"),
         )
     })?;
-    let snapshots_fd = openat_dir(&bundles_fd, "snapshots").map_err(|_| {
-        BundleError::new(
-            "bundle_snapshot_corrupt",
+    let snapshots_fd = openat_dir(&bundles_fd, "snapshots").map_err(|e| {
+        map_snapshot_open_err(
+            e,
             format!("retained bundle snapshot is unavailable: {snapshot_rel}"),
         )
     })?;
-    let root_dir = openat_dir(&snapshots_fd, hex).map_err(|_| {
-        BundleError::new(
-            "bundle_snapshot_corrupt",
+    let root_dir = openat_dir(&snapshots_fd, hex).map_err(|e| {
+        map_snapshot_open_err(
+            e,
             format!("retained bundle snapshot is unavailable: {snapshot_rel}"),
         )
     })?;

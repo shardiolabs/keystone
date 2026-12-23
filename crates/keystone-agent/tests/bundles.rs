@@ -290,3 +290,61 @@ fn git_fetcher_refuses_disallowed_transports_loopback_and_old_git() {
         resolve_git_commit("https://example.org/org/bundles.git", None, &old_policy).unwrap_err();
     assert_eq!(err.code, "git_version_unsupported");
 }
+
+// T80: every real on-disk snapshot corruption mode recovers cleanly on re-import
+// without permanently wedging the bundle digest, while a fresh sibling `.staging-*`
+// directory is left intact by the age-gated sweep.
+#[test]
+fn corrupt_retained_snapshot_recovers_on_reimport_and_fresh_staging_is_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("src");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+
+    write_valid_bundle(&src, "example/recover", "Recoverable bundle");
+    let (staged, _) = read_local_bundle(&src).unwrap();
+    let initial = write_immutable_snapshot(&state, &staged).unwrap();
+    let snap_dir = state.join(&initial.snapshot_dir);
+
+    // A fresh sibling `.staging-*` dir (< 1 hour old) survives concurrent imports.
+    let fresh_staging = state.join("bundles/snapshots/.staging-active-sibling");
+    fs::create_dir_all(&fresh_staging).unwrap();
+
+    // 1. Payload byte flipped.
+    fs::write(snap_dir.join("LICENSE"), b"CORRUPTED\n").unwrap();
+    let recovered = write_immutable_snapshot(&state, &staged).expect("recover flipped payload");
+    assert_eq!(
+        recovered.verified.lock.bundle_digest,
+        initial.verified.lock.bundle_digest
+    );
+    assert!(
+        fresh_staging.exists(),
+        "fresh .staging-* directory must not be swept by concurrent import"
+    );
+
+    // 2. Payload file deleted.
+    fs::remove_file(snap_dir.join("LICENSE")).unwrap();
+    let recovered = write_immutable_snapshot(&state, &staged).expect("recover deleted payload");
+    assert_eq!(
+        recovered.verified.lock.bundle_digest,
+        initial.verified.lock.bundle_digest
+    );
+
+    // 3. Extra unlisted file injected.
+    fs::write(snap_dir.join("injected.txt"), b"evil").unwrap();
+    let recovered = write_immutable_snapshot(&state, &staged).expect("recover injected file");
+    assert_eq!(
+        recovered.verified.lock.bundle_digest,
+        initial.verified.lock.bundle_digest
+    );
+    assert!(!snap_dir.join("injected.txt").exists());
+
+    // 4. `bundle.yaml` deleted.
+    fs::remove_file(snap_dir.join("bundle.yaml")).unwrap();
+    let recovered = write_immutable_snapshot(&state, &staged).expect("recover deleted manifest");
+    assert_eq!(
+        recovered.verified.lock.bundle_digest,
+        initial.verified.lock.bundle_digest
+    );
+}

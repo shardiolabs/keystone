@@ -2552,9 +2552,14 @@ async fn build_bundle_plan(
     };
 
     // Approvals comparison against selected profile (if present).
-    // Match `approved_env` trailing-`*` globs and `approved_paths` directory
-    // prefixes just as host enforcement does (keystone-config engine_env/policy).
+    // Honor trailing-`*` globs in `approved_env` while never treating
+    // Keystone-owned names as approved (matching `keystone_config::engine_env`),
+    // and reject `..` components in `approved_paths` comparisons (note: portable
+    // bundle paths are relative whereas host `approved_paths` are absolute).
     let env_approved = |approved: &BTreeSet<String>, name: &str| -> bool {
+        if keystone_config::engine_env::is_owned(name) {
+            return false;
+        }
         approved.iter().any(|pat| {
             if let Some(prefix) = pat.strip_suffix('*') {
                 name.starts_with(prefix)
@@ -2565,9 +2570,19 @@ async fn build_bundle_plan(
     };
     let path_approved = |approved: &BTreeSet<String>, candidate: &str| -> bool {
         let cand_path = std::path::Path::new(candidate);
-        approved
-            .iter()
-            .any(|root| root == candidate || cand_path.starts_with(std::path::Path::new(root)))
+        if cand_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return false;
+        }
+        approved.iter().any(|root| {
+            let root_path = std::path::Path::new(root);
+            !root_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+                && (root == candidate || cand_path.starts_with(root_path))
+        })
     };
     let missing_approvals = if let Some(prof) = selected_profile {
         let missing_options: Vec<&String> = locked_variant
