@@ -550,6 +550,14 @@ impl EngineBindings for InstalledBindings {
         self.inner.checkpoint_verifier()
     }
 
+    fn runtime_dir(&self) -> Option<&std::path::Path> {
+        self.inner.runtime_dir()
+    }
+
+    fn extra_isolation_cache_roots(&self) -> Vec<std::path::PathBuf> {
+        self.inner.extra_isolation_cache_roots()
+    }
+
     fn launch_gone(&self, incarnation: &str) {
         self.inner.launch_gone(incarnation)
     }
@@ -1578,5 +1586,47 @@ mod tests {
         ) -> Result<CancellationOutcome, AdapterError> {
             Err(AdapterError::UnsupportedCapability)
         }
+    }
+
+    // ADR 0051 §3, §4: InstalledBindings wraps ProfileBindings in standalone
+    // production launches and must forward runtime_dir and extra isolation
+    // cache roots so Landlock `engine_isolation: files` grants read-only access
+    // to `<state>/runtime` and writable access to `<state>/engines` and
+    // `<state>/rendezvous`.
+    #[test]
+    fn installed_bindings_forwards_runtime_dir_and_isolation_cache_roots() {
+        struct StubBindings {
+            runtime: std::path::PathBuf,
+            caches: Vec<std::path::PathBuf>,
+        }
+        impl EngineBindings for StubBindings {
+            fn spec(
+                &self,
+                _: &InitializeWork,
+            ) -> Result<keystone_adapters::resolve::AdapterSpec, CoordinatorError> {
+                Err(CoordinatorError::Service("unused".into()))
+            }
+            fn runtime_dir(&self) -> Option<&std::path::Path> {
+                Some(self.runtime.as_path())
+            }
+            fn extra_isolation_cache_roots(&self) -> Vec<std::path::PathBuf> {
+                self.caches.clone()
+            }
+        }
+
+        let runtime = std::path::PathBuf::from("/var/lib/keystone/runtime");
+        let caches = vec![
+            std::path::PathBuf::from("/var/lib/keystone/engines"),
+            std::path::PathBuf::from("/var/lib/keystone/rendezvous"),
+        ];
+        let wrapped = InstalledBindings::new(
+            Arc::new(StubBindings {
+                runtime: runtime.clone(),
+                caches: caches.clone(),
+            }),
+            EmbeddedInstallations::new(),
+        );
+        assert_eq!(wrapped.runtime_dir(), Some(runtime.as_path()));
+        assert_eq!(wrapped.extra_isolation_cache_roots(), caches);
     }
 }
