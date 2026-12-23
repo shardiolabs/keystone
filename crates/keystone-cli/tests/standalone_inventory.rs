@@ -91,6 +91,7 @@ async fn standalone_lists_its_host_and_engines() {
     assert_eq!(report["schema_version"], 1, "{report}");
     assert_eq!(report["host_id"], host["host_id"], "{report}");
     assert_eq!(report["name"], name, "{report}");
+    assert_eq!(report["status"], "warn", "{report}");
     assert_eq!(report["host"]["online"], true, "{report}");
     assert_eq!(report["host"]["eligible"], true, "{report}");
     assert!(

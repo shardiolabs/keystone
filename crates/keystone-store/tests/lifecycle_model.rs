@@ -888,10 +888,16 @@ fn bounded_tla_model_exhaustively_satisfies_all_safety_invariants() {
         visited.len(),
         transitions
     );
-    assert!(
-        visited.len() > 1_000 && transitions > 5_000,
-        "model state space unexpectedly small: {} states, {} transitions",
+    assert_eq!(
         visited.len(),
+        61_020,
+        "model state space drifted from TLC distinct state count (61,020): {} states, {} transitions",
+        visited.len(),
+        transitions
+    );
+    assert!(
+        transitions > 5_000,
+        "model transitions unexpectedly small: {} transitions",
         transitions
     );
     assert!(saw_uncertain_park_after_restart);

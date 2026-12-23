@@ -402,6 +402,72 @@ impl crate::Store {
             .map_err(StoreError::from)
     }
 
+    /// Atomically verify expiry (24h TTL) and all binding columns, then delete
+    /// the single-use preview inside an `Immediate` transaction so two
+    /// concurrent install starts can never both consume the same preview.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consume_bundle_install_preview(
+        &self,
+        digest: &str,
+        bundle_id: &str,
+        bundle_digest: &str,
+        variant_id: &str,
+        host_id: &str,
+        source_summary: &str,
+        now_ms: i64,
+    ) -> Result<Option<BundleInstallPreviewRecord>, StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let row = tx
+            .query_row(
+                "SELECT digest, bundle_id, bundle_digest, variant_id, host_id, engine,
+                        source_summary, host_plan_digest, spec_digest, files_json, created_at_ms
+                 FROM bundle_install_previews WHERE digest = ?1",
+                [digest],
+                |row| {
+                    Ok(BundleInstallPreviewRecord {
+                        digest: row.get(0)?,
+                        bundle_id: row.get(1)?,
+                        bundle_digest: row.get(2)?,
+                        variant_id: row.get(3)?,
+                        host_id: row.get(4)?,
+                        engine: row.get(5)?,
+                        source_summary: row.get(6)?,
+                        host_plan_digest: row.get(7)?,
+                        spec_digest: row.get(8)?,
+                        files_json: row.get(9)?,
+                        created_at_ms: row.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(rec) = row else {
+            return Ok(None);
+        };
+        let cutoff = now_ms.saturating_sub(24 * 60 * 60 * 1000);
+        if rec.created_at_ms < cutoff {
+            tx.execute(
+                "DELETE FROM bundle_install_previews WHERE digest = ?1",
+                [digest],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        if rec.bundle_id != bundle_id
+            || rec.bundle_digest != bundle_digest
+            || rec.variant_id != variant_id
+            || rec.host_id != host_id
+            || rec.source_summary != source_summary
+        {
+            return Ok(None);
+        }
+        tx.execute(
+            "DELETE FROM bundle_install_previews WHERE digest = ?1",
+            [digest],
+        )?;
+        tx.commit()?;
+        Ok(Some(rec))
+    }
+
     pub fn delete_bundle_install_preview(&self, digest: &str) -> Result<(), StoreError> {
         self.conn.execute(
             "DELETE FROM bundle_install_previews WHERE digest = ?1",

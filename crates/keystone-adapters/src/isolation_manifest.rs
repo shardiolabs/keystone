@@ -196,16 +196,18 @@ pub fn default_kernel_cache_plan(
         .map(PathBuf::from)
         .or_else(|| home.as_ref().map(|h| h.join(".cache")));
 
+    let has_parent_dir = |p: &Path| p.components().any(|c| matches!(c, Component::ParentDir));
     let resolve_var = |var: &str,
                        default_path: Option<PathBuf>|
      -> Result<Option<PathBuf>, (&'static str, String)> {
         if let Some((val, _)) = effective.engine_env.vars.get(var) {
             let p = PathBuf::from(val);
-            if !p.is_absolute() || is_broad_or_home_root(&p, home.as_deref()) {
+            if !p.is_absolute() || has_parent_dir(&p) || is_broad_or_home_root(&p, home.as_deref())
+            {
                 return Err((
                     ENGINE_ISOLATION_POLICY_INVALID,
                     format!(
-                        "engine_env cache override `{var}` points at a relative or broad root path"
+                        "engine_env cache override `{var}` points at a relative, escaping, or broad root path"
                     ),
                 ));
             }
@@ -213,11 +215,14 @@ pub fn default_kernel_cache_plan(
         }
         if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
             let p = PathBuf::from(val);
-            if p.is_absolute() && !is_broad_or_home_root(&p, home.as_deref()) {
+            if p.is_absolute() && !has_parent_dir(&p) && !is_broad_or_home_root(&p, home.as_deref())
+            {
                 return Ok(Some(p));
             }
         }
-        Ok(default_path.filter(|p| p.is_absolute() && !is_broad_or_home_root(p, home.as_deref())))
+        Ok(default_path.filter(|p| {
+            p.is_absolute() && !has_parent_dir(p) && !is_broad_or_home_root(p, home.as_deref())
+        }))
     };
 
     let mut bind =
@@ -1209,5 +1214,17 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.0, ENGINE_ISOLATION_SIDECAR_UNSUPPORTED);
+
+        // Cache overrides containing `..` components are refused fail-closed.
+        let mut eff_parent = eff.clone();
+        eff_parent.engine_env.vars.insert(
+            "VLLM_CACHE_ROOT".into(),
+            (
+                "/tmp/keystone-cache/../..".into(),
+                keystone_config::engine_env::EnvSource::Deployment,
+            ),
+        );
+        let parent_err = default_kernel_cache_plan(&eff_parent).unwrap_err();
+        assert_eq!(parent_err.0, ENGINE_ISOLATION_POLICY_INVALID);
     }
 }

@@ -1650,10 +1650,14 @@ fn extract_and_check_model_pin(section: Option<&Value>, label: &str) -> Result<O
 }
 
 fn check_portable_local_path(path: &str, label: &str) -> Result<()> {
+    let has_parent_dir = Path::new(path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir));
     if path.starts_with('/')
         || path.starts_with('~')
+        || path.contains('\\')
         || path.to_ascii_lowercase().starts_with("file:")
-        || path.contains("..")
+        || has_parent_dir
     {
         return refuse(
             "non_portable_bundle_deployment",

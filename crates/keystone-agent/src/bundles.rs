@@ -1507,10 +1507,13 @@ fn write_private_file_under(root: &Path, rel: &str, bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
+const STALE_STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+
 fn sweep_stale_staging_dirs(snapshots_root: &Path) {
     let Ok(entries) = fs::read_dir(snapshots_root) else {
         return;
     };
+    let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -1521,7 +1524,16 @@ fn sweep_stale_staging_dirs(snapshots_root: &Path) {
         }
         if let Ok(meta) = fs::symlink_metadata(entry.path()) {
             if !meta.file_type().is_symlink() && meta.file_type().is_dir() {
-                let _ = fs::remove_dir_all(entry.path());
+                // Only sweep staging directories older than 1 hour so concurrent
+                // imports never remove an active sibling's staging directory.
+                let is_stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|mtime| now.duration_since(mtime).ok())
+                    .is_some_and(|age| age >= STALE_STAGING_MAX_AGE);
+                if is_stale {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
             }
         }
     }
@@ -1580,8 +1592,9 @@ pub fn write_immutable_snapshot(
     sweep_stale_staging_dirs(&snapshots_root);
     let final_dir = snapshots_root.join(hex_digest);
 
-    // If an existing content snapshot is present, verify it; if corrupt, remove
-    // and replace atomically so corruption cannot permanently block re-import.
+    // If an existing content snapshot is present, verify it; only remove and
+    // replace atomically when verification proves corruption (never on
+    // transient I/O errors that could disrupt another live reader).
     let existing_valid = if fs::symlink_metadata(&final_dir).is_ok() {
         match verify_and_read_snapshot(
             state_dir,
@@ -1590,10 +1603,11 @@ pub fn write_immutable_snapshot(
             &verified.lock.source,
         ) {
             Ok(_) => true,
-            Err(_) => {
+            Err(err) if err.code == "bundle_snapshot_corrupt" => {
                 let _ = remove_snapshot_dir(state_dir, &snapshot_rel);
                 false
             }
+            Err(err) => return Err(err),
         }
     } else {
         false

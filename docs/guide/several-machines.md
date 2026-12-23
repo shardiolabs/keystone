@@ -214,6 +214,20 @@ Host doctor gpu-box: ok
   Eligible        yes
   Version         0.4.0
   Compatibility   supported
+
+Checks
+  [pass] enrollment: Host is enrolled and not revoked
+  [pass] connectivity: Host session is online and responsive
+  [pass] version_compatibility: Host binary 0.4.0 is supported
+  [pass] development_controls: Development controls are not exposed
+  [pass] memory_domains: 1 memory domain reported (24.0 GiB available)
+  [pass] engine_profiles: 1 registered engine profile measured
+
+Memory domains
+  gpu0 (device): 24.0 GiB available / 24.0 GiB capacity
+
+Engine profiles
+  vllm-main (vllm, published, measured)
 ```
 
 `keystone doctor host <name>` inspects the host's published inventory
@@ -221,8 +235,9 @@ Host doctor gpu-box: ok
 domains, registered engine fingerprints, group networking, and tracing) without
 starting engines or mutating state. Like `status` and `inspect`, it exits `0`
 when the report succeeds (even when checks report `warn` or `fail`), and
-exits non-zero when the host is not found or the management API cannot be
-reached; pass `--format json` in scripts to check `.status`.
+exits non-zero when the host is not found (exit `2`), authentication fails
+(exit `3`), or the management API is unreachable or returns HTTP 503 (exit
+`13`); pass `--format json` in scripts to check `.status`.
 
 ### Starting held and resuming explicitly
 
