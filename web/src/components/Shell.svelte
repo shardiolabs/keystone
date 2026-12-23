@@ -3,6 +3,7 @@
   import { href, link, route } from '../lib/router';
   import { startLiveState } from '../lib/state';
   import Activity from '../routes/activity/Activity.svelte';
+  import Bundles from '../routes/bundles/Bundles.svelte';
   import Engines from '../routes/engines/Engines.svelte';
   import Hosts from '../routes/hosts/Hosts.svelte';
   import Models from '../routes/models/Models.svelte';
@@ -21,6 +22,7 @@
     models: Models,
     hosts: Hosts,
     engines: Engines,
+    bundles: Bundles,
     playground: Playground,
     activity: Activity,
     settings: Settings,

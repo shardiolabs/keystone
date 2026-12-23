@@ -31,3 +31,30 @@ export const HOLD = {
   status: '/management/v1/hold',
   resume: '/management/v1/resume',
 } as const;
+
+// ADR 0045: owner-added registries and distributable model bundles.
+export const REGISTRIES = {
+  list: '/management/v1/registries',
+  add: '/management/v1/registries',
+  refresh: (name: string) => `/management/v1/registries/${encodeURIComponent(name)}/refresh`,
+  remove: (name: string) => `/management/v1/registries/${encodeURIComponent(name)}`,
+} as const;
+
+export const BUNDLES = {
+  list: (registry?: string) =>
+    registry ? `/management/v1/bundles?registry=${encodeURIComponent(registry)}` : '/management/v1/bundles',
+  import: '/management/v1/bundles',
+  show: (id: string, registry?: string) =>
+    registry
+      ? `/management/v1/bundles/${encodeURIComponent(id)}?registry=${encodeURIComponent(registry)}`
+      : `/management/v1/bundles/${encodeURIComponent(id)}`,
+  remove: (id: string) => `/management/v1/bundles/${encodeURIComponent(id)}`,
+  plan: (id: string) => `/management/v1/bundles/${encodeURIComponent(id)}/plan`,
+  installPreview: (id: string) => `/management/v1/bundles/${encodeURIComponent(id)}/install/preview`,
+  installStart: (id: string) => `/management/v1/bundles/${encodeURIComponent(id)}/install`,
+  deploy: (id: string) => `/management/v1/bundles/${encodeURIComponent(id)}/deploy`,
+  operation: (id: string, host: string) =>
+    `/management/v1/operations/${encodeURIComponent(id)}?host=${encodeURIComponent(host)}`,
+  operationCancel: (id: string, host: string) =>
+    `/management/v1/operations/${encodeURIComponent(id)}/cancel?host=${encodeURIComponent(host)}`,
+} as const;
