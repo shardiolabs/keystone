@@ -196,6 +196,7 @@ fn launch(digest: bool, startup: bool) -> MemberAction {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        host_staged_tables: false,
     })
 }
 
@@ -428,6 +429,8 @@ fn every_post_baseline_field_names_its_capability() {
             ENGINE_INSTALL_V1,
             // T77 / ADR 0053: asynchronous video generation on custom engines.
             VIDEOS,
+            // Discrete-GPU host-RAM-staged PLE tables.
+            HOST_STAGED_TABLES,
         ]
         .contains(name)
         {

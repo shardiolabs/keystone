@@ -16,7 +16,13 @@
 //!   checkpoint's own files with `pread` (readahead off) and holds no table in
 //!   memory (`tensorfold/families/qwen4_exp/ssd_table.py`).
 //!
-//! vLLM 0.30 has no such option. Both engines read the same tensors, the
+//! vLLM (`qwen4_exp` `host_staged_embedding`, unless overridden via
+//! `--engram-config`) and SGLang (`--ple-offload-embedding` or
+//! `--ple-offload-backend pinned`) can also stage the same tables in host RAM
+//! on discrete GPUs: the table bytes move from the GPU device domain to the
+//! distinct `system` host RAM domain (`DiskTables { cache_bytes: 0, host_staged: true }`).
+//! On unified memory, host RAM and GPU share one pool, so host-staged tables
+//! stay charged in full. All three engines read the same tensors, the
 //! shards of each layer's `ple_embedding.ngram_embedding` (`.weight`, and the
 //! `.scales` and `.biases` of a 4-bit table), which the host finds by name in
 //! the checkpoint's safetensors headers ([`is_table_tensor`]). With the option
@@ -79,16 +85,28 @@ impl CheckpointTables {
     }
 }
 
-/// What a deployment whose engine keeps the tables on disk was sized with,
-/// recorded so a snapshot re-derives identically. Absent whenever the engine
-/// option is off, so such a deployment's sizing and fingerprint are unchanged.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// What a deployment whose engine keeps the tables on disk or stages them in
+/// host RAM on a discrete GPU was sized with, recorded so a snapshot re-derives
+/// identically. Absent whenever neither applies, so such a deployment's sizing
+/// and fingerprint are unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct DiskTables {
     /// The whole checkpoint's measured weights, tables included.
     pub checkpoint_weights_bytes: i64,
     pub tables: CheckpointTables,
-    /// The engine's in-memory cache of the tables charged back as memory.
+    /// The engine's in-memory cache of the tables charged back as memory
+    /// (`0` when `host_staged` is true and the full table share is charged to
+    /// the discrete `system` host RAM domain).
     pub cache_bytes: i64,
+    /// True when the tables are staged in a discrete host's `system` RAM domain
+    /// rather than kept on disk. Omitted when false so existing disk-table
+    /// snapshots and fingerprints stay byte-identical.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub host_staged: bool,
 }
 
 /// Whether a tensor named `name` is a table shard both engines' options read

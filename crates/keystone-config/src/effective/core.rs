@@ -800,6 +800,51 @@ fn check_host_backed_room(d: &NormalizedRecipe, host: &HostPolicy) -> Result<(),
     Ok(())
 }
 
+/// When discrete host-staged tables keep `4 GiB + host_tables` pinned in the
+/// `system` domain during `deep` parking, verify the `system` domain's parked
+/// limit can actually hold that allocation rather than failing every park at
+/// runtime.
+pub(super) fn check_deep_park_host_tables_room(
+    d: &NormalizedRecipe,
+    host: &HostPolicy,
+) -> Result<(), ConfigError> {
+    if d.residency != Residency::Deep {
+        return Ok(());
+    }
+    let parked = &d.resources.parked.allocations;
+    let on_device = parked.iter().any(|a| {
+        host.domains
+            .get(&a.domain)
+            .is_some_and(|p| p.memory == DomainMemory::Device)
+    });
+    if !on_device {
+        return Ok(());
+    }
+    for a in parked {
+        let Some(policy) = host.domains.get(&a.domain) else {
+            continue;
+        };
+        if policy.memory != DomainMemory::Distinct {
+            continue;
+        }
+        let limit = policy
+            .parked_limit
+            .map_or(policy.managed_limit, |p| p.min(policy.managed_limit));
+        if a.bytes > limit {
+            return Err(invalid(
+                "residency",
+                format!(
+                    "deep_park_unavailable: the parked host-staged tables need {} bytes on \
+                     system domain '{}', which holds at most {limit} parked bytes; use \
+                     restart_only",
+                    a.bytes, a.domain
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn domain_phase(
     public: &PhaseFootprint,
     expected: domain::ResourcePhase,

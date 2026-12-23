@@ -296,10 +296,17 @@ pub struct CheckpointFacts {
     /// snapshot no longer states. Never set for a resolution from source.
     pub member_of: Option<crate::topology::Topology>,
     /// ADR 0014 amendment A20 (owner decision 2026-10-09): the tables the
-    /// host found in the checkpoint's safetensors headers. Used only when the
-    /// engine's arguments keep them on disk
-    /// (`engine_policy::disk_table_cache_bytes`).
+    /// host found in the checkpoint's safetensors headers. Used when the
+    /// engine's arguments keep them on disk (`disk_table_cache_bytes`) or
+    /// stage them in host RAM on a discrete GPU (`host_staged_tables`).
     pub disk_tables: Option<keystone_domain::disk_tables::CheckpointTables>,
+    /// Preserves an older server/agent plan that did not deduct host-staged
+    /// tables on a discrete GPU. Never set for a new resolution.
+    pub legacy_no_host_staged_tables: bool,
+    /// A stored snapshot explicitly recorded `disk_tables.host_staged: true`;
+    /// re-resolve with host-staged tables regardless of future flag-default
+    /// changes. Never set for a resolution from source.
+    pub snapshot_host_staged_tables: bool,
     /// ADR 0029 §9: a llama.cpp launch's GGUF facts, measured by the host
     /// beside the weights (`context_fit::llamacpp::measure`): the bytes it
     /// loads and its header's cache shape. `None` for any other engine.
@@ -1035,6 +1042,9 @@ pub(super) struct Overheads {
     pub(super) device: i64,
     /// ADR 0035 §3: each GPU's communication allowance on several GPUs.
     pub(super) communication: i64,
+    /// Host-RAM-staged PLE table bytes held in the distinct `system` domain on
+    /// discrete GPU hosts (zero on unified memory and non-PLE checkpoints).
+    pub(super) host_tables: i64,
 }
 
 /// ADR 0014 §5: derived phases. Ready, parking and wake equal the request and
@@ -1293,8 +1303,9 @@ fn derive_discrete(inputs: DiscreteInputs<'_>) -> Result<RecipeFootprints, Confi
         a.checked_add(b)
             .ok_or_else(|| invalid("resources", "memory arithmetic overflows"))
     };
-    let steady = add(overhead, always)?;
-    let with_copy = add(overhead, copy)?;
+    let steady = add(add(overhead, always)?, overheads.host_tables)?;
+    let with_copy = add(add(overhead, copy)?, overheads.host_tables)?;
+    let deep_host = add(overhead, overheads.host_tables)?;
     // ADR 0035 §§3, 9: a rank parked on one of several GPUs keeps what its
     // Ready charge carries beside its request there: the CUDA context and
     // graphs and the communication buffers (NCCL, custom all-reduce, the
@@ -1313,7 +1324,7 @@ fn derive_discrete(inputs: DiscreteInputs<'_>) -> Result<RecipeFootprints, Confi
     // phases it joins, `keystone_domain::resources::validate_recipe`).
     let parked = match residency {
         Residency::RestartOnly => two(0, 0, Vec::new()),
-        Residency::Deep => two(residue, overhead, Vec::new()),
+        Residency::Deep => two(residue, deep_host, Vec::new()),
         Residency::HostBacked => two(residue, with_copy, Vec::new()),
     };
     Ok(RecipeFootprints {

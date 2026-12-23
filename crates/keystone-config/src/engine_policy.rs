@@ -814,6 +814,109 @@ pub fn disk_table_cache_bytes(engine: Engine, args: &[String]) -> Option<i64> {
     }
 }
 
+/// Whether an engine stages the checkpoint's per-layer n-gram tables
+/// (`CheckpointTables`, `ple_embedding.ngram_embedding.shard_<n>.*`) in host
+/// RAM rather than GPU VRAM when running on a discrete GPU.
+///
+/// - vLLM natively stages `qwen4_exp` PLE tables in host RAM
+///   (`host_staged_embedding`), unless `--engram-config` overrides it with
+///   `cpu_offload: false`, `disk_offload: true`, a nonzero `peer_group_size`,
+///   or an unparseable value (fail-closed: no VRAM deduction).
+/// - SGLang stages PLE tables in pinned host RAM when `--ple-offload-embedding`
+///   or `--ple-offload-backend pinned` (or another non-`file` backend) is
+///   active without `--no-ple-offload-embedding`, or when `--engram-config`
+///   explicitly sets `placement: "cpu"`.
+///
+/// On unified memory, host RAM and GPU share one memory pool, so callers must
+/// apply this deduction only on a discrete device domain beside a distinct
+/// `system` host RAM domain (and charge the table bytes to `system`).
+pub fn host_staged_tables(engine: Engine, args: &[String]) -> bool {
+    let Ok(options) = parse_options(args) else {
+        return false;
+    };
+    match engine {
+        Engine::Vllm => {
+            let mut engram_config: Option<Option<&str>> = None;
+            for parsed in &options {
+                if matches_name(&parsed.name, "--engram-config") {
+                    engram_config = Some(parsed.value.as_deref());
+                }
+            }
+            match engram_config {
+                None => true,
+                Some(None) => false,
+                Some(Some(raw)) => {
+                    let Ok(serde_json::Value::Object(map)) = serde_json::from_str(raw) else {
+                        return false;
+                    };
+                    if map
+                        .get("cpu_offload")
+                        .is_some_and(|v| v.as_bool() != Some(true))
+                    {
+                        return false;
+                    }
+                    if map
+                        .get("disk_offload")
+                        .is_some_and(|v| v.as_bool() != Some(false))
+                    {
+                        return false;
+                    }
+                    if map
+                        .get("peer_group_size")
+                        .is_some_and(|v| !v.is_null() && v.as_u64() != Some(0))
+                    {
+                        return false;
+                    }
+                    true
+                }
+            }
+        }
+        Engine::Sglang => {
+            let (mut offload_explicit, mut offload_disabled, mut backend_non_file, mut file) =
+                (false, false, false, false);
+            let mut engram_config: Option<Option<&str>> = None;
+            for parsed in &options {
+                if matches_name(&parsed.name, "--ple-offload-embedding") {
+                    offload_explicit = true;
+                    offload_disabled = false;
+                } else if matches_name(&parsed.name, "--no-ple-offload-embedding") {
+                    offload_explicit = false;
+                    offload_disabled = true;
+                } else if matches_name(&parsed.name, "--ple-offload-backend") {
+                    match parsed.value.as_deref() {
+                        Some("file") => {
+                            file = true;
+                            backend_non_file = false;
+                        }
+                        Some(_) => {
+                            file = false;
+                            backend_non_file = true;
+                        }
+                        None => {}
+                    }
+                } else if matches_name(&parsed.name, "--engram-config") {
+                    engram_config = Some(parsed.value.as_deref());
+                }
+            }
+            if let Some(raw_opt) = engram_config {
+                let placement = raw_opt
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|val| {
+                        val.get("placement")
+                            .and_then(|p| p.as_str())
+                            .map(str::to_owned)
+                    });
+                match placement.as_deref() {
+                    Some("cpu") => return !offload_disabled && !file,
+                    Some(_) | None => return false,
+                }
+            }
+            !offload_disabled && !file && (offload_explicit || backend_non_file)
+        }
+        Engine::Tensorfold | Engine::Llamacpp | Engine::Custom => false,
+    }
+}
+
 /// ADR 0014 amendment A20: SGLang's budget for the resident part of a
 /// file-backed table, which the allowance charged for it assumes at its
 /// default.
