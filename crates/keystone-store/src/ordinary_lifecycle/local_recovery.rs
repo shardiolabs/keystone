@@ -299,6 +299,19 @@ impl crate::Store {
         // SPEC §10: dispatch stays closed while a crashed session's requests may
         // still be running on the engine.
         super::retired_leases::require_settled(&tx, s, &p)?;
+        // SPEC §§6.1, 10: an async readiness probe started before a park,
+        // restore, or stop was accepted must never reopen dispatch while that
+        // lifecycle run is open on the instance.
+        let open_run: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_runs
+              WHERE deployment_id=?1 AND instance_index=?2
+                AND state IN ('queued','running','uncertain'))",
+            params![p.deployment_id, p.instance_index],
+            |r| r.get(0),
+        )?;
+        if open_run {
+            return Err(LifecycleError::Conflict);
+        }
         // W10 gap (a): a gate a switch or an engine exit closed stays closed.
         let changed = tx.execute(
             &format!(
