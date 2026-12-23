@@ -1,5 +1,926 @@
 # Current implementation and launch status
 
+## Priority scheduling and standalone Batch API (ADR 0057) — 2026-12-22 (branch `feat/batch-inference-and-priority`)
+
+Implemented ADR 0057 (`../design/adr/0057-batch-inference.md`):
+
+- Added two-tier router priority scheduling (`X-Keystone-Priority: interactive|normal|batch|low`) in `keystone-router` (`admission.rs`, `queue.rs`, `chat.rs`, `embeddings.rs`, `stream.rs`, `lib.rs`): interactive requests preempt queued batch work while keeping FIFO order per tier, multi-slot deployments (`max >= 2`) reserve 1 slot for interactive headroom on both fast-path and queued admission, and batch waiters are capped at half the wait queue and half the buffered-body byte budget.
+- Added opt-in `vllm.priority_scheduling` (`--scheduling-policy priority`) and `sglang.priority_scheduling` (`enable_priority_scheduling` with `schedule_low_priority_values_first`, injecting `priority=0` interactive / `priority=100` batch on direct chat launches) across `keystone-domain`, `keystone-config`, `keystone-adapters`, `keystone-store`, `keystone-controller`, `keystone-router`, and `runtime/{vllm_entry.py,sglang_entry.py,sglang_server_args.py}`. Unset/false preserves all existing snapshots and launch fingerprints. Note: `--scheduling-policy`, `--enable-priority-scheduling`, and `--schedule-low-priority-values-first` are now typed fields and refused in `extra_args`; deployments using them in `extra_args` must switch to `priority_scheduling: true` before re-launching.
+- Added standalone Files (`/v1/files*`) and Batch (`/v1/batches*`) endpoints backed by migration v76 (`batch_files`, `batches`, `batch_items`) and private `0700`/`0600` JSONL staging (`batch_files.rs`), supporting both file-based OpenAI batches and inline request arrays with raw JSON preservation, shared router body limits, streaming file downloads, cursor- and byte-bounded `/results`, independent output/error commits preserving partial results on shutdown, crash recovery + pending callback redelivery, cancellation, terminal deletion, named-key isolation, low-priority item execution, and opt-in SSRF-hardened completion callbacks.
+- Added `scripts/live/batch-priority-check.sh` for live GPU priority-scheduling and batch qualification. CPU, SQLite, and Fake-engine tests are not live qualification; live GPU qualification of vLLM/SGLang priority scheduling and sustained batch+interactive coexistence remains pending.
+
+## Forward standalone isolation paths in `InstalledBindings` and record RTX 4090 live check — 2026-12-23 (branch `fix/installed-bindings-isolation-delegation`)
+
+During an owner-authorized disposable rental GPU check on 2026-12-23 (NVIDIA GeForce RTX 4090 24 GiB, x86-64 Linux 6.8.0 Landlock ABI 4, single-GPU container `/dev/nvidia1` on a 3-GPU host, driver `615.71.09`, vLLM `0.35.0`, `torch 2.14.0+cu130`, `Qwen/Qwen2.5-0.5B-Instruct`; instance destroyed immediately after testing, recording history only and authorizing nothing new), live testing exposed a standalone `engine_isolation: files` bug (ADR 0051) and ran single-tuple smoke checks across `0.6.0-dev` and the post-`v0.5.7` tip of `release/0.5` (`b7a95c0e`). These single-tuple smoke checks on one small model are not full qualification of any engine recipe.
+
+- **Bug fix (`crates/keystone-controller/src/installation_gate.rs`):** `InstalledBindings` (which wraps `ProfileBindings` on every standalone launch) did not forward `EngineBindings::runtime_dir` or `EngineBindings::extra_isolation_cache_roots` to `self.inner`. As a result, standalone `engine_isolation: files` builds omitted `<state_dir>/runtime`, `<state_dir>/engines`, and `<state_dir>/rendezvous` from the Landlock policy, causing Python engines (`vllm`, `sglang`) to fail immediately with `Permission denied` opening `<state_dir>/runtime/vllm_entry.py`. Both methods now delegate to `self.inner`, covered by unit test `installation_gate::tests::installed_bindings_forwards_runtime_dir_and_isolation_cache_roots`.
+- **Live single-tuple smoke checks observed on the RTX 4090 rental:**
+  - **Container GPU inventory scoping (`0.5.1`) & `keystone doctor host` (`#508`):** observed 1 device domain (`gpu0`, 23.6 GiB free / 24.0 GiB total) from `/dev/nvidia1` on the 3-GPU host; `engine add` probed vLLM `0.35.0` with `deep_park_probe: "available"` and SHA-256 fingerprint; `doctor host` reported `5 pass, 1 warn, 0 fail` (the warn is expected `development_controls` with deep park enabled).
+  - **ADR 0048 Start-admission query (`#513`):** `keystone check deployment qwen25-05b` returned exit `0`, `verdict: "fits"`, `admitted_now: true`, `kernel_build: {needed: "unknown", requires_build_slot: true}` on fresh observations, and returned exit `6` (`verdict: "unknown"`, `reason: "admission_evidence_stale"`) once cached observations aged past the 2,000 ms TTL.
+  - **ADR 0049 Start + vLLM `0.35.0` GPU inference + Deep Park/Wake + Restart Adoption:** cold start reached `ready` with measured startup peaks (`gpu0: 6,182,404,096 B`, `system: 2,554,753,024 B`); standalone restart adopted the live engine and reverified dispatch; named inference key served authenticated `/v1/chat/completions` (`"KEYSTONE"`); deep park dropped RTX 4090 VRAM from `5,822 MiB` to `636 MiB` (`measured: 656,408,576 B`, `within_limit`), and an incoming `/v1/chat/completions` woke the deployment on demand (`"Awake"`, `5,762 MiB`); stop released VRAM to `1 MiB`.
+  - **ADR 0051 Landlock ABI 4 `engine_isolation: files` (`#516` + this fix):**
+    - With the `InstalledBindings` fix applied, a confined custom engine process running under Landlock ABI 4 (`NoNewPrivs: 1`, private `0700` `HOME`) tested negative and positive filesystem rules from inside the confined process: reading `<state_dir>/identity/credentials` returned `EACCES`, writing to `<model_dir>/config.json` returned `EACCES`, reading `<model_dir>/config.json` succeeded (`vocab_size: 151936`), and opening the selected `/dev/nvidia1` device node succeeded.
+    - Real vLLM `0.35.0` under Landlock ABI 4 advanced past `vllm_entry.py` and failed closed without unconfined fallback when vLLM's V1 `EngineCoreProc` (`uniproc_executor.py:62`) called `multiprocessing.Lock()` (`_multiprocessing.SemLock` → `/dev/shm/sem.*`, denied with `PermissionError`), matching ADR 0051 §3's refusal to widen `/dev/shm`. vLLM `0.35.0` is not qualified for `engine_isolation: files`.
+  - **ADR 0047 Held starts & explicit resume (`#514`):** `keystone start standalone --hold` reported `held: true` (`hold_revision: 1`), refused `start deployment` with `startup_held` (exit `2`), and refused inference with HTTP `409 startup_held`; `keystone resume` cleared the hold (`hold_revision: 2`, `all_hosts_acknowledged: true`), after which `qwen25-05b` started on GPU and served `"RESUMED"`.
+  - **Draft tokenizer mismatch refusal (`#506`):** deploying `Qwen2.5-0.5B-Instruct` (`vocab_size: 151936`) paired with a mismatched draft (`vocab_size: 32000`) refused pre-launch before starting vLLM with `draft_incompatible:tokenizer`.
+  - **ADR 0045 Local registry & model bundle (`#518`):** `registry add` -> `bundle list` -> `bundle add` (immutable snapshot) -> `bundle plan` -> `bundle deploy --confirm <sha256>` created `qwen25-from-bundle`, which started on vLLM `0.35.0` on the RTX 4090 and served `"BUNDLED"`.
+  - **Post-`v0.5.7` tip of `release/0.5` (`b7a95c0e`, PR #527 `#512` `reverify_*_dispatch` guard):** built on the RTX 4090 rental, started `qwen25-057` (`vllm 0.35.0`, `residency: deep`), served authenticated `/v1/chat/completions`, restarted standalone while the engine stayed live (adopted and reverified `dispatch_enabled: true`), deep-parked (`636 MiB / 24,564 MiB`), woke on demand via `/v1/chat/completions` (`"PARKWAKE057"`), and stopped cleanly (`1 MiB / 24,564 MiB`).
+- **Verification:** `scripts/ci-local.sh --deep` passed all 11 steps (`fmt`, `name`, `clippy`, `unit`: 2,676 passed / 0 failed / 5 ignored, `runtime`: 444 passed, `shellcheck`, `installer`, `changes`, `web`: 415 passed across 19 files, `core`: 2,597 distinct passed excluding the nested `owned_state` child summary / 0 failed / 0 ignored, `workspace`: 3,199 passed / 0 failed / 5 ignored; 5,796 distinct Rust tests across `core` + `workspace`). CPU and Fake-engine tests are not qualification.
+
+## Reconcile `main` with `release/0.5` (`v0.5.6`) and move `main` to `0.6.0-dev` — 2026-12-23 (branch `build/reconcile-0.6.0-dev`)
+
+`release/0.5` has advanced through `v0.5.6` (`2503c982`), while `main` still built as `0.5.0`, lacked `docs/operations/release-notes-0.5.{3..6}.md`, retained already-released `docs/changes/` files for `0.5.1` and `0.5.2`, and listed `0.4.0` as the latest release in `AGENTS.md`.
+
+- **Version.** Moved the workspace version in `Cargo.toml`, `Cargo.lock`, `web/package.json`, and `web/package-lock.json` from `0.5.0` to `0.6.0-dev` so development builds from `main` report `"prerelease": true` and are distinct from `0.5.x` releases.
+- **Release notes & runbook reconciliation.** Synced `docs/operations/release-notes-0.5.{3,4,5,6}.md` and the `0.5.1`/`0.5.2` runbook entries in `docs/runbooks/f2-current-status.md` from `origin/release/0.5`, and removed the already-shipped `docs/changes/container-gpu-inventory-scoping.md` and `docs/changes/tensorfold-cache-salt.md` files. All code fixes from `0.5.1`–`0.5.6` were already present on `main`.
+- **Working agreement.** Updated `AGENTS.md` to name `0.5.6` on `release/0.5` as the latest release and `0.6.0` as the work on `main`.
+- **Verification:** `scripts/ci-local.sh --deep` passed all 11 steps (`fmt`, `name`, `clippy`, `unit`: 2,675 passed / 0 failed / 5 ignored, `runtime`: 444 passed, `shellcheck`, `installer`, `changes`, `web`: 415 passed across 19 files, `core`: 2,596 distinct passed excluding the nested `owned_state` child summary / 0 failed / 0 ignored after retrying one transient `compose` startup timeout, and `workspace`: 3,193 passed / 0 failed / 5 ignored; 5,789 distinct Rust tests across `core` + `workspace`). `scripts/assemble-changes.sh --dry-run 0.6.0` passed cleanly. No runtime behavior changes. CPU and Fake-engine tests are not qualification.
+
+## Host-staged PLE table accounting on discrete GPUs — 2026-12-23 (PR #523)
+
+Checkpoints with per-layer n-gram embedding tables
+(`*.ple_embedding.ngram_embedding.shard_<n>.{weight,scales,biases}`, e.g.
+Qwen4-35B-A3B at 19.07 GiB) can stage those tables in host RAM instead of GPU
+VRAM on discrete GPUs (backported and first shipped in `0.5.7`, PR #525):
+
+- **vLLM** stages `qwen4_exp` PLE tables in host RAM by default
+  (`host_staged_embedding`), unless `--engram-config` overrides it
+  (`cpu_offload: false`, `disk_offload: true`, nonzero `peer_group_size`, or
+  an unparseable value — fail-closed).
+- **SGLang** stages PLE tables in pinned host RAM when `--ple-offload-embedding`
+  or a non-`file` `--ple-offload-backend` (such as `pinned`) is set without
+  `--no-ple-offload-embedding`, or when `--engram-config` sets
+  `"placement": "cpu"`.
+- On **discrete GPUs** with a distinct `system` host RAM domain, Keystone
+  deducts the host-staged table share from GPU VRAM (`DiskTables { cache_bytes: 0, host_staged: true }`)
+  and adds the host's table share to `system` RAM (`steady`, `with_copy`, and
+  `Deep` `parked`, while `RestartOnly` parked stays `0`). Group members charge
+  only their rank share; local multi-GPU TP charges the table once per host.
+- On **unified memory** (e.g. GB10), host RAM and GPU share one pool, so full
+  weights + PLE stay charged to the unified pool unchanged.
+- `default_residency_with_host_tables` accounts for `host_tables` when choosing
+  between `host_backed`, `deep`, and `restart_only`, and explicit `deep`
+  residency verifies that the distinct `system` domain has parked room for
+  `4 GiB + host_tables`.
+- Added the `host_staged_tables` protocol capability and `SingleLaunchPlan.host_staged_tables`
+  marker (field 23) so older agents refuse host-staged plans cleanly before
+  dispatch and older servers continue to re-resolve with legacy full-VRAM sizing.
+
+Verified by `keystone-config` (`disk_tables`), `keystone-protocol` (`execution`,
+`version_skew`), `keystone-controller` (`version_skew`), and hosted CI. CPU and
+Fake-engine tests are not qualification; live discrete-GPU qualification of
+host-staged PLE deployments remains owed.
+
+## Lifecycle model state-count pin, isolation/bundle hardening, and `doctor host` polish — 2026-12-22 (branch `chore/hygiene-followups`)
+
+Addressed non-blocking follow-up items across recent 0.5.0 feature slices (PR #512, PR #516, PR #518, and `keystone doctor host`).
+
+What changed:
+- **Lifecycle formal model parity (`crates/keystone-store/tests/lifecycle_model.rs`):** Pinned `assert_eq!(visited.len(), 61_020)` so any drift between the Rust BFS model checker and TLC's exact reachable state count fails immediately.
+- **Engine isolation (`crates/keystone-adapters/src/isolation_manifest.rs`):** Rejected `Component::ParentDir` (`..`) in `default_kernel_cache_plan` overrides and added a unit test verifying `/tmp/keystone-cache/../..` fails closed with `engine_isolation_policy_invalid`.
+- **Bundles & install preview hardening (`crates/keystone-agent/src/bundles.rs`, `crates/keystone-config/src/bundle.rs`, `crates/keystone-store/src/bundles.rs`, `crates/keystone-management/src/{host_admin.rs,bundles.rs}`, tests):**
+  - Age-gated `sweep_stale_staging_dirs` (1 hour) so concurrent imports never remove an active staging directory; separated `verify_and_read_snapshot` open-path I/O errors (`snapshot_io_error`) from structural corruption (`bundle_snapshot_corrupt`) and classified recoverable corruption codes so flipped/deleted/injected/missing snapshot files still recover cleanly on re-import while transient I/O errors never delete a live snapshot.
+  - Replaced substring `..` check in `check_portable_local_path` with `Component::ParentDir` + backslash check so names like `qwen-v1..2` stay portable while `../` escapes remain refused.
+  - Replaced separate preview get/delete with atomic `Store::consume_bundle_install_preview` enforcing 24-hour preview TTL, all binding columns (rolling back on mismatch), and single-use deletion inside one `Immediate` transaction before dispatch (so concurrent starts cannot race and any subsequent dispatch failure requires a fresh preview, matching the Web UI contract); routed bundle install preview/start through `host_admin::execute_value` so session revocation ends waits and start returns `202 Accepted`.
+  - Updated `build_bundle_plan` missing-approvals comparison to honor trailing-`*` globs in `approved_env` while refusing Keystone-owned names via `engine_env::is_owned`, and rejecting `Component::ParentDir` in `approved_paths`.
+- **`keystone doctor host` polish (`crates/keystone-cli/src/doctor.rs`, `crates/keystone-cli/tests/standalone_inventory.rs`, `docs/guide/several-machines.md`):** Documented exact `doctor::render` sample output and HTTP 503 exit code (`13`), and pinned `report["status"] == "warn"` in `standalone_inventory`.
+
+Verification: all 11 steps of `scripts/ci-local.sh --deep` passed with zero failures on `126b3518` (`fmt`, `name`, `clippy`, `runtime`, `shellcheck`, `installer`, `changes` pass; `unit`: 2,674 passed, 0 failed, 5 ignored; `web`: 415 passed across 19 files, 0 failed, `eslint`/`svelte-check`/`tsc`/`vite build` clean; `core`: 2,595 distinct passed excluding the 1 nested `owned_state` summary, 0 failed, 0 ignored; `workspace`: 3,193 passed, 0 failed, 5 ignored on clean re-run after one transient startup flake in `keystone-cli --test startup_ownership`); final follow-up delta verified with `cargo clippy -p keystone-agent -p keystone-management --all-targets --locked -- -D warnings`, `cargo test -p keystone-agent --test bundles --locked` (5/5), `cargo test -p keystone-agent --lib bundles --locked` (3/3), `cargo test -p keystone-management --lib approval_matching_tests --locked` (1/1), `cargo test -p keystone-management --test bundles_api --locked` (2/2), `cargo fmt --all -- --check`, `scripts/check-name.sh`, and `scripts/test-assemble-changes.sh`. CPU, SQLite, and Fake-engine tests are not qualification.
+
+## Web UI for registries and model bundles (ADR 0045, S7) — 2026-12-22 (branch `feat/bundles-web-ui`)
+
+Implemented the Web UI scope of ADR 0045 S7 (shared Web UI pages for owner-added registries and distributable model bundles) on top of the `/management/v1/registries` and `/management/v1/bundles` endpoints. Per ADR 0045, the redacted desktop status snapshot (`GET /management/v1/desktop/status` with authentication, redaction, and staleness coverage) was already delivered under ADR 0046 and is reused here; S8 desktop/Omarchy packaging remains deferred to a later PR.
+
+What changed:
+- **Navigation and typed endpoints (`web/src/lib/endpoints.ts`, `web/src/lib/bundles.ts`, `web/src/components/Shell.svelte`, `web/src/components/Sidebar.svelte`):** Added the `/bundles` screen to the authenticated Web UI shell and sidebar, with typed clients for registry listing/add/refresh/remove, bundle listing/inspection/Git import/remove, read-only snapshot planning, server-enforced bundle engine install preview/start/operation polling/cancel (sending an empty POST body on cancel as required by `engine_install.rs`), full host `InstallPlan` response typing, and idempotent confirmed bundle deploy (`idempotency_key`).
+- **Registries and bundles view (`web/src/routes/bundles/Bundles.svelte`):** Displays unsigned trust badges, source provenance, commit pins and informational local HEAD/dirty state, stale offline snapshot labels, cross-registry bundle ID collisions without merging, read-only bundle inspection, Git registry add/refresh/confirmed-remove, isolated direct-Git replace toggle (reset after import), explicit confirmation dialog before replacing an already-imported bundle from a Git registry, `{#key activeBundle.id}` isolation for bundle detail switching, and CLI staging guidance for local registries and bundles.
+- **Read-only bundle plan and three separate confirmations (`web/src/routes/bundles/BundleDetail.svelte`):** Displays variant hardware notes, `outside_keystone` reasons and documentation paths (refusing install/deploy), receipt-matched vs manual-unknown engine matching, estimated fit verdicts, derived approval mismatches, licence disclaimers, and ADR 0042 evidence limitations (`native-only`, `variant_mismatches`, disclaimer). Keeps Step 1 (engine install preview showing full ADR 0044 §3 `InstallPlan` mode, destination, bound `operation_id`, full download/patch SHA-256 hashes, invocations with effective `env`, limits, network/resolution/memory-enforcement flags, warnings, disclosure, and typed `<engine>:<bundle_id>` modal; live polling across real `planned`/`downloading`/`building` states with lost-response recovery via the preview's `operation_id`, bounded error stopping with "Check status again" resumption, unmount guards, and cancel recovery), Step 2 (separate registration/approval handoff linking to `/engines`), and Step 3 (separate plan-digest deploy modal with stable `idempotency_key` across retries, `confirmation_stale` invalidation requiring a fresh plan, and stopped-deployment surfacing on `409 activation_refused`) strictly separate. All untrusted bundle text renders as inert text nodes with zero `{@html}` and zero automatic remote fetches.
+- **Tests (`web/tests/bundles.test.ts`, `web/tests/shell.test.ts`):** Added 6 Vitest tests in `web/tests/bundles.test.ts` covering unsigned provenance, cross-registry collisions, inert rendering of hostile HTML/script/markdown image payloads in both list and detail views, full untruncated `InstallPlan` confirmation fields, real `planned -> downloading -> installed` polling, lost-response `operation_id` recovery, transient-error poll stop + "Check status again" resumption, failed-cancel poll resumption, dirty-input gating, idempotent retry, `confirmation_stale` invalidation, `activation_refused` stopped-deployment surfacing, explicit replacement confirmation, `outside_keystone` refusal, empty-body cancel, unmount polling cleanup, standalone fallback, and Git registry refresh/remove.
+
+Verification: all 11 steps of `scripts/ci-local.sh --deep` passed on the unchanged Rust workspace (`fmt`, `name`, `clippy`, `runtime`, `shellcheck`, `installer`, `changes` pass; `unit`: 2,671 passed, 0 failed, 5 ignored; `core`: 2,589 distinct passed excluding the 1 nested `owned_state` summary, 0 failed, 0 ignored; `workspace`: 3,183 passed, 0 failed, 5 ignored) and `scripts/ci-local.sh --only web` passed on final HEAD (`web`: 386 passed across 18 files, 0 failed, `eslint`/`svelte-check`/`tsc`/`vite build` clean). Browser, Vitest, CPU, SQLite, and Fake-engine tests are not qualification; live browser-to-agent bundle install and real model activation remain live checks.
+
+## Video role configuration, multimodal Playground, and Image/Voice ADRs — 2026-12-22 (branch `feat/video-role-config-and-ui`)
+
+Completes server/standalone role configuration for video models (ADR 0053),
+evolves the Web UI Playground to cover all five current Keystone APIs cleanly
+with shared media primitives (ADR 0040 §12), and drafts proposed ADRs for
+future Image (`api: images`) and Audio/Voice (`api: audio`) APIs.
+
+- **Role configuration for `video_artifacts` and `video_callbacks`:** Added
+  `video_artifacts` (`ttl_seconds`, `max_artifact_bytes`, `max_total_bytes`)
+  and `video_callbacks` (`enabled`, `allowed_hosts`, `allow_http_loopback`,
+  `timeout_seconds`, `max_attempts`, `max_concurrent`, `signing_secret_file`)
+  to the server and standalone role schemas, `ServerConfig::parse`,
+  `keystone config show` defaults, `--set` / `KEYSTONE_SET__…` overrides, and
+  standalone preflight validation, and wired the parsed policies into
+  `VideoServiceConfig` in both standalone and server startup (replacing
+  `VideoServiceConfig::default()`). Enforced `max_concurrent` callback delivery
+  limits, fail-closed private `signing_secret_file` validation, CIDR/IPv6
+  allowlist validation, terminal callback scheduling across all failure paths,
+  clearing `callback_url` after terminal delivery, and code-keyed public video
+  errors. Reconciled `docs/operations/data-retention.md` and
+  `docs/operations/configuration.md` with the actual `512 MiB` default / `2 GiB`
+  per-artifact ceiling / `4 GiB` default total quota / 24h max TTL limits and
+  the `--set` CLI exclusion for `signing_secret_file` (allowed in the role
+  document or via `KEYSTONE_SET__…`).
+- **Explicit `required_inputs` and snapshot capabilities:** Added optional
+  `required_inputs` to `api: videos` custom manifests (canonicalized, verified
+  subset of `inputs`, enforced by the video router before activation), and
+  projected `video_inputs`, `video_required_inputs`, `extraction_inputs`, and
+  `extraction_field_types` additively onto `DeploymentSnapshot` (omitted when
+  empty so existing snapshots stay unchanged).
+- **Playground proxy, CSRF, and CSP:** Added browser-session proxy routes for
+  `/management/v1/playground/videos*` and `/management/v1/playground/embeddings`
+  with strict job ID validation and KTD7 session-revocation cancellation;
+  allowed `multipart/form-data` exclusively on
+  `POST /management/v1/playground/videos` in `compose.rs` while keeping
+  `X-Keystone-UI: 1`, `Origin`, and `Sec-Fetch-Site: same-origin` enforced;
+  and updated the Web UI CSP to allow `img-src 'self' data: blob:` and
+  `media-src 'self' blob:` for attachment previews and inline video playback.
+- **Unified Web UI Playground:** Grouped the model selector by task (**Chat**,
+  **Create**, **Analyze**), routed all five APIs explicitly (`chat`,
+  `decisions`, `embeddings`, `extractions`, `videos`, plus an unsupported-API
+  fallback), added shared `AttachmentBar` (drag-and-drop + inline image/audio/
+  video previews + required badges), `AudioRecorder` (mic capture over HTTPS /
+  `localhost` with upload fallback), and `videoJobs.ts` (session-persisted
+  active/recent jobs), upgraded `Video.svelte` (fixed numeric duration parsing,
+  `cancelling` tracking, transient poll backoff + manual refresh, required-input
+  validation), and added `Embeddings.svelte` (batch vectors + cosine similarity)
+  and `Extraction.svelte` (field builder + text/image/PDF inputs). Upgraded
+  `Chat.svelte` and `streamChat` with collapsible live thinking/reasoning
+  panels (`reasoning_content`, `reasoning`, and leading `<think>...</think>`
+  fallback, stored locally for display and never sent back in follow-up turns),
+  a zero-dependency AST Markdown renderer (no `{@html}`, raw HTML kept literal,
+  safe link allowlist, fenced code copy buttons, and scrollable tables), and a
+  **Stop** button during streaming.
+- **Non-parking model action hints:** Aligned snapshot `actions` hints in
+  `keystone-management::action_hints` with `ordinary_lifecycle::park` and
+  `desktop.rs` so `restart_only` / non-parking revisions mark `park` unavailable
+  with `unsupported_capability`; updated `ActionBar.svelte` to promote **Stop**
+  as the primary button for ready models that do not park and explain `"This
+  model stops instead of parking."` in the overflow menu.
+- **Proposed ADRs:** Added [ADR 0055](../design/adr/0055-image-generation.md)
+  (`api: images`) and [ADR 0056](../design/adr/0056-audio-and-realtime-voice.md)
+  (`api: audio` TTS, STT, and realtime duplex voice) for owner review.
+- **Tests:** Added Rust tests in `keystone-config`, `keystone-management`, and
+  `keystone-webui`, plus Web UI Vitest coverage in `web/tests/markdown.test.ts`,
+  `web/tests/playground.test.ts`, and `web/tests/vocabulary.test.ts`.
+- **Qualification note:** CPU, Fake-engine, and jsdom tests are not live
+  qualification. Live browser testing was exercised against a real GB10
+  Vidu-S3 Avatar Mini deployment for the video upload/poll/stage/playback flow;
+  full live qualification across all five APIs (including `embeddings`,
+  `extractions`, and `video_callbacks`) remains needed.
+
+## Speculative config allowlist expansion and TensorFold native drafter support — 2026-12-22 (branch `feat/speculative-policy`)
+
+Owner decision (2026-12-22; [ADR 0018 Amendment A10](../design/adr/0018-engine-registration.md#amendment-a10-vllm---speculative-config-batch-schedule-and-gpu-suffix-decoding-keys-owner-decision-2026-12-22), [ADR 0039 Amendment A5](../design/adr/0039-tensorfold-1.md#amendment-a5-2026-12-22-external-drafters-modeldraft-and---drafter-on-native-115-owner-decision)) closes two speculative-decoding policy gaps:
+
+1. **vLLM `--speculative-config` allowlist & per-key type validation (ADR 0014 §8 Amendment A3, ADR 0018 Amendment A10).**
+   - Verified against `vllm-project/vllm` tag `v0.35.0` (`4cc0dd4c`, `vllm/config/speculative.py:565-597`) and `main`: added the four active non-path keys `num_speculative_tokens_per_batch_size`, `suffix_decoding_max_tree_depth`, `suffix_decoding_max_cached_requests`, and `suffix_decoding_corpus_tokens` to `SPECULATIVE_CONFIG_KEYS` (`crates/keystone-config/src/engine_policy.rs`), `SPECULATIVE_KEYS` (`runtime/extra_args_policy.py`), and [the engine flag table](../guide/engine-flags.md).
+   - Enforced strict per-key value validation in both Rust and Python gates (`num_speculative_tokens_per_batch_size` as non-empty list of 3 non-negative integer tuples; `suffix_decoding_max_tree_depth` as integer `>= 1`; `suffix_decoding_max_cached_requests` and `suffix_decoding_corpus_tokens` as integer `>= 0`), and aligned Python's `_check_speculative` with Rust by rejecting `null`, `NaN`, and `Infinity`.
+   - Added a parity test in `crates/keystone-config/tests/engine_flag_table.rs` enforcing identical key sets across Rust, Python, and `docs/guide/engine-flags.md`.
+
+2. **TensorFold native `--drafter` and `model.draft` with 1.1.5+ capability gate (ADR 0008, ADR 0039 Amendment A5, SPEC T41).**
+   - `NativeRegistration` records optional `drafter_supported: Option<bool>` from `capabilities --json` `serve.flags` (`engine add` / `check_native_release`), falling back to `build_fingerprint >= 1.1.5` when absent (preserving existing snapshot fingerprints).
+   - Native builds without `--drafter` (such as `1.0.0`, or `drafter_supported: Some(false)`) continue to refuse `model.draft` and `--drafter` at resolution and planning with `capability_missing`.
+   - Native builds advertising `--drafter` (`1.1.5+`, verified in `ashhart/TensorFold` `v1.1.5` `zig/src/server/cli.zig:101,210,395` and `v1.4.7` `zig/src/server/cli.zig:120,451,514`) admit `model.draft` (materialized, weight-sized, rendered as `--drafter <dir>`, and granted read-only under `engine_isolation: files`) and approval-gated `--drafter <dir>` in `extra_args` (requiring `approved_options: ["--drafter"]`, lexical `approved_paths`, and launch-time symlink containment).
+   - Native launches without `model.draft` or `--drafter` continue to omit `--drafter` completely, keeping `1.0.0` compatibility intact.
+   - Updated authoritative docs (`docs/SPEC.md`, `docs/design/adr/0014-deployment-engine-configuration.md`, `docs/design/adr/0018-engine-registration.md`, `docs/design/adr/0023-tensorfold-engine.md`, `docs/design/adr/0039-tensorfold-1.md`, `docs/design/adr/0042-drafter-catalog.md`, `docs/guide/engine-flags.md`, `docs/guide/engines.md`, `docs/guide/errors.md`, `docs/operations/configuration.md`).
+
+Tests (failing before the change, passing after; CPU and Fake-engine tests are not qualification):
+
+- `crates/keystone-config/tests/engine_config.rs` (`speculative_config_is_admitted_key_by_key` — positive + negative per-key type validation for the four new keys)
+- `crates/keystone-config/tests/engine_flag_table.rs` (`speculative_config_keys_match_python_and_docs`)
+- `runtime/tests/test_extra_args_policy.py` (`test_speculative_config_is_checked_key_by_key` — positive + negative type/NaN/None checks)
+- `crates/keystone-config/src/tensorfold_native.rs` (`a_drafter_requires_approval_and_approved_path_and_no_drafts_is_ordinary`, `supports_drafter_prefers_registration_then_version`)
+- `crates/keystone-config/tests/tensorfold_native.rs` (`native_drafter_requires_approval_and_admits_declared_draft`, 1.0.0 refusal + 1.1.5+ acceptance, `drafter_location` sizing, `=value`, duplicates, `speculation: off`)
+- `crates/keystone-adapters/tests/tensorfold_native.rs` (`never_a_default_drafter_a_kv_dtype_or_idle_unload`, symlink escape, Fake-engine `parse_serve` on `V1_0_0` vs `V1_1_5`)
+- `crates/keystone-adapters/tests/draft_model.rs` (`tensorfold_native_renders_declared_drafter_and_omits_when_absent`, Landlock read-only rule)
+- `crates/keystone-agent/tests/engines.rs` (`check_native_release` records `drafter_supported`)
+- Full `scripts/ci-local.sh --deep` suite.
+
+Live checks still needed:
+
+- Run a live vLLM 0.35/0.36 deployment using `num_speculative_tokens_per_batch_size` and `method: "suffix"` with `suffix_decoding_*` keys through Keystone's protected entry.
+- Run ADR 0039 live rows `TF15` (native 1.1.5+ with `model.draft` and `engine_isolation: files`) and `TF16` (native 1.0.0 refusal).
+
+## Model bundles and local/Git directory-tree registries (ADR 0045, S5–S6 + management API/CLI) — 2026-12-22 (branch `feat/bundles`)
+
+Implemented ADR 0045 (owner decisions 2026-11-30; `docs/design/adr/0045-bundles-and-registries.md`; SPEC §20 T80–T82), delivering distributable model bundles, owner-added unsigned local and Git directory-tree registries, immutable owner-protected snapshots, read-only snapshot-bound planning, three separate confirmed actions (install, register-and-approve, deploy), and the ADR 0044 §3 confirmation disclosure gate for bundle-sourced engine installations.
+
+What changed:
+- **ADR 0045 & SPEC §20 (`docs/design/adr/0045-bundles-and-registries.md`, `docs/SPEC.md`):** Recorded the bundle contract (`bundle.yaml`, `content.json`, `bundle.lock.json`), local/Git directory-tree registries, safe data-only import and snapshot custody, three separate confirmations, ADR 0044 §3 disclosure gate, reuse of ADR 0042 `drafters.yaml` evidence and ADR 0046 desktop status, and acceptance rows T80–T82.
+- **Bundle schema, lock, evidence & confirmation helpers (`crates/keystone-config/src/bundle.rs`, `tests/bundle.rs`):** Closed v1 parsing (`schema_version: 1`, `kind: bundle`), bounded manifest/deployment/payload sizes and depth, case-collision and unsafe-path refusal, Git transport allowlist (`https://` and explicit `ssh://`), portable deployment inspection (refusing absolute local paths, embedded credentials, and unpinned HF refs; surfacing `approvals_requested` mismatches), ADR 0042 `drafters.yaml` validation against variant pins and launch settings, domain-separated plan/deploy digests, and ADR 0044 §3 disclosure/confirm-phrase builders.
+- **Safe local/Git importer, registry scanner & immutable snapshot store (`crates/keystone-agent/src/bundles.rs`, `tests/bundles.rs`):** Descriptor-relative no-follow local traversal (`openat` with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) rejecting symlinks, hardlinks (`st_nlink > 1`), FIFOs/special files, and concurrent changes; `.git` skip with data-only HEAD observation; duplicate bundle ID refusal naming both paths; isolated Git 2.37+ bare fetch with `http.curloptResolve` IP pinning, default public-IP screening, and direct `ls-tree`/`cat-file` object reads (no working-tree checkout, hooks, filters, LFS, or submodules); atomic `0700`/`0600` content-addressed snapshots re-verified on every read.
+- **Durable storage (`crates/keystone-store/src/bundles.rs`, migration v75):** `registries`, `bundles`, and `bundle_install_previews` tables where registry refresh and removal never mutate imported bundle snapshots, locks, engines, or deployments, and duplicate bundle ID imports are refused unless `replace: true` is passed.
+- **Management API (`crates/keystone-management/src/bundles.rs`, `compose.rs`, `tests/bundles_api.rs`):** Authenticated `/management/v1/registries` and `/management/v1/bundles` routes (including server-enforced `POST /management/v1/bundles/{id}/install/preview` and `POST /management/v1/bundles/{id}/install`) on standalone and server roles (default-denied to desktop grants under ADR 0046), requiring CLI staging for local sources (`local_source_staging_required`) with server-constructed `local` provenance, matching installed engines only by matching `install_receipt.spec_digest` + measured non-drifted fingerprint or explicit manual binding (`provenance: unknown`), reading host profile approvals from `security.*`, refusing `outside_keystone` deploy (`bundle_outside_keystone`), duplicate imports without `replace` (`bundle_already_imported`), engine-only install phrases (`confirmation_phrase_mismatch`), and stale confirmations (`confirmation_stale`), and delegating confirmed deploy to the shared `ConfigurationSource` path.
+- **CLI (`crates/keystone-cli/src/{bundles.rs,engine/install.rs,client.rs,grammar.rs,views.rs,main.rs}`, `tests/bundles_cli.rs`):** `keystone registry add|refresh|list|remove` (keeping local registry roots in client-owned `0600` `local-registries.json`, never trusting server-supplied path strings), `keystone bundle list|show|add [--replace]|plan [--activate]|deploy|remove` (reusing `Management::wait_all` for `--wait`), and `keystone engine install --bundle BUNDLE_ID [--variant VARIANT]` enforcing the ADR 0044 §3 plain-words standard-mode disclosure and server-verified multi-part typed confirmation (`<engine>:<bundle_id>`).
+
+Verification: all 11 steps of `scripts/ci-local.sh --deep` passed with zero failures (`fmt`, `name`, `clippy`, `runtime`, `shellcheck`, `installer`, `changes` pass; `unit`: 2,671 passed, 0 failed, 5 ignored; `web`: 380 passed, 0 failed, `eslint`/`svelte-check`/`vite build` clean; `core`: 2,589 distinct passed excluding the 1 nested `owned_state` summary, 0 failed, 0 ignored; `workspace`: 3,183 passed, 0 failed, 5 ignored). CPU, SQLite, and Fake-engine tests are not qualification; live local/Git bundle import, real engine build, and real model activation checks remain owed. The shared Web UI pages for registries and bundles (S7) follow in the next pull request.
+
+## Required, opt-in Landlock filesystem confinement for engines (ADR 0051) — 2026-12-22 (branch `feat/engine-isolation`)
+
+Implements [ADR 0051](../design/adr/0051-engine-isolation.md) (owner decisions 2026-12-04; files level only), amending [SPEC](../SPEC.md) §§9.1, 13, 14, 17, 18, and 20 (T37), [ADR 0014](../design/adr/0014-deployment-engine-configuration.md), [ADR 0017](../design/adr/0017-version-skew-and-capability-gating.md), and [ADR 0046](../design/adr/0046-desktop-status.md).
+
+## What changed
+
+- **Domain (`keystone-domain`):** added `engine_isolation` (`EngineIsolationMode::Off|Files`, `EngineIsolationSource::Default|Host|Deployment`, `IsolationEffectiveStatus::Off|Files|NotRecorded`, `IsolationReceipt`, `IsolationStatusView`, `IsolationPolicy` with canonical SHA-256 `policy_digest` and strict path/broad-root/`/dev/shm` validation, all 11 closed ADR 0051 §5 refusal codes with `"The engine was not started."`, and fixed confinement summary `"Files confined; network allowed; kernel cache shared"`), plus operator hints in `diagnostics.rs`.
+- **Configuration (`keystone-config`):** added `engine_isolation: off|files` (default `off`, invalid refused with `engine_isolation_value_invalid`) to host, standalone, and deployment schemas, `HostPolicy`, `EffectiveDeployment` (with `engine_isolation_source`), `NormalizedRecipe`, `current_policy`, and snapshot round-trip (preserving explicit `deployment: off` over `host: files`); omitted default `off` so existing recipe fingerprints remain byte-identical. Added optional typed `isolation_paths` (`read`, `execute`, `read_write`) to `CustomManifest`.
+- **Single-threaded in-place Landlock shim & durable spawn (`keystone-launchers`, `keystone-cli`):** implemented direct Linux Landlock ABI 3+ UAPI syscalls (`444/445/446`, live non-cached `probe_landlock_abi`), `PR_SET_NO_NEW_PRIVS`, sealed policy memfd (`F_SEAL_WRITE|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_SEAL`), and in-place single-threaded shim (`keystone __isolation-shim` intercepted before Tokio startup in `keystone-cli/src/main.rs`, plus `keystone-isolation-shim` test helper): same PID and process group, `/proc/self/fd` sweep closing unapproved descriptors, stdin redirected to `/dev/null`, private 0700 `HOME`/`XDG_CONFIG_HOME`/`TMPDIR` under the role's state directory (removed on verified gone cleanup), allowlisted `shared_cache_env` bindings (`VLLM_CACHE_ROOT`, `SGLANG_CACHE_DIR`, `TORCH_EXTENSIONS_DIR`, `TRITON_CACHE_DIR`, `FLASHINFER_WORKSPACE_DIR`, `CUDA_CACHE_PATH`) so shared kernel caches persist despite private `HOME`, shim-side `/proc/<engine_pid>` read-only rule (never `/proc/<role_pid>`), non-executable `ReadWrite` Landlock rules, Landlock ABI 3+ enforcement (full 15-bit ABI 3 mask including truncation denial), verified receipt returned over an `FD_CLOEXEC` status pipe before closing the policy descriptor and calling `execv`. `DurableSpawn` refuses `SpawnRole::Lmcache` under `files` (`engine_isolation_sidecar_unsupported`) and preserves approved sealed credential descriptors without FD collisions.
+- **Adapter manifest builder (`keystone-adapters`):** added `isolation_manifest::{resolved_target_program, build_isolation_policy, default_kernel_cache_plan, role_state_forbidden_roots}` resolving exact adapter `argv[0]` (matching vLLM's `interpreter_for`), engine/shebang/`pyvenv.cfg` prefixes (excluding broad/home roots; native engines never get unrelated Python), pinned model and draft sources read-only including exact canonical HuggingFace Hub `snapshots/* -> ../../blobs/*` symlink targets without exposing sibling blobs, selected `/dev/nvidia<minor>` resolved by `physical_gpu_uuid` from `/proc/driver/nvidia/gpus/*/information` plus `/dev/nvidiactl`, `/dev/nvidia-uvm`, and canonical GPU PCI sysfs paths, narrow `/proc`/`/sys` views, private 0700 directories, custom `isolation_paths` (refused if overlapping role state/credentials including `identity/`), and shared kernel/compiler cache roots (ADR 0051 §4).
+- **Negotiated protocol (`keystone-protocol`):** added `engine_isolation_v1` (`Direction::ServerToHost`, declared by both agent and server), additive `IsolationReceiptEvidence` on `MemberExecutionResult` (field 27), `POLICY_REFUSALS` entries for all 9 runtime isolation refusals gated on `engine_isolation_v1` (older servers receive `unauthorized` + `server_capability_missing:engine_isolation_v1`), and strict receipt validation.
+- **Store, placement, agent, controller, management, CLI & web UI:**
+  - Migration v74 adds `launch_isolation_receipts` keyed by `binding_id`; snapshot projects `IsolationStatusView` on instances and deployments, showing `not_recorded` when a live launch lacks a receipt and `restart_required: true` when requested differs from effective.
+  - Management placement refuses `host_capability_missing:engine_isolation_v1` before any download or launch on hosts lacking the capability.
+  - Host agent (`native_execution`), group activation (`group_activation`), and standalone coordinator (`worker`) re-check Landlock and manifests live on every launch, never fall back to `off`, enforce verified `Files` receipts on both single-host and multi-node group members (head and workers), refuse unconfined respawn paths (`local_adoption` and `restart_park`), and persist `Files` or `Off` receipts before `Ready`.
+  - ADR 0046 desktop status adds `capabilities.engine_isolation: true` and allowlisted `isolation` summaries (zero paths/keys/env); desktop and web refusal vocabularies cover all 11 codes; CLI `status deployment` and web `ModelDetail` render the isolation fields and exact words `"Files confined; network allowed; kernel cache shared"`.
+
+## Verification
+
+- `scripts/ci-local.sh --deep`: all 11 steps passed (`fmt`, `name`, `clippy`, `unit`, `runtime`, `shellcheck`, `installer`, `changes`, `web`, `core`, `workspace`):
+  - `unit`: 2,667 passed, 0 failed, 5 ignored
+  - `core`: 2,586 distinct passed (excluding the 1 nested `owned_state` child summary), 0 failed, 0 ignored
+  - `workspace`: 3,168 passed, 0 failed, 5 ignored (including live Linux Landlock ABI 8 in-place shim confinement and negative-access tests in `keystone-launchers --test engine_isolation`, and journal serving + group-worker isolation receipt tests in `keystone-agent --test journal`)
+  - `web`: 363 passed, `svelte-check` 0 errors / 0 warnings, `eslint` clean, `vite build` clean
+- CPU, SQLite, Landlock process-boundary, and Fake-engine tests are **not qualification**. Real-GPU qualification of `off` vs `files` across each supported engine/driver tuple (with inside-process negative checks, park/wake, and role restart) remains owed per ADR 0051 §7.
+
+## Kernel compilation as a phase of Start (ADR 0049) — 2026-12-22 (branch `feat/kernel-build-phase`)
+
+Implemented [ADR 0049](../design/adr/0049-kernel-build-phase.md) (owner
+decisions 2026-12-04; [SPEC](../SPEC.md) §§6, 8.1.1, 10, 17, 20 T55):
+
+- **Dual-clock build phase and configuration:** added `timeouts.kernel_build`
+  (default 8 h) and `timeouts.kernel_build_no_progress` (default 10 m, floor
+  30 s), decoupled from `resource_policy.queue.request_deadline`, bounded by
+  host ceilings `resource_policy.kernel_build.max_duration` (default 24 h) and
+  `resource_policy.kernel_build.max_no_progress` (default 1 h); explicit values
+  exceeding host ceilings are refused rather than clamped. Existing deployment
+  and host fingerprints stay byte-identical when default/omitted.
+- **Process-group and bounded cache observation:** separated compiler workers
+  from build drivers in `keystone-launchers`, tracking own `utime + stime` CPU
+  ticks (excluding child ticks) and `CLOCK_BOOTTIME`; added bounded, symlink-safe
+  `build_cache` scanning (50k entries, 8 MiB metadata, 2 s wall budget) with
+  `build.ninja` target parsing and separate completed vs. reused unit counts.
+  Wired `BuildWatch` into vLLM, SGLang and Python TensorFold startup probes
+  (native TensorFold and llama.cpp receive no automatic Python allowance);
+  LMCache `auto` suppresses connector-free fallback on both
+  `kernel_build_timeout` and `kernel_build_stalled`.
+- **Physical build-pool serialization and checkpoints:** added additive schema
+  migration v73 (`kernel_build_slots` and `kernel_build_checkpoints`), atomic
+  sorted multi-pool slot acquisition after memory admission (never before
+  victim reclaim or on blocked wakes) for single starts, `restart_only`
+  respawning wakes, multi-host groups and engine installations, retained
+  through readiness and uncertain cleanup. Concurrent starts wait as
+  `waiting_for_build_slot` (`kernel_build_pool_busy`). Cold starts persist
+  checkpoints monotonically (guarded on `boottime_ms`), validate `boot_id` and
+  `CLOCK_BOOTTIME` fail-closed on recovery, and seed worker CPU baselines
+  without inventing progress; `restart_only` wakes do not checkpoint
+  separately, and full agent-side daemon-restart tracker re-attachment to a
+  surviving engine launch remains a follow-up (documented in
+  `keystone-store/src/kernel_build.rs`).
+- **Negotiated remote contract (`kernel_build_phase_v1`):** added
+  `kernel_build_phase_v1` (requiring `stop_during_initialize`),
+  `ExecuteMember.kernel_build_policy`, `AgentToServer.startup_observation`,
+  and `MemberExecutionResult.build_terminal_cause` (`kernel_build_stalled` |
+  `kernel_build_timeout`). Older hosts without the capability retain legacy
+  request-bounded timing for default deployments and refuse explicit
+  `timeouts.kernel_build*` settings with
+  `host_capability_missing:kernel_build_phase_v1`.
+- **Router, management, desktop, CLI and web UI:** inference requests to a
+  building model answer promptly with HTTP 503 `model_building_kernels`
+  (`retryable: true`, `Retry-After: 5`) without cancelling activation.
+  `StartupObservationCache` feeds `/management/v1/snapshot`, ADR 0046
+  `/management/v1/desktop/status` (`capabilities.kernel_build_phase` and
+  allowlisted `startup` summaries, zero I/O, zero PIDs/paths/argv/env),
+  ADR 0048 advance admission (`kernel_build` cached facts and pool blocker),
+  CLI `status deployment` / `start deployment --wait`, and the web UI.
+
+Verification: all 9 fast CI steps (`scripts/ci-local.sh`: `fmt`, `name`,
+`clippy`, `unit` 2,659 passed / 0 failed / 5 ignored, `runtime`, `shellcheck`,
+`installer`, `changes`, `web` 352 passed across 17 suites + `svelte-check` +
+`eslint` + `vite build`) and both deep suites passed with zero failures
+(`core`: 2,582 distinct passed / 0 failed / 0 ignored; `workspace`: 3,154
+distinct passed / 0 failed / 5 ignored; distinct totals exclude nested
+child-process test summaries). CPU, SQLite and Fake-engine tests are not
+qualification; live hardware qualification across vLLM, SGLang and Python
+TensorFold on unified memory and discrete GPU plus host RAM, plus negative
+controls for native TensorFold and llama.cpp, remains owed before claiming
+real-hardware support.
+
+## Held starts and explicit resume across roles (ADR 0047) — 2026-12-22 (branch `feat/held-starts`)
+
+Implemented [ADR 0047](../design/adr/0047-held-standalone-start.md) (owner decision 2026-12-04) across domain, protocol, store, controller, router, host agent, management HTTP API, CLI, and web UI:
+
+- **Ephemeral per-boot hold gate (`keystone_domain::hold`)**: `HoldGate` with fresh per-boot ULID (`boot_id`), monotonic `hold_revision`, canonical `sha256:...` `HoldSnapshot::compute_fingerprint` (excluding timestamps/observation counters), explicit server warnings for connected `unheld` or `hold_unsupported` hosts, and bounded two-phase `prepare_seal` / `check_prepared_commit` / `commit_prepared_resume` / `cancel_seal` / `invalidate_seal` state machine. `--hold` is never persisted.
+- **Additive `held_start_v1` protocol (`keystone-protocol`)**: added `HostHoldReport`, `HostHoldControl`, `HostHoldControlReply`, `Connect.hold_report`, `AgentToServer.{host_hold_report, host_hold_control_reply}`, `ServerToAgent.host_hold_control`, and capability `held_start_v1` in `CATALOGUE`, `server_capabilities()`, and `server_takes_refusal` (`startup_held`).
+- **Store hold inventory & audit (`keystone-store`)**: added `Store::hold_inventory` (waiting lifecycle runs, LMCache relaunches, pending model sources, surviving bindings, and surviving engine install charges with `registration_match: match|missing|mismatch` and zero secret-bearing argv/env), `EventMetadata::RoleHoldResumed` + `Store::record_role_hold_resumed` (durable audit written before opening any gate), `Store::adopt_and_expire_planned_initializes` (original deadlines keep running while held), and `role_held` / `held_hosts` support in `AdmissionQueryInput`.
+- **Controller, router, and host agent gates (`keystone-controller`, `keystone-router`, `keystone-agent`)**:
+  - Coordinator scheduler, `LocalReadiness`, `RemoteReadiness`, `CheckpointDigests`, `SourceMaterializer`, `CoordinatorLifecycle`, `AgentSessions`, `NativeHostExecution`, `HostAdminService`, `StandaloneAdmin`, and host `Ingress` all consult their `HoldGate` immediately before effectful work or dispatch opening while keeping Stop, Terminate, deletion, cancellation, revocation, drain, log tail, Inspect, and verified cleanup available (and invalidating active prepare seals on Stop/cleanup).
+  - Inference APIs and host ingress authenticate normally and then return HTTP 409 `startup_held` (`retryable: false`) when blocked by server or required host hold; an unheld sibling instance can still serve when routing permits.
+  - Host `HostJournal` adds `host_hold_audits` (additive evidence table at schema version 5) written before releasing a host boot's hold; `HostControl` serves `HoldStatus` and authenticated local `Resume` over the owner-protected `control.sock` with a `0600` local administrator token (`identity/host_admin_token`).
+  - Bidirectional version skew: older hosts without `held_start_v1` are reported `hold_unsupported` with explicit server warnings and refused `host_capability_missing:held_start_v1` on exact-snapshot resume; newer held hosts connected to older servers retain their local hold and downgrade wire refusals (`startup_held` -> `unauthorized` / `group_profile_mismatch`). Known legacy-server limit: toward an older server lacking `held_start_v1`, a held host answers `Probe` with `model_usable: false` (the only wire-valid shape without probing the engine), which an older unheld server may interpret as a failed readiness probe and stop the surviving engine.
+- **Management HTTP API, CLI, and web UI (`keystone-management`, `keystone-cli`, `web/`)**:
+  - Mounted `GET /management/v1/hold` and `POST /management/v1/resume` (standalone + distributed server with two-phase `--snapshot` prepare/commit/cancel and offline known-boot queuing) in `compose::standalone` and `compose::server`, and allowlisted `role_hold_resumed` in management SSE event projection (`crates/keystone-management/src/events.rs`) and web activity vocabulary (`web/src/lib/{types,activity}.ts`). Enforces administrator credential or signed-in browser session only; refuses all desktop grants (`read`, `operate`, `manage`) with HTTP 403 `desktop_scope_refused`.
+  - Added `--hold` on `keystone start standalone|server|host` (deferring installation `--version` probes), `keystone status standalone|server|host`, and `keystone resume [--snapshot <fp>] [--role <role>] [--json]` (treating HTTP 404 from older roles as `unsupported`, exit 5).
+  - Added `HoldBanner.svelte` to the signed-in web UI showing waiting effects, surviving work, host posture/warnings, snapshot fingerprint, and a Resume control, plus full refusal vocabulary entries in `web/src/lib/vocabulary.ts`.
+
+### Verification
+
+- Added tagged integration tests (`T08`, `T14`, `T15`, `T16`, `T18`, `T21`, `T23`, `T24`, `T30`) in `crates/keystone-management/tests/held_start_api.rs` (4 passed), `crates/keystone-controller/tests/held_start_distributed.rs` (7 passed), and `crates/keystone-cli/tests/held_start_cli.rs` (4 passed), plus unit tests in `crates/keystone-domain/src/hold.rs`, `crates/keystone-store/src/ordinary_lifecycle/park_tests.rs`, `crates/keystone-agent/src/native_execution.rs`, `crates/keystone-agent/src/host_control.rs`, `crates/keystone-agent/src/host_admin_remote.rs`, `crates/keystone-protocol/tests/version_skew.rs`, and `role_hold_resumed` stream projection coverage in `crates/keystone-management/tests/events.rs`.
+- `scripts/ci-local.sh --deep`: all 11 steps passed (`fmt`, `name`, `clippy`, `unit`: 2,634 passed / 0 failed / 5 ignored, `runtime`, `shellcheck`, `installer`, `changes`, `web`: `svelte-check` 0 errors / `eslint` clean / 347 Vitest tests passed / `vite build`, `core`: 2,558 distinct passed / 0 failed / 0 ignored, `workspace`: 3,141 distinct passed / 0 failed / 5 ignored; 5,699 distinct passed across `core` + `workspace`).
+- **CPU, SQLite, and Fake-engine tests are not qualification.** Native live qualification on real GPU hardware with held standalone/server/host restarts, surviving engines, and distributed Resume remains owed.
+
+## Advance start-admission query and raw startup estimates (ADR 0048) — 2026-12-21 (branch `feat/start-admission-query`)
+
+Implements [ADR 0048](../design/adr/0048-start-admission-query.md) (owner decisions 2026-12-03 and 2026-12-04; [SPEC](../SPEC.md) §§6.4, 7.3, 14, 15.3, 17, 21):
+
+- **Shared pure evaluator (`crates/keystone-scheduler/src/start_admission.rs`, `placement.rs`, `residency.rs`):** extracted single-host ledger placement (`evaluate_candidate_ledger`, `evaluate_placement`), group placement (`evaluate_group_placement`), multi-instance Start outcome aggregation (`aggregate_start_outcomes`), per-host `--evict` victim selection (`evaluate_host_eviction` preserving gated-host refusal parity in real switching while refusing gated eviction projections in the read-only query), and physical memory admission (`compute_domain_physical_check`, `evaluate_physical_admission`, `domain_admission_metrics`) into zero-I/O scheduler helpers shared by real Start (`crates/keystone-store/src/ordinary_lifecycle/placement.rs` and `switching.rs`) and the read-only admission query (`crates/keystone-store/src/ordinary_lifecycle/admission_query.rs`). When live/parked residents occupy a physically failing domain and no paired `ProcessResident` sample is cached, the query reports `unknown` (`admission_evidence_missing`, `observations.<domain>.residents`) rather than a false definite `insufficient_memory` refusal.
+- **Raw startup estimates (`startup.estimate`):** added `StartupEstimate`, `StartupDomainEstimate`, `StartupWeightsSource`, and `pool_placeholder_bytes` in `crates/keystone-config/src/effective/startup.rs`, keeping `startup.bytes`/`provenance` and split-domain selected-reservation semantics unchanged while exposing raw pre-measurement, pre-substitution per-domain loading peaks in deployment status (`StartupStatus.estimate`), read-only admission queries, and offline `keystone validate config`.
+- **Passive resident caching (`crates/keystone-controller/src/observation_cache.rs`):** cached paired `ProcessResident` samples alongside `ObservationCache` when `observe_with_residents` runs (without altering `ObservationCache::for_host` or retaining outside-process metadata) so read-only admission queries match `arm_step` resident-floor crediting without probing any host.
+- **Management HTTP API (`crates/keystone-management/src/admission.rs`):** added authenticated read-only `GET /management/v1/deployments/{id}/admission` and `GET /management/v1/deployments/admission` mounted on both standalone and server compositions (`compose.rs`). Captures in-memory session/activity/protection state (`AgentSessions::raw_session_snapshot`, `Switcher::protected_deployments`) before locking `owned_state`, serializes read-only SQLite reads under that lock (with the admission evaluation inside one `Deferred` read transaction), and reads pending drains with a pure `SELECT` (never calling `expire_host_drain_intents` or `expire_profile_retirements`), ensuring zero self-deadlock on the server role and zero SQLite writes, reservations, journal writes, host probes, source pins, or engine calls. Missing deployments return HTTP 404 `"Deployment not found"` distinct from Axum's unmatched-route `"Route not found"`.
+- **CLI commands (`keystone-cli`):** added `keystone check deployment <model> [--json]` and `keystone check deployments [--json]` (`grammar.rs`, `client.rs`, `admission_view.rs`, `views.rs`, `main.rs`) with ADR 0048's text/JSON views (sanitizing untrusted strings), independent-snapshot disclaimer, older-role HTTP 404 `"Route not found"` → `unsupported` (exit 5) vs missing deployment HTTP 404 `"Deployment not found"` → `not_found` (exit 2), and exit codes (`0` when every checked ordinary Start is admitted, `6` for any indeterminate ordinary-Start result, mapped refusal exit otherwise).
+- **Verification:** `scripts/ci-local.sh --deep` passed all 11 steps (`fmt`, `name`, `clippy`, `unit` 2,628 passed / 0 failed / 5 ignored, `runtime`, `shellcheck`, `installer`, `changes`, `web`, `core` 2,547 passed / 0 failed, `workspace` 3,133 passed / 0 failed / 5 ignored; combined deep total 5,680 passed, 0 failed, 5 ignored, including ADR 0048 suites `start_admission_query` 15/15, `start_admission_api` 2/2 covering both standalone and `compose::server` anti-deadlock/zero-write plus UI session and desktop-grant refusal, `start_admission_cli` 3/3, `keystone-scheduler::start_admission` 3/3, and `keystone-cli::admission_view` 2/2). CPU, SQLite, and Fake-engine tests are not qualification; live GPU qualification against real vLLM, SGLang, llama.cpp, and native TensorFold launches on discrete and unified hardware remains owed.
+
+## Bounded TLA+ lifecycle and uncertain-dispatch model — 2026-12-21 (branch `feat/lifecycle-tla-model`)
+
+Owner direction (2026-12-21): add a bounded formal TLA+ model of Keystone's
+proof-carrying single-instance lifecycle, residency transitions, coordinator
+restart fencing, uncertain request-lease dispatch, cleanup takeover, and
+instance reconciliation, paired with an executable Rust state-space checker,
+concrete SQLite regression tests, and a transactional guard closing the
+`reverify_*_dispatch` TOCTOU race exposed during review
+([ADR 0009](../design/adr/0009-proof-carrying-reconciliation.md#amendment-a1-owner-direction-2026-12-21-bounded-formal-lifecycle-and-uncertain-dispatch-model)
+A1; [SPEC](../SPEC.md#20-acceptance-test-matrix) T18, T20, T33, T34).
+
+What changed:
+- Closed a real TOCTOU safety window in
+  `crates/keystone-store/src/ordinary_lifecycle/local_recovery.rs`
+  (`reverify_local_dispatch`) and
+  `crates/keystone-store/src/ordinary_lifecycle/recovery.rs`
+  (`reverify_remote_dispatch`): both transactions now check that no
+  `lifecycle_runs` row on `(deployment_id, instance_index)` is `queued`,
+  `running`, or `uncertain` before clearing `HostSession` closure or setting
+  `dispatch_enabled = 1`, returning `LifecycleError::Conflict` otherwise.
+  Before this fix, an async readiness probe finishing after a park became
+  planned, armed, or uncertain could reopen `dispatch_enabled = 1` and allow
+  `grant_dispatch` while the park was armed.
+- Added `docs/formal/LifecycleUncertainDispatch.tla`,
+  `docs/formal/LifecycleUncertainDispatch.cfg`, and `docs/formal/README.md`:
+  - Models `dispatch.rs` (`begin_coordinator_session`, `grant_in`, `settle_in`),
+    `request_lease_cancellations.rs`, `ordinary_lifecycle/retired_leases.rs`,
+    `switch_state.rs`, `ordinary_lifecycle/park.rs`,
+    `ordinary_lifecycle/cleanup.rs`, `ordinary_lifecycle/local_recovery.rs`,
+    `ordinary_lifecycle/recovery.rs`, and `ordinary_lifecycle/reconcile.rs` at
+    `MaxEpoch = 2, MaxGen = 2, MaxLeases = 2` using a record-typed `NoLease`
+    sentinel compatible with TLC.
+  - Specifies 9 state invariants (`InvNoDispatchWhenClosedOrNotReady`,
+    `InvUncertaintyRetainsAccounting`, `InvPeakNeverShrinksWhileInFlight`,
+    `InvActiveSessionOwnsArmedSteps`, `InvParkRequiresZeroLeases`,
+    `InvNoReleaseWithoutGoneEvidence`, `InvReconcileNeverDeletesHeld`,
+    `InvLeaseBoundsIncludeUncertain`, `InvResidencyConsistency`) and 3
+    two-state action safety invariants (`ActionSafety`: at-most-once arming of
+    uncertain residency, no grant when closed/suspended/with closures/retired
+    leases, reopen never overriding suspension/closures/retired leases).
+- Added `crates/keystone-store/tests/lifecycle_model.rs` (7 tests) and a remote
+  reverify regression test in
+  `crates/keystone-store/src/ordinary_lifecycle/recovery.rs`:
+  - Exhaustive zero-dependency Rust BFS state-space explorer mirroring
+    `LifecycleUncertainDispatch.tla` (`61,020` distinct reachable states,
+    `603,656` transitions checked against all invariants) plus constructed
+    negative-control states and transitions proving every named state invariant
+    and action-safety branch rejects violations.
+  - Concrete SQLite `Store` regression tests driving real `dispatch.rs`,
+    `park.rs`, `cleanup.rs`, `reconcile.rs`, `retired_leases.rs`,
+    `local_recovery.rs`, `recovery.rs`, and `engine_exit.rs` through uncertain
+    dispatch leases blocking `arm_residency` and post-restart reopening,
+    `EngineExit` closures dominating park refusal reopen, uncertain park peak
+    retention and `yield_to_stop` / `settle_after_cleanup` settlement only on
+    verified gone evidence, armed vs. planned park behavior under
+    `reconcile_instances` and session adoption, and `reverify_*_dispatch`
+    refusing to reopen dispatch (or clear `HostSession` closure) during a
+    planned, armed, or uncertain park or an ordinary stop. The new
+    `reverify_*_dispatch` regression tests fail against `origin/main`
+    (`66c5a91d`) and pass on this branch.
+- Updated `docs/design/adr/0009-proof-carrying-reconciliation.md` (Amendment
+  A1) and `docs/SPEC.md` (§21).
+
+Verification (CPU and SQLite tests only; not qualification):
+- `scripts/ci-local.sh --deep` passed all 11 steps with zero failures:
+  - Fast CI gate (9 steps): `fmt`, `name`, `clippy`, `unit` (2,623 passed, 0
+    failed, 5 ignored; includes the new `recovery` unit test), `runtime`,
+    `shellcheck`, `installer`, `changes`, `web`.
+  - Deep suites (2 steps): `core` (2,530 passed, 0 failed, 0 ignored; includes
+    all 7 `keystone-store --test lifecycle_model` tests) and `workspace`
+    (3,125 passed, 0 failed, 5 ignored) — 5,655 passed, 0 failed, 5 ignored
+    across the full workspace.
+- Note: no JVM or TLC (`tla2tools.jar`) binary is installed on this
+  workstation; exhaustive state-space verification ran via the 1-to-1 Rust BFS
+  mirror in `crates/keystone-store/tests/lifecycle_model.rs`.
+- CPU, SQLite, and formal model checks are not qualification.
+
+## Read-only engine-reported speculation counters in status — 2026-12-21 (branch `feat/speculation-counters-status`)
+
+Owner direction (2026-12-21): surface read-only, engine-reported cumulative
+speculation counters on `GET /management/v1/metrics/load` and
+`keystone status deployment` where the engine exports them, keeping absent or
+unexported counters unknown and never using them for routing or lifecycle
+decisions ([SPEC](../SPEC.md#17-observability-and-benchmark-evidence) §17,
+§20 T51, §21;
+[ADR 0042](../design/adr/0042-drafter-catalog.md#amendment-a2-owner-direction-2026-12-21-read-only-speculation-counters-in-status)
+A2;
+[ADR 0017](../design/adr/0017-version-skew-and-capability-gating.md)).
+
+What changed:
+- Added additive `SpeculationCounters` (`draft_tokens`, `accepted_tokens`,
+  `drafts`) on `LoadSample` field 12 in
+  `crates/keystone-protocol/proto/keystone/management/v1/management.proto` and
+  `crates/keystone-protocol/src/reports.rs`, and declared host-to-server
+  capability `load_speculation` in `crates/keystone-protocol/src/capabilities.rs`
+  (never required for placement or server-to-host commands; older servers
+  ignore field 12, older hosts omit it). Wire validation refuses counters on a
+  failed scrape (`!scrape_ok`), decodes a `SpeculationCounters` message with
+  fields 1–3 absent as `None` (forward-compatible with future additive fields),
+  and tolerates `accepted_tokens > draft_tokens` so concurrent un-locked
+  multi-core counter scrapes never terminate a host control session.
+- Added strict integer Prometheus counter parsing
+  (`parse_speculation_counters`) in `crates/keystone-agent/src/load.rs` for
+  audited per-engine names only, summing across labels without keeping any
+  label and rejecting negative, `-0.0`, fractional, non-finite, or
+  out-of-range values:
+  - vLLM (`v0.35.0`, `vllm/v1/spec_decode/metrics.py`):
+    `vllm:spec_decode_num_draft_tokens_total`,
+    `vllm:spec_decode_num_accepted_tokens_total`,
+    `vllm:spec_decode_num_drafts_total`.
+  - llama.cpp (`v1.1.0`, commit `17152752`, `tools/server/server-task.cpp:1605-1616`):
+    `llamacpp:spec_decode_num_draft_tokens_total`,
+    `llamacpp:spec_decode_num_accepted_tokens_total`,
+    `llamacpp:spec_decode_num_drafts_total`.
+  - TensorFold native (`v1.3.7` / `v1.4.7`, `zig/src/server/metrics.zig:153-154, 228-229, 254-255`):
+    `tensorfold:mtp_drafted_total` and `tensorfold:mtp_accepted_total` with
+    mirror fallback (`tensorfold:spec_decode_num_*_total`) only when the
+    primary metric is absent (never double-counted); `drafts` remains `None`.
+  - SGLang (`v1.0.0`, `python/sglang/srt/observability/metrics_collector.py`)
+    exports no cumulative draft/accepted token counters (only gauges and
+    verify-call counts), so it returns `None`. TensorFold 0.6 (Python line),
+    custom engines, and failed scrapes return `None`.
+  - Wired into `LoadReporter::reports` (shared by remote hosts and standalone
+    `EmbeddedLoad`); multi-member deduplication keeps one member's counters
+    without summing duplicate scrapes of one engine and never attaches counters
+    to a failed scrape.
+- Carried `SpeculationView` through `LoadTable`
+  (`crates/keystone-controller/src/load_table.rs`) under the existing
+  generation-fencing, host-ownership, freshness (`3 s`), and retention (`30 s`)
+  rules without persisting it or touching quiescence or routing scores.
+- Emitted `sample.speculation` on `GET /management/v1/metrics/load`
+  (`crates/keystone-router/src/capacity.rs`) only when at least one counter was
+  reported (explicit `null` for an unexported subfield, omitted completely when
+  none were reported).
+- Updated `keystone status deployment <name>`
+  (`crates/keystone-cli/src/client.rs` and `crates/keystone-cli/src/table.rs`)
+  to fetch `/metrics/load?deployment=<id>` when a deployment has LMCache on or
+  a Ready instance, merge matching `(index, generation)` speculation counters,
+  and render `Speculation  instance <idx>: ...` beneath `LMCache` only when
+  reported (`(rate unknown)` on `0` drafted, rate omitted if
+  `accepted > drafted`, ` (stale)` when `fresh` is `false`, sanitized index).
+- Updated `docs/design/adr/0017-version-skew-and-capability-gating.md`,
+  `docs/design/adr/0042-drafter-catalog.md` (Amendment A2), `docs/SPEC.md`
+  (§17, §20 T51, §21), and `docs/guide/parking.md`.
+- Added T51 unit and integration tests across `keystone-protocol`,
+  `keystone-agent`, `keystone-controller`, `keystone-router`, and
+  `keystone-cli`. Before this change, `LoadSample`, `LoadTable`,
+  `/metrics/load`, and `keystone status deployment` carried no speculation
+  counters; all new tests pass on this branch.
+
+Verification (CPU and Fake-engine tests only; not qualification):
+- `scripts/ci-local.sh --deep` passed all 11 steps with zero failures on
+  `e2d1d510`: fast CI gate (9 steps, `unit`: 2,622 passed, 0 failed, 5
+  ignored), `core` (2,522 passed, 0 failed, 0 ignored), and `workspace`
+  (3,125 passed, 0 failed, 5 ignored) — 5,647 passed, 0 failed, 5 ignored
+  across the full workspace.
+- After applying the review fixes (forward-compatible empty
+  `SpeculationCounters` decode and TensorFold 0.6 exclusion),
+  `scripts/ci-local.sh` passed all 9 steps and every touched integration suite
+  re-ran cleanly: `keystone-protocol` (`protocol_v2` 28, `version_skew` 32),
+  `keystone-agent` (`load` 26), `keystone-controller` (`agent_sessions` 27,
+  `version_skew` 21), `keystone-router` (`capacity` 5), and `keystone-cli`
+  (`wording_gate` 5).
+- CPU and Fake-engine tests are not qualification. Live checks remain owed on
+  real GPU hosts running speculative vLLM (`v0.35.0`), llama.cpp (`v1.1.0`),
+  and native TensorFold (`v1.4.7`) deployments to confirm live `/metrics`
+  counter visibility on `GET /management/v1/metrics/load` and
+  `keystone status deployment`.
+
+## Native TensorFold 1.3.7-era environment closure and ADR 0039 A4 alignment — 2026-12-21 (branch `fix/tensorfold-native-env-cleanup`)
+
+Follow-up to
+[ADR 0039 Amendment A4](../design/adr/0039-tensorfold-1.md#amendment-a4-2026-12-21-native-147-compatibility-audit-not-certification)
+closing the remaining 1.3.7-era release-scoped environment escapes (plus
+1.4.7's `TF_STAGE_LAYOUT`) verified against all six upstream
+[TensorFold v1.4.7](https://github.com/ashhart/TensorFold/tree/v1.4.7)
+(`beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082`) environment inventory files:
+
+- Added 47 entries to `REFUSED_ENV` in
+  `crates/keystone-config/src/tensorfold_native.rs` (87 to 134 entries total,
+  never carried and refused even under wildcard `--approve-env`):
+  - Automatic chat-turn learning widening (`learns`): `TF_SLIDE_AUTO_ALL`
+    (`TF_SLIDE_AUTO` stays approvable because it defaults on under `--slide`
+    and `0`/`false` is the only off-switch for chat-turn learning).
+  - External device, thermal, peer-link, Hugging Face credential, and
+    dynamic-linker loaders: `TF_DRM_CARD`, `TF_HEAT_ROOT`, `GLM_EP`,
+    `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `HF_TOKEN_PATH`,
+    `DYLD_LIBRARY_PATH`, `DYLD_FALLBACK_LIBRARY_PATH`.
+  - Pipeline-stage peer ring (`TF_STAGE_*`): `TF_STAGE_LAYOUT` (`1.4.7`),
+    `TF_STAGE_PEERS`, `TF_STAGE_RANK`, `TF_STAGE_SECRET_FILE`,
+    `TF_STAGE_TIMEOUT_S`, `TF_STAGE_WORLD`.
+  - Remaining 32 release-scoped `TF_TP_*` peer-fabric variables (`TF_TP_DEVICE`
+    through `TF_TP_WORLD`).
+- Updated [ADR 0039 Amendment A4](../design/adr/0039-tensorfold-1.md#amendment-a4-2026-12-21-native-147-compatibility-audit-not-certification)
+  and [Engine flags](../guide/engine-flags.md#tensorfold-native-100-and-115) to
+  name all six upstream `1.4.7` environment inventory files (294 brand-new plus
+  5 promoted release-scoped names, 299 total), document that `NCCL_GRAPH_FILE`
+  and `NCCL_DEBUG_FILE` are already blocked globally by `NCCL_` in
+  `engine_env::OWNED_PREFIXES`, note that `GLM_TP`/`GLM_EP_SPLIT`/`GLM_EP_DELAY_US`/`GLM_EP_TRACE`
+  are inert without `GLM_EP`, and account for every remaining tagged variable.
+- Added a duplicate-free invariant test (`refused_env_table_has_no_duplicates`)
+  in `crates/keystone-config/src/tensorfold_native.rs` and extended
+  `release_137_environment_escapes_are_refused_even_when_approved` in
+  `crates/keystone-config/tests/tensorfold_native.rs` (confirming the new
+  refusals fail closed while `HF_HOME`, `HF_HUB_CACHE`, and `TF_SLIDE_AUTO`
+  stay approvable; `refused_native_environment_names` covers all 134 entries in
+  `REFUSED_ENV`).
+
+Before this change, those 47 release-scoped names passed `REFUSED_ENV` checks
+under wildcard approvals (for example `TF_*`, `GLM_*`, `HF_*`, `HUGGING_*`,
+`DYLD_*`). After this change, every newly listed name is refused at
+configuration resolution and stripped at launch. Verification: targeted
+`keystone-config` and `keystone-adapters` TensorFold suites, `scripts/ci-local.sh`
+(all 9 fast CI steps), and `scripts/ci-local.sh --deep` (`core`: 2,521 passed /
+0 failed, `workspace`: 3,117 passed / 0 failed / 5 ignored on the prior commit
+plus full re-run of `scripts/ci-local.sh` and affected suites on the updated
+HEAD — exact counts recorded in the PR body).
+
+CPU and Fake-engine tests are not qualification. Live TF1–TF14 qualification on
+compiled `1.4.7` release archives remains required before `1.4.7` joins the
+certified set.
+
+## Deep-suite rename goldens and workstation test-environment fixes — 2026-12-21 (branch `fix/deep-suite-rename-and-env`)
+
+Follow-up to ADR 0054 (`#486`) restoring green `scripts/ci-local.sh --deep`
+execution across the workspace without changing production behavior or relaxing
+any ownership, permission, or verification check:
+
+- **LMCache environment key ordering** (`crates/keystone-adapters/tests/lmcache.rs`):
+  updated `the_server_env_is_exactly_its_names_with_telemetry_off` to expect
+  `BTreeMap`-sorted `["DO_NOT_TRACK", "KEYSTONE_ENGINE_LOG", "LMCACHE_TRACK_USAGE", "PATH"]`
+  after the `KEYSTONE_ENGINE_LOG` rename.
+- **Effective-configuration provenance fingerprints**
+  (`crates/keystone-config/tests/fixtures/effective-{vllm-golden,sglang-golden,sglang-graphs-off-legacy}.json`
+  and `crates/keystone-config/tests/{disk_tables,draft_model,group_member_weights}.rs`):
+  re-pinned the `recipe_fingerprint` SHA-256 values to match `SettingSource::Default`
+  serializing as `"keystone default"` (ADR 0054). Every pre-rename and post-rename
+  fixture digest was verified directly against `Recipe` serialization; the TensorFold
+  assertion in `disk_tables.rs` (which carries no default provenance entry) stayed
+  unchanged. Fixing `effective-vllm-golden.json` also resolved
+  `keystone-adapters --test vllm_frozen`, `keystone-config --test decisions`,
+  `keystone-config --test effective`, `keystone-config --test effective_snapshot`,
+  and `keystone-config --test extractions`.
+- **MemberCommand canonical digest wire fixture**
+  (`crates/keystone-protocol/tests/protocol_v2.rs`): updated bytes `62..94`
+  (`payload_digest`) of `PLAIN_PROBE_BYTES` to `SHA-256(b"keystone/member-command/v1\0" || wire_without_digest)`;
+  all surrounding protobuf wire bytes stayed identical.
+- **Interactive-terminal and `umask 0002` + non-enumerable-NSS test hygiene**
+  (`crates/keystone-cli/tests/{engine_exit,errors,harness_setup,harness_setup/cases,management_remote,role_config_env,role_shutdown}.rs`):
+  - Passed `--json` explicitly when spawning roles with inherited `stderr` and
+    parsing JSON ready banners (`engine_exit`, `management_remote`, and `t68` in
+    `role_shutdown`) so they do not time out waiting for JSON when run from an
+    interactive terminal (`ADR 0021`).
+  - Set owner-only / non-group-writable permissions (`0o700` on private state
+    and temporary homes; `0o755`/`0o644` on test-populated harness directories
+    and files) so tests do not fail under `umask 0002` on hosts whose
+    `/etc/nsswitch.conf` includes a directory service such as `sss`. Production
+    ownership checks (`keystone-launchers`, `keystone-adapters::owner_only`,
+    `keystone-cli::harness::storage`) are untouched.
+
+Before this change, `scripts/ci-local.sh --deep` on `main` (`5435ab7a`) failed
+16 integration targets (2 in `core`: `lmcache`, `vllm_frozen`; 14 in
+`workspace`: 7 `keystone-config` targets, `protocol_v2`, and 6 `keystone-cli`
+targets — 43 test failures total). After this change, `scripts/ci-local.sh --deep`
+passed all 11 steps with 0 failures (`fmt`, `name`, `clippy`, `unit`: 2,617
+passed / 5 ignored, `runtime`, `shellcheck`, `installer`, `changes`, `web`,
+`core`: 2,521 passed / 0 failed, `workspace`: 3,116 passed / 0 failed / 5
+ignored — 5,637 deep-suite tests passed, 0 failed).
+
+CPU and Fake-engine tests are not live qualification. No live GPU check is owed
+because production binaries and engine adapters are unchanged.
+
+## Wire up non-destructive `keystone doctor host` — 2026-12-21 (branch `feat/doctor-host`)
+
+Implemented `keystone doctor host <host>`
+([SPEC](../SPEC.md#42-preparation-is-not-deployment) §4.2,
+[SPEC](../SPEC.md#14-action-first-cli-and-interfaces) §14, T07) as a
+read-only, non-destructive host health and readiness report on both server and
+standalone roles.
+
+What changed:
+- Added `crates/keystone-cli/src/doctor.rs` (`evaluate` and `render`) to
+  compose existing read-only `/management/v1/hosts` and `/management/v1/engines`
+  inventory into a structured diagnostic report (`schema_version: 1`, `status`,
+  `summary`, `host`, `domains`, `engines`, `checks` with `id`, `category`,
+  `status`, `summary`, and shell-safe `next_command`):
+  - Checks enrollment/revocation, connectivity/reconciliation/drain/eligibility,
+    version skew and missing capabilities (ADR 0017; only `PLACEMENT_REQUIRED`
+    capability gaps fail `version_compatibility`, while optional missing
+    capabilities warn), development-controls exposure, memory domains (distinct
+    unreadable-capacity vs zero-available warnings, policy warnings, offline
+    stale-session guard, and diagnostic-only outside GPU process notes that do
+    not fail healthy desktop/laptop GPUs), registered engine profiles (missing
+    profiles, drifted/unmeasured fingerprints, LMCache drift, retiring state,
+    invalid custom manifests, missing `deep_park` capability, combining both
+    failures and warnings), group peer networking findings, and tracing export
+    health.
+  - Propagates retryable (`429`/`503`), auth, and transport errors from
+    `/engines`; falls back to host session profiles (with `null` for
+    unavailable fields and an explicit `engine_inventory` warning) only when an
+    older server returns `not_found` or `unsupported` for `/engines`.
+  - Relationship to `crates/keystone-agent/src/doctor.rs`: the agent helper
+    performs local on-host `--version` and memory checks without a running
+    role; the CLI command reads published server/standalone inventory without
+    spawning processes.
+  - Exit-code contract: exits `0` whenever the diagnostic report succeeds
+    (matching `status` and `inspect`, even on `warn`/`fail`; scripts inspect
+    `--format json` `.status`), and exits non-zero when the host is not found
+    (`not_found`, exit 2) or the management API fails.
+- Sanitized keys as well as values through `one_line` in
+  `crates/keystone-cli/src/detail.rs` (`Detail::row`) so all displayed text in
+  `doctor::render` strips control characters, and restricted interpolated
+  `next_command` targets to safe identifier characters.
+- Wired `Command::Doctor { host }` through `crates/keystone-cli/src/remote_roles.rs`
+  (preferring exact `host_id` match before `name`, returning `not_found` when
+  absent), routed default text output through `doctor::render` in
+  `crates/keystone-cli/src/views.rs`, and updated the CLI help description in
+  `crates/keystone-cli/src/grammar.rs` (removing "Not available in this
+  release").
+- Documented `keystone doctor host <name>` with sample output and exit-code
+  behavior in `docs/guide/several-machines.md`.
+- Added unit tests in `crates/keystone-cli/src/doctor.rs` (including a real
+  serialized `HostSessionView`, control-character sanitization on keys and
+  values, and every degraded host state) and end-to-end standalone router and
+  CLI exit-code tests in `crates/keystone-cli/tests/standalone_inventory.rs`.
+  Before this change, `keystone doctor host` failed as unsupported; all new
+  tests pass on this branch.
+
+Verification (CPU and Fake-engine tests only; not live qualification):
+- `scripts/ci-local.sh` passed all 9 steps (`fmt`, `name`, `clippy`, `unit`,
+  `runtime`, `shellcheck`, `installer`, `changes`, `web`).
+- Targeted suites passed: `keystone-cli` (`--lib doctor`, 9 passed; `--lib views`,
+  19 passed; `--test grammar`, 37 passed; `--test standalone_inventory`, 1
+  passed covering real router, CLI exit codes 0 and 2, and `/engines` 503/404
+  handling; `--test wording_gate`, 5 passed).
+- Deep suites (`scripts/ci-local.sh --only core` and `--only workspace`):
+  5,594 passed with no new failures against `origin/main` (`bb4877d2`); all 43
+  failures are pre-existing on `origin/main` or from local umask/temp-dir mode
+  775 (`lmcache` env order, `vllm_frozen`, 8 `keystone-config` integration
+  golden fingerprint tests, 4 `keystone-protocol` `protocol_v2` probe tests,
+  and `keystone-cli` temp-dir/role-shutdown checks).
+- CPU and Fake-engine tests are not live qualification; live checks on one
+  discrete-GPU host and one unified-memory host remain owed.
+
+## Explicit `not measured` and comparison-status labels in drafter catalog output — 2026-12-21 (branch `feat/drafters-evidence-labels`)
+
+Owner direction (2026-12-21): surface explicit `not measured` labels for
+unobserved catalogs, entries, and filtered scopes, and classify each comparison
+row's pairing status without calling measured baselines "not measured"
+([SPEC](../SPEC.md#17-observability-and-benchmark-evidence) §17, §20 T51, §21;
+[ADR 0042](../design/adr/0042-drafter-catalog.md#amendment-a1-owner-direction-2026-12-21-explicit-not-measured-and-comparison-status-labels) A1).
+
+What changed:
+- Added an additive `"comparison"` field to each row returned by
+  `Catalog::comparisons` in `crates/keystone-config/src/drafters.rs`:
+  `"paired"`, `"baseline"` (`method: none` with no baseline), `"unpaired"`
+  (drafter without baseline), `"not_comparable"` (non-speculative launch
+  settings differ), or `"no_common_metric"` (neither `decode_tps` nor
+  `aggregate_tps` present on both). JSON `comparisons(Some(&scope))` remains
+  `[]` on zero matches, and existing `outcome` / `reason` fields are unchanged.
+- Updated `show_drafters` and `compare_drafters` in
+  `crates/keystone-cli/src/views.rs`:
+  - `show drafters` prints `Measurements: not measured (no recorded
+    observations in this catalog)` when a catalog has no observations, and
+    lists unmeasured entries in a `Detail` section (`Entries without
+    observations (not measured)`) so every entry ID passes through `one_line`
+    control-character sanitization on its own row.
+  - `compare drafters` distinguishes an empty catalog
+    (`Measurements: not measured ...`) from an unmatched `--scope` filter
+    (`Filtered scope: not measured ...`), prints a `Comparison` row on every
+    observation (preserving unknown/unrecognized strings without masking),
+    keeps absent metrics and missing baselines labeled `unknown`, and emits no
+    recommendation line.
+- Updated `docs/design/adr/0042-drafter-catalog.md` (Amendment A1),
+  `docs/SPEC.md` (§17, T51, §21, plus T67 `--hf-overrides` clause from PR #506
+  follow-up), and `docs/guide/deploy.md`.
+- Added T51 tests in `crates/keystone-config/src/drafters.rs` and
+  `crates/keystone-cli/tests/drafters_cli.rs` (including ANSI ESC / newline
+  terminal-injection coverage). The new tests fail against `origin/main`
+  (`e2b9fd0a`) because empty/unmatched views printed blank, rows carried no
+  `comparison` field, and unmeasured entries were unlisted; all pass on this
+  branch.
+
+Verification (CPU and Fake-engine tests only; not live qualification):
+- `scripts/ci-local.sh` passed all 9 steps (`fmt`, `name`, `clippy`, `unit`,
+  `runtime`, `shellcheck`, `installer`, `changes`, `web`).
+- Targeted suites passed: `keystone-config` (`--lib drafters`, 18 passed),
+  `keystone-cli` (`--test drafters_cli`, 8 passed; `--test wording_gate`,
+  5 passed; `--lib views`, 19 passed).
+- Deep suites (`scripts/ci-local.sh --only core` and `--only workspace`):
+  5,586 passed with no new failures against `origin/main` (`e2b9fd0a`); all 42
+  failures are pre-existing on `origin/main` or from local umask (`lmcache`
+  env order, `vllm_frozen`, 8 `keystone-config` integration golden fingerprint
+  tests, 4 `keystone-protocol` `protocol_v2` probe tests, and `keystone-cli`
+  temp-dir mode 775 checks).
+- Output-only offline CLI/config change; no live GPU row is needed, and CPU
+  tests do not qualify any engine or drafter recipe.
+
+## Pre-launch draft tokenizer and vocabulary mismatch refusal (`draft_incompatible:tokenizer`) — 2026-12-21 (branch `feat/draft-tokenizer-mismatch`)
+
+Owner direction (2026-12-21): add an offline,
+fail-closed negative compatibility check before launch for `draft-model`
+speculative pairs, gated by a version-skew server capability
+([SPEC](../SPEC.md#133-local-authority-and-security) §13.3, T67;
+[ADR 0017](../design/adr/0017-version-skew-and-capability-gating.md);
+[ADR 0029](../design/adr/0029-llamacpp-engine.md) §8;
+[ADR 0042](../design/adr/0042-drafter-catalog.md)).
+
+What changed:
+- Extended `crates/keystone-config/src/gguf.rs` to keep bounded
+  `tokenizer.ggml.model` strings (at most 256 bytes), read
+  `tokenizer.ggml.add_bos_token` / `add_eos_token`, and record the count of
+  `tokenizer.ggml.tokens` string arrays without allocating vocabulary strings.
+  Added `LlamaVocabType` (`llama_vocab_type`) and
+  `GgufHeader::tokenizer_facts()` / `GgufTokenizerFacts::mismatches`,
+  mirroring pinned llama.cpp v1.1.0 (`17152752`, `common/speculative.cpp:32,
+  108-167` and `src/llama-vocab.cpp:2293-2447, 3003-3022`): refuses only
+  differing mapped `llama_vocab_type`, token-count differences over
+  `SPEC_VOCAB_MAX_SIZE_DIFFERENCE` (128), or differing BOS/EOS IDs when both
+  headers explicitly set the corresponding `add_bos_token`/`add_eos_token`
+  flag to true.
+- Added `DRAFT_TOKENIZER_MISMATCH = "draft_incompatible:tokenizer"` and
+  `check_draft_tokenizer_compatibility` in
+  `crates/keystone-config/src/local_source.rs` (invoked by `check_effective`
+  on both embedded and remote hosts before engine launch):
+  - **llama.cpp (pinned v1.1.0 `17152752`):** runs only when `--spec-type`
+    explicitly enables `draft-simple` (splitting comma-separated lists across
+    repeated flags and honoring `"none"` per-flag resets per
+    `common/arg.cpp:4345-4352` and `common/speculative.cpp:285, 2955-2965,
+    3366`), comparing target and draft GGUF `tokenizer_facts` via Keystone's
+    confined GGUF pickers.
+  - **vLLM (pinned `v0.35.0`):** runs only when `--speculative-config` is a
+    JSON object explicitly declaring `"method": "draft_model"`
+    (`vllm/config/speculative.py:2063-2078`,
+    `vllm/v1/worker/gpu/spec_decode/standalone_ar/config.py:11, 15`), comparing
+    `config.json` `vocab_size` (preferring `text_config.vocab_size` on
+    multimodal targets per `vllm/config/model.py:1875`, honoring local
+    `--hf-config-path` overrides, and skipping when `--hf-overrides` is set).
+  - **SGLang:** intentionally omitted until pinned upstream source confirms an
+    unconditional `vocab_size` rejection for `STANDALONE`.
+  - Strictly a negative check: unreadable files, missing metadata, omitted
+    method selectors, and specialized drafter methods (EAGLE, MTP, DFlash,
+    DSpark, LiLiCorr, n-gram) stay allowed and never imply compatibility.
+- Added protocol capability `DRAFT_INCOMPATIBLE` (`draft_incompatible`) in
+  `crates/keystone-protocol/src/capabilities.rs` and wired
+  `draft_incompatible:tokenizer` into `POLICY_REFUSALS`, `keystone-domain`
+  operator diagnostics, `keystone-agent` version-skew fallback, CLI hint
+  rendering, SPEC §13.3/§20 (T67)/§21, ADR 0017, ADR 0029 §8, and operator
+  guides (`docs/guide/errors.md`, `docs/operations/configuration.md`,
+  `docs/guide/engines.md`).
+
+Verification (CPU and Fake-engine tests only; not live qualification):
+- `scripts/ci-local.sh` passed all 9 steps (`fmt`, `name`, `clippy`, `unit`,
+  `runtime`, `shellcheck`, `installer`, `changes`, `web`).
+- Targeted suites passed: `keystone-config` (`gguf`, `local_source`),
+  `keystone-protocol` (`--test version_skew`), `keystone-domain` (`diagnostics`),
+  `keystone-agent` (`a_mismatched_draft_model_is_refused_by_name_with_capability_gating`),
+  `keystone-controller` (`the_embedded_gate_refuses_a_mismatched_draft_model_by_name`),
+  and `keystone-cli` (`an_incomplete_source_refusal_is_named_with_its_hint`,
+  `site_errors_page`, `wording_gate`).
+- Deep suites (`scripts/ci-local.sh --only core` and `--only workspace`):
+  5,584 passed with no new failures against `origin/main` (`0ae83f44`); all 42
+  failures are pre-existing on `origin/main` or from local umask (`lmcache`
+  env order, `vllm_frozen`, 8 `keystone-config` integration golden fingerprint
+  tests, 4 `keystone-protocol` `protocol_v2` probe tests, and `keystone-cli`
+  temp-dir mode 775 checks).
+- CPU and Fake-engine tests are not live qualification; live verification on
+  both `llama.cpp` (`--spec-type draft-simple`) and `vLLM`
+  (`method: "draft_model"`) — one mismatched pair refused before launch and
+  one compatible pair unchanged on each engine — remains owed.
+
+## Structured parity and stability receipt tool for the live matrix harness — 2026-12-21 (branch `feat/matrix-parity-receipt`)
+
+Added `scripts/live/matrix/parity.py` and its standard-library unit/fake-router
+suite `scripts/live/matrix/tests/test_parity.py` to produce structured,
+integrity-checked parity receipts for TF3 (drafted vs plain token equality,
+[ADR 0039](../design/adr/0039-tensorfold-1.md)),
+[ADR 0042](../design/adr/0042-drafter-catalog.md) drafter comparisons, and
+pre-park vs post-wake checks (T16/T17).
+
+What changed:
+- Added `scripts/live/matrix/parity.py` (standard library only, using
+  `matrixhttp` with `KEYSTONE_API_KEY` never recorded):
+  - `run`: interleaved ABBA execution across `--reference-route` and
+    `--candidate-route` requiring `--repeats >= 2` so reference and candidate
+    nondeterminism (`unstable_baseline`, `unstable_candidate`) are separated
+    from genuine divergence.
+  - `capture` and `compare`: two-phase capture and offline comparison for
+    single-route pre-park vs post-wake fidelity checks, with `capture_sha256`
+    verification, request-setting matching, and overlapping-marker refusal
+    (capture files store model outputs/tokens for offline comparison; receipts
+    keep only prompt hashes, closed error classes, and aggregate/step metadata).
+  - `verify`: validates unkeyed `receipt_sha256` integrity, count/verdict
+    rollups, finite bounds, and per-verdict invariants.
+  - Closed verdict taxonomy (`exact_tokens`, `exact_text_only`,
+    `tie_divergence`, `diverged`, `unstable_baseline`, `unstable_candidate`,
+    `unavailable`) enforcing greedy argmax emission, `(token, bytes)` identity,
+    `content`/`finish_reason` agreement, non-empty completions, and keeping
+    mutual top-2 near-ties and text-only fallbacks distinct from `exact_tokens`.
+- Added `scripts/live/matrix/tests/test_parity.py` covering ABBA scheduling
+  (even and odd repeats), all verdict classes, non-argmax emission detection,
+  `content`/`finish_reason` mismatches, empty completions, `(token, bytes)`
+  comparison, `top_logprobs` deduplication, mixed-basis handling, capture
+  integrity/setting/self-compare guards, receipt verification invariants, and
+  secret/prompt non-persistence.
+- Documented `parity.py` in `scripts/live/matrix/README.md`.
+
+Verification (CPU and Fake-engine tests only; not live qualification):
+- `python3 -W error -m unittest discover -s scripts/live/matrix/tests -v`: all
+  41 matrix harness tests pass with zero warnings (note: `scripts/live/matrix/tests`
+  is run separately from `scripts/ci-local.sh`).
+- `scripts/ci-local.sh` fast checks (`fmt`, `name`, `clippy`, `unit`, `runtime`,
+  `shellcheck`, `installer`, `changes`, `web`): passed.
+- Fake-router and unit tests are not live qualification; live paired GPU runs
+  remain required for TF3, ADR 0042 drafter comparisons, and T16/T17.
+
+## Native TensorFold 1.4.7 source audit and option/environment policy update — 2026-12-21 (branch `feat/tensorfold-1.4.7-audit`)
+
+Audited upstream [TensorFold v1.4.7](https://github.com/ashhart/TensorFold/tree/v1.4.7)
+(`beb7f1f4e40e79d7f48c9b83ca36cf10a0d9a082`) against `v1.3.7` across
+`zig/src/server/cli.zig`, its twelve flag sub-tables, `main.zig`, `serve.zig`,
+`routes.zig`, `status_routes.zig`, `video_jobs.zig`,
+`docs/environment-names.md`, `docs/environment-names/runtime-a.md`,
+`docs/environment-names/runtime-b.md`, and `docs/api.md`, and recorded the
+policy update as
+[ADR 0039 Amendment A4](../design/adr/0039-tensorfold-1.md#amendment-a4-2026-12-21-native-147-compatibility-audit-not-certification).
+
+What changed:
+- Added 15 new `1.4.7` ownership, lifecycle, auth, topology, and mutable
+  control-route flags to `RESERVED_FLAGS` in
+  `crates/keystone-config/src/tensorfold_native.rs`: `--allow-switch`,
+  `--require-api-key`, `--confidential-keep-seconds`, `--stall-exit`,
+  `--stall-seconds`, `--auto-fit`, `--check-request`, `--rank-secret`,
+  `--prefill-from`, `--mcdma-link`, `--mcdma-produce`, `--myelin`,
+  `--myelin-cache-dir`, `--myelin-day0`, and `--myelin-no-cache`.
+- Added 7 new disk-writing / conversation-persistence flags to
+  `ENGINE_DISK_OPTIONS` (refused `retention_zero:engine_disk` under
+  `retention: zero`): `--workspace`, `--workspace-state`, `--handover`,
+  `--media-jobs-dir`, `--record-lens`, `--spill-max-age`, and `--slide-forget`
+  (`--learn-reclaim-others` and Linux `--fsr-route-trace` were already covered).
+- Added 51 release-scoped variables (49 new across `docs/environment-names.md`,
+  `runtime-a.md`, and `runtime-b.md`, plus `TF_CUDA_CARVEOUT` and
+  `TF_CUDA_CARVEOUT_MIB` from `1.3.7`) to `REFUSED_ENV`, covering content
+  logging, disk traces/caches, external loaders, CLI-flag twins, model
+  switching, idle overrides, GPU carveout, and peer/TP groups.
+- Added `NativeRelease::V1_4_7` and `FLAGS_1_4_7` to
+  `crates/keystone-testkit/src/tensorfold_native.rs`, added `1.4.7` parse and
+  adapter tests (`release_147_ordinary_options_render_and_parse`,
+  `release_147_readiness_models_and_metrics_follow_native_contract`), and
+  extended the `keystone-config` zero-retention test (the existing table-driven
+  `RESERVED_FLAGS` and `REFUSED_ENV` loops cover every newly added entry).
+- Updated [Engine flags](../guide/engine-flags.md#tensorfold-native-100-and-115)
+  with the `1.4.7` reserved, zero-retention, ordinary, and closed-environment
+  rules.
+
+Verification (CPU and Fake-engine tests only; not live qualification):
+- `scripts/ci-local.sh` passed all 9 CI steps (`fmt`, `name`, `clippy`, `unit`,
+  `runtime`, `shellcheck`, `installer`, `changes`, `web`).
+- Passed targeted suites: `keystone-config` `tensorfold_native` unit tests (7
+  passed; full lib 241 passed), `keystone-testkit` `tensorfold_native` unit
+  tests (full lib 23 passed), `keystone-adapters --test tensorfold_native` (16
+  passed, including `release_147_ordinary_options_render_and_parse`), and
+  `keystone-adapters --test tensorfold_native_adapter` (10 passed, including
+  `release_147_readiness_models_and_metrics_follow_native_contract`).
+- Ran `scripts/ci-local.sh --only core` and `--only workspace` (5,329 passed
+  across both deep suites, including all `keystone-controller`,
+  `keystone-store`, `keystone-management`, `keystone-router`, `harness`, and
+  TensorFold suites). Pre-existing unrelated failures on `origin/main`
+  (`9506b9da`) remain untouched to keep this change scoped: 2 in `core`
+  (`lmcache::the_server_env_is_exactly_its_names_with_telemetry_off` and
+  `vllm_frozen::a_recorded_vllm_plan_decodes_and_renders_with_precise_utilization`)
+  and pre-existing integration failures in `keystone-config` (8 tests across 7
+  files), `keystone-protocol` (`protocol_v2`, 4 tests), and `keystone-cli`
+  (`engine_exit`, `errors`, `harness_setup`, `management_remote`,
+  `role_config_env`, `role_shutdown`).
+- CPU and Fake-engine tests are not live qualification. This audit updates
+  source-backed compatibility tables only; live TF1–TF14 qualification on the
+  compiled `1.4.7` release archives remains required before `1.4.7` joins the
+  certified set.
+
 ## Launch-time `cache_salt` capability check for native TensorFold — 2026-12-19 (branch `feat/tensorfold-cache-salt`)
 
 Extended the launch-time `cache_salt` check introduced for llama.cpp in PR #477
