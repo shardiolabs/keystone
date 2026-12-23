@@ -399,3 +399,204 @@ fn the_engine_options_are_recognized() {
     );
     assert_eq!(llamacpp(&[]), None);
 }
+
+fn discrete_host(gpu_limit_gib: i64, system_limit_gib: i64) -> Value {
+    let mut host = fixture().1;
+    host["resource_policy"]["devices"] = json!({
+        "gpu0": {"domain": "gpu0", "sharing": "shared"}
+    });
+    host["resource_policy"]["domains"] = json!({
+        "gpu0": {
+            "memory": "device",
+            "device": "gpu0",
+            "managed_limit": format!("{}B", gpu_limit_gib * GIB),
+            "free_reserve": format!("{}B", 2 * GIB),
+            "parked_limit": format!("{}B", 4 * GIB)
+        },
+        "system": {
+            "memory": "distinct",
+            "managed_limit": format!("{}B", system_limit_gib * GIB),
+            "free_reserve": format!("{}B", 4 * GIB),
+            "host_kv_limit": "4GiB",
+            "parked_limit": format!("{}B", 32 * GIB)
+        }
+    });
+    host
+}
+
+fn discrete_vllm(request_gib: i64, kv_gib: i64, gpu_limit_gib: i64) -> (Value, Value) {
+    let mut deployment = fixture().0;
+    let mut host = discrete_host(gpu_limit_gib, 48);
+    let profile = &mut host["runtime_profiles"]["local"];
+    profile["engine"] = "vllm".into();
+    profile["args"] = json!([]);
+    profile["security"]["admin_credential_ref"] = "secret://admin-key".into();
+    let object = deployment.as_object_mut().unwrap();
+    object.remove("resources");
+    deployment["devices"] = json!([{"id": "gpu0", "sharing": "shared"}]);
+    deployment["residency"] = "restart_only".into();
+    deployment["engine_config"] = json!({
+        "kv_cache_dtype": "fp8",
+        "language_model_only": true,
+        "context_length": 32768,
+        "max_concurrent_requests": 8,
+        "memory": {
+            "request": format!("{request_gib}GiB"),
+            "kv_cache": format!("{kv_gib}GiB"),
+            "startup": format!("{request_gib}GiB")
+        }
+    });
+    (deployment, host)
+}
+
+#[test]
+fn vllm_host_staged_ple_tables_fit_discrete_32gib_and_48gib_and_charge_system_ram() {
+    // Qwen4-35B-A3B-NVFP4: 43.64 GiB total safetensors, 19.07 GiB PLE table in host RAM,
+    // 24.57 GiB GPU weights. Fits a 32 GiB discrete GPU (managed_limit 30 GiB) with
+    // request=28GiB, kv_cache=3GiB while charging system RAM = 4 GiB + 19.07 GiB.
+    let nvfp4_weights: i64 = 46_861_194_748;
+    let ple_bytes: i64 = 20_480_458_752;
+    let ple = CheckpointTables {
+        bytes: ple_bytes,
+        count: 1,
+        sharded_bytes: ple_bytes,
+        resident_largest_layer_bytes: 600 << 20,
+    };
+    let facts = CheckpointFacts {
+        weights_bytes: Some(nvfp4_weights),
+        disk_tables: Some(ple),
+        ..Default::default()
+    };
+
+    let (deployment, host) = discrete_vllm(28, 3, 30);
+    let e = resolve_effective_with_checkpoint(&deployment, &host, facts).unwrap();
+    let memory = e.engine_config.memory();
+    assert_eq!(memory.weights_bytes, Some(nvfp4_weights - ple_bytes));
+    assert_eq!(memory.checkpoint_weights_bytes(), Some(nvfp4_weights));
+    let recorded = memory.disk_tables.expect("host-staged PLE recorded");
+    assert_eq!(recorded.checkpoint_weights_bytes, nvfp4_weights);
+    assert_eq!(recorded.tables, ple);
+    assert_eq!(recorded.cache_bytes, 0);
+
+    let ready_map: std::collections::BTreeMap<_, _> = e
+        .resources
+        .ready
+        .allocations
+        .iter()
+        .map(|a| (a.domain.as_str(), a.bytes))
+        .collect();
+    assert_eq!(ready_map["gpu0"], 28 * GIB + OVERHEAD);
+    assert_eq!(ready_map["system"], 4 * GIB + ple_bytes);
+    round_trips(&e);
+
+    // Qwen4-35B-A3B-FP8: 56.03 GiB total, 19.07 GiB PLE, 36.95 GiB GPU weights -> fits 48 GiB.
+    let fp8_weights: i64 = 60_156_564_986;
+    let fp8_facts = CheckpointFacts {
+        weights_bytes: Some(fp8_weights),
+        disk_tables: Some(ple),
+        ..Default::default()
+    };
+    let (deployment_fp8, host_48) = discrete_vllm(42, 4, 44);
+    let e_fp8 = resolve_effective_with_checkpoint(&deployment_fp8, &host_48, fp8_facts).unwrap();
+    assert_eq!(
+        e_fp8.engine_config.memory().weights_bytes,
+        Some(fp8_weights - ple_bytes)
+    );
+    round_trips(&e_fp8);
+}
+
+#[test]
+fn vllm_host_staged_ple_tables_stay_charged_in_full_on_unified_memory() {
+    let (mut deployment, mut host) = fixture();
+    let profile = &mut host["runtime_profiles"]["local"];
+    profile["engine"] = "vllm".into();
+    profile["args"] = json!([]);
+    profile["security"]["admin_credential_ref"] = "secret://admin-key".into();
+    deployment.as_object_mut().unwrap().remove("resources");
+    deployment["residency"] = "restart_only".into();
+    deployment["engine_config"] = json!({
+        "memory": {"request": "64GiB", "kv_cache": "16GiB", "startup": "64GiB"}
+    });
+    let nvfp4_weights: i64 = 46_861_194_748;
+    let ple_bytes: i64 = 20_480_458_752;
+    let facts = CheckpointFacts {
+        weights_bytes: Some(nvfp4_weights),
+        disk_tables: Some(CheckpointTables {
+            bytes: ple_bytes,
+            count: 1,
+            sharded_bytes: ple_bytes,
+            resident_largest_layer_bytes: 600 << 20,
+        }),
+        ..Default::default()
+    };
+    let e = resolve_effective_with_checkpoint(&deployment, &host, facts).unwrap();
+    assert_eq!(e.engine_config.memory().weights_bytes, Some(nvfp4_weights));
+    assert_eq!(e.engine_config.memory().disk_tables, None);
+    round_trips(&e);
+}
+
+#[test]
+fn sglang_pinned_ple_offload_deducts_on_discrete_gpu_and_charges_system_ram() {
+    let (mut deployment, mut host) = discrete_vllm(42, 4, 44);
+    host["runtime_profiles"]["local"]["engine"] = "sglang".into();
+    deployment["engine_config"] = json!({
+        "context_length": 65536,
+        "max_concurrent_requests": 8,
+        "memory": {"request": "42GiB", "kv_cache": "8GiB", "startup": "42GiB"},
+        "accept_extra_args": true,
+        "extra_args": ["--ple-offload-embedding", "--ple-offload-backend", "pinned"]
+    });
+    let nvfp4_weights: i64 = 46_861_194_748;
+    let ple_bytes: i64 = 20_480_458_752;
+    let facts = CheckpointFacts {
+        weights_bytes: Some(nvfp4_weights),
+        disk_tables: Some(CheckpointTables {
+            bytes: ple_bytes,
+            count: 1,
+            sharded_bytes: ple_bytes,
+            resident_largest_layer_bytes: 600 << 20,
+        }),
+        ..Default::default()
+    };
+    let e = resolve_effective_with_checkpoint(&deployment, &host, facts).unwrap();
+    assert_eq!(
+        e.engine_config.memory().weights_bytes,
+        Some(nvfp4_weights - ple_bytes)
+    );
+    let system_ready = e
+        .resources
+        .ready
+        .allocations
+        .iter()
+        .find(|a| a.domain == "system")
+        .unwrap()
+        .bytes;
+    assert_eq!(system_ready, 4 * GIB + ple_bytes);
+    round_trips(&e);
+}
+
+#[test]
+fn host_staged_tables_policy_matches_engine_flags() {
+    use keystone_config::engine_policy::host_staged_tables;
+    let args = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(host_staged_tables(Engine::Vllm, &args(&[])));
+    assert!(host_staged_tables(
+        Engine::Sglang,
+        &args(&["--ple-offload-embedding", "--ple-offload-backend", "pinned"])
+    ));
+    assert!(host_staged_tables(
+        Engine::Sglang,
+        &args(&["--ple-offload-embedding"])
+    ));
+    assert!(!host_staged_tables(
+        Engine::Sglang,
+        &args(&["--ple-offload-embedding", "--ple-offload-backend", "file"])
+    ));
+    assert!(!host_staged_tables(
+        Engine::Sglang,
+        &args(&["--ple-offload-embedding", "--no-ple-offload-embedding"])
+    ));
+    assert!(!host_staged_tables(Engine::Sglang, &args(&[])));
+    assert!(!host_staged_tables(Engine::Llamacpp, &args(&[])));
+    assert!(!host_staged_tables(Engine::Tensorfold, &args(&[])));
+}

@@ -920,6 +920,7 @@ mod tests {
             super::super::engine_config::Overheads {
                 device: ENGINE_DEVICE_OVERHEAD_PLACEHOLDER_BYTES,
                 communication: communication_allowance(2),
+                host_tables: 0,
             },
             Limits::Enforce,
             None,
@@ -972,6 +973,7 @@ mod tests {
                 super::super::engine_config::Overheads {
                     device: ENGINE_DEVICE_OVERHEAD_PLACEHOLDER_BYTES,
                     communication: communication_allowance(2),
+                    host_tables: 0,
                 },
                 limits,
                 None,

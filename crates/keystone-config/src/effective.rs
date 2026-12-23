@@ -2065,7 +2065,22 @@ fn resolve_with(
     let (tensor_parallel, pipeline_parallel) = member_of.map_or((1, 1), |topology| {
         (topology.tensor_parallel, topology.pipeline_parallel)
     });
+    let device_sizing = core::derived_device_sizing(
+        &devices,
+        &host,
+        multi_gpu::communication_allowance(ranks),
+        limits,
+    );
+    let has_distinct_system = host
+        .domains
+        .values()
+        .any(|domain| domain.memory == DomainMemory::Distinct);
+    let host_staged_ple = table_cache.is_none()
+        && device_sizing.is_some()
+        && has_distinct_system
+        && crate::engine_policy::host_staged_tables(raw_profile.engine, &engine_args);
     let mut disk_tables = None;
+    let mut host_tables_bytes = 0_i64;
     // ADR 0029 §9: a llama.cpp launch loads the GGUF it renders (all its
     // shards), its projector and its draft model, not every weight file of
     // a checkpoint that may hold several quantizations: those bytes are its
@@ -2132,6 +2147,30 @@ fn resolve_with(
             });
             Some(memory)
         }
+        // Discrete GPU host-RAM PLE staging (vLLM 0.35.0+ `qwen4_exp`
+        // `host_staged_embedding`, SGLang `--ple-offload-embedding` without
+        // `--ple-offload-backend file`): the PLE table sits in the distinct
+        // `system` host RAM domain rather than GPU VRAM, while the full
+        // checkpoint stays recorded in `disk_tables.checkpoint_weights_bytes`
+        // for verification and exact snapshot re-resolution.
+        (Some(weights), None, Some(tables)) if host_staged_ple => {
+            let (memory, cache_bytes) = keystone_domain::disk_tables::disk_table_weights_bytes(
+                weights,
+                facts.layout.as_ref(),
+                &tables,
+                tensor_parallel,
+                pipeline_parallel,
+                0,
+            )
+            .ok_or_else(overflow)?;
+            host_tables_bytes = tables.bytes.clamp(0, weights.max(0));
+            disk_tables = Some(keystone_domain::disk_tables::DiskTables {
+                checkpoint_weights_bytes: weights,
+                tables,
+                cache_bytes,
+            });
+            Some(memory)
+        }
         (weights, ..) => weights
             .map(|weights| {
                 keystone_domain::member_weights::member_weights_bytes(
@@ -2151,12 +2190,6 @@ fn resolve_with(
             .filter(|_| raw_profile.engine == Engine::Llamacpp),
         ..facts
     };
-    let device_sizing = core::derived_device_sizing(
-        &devices,
-        &host,
-        multi_gpu::communication_allowance(ranks),
-        limits,
-    );
     let model = core::normalize_model(
         d.model,
         Some(&host.model_store),
@@ -2533,6 +2566,7 @@ fn resolve_with(
                 engine_config::Overheads {
                     device: overhead,
                     communication: multi_gpu::communication_allowance(ranks),
+                    host_tables: host_tables_bytes,
                 },
                 limits,
                 placement.as_deref(),

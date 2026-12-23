@@ -823,6 +823,42 @@ pub fn disk_table_cache_bytes(engine: Engine, args: &[String]) -> Option<i64> {
     }
 }
 
+/// Whether an engine stages the checkpoint's per-layer n-gram tables
+/// (`CheckpointTables`, `ple_embedding.ngram_embedding.shard_<n>.*`) in host
+/// RAM rather than GPU VRAM when running on a discrete GPU.
+///
+/// - vLLM 0.35.0+ natively stages `qwen4_exp` PLE tables in host RAM
+///   (`host_staged_embedding`) with no extra flag.
+/// - SGLang `--ple-offload-embedding` without `--ple-offload-backend file`
+///   (for example `--ple-offload-backend pinned`) stages the same tables in
+///   pinned host RAM.
+///
+/// On unified memory, host RAM and GPU share one memory pool, so callers must
+/// apply this deduction only on a discrete device domain beside a distinct
+/// `system` host RAM domain (and charge the table bytes to `system`).
+pub fn host_staged_tables(engine: Engine, args: &[String]) -> bool {
+    match engine {
+        Engine::Vllm => true,
+        Engine::Sglang => {
+            let Ok(options) = parse_options(args) else {
+                return false;
+            };
+            let (mut offload_explicit, mut file) = (false, false);
+            for parsed in &options {
+                if matches_name(&parsed.name, "--ple-offload-embedding") {
+                    offload_explicit = true;
+                } else if matches_name(&parsed.name, "--no-ple-offload-embedding") {
+                    offload_explicit = false;
+                } else if matches_name(&parsed.name, "--ple-offload-backend") {
+                    file = parsed.value.as_deref() == Some("file");
+                }
+            }
+            offload_explicit && !file
+        }
+        Engine::Tensorfold | Engine::Llamacpp | Engine::Custom => false,
+    }
+}
+
 /// ADR 0014 amendment A20: SGLang's budget for the resident part of a
 /// file-backed table, which the allowance charged for it assumes at its
 /// default.

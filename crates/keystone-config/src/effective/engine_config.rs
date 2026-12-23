@@ -1039,6 +1039,9 @@ pub(super) struct Overheads {
     pub(super) device: i64,
     /// ADR 0035 §3: each GPU's communication allowance on several GPUs.
     pub(super) communication: i64,
+    /// Host-RAM-staged PLE table bytes held in the distinct `system` domain on
+    /// discrete GPU hosts (zero on unified memory and non-PLE checkpoints).
+    pub(super) host_tables: i64,
 }
 
 /// ADR 0014 §5: derived phases. Ready, parking and wake equal the request and
@@ -1297,8 +1300,9 @@ fn derive_discrete(inputs: DiscreteInputs<'_>) -> Result<RecipeFootprints, Confi
         a.checked_add(b)
             .ok_or_else(|| invalid("resources", "memory arithmetic overflows"))
     };
-    let steady = add(overhead, always)?;
-    let with_copy = add(overhead, copy)?;
+    let steady = add(add(overhead, always)?, overheads.host_tables)?;
+    let with_copy = add(add(overhead, copy)?, overheads.host_tables)?;
+    let deep_host = add(overhead, overheads.host_tables)?;
     // ADR 0035 §§3, 9: a rank parked on one of several GPUs keeps what its
     // Ready charge carries beside its request there: the CUDA context and
     // graphs and the communication buffers (NCCL, custom all-reduce, the
@@ -1317,7 +1321,7 @@ fn derive_discrete(inputs: DiscreteInputs<'_>) -> Result<RecipeFootprints, Confi
     // phases it joins, `keystone_domain::resources::validate_recipe`).
     let parked = match residency {
         Residency::RestartOnly => two(0, 0, Vec::new()),
-        Residency::Deep => two(residue, overhead, Vec::new()),
+        Residency::Deep => two(residue, deep_host, Vec::new()),
         Residency::HostBacked => two(residue, with_copy, Vec::new()),
     };
     Ok(RecipeFootprints {

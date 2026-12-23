@@ -1105,7 +1105,12 @@ pub fn sglang_sizing_for_launch(
                 .sum::<Option<u64>>()
                 .and_then(|bytes| i64::try_from(bytes).ok())
                 .filter(|bytes| *bytes > 0);
-            let cache = crate::engine_policy::disk_table_cache_bytes(Engine::Sglang, &args);
+            let cache = crate::engine_policy::disk_table_cache_bytes(Engine::Sglang, &args)
+                .or_else(|| {
+                    (settings.memory.device_total_bytes.is_some()
+                        && crate::engine_policy::host_staged_tables(Engine::Sglang, &args))
+                    .then_some(0)
+                });
             let (tensor_parallel, pipeline_parallel) =
                 settings.memory.member.map_or((1, 1), |member| {
                     (member.tensor_parallel, member.pipeline_parallel)
