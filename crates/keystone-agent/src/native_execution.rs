@@ -916,6 +916,9 @@ impl NativeHostExecution {
             // ADR 0019 §§3–4 / #225: absent on an old server's plan, so an
             // accepted or retained revision keeps its historical derivation.
             legacy_vllm_device_floor: !plan.vllm_device_request_no_floor,
+            // Absent on an old server's plan, so an accepted or retained
+            // revision keeps full-VRAM sizing for checkpoints with PLE tables.
+            legacy_no_host_staged_tables: !plan.host_staged_tables,
             // SPEC §7.2 / ADR 0014 A25: keep the exact observed capacity
             // the server admitted, including retained claims after restart.
             unified_total_bytes: plan.unified_total_bytes,
@@ -4264,6 +4267,7 @@ mod tests {
                 checkpoint_tables: None,
                 checkpoint_gguf: None,
                 vllm_device_request_no_floor: false,
+                host_staged_tables: false,
                 unified_total_bytes: None,
                 startup_bytes: None,
                 startup_host_bytes: None,
@@ -4419,6 +4423,7 @@ mod tests {
             checkpoint_tables: None,
             checkpoint_gguf: None,
             vllm_device_request_no_floor: false,
+            host_staged_tables: false,
             unified_total_bytes: None,
             startup_bytes: None,
             startup_host_bytes: None,

@@ -72,6 +72,11 @@ pub struct SingleLaunchPlan {
     /// preserves pre-0.2.0 derivation and encodes no new field or digest bytes.
     /// True is sent only to a host declaring `vllm_device_request_no_floor`.
     pub vllm_device_request_no_floor: bool,
+    /// Discrete-GPU host-RAM-staged PLE tables: true when `checkpoint_tables`
+    /// were deducted from GPU VRAM and charged to the distinct `system` domain.
+    /// False preserves legacy full-VRAM derivation and encodes zero wire/digest
+    /// bytes. True is sent only to a host declaring `host_staged_tables`.
+    pub host_staged_tables: bool,
 }
 
 /// ADR 0033 §§3, 6, 7: one launch's LMCache server as the store planned it:
@@ -372,6 +377,7 @@ impl SingleLaunchPlan {
                 .and_then(|grant| LmcacheGrant::from_wire(grant, plan.service_port)),
             devices: plan.devices,
             vllm_device_request_no_floor: plan.vllm_device_request_no_floor,
+            host_staged_tables: plan.host_staged_tables,
         })
     }
     fn to_wire(&self) -> pb::SingleLaunchPlan {
@@ -404,6 +410,7 @@ impl SingleLaunchPlan {
             lmcache: self.lmcache.as_ref().map(LmcacheGrant::to_wire),
             devices: self.devices.clone(),
             vllm_device_request_no_floor: self.vllm_device_request_no_floor,
+            host_staged_tables: self.host_staged_tables,
         }
     }
 }

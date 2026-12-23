@@ -651,6 +651,7 @@ impl World {
                         checkpoint_tables: None,
                         checkpoint_gguf: None,
                         vllm_device_request_no_floor: false,
+                        host_staged_tables: false,
                         startup_bytes: None,
                         startup_host_bytes: None,
                         lmcache: None,

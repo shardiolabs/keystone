@@ -615,6 +615,15 @@ async fn activate(
         ) {
             preflight(capabilities::VLLM_DEVICE_REQUEST_NO_FLOOR)?;
         }
+        if resolution
+            .effective
+            .engine_config
+            .memory()
+            .disk_tables
+            .is_some_and(|recorded| recorded.host_staged)
+        {
+            preflight(capabilities::HOST_STAGED_TABLES)?;
+        }
         if matches!(
             resolution.effective.engine_config.common().cuda_graphs,
             Some(CudaGraphs::Phases { .. })
@@ -1238,6 +1247,9 @@ fn launch_commands(
                     &effective.engine_config,
                     LaunchSettings::Vllm(settings) if settings.device_request_floor_pct == Some(0)
                 ),
+                host_staged_tables: memory
+                    .disk_tables
+                    .is_some_and(|recorded| recorded.host_staged),
                 // ADR 0033 §2: a group runs no LMCache (`group_unsupported`).
                 lmcache: None,
                 // ADR 0035 §12: a group keeps one device per host.
