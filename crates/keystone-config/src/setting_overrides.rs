@@ -1039,6 +1039,33 @@ pub fn defaults(
             ("listeners.inference.authentication", Value::from("api_key")),
             // ADR 0040 §1: the management listener stays on loopback.
             ("listeners.management.remote", Value::from(false)),
+            // ADR 0053 §§6–7: private video artifact staging and opt-in callbacks.
+            (
+                "video_artifacts.ttl_seconds",
+                Value::from(crate::videos::DEFAULT_ARTIFACT_TTL_SECONDS),
+            ),
+            (
+                "video_artifacts.max_artifact_bytes",
+                Value::from(crate::videos::DEFAULT_MAX_ARTIFACT_BYTES),
+            ),
+            (
+                "video_artifacts.max_total_bytes",
+                Value::from(crate::videos::DEFAULT_MAX_TOTAL_ARTIFACT_BYTES),
+            ),
+            ("video_callbacks.enabled", Value::from(false)),
+            ("video_callbacks.allow_http_loopback", Value::from(false)),
+            (
+                "video_callbacks.timeout_seconds",
+                Value::from(crate::videos::DEFAULT_CALLBACK_TIMEOUT_SECONDS),
+            ),
+            (
+                "video_callbacks.max_attempts",
+                Value::from(crate::videos::DEFAULT_CALLBACK_MAX_ATTEMPTS),
+            ),
+            (
+                "video_callbacks.max_concurrent",
+                Value::from(crate::videos::DEFAULT_CALLBACK_MAX_CONCURRENT as u64),
+            ),
         ]
         .into_iter()
         .map(|(path, value)| (format!("{prefix}{path}"), value))

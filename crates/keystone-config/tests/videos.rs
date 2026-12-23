@@ -246,3 +246,281 @@ fn t79_callback_policy_ssrf_and_hmac_signing() {
     assert_eq!(sig1, sig2);
     assert_ne!(sig1, sig_diff);
 }
+
+#[test]
+fn server_and_standalone_role_config_parse_video_artifacts_and_callbacks() {
+    use keystone_config::remote_roles::ServerConfig;
+    use keystone_config::setting_overrides::{SettingOverrides, Source};
+    use keystone_config::videos::{video_artifacts_policy, video_callbacks_policy};
+    use keystone_config::ConfigKind;
+
+    let server_yaml = r#"
+schema_version: 1
+kind: server
+name: video-srv
+state_dir: /var/lib/keystone/server
+identity_dir: /var/lib/keystone/server/identity
+listeners:
+  management: { bind: "127.0.0.1:7443", authentication: token }
+  inference: { bind: "0.0.0.0:8443", authentication: api_key }
+  bootstrap: { bind: "127.0.0.1:7444", authentication: server_tls }
+  control: { bind: "127.0.0.1:7445", authentication: mutual_tls }
+enrollment:
+  bootstrap_address: "https://127.0.0.1:7444"
+  control_address: "https://127.0.0.1:7445"
+video_artifacts:
+  ttl_seconds: 900
+  max_artifact_bytes: 256MiB
+  max_total_bytes: 2GiB
+video_callbacks:
+  enabled: true
+  allowed_hosts: ["hooks.example.test", "*.callbacks.example.test"]
+  allow_http_loopback: false
+  timeout_seconds: 15
+  max_attempts: 4
+  max_concurrent: 6
+  signing_secret_file: /etc/keystone/video-webhook.secret
+"#;
+    let parsed = ServerConfig::parse(server_yaml).expect("server config with video policies");
+    assert_eq!(parsed.video_artifacts.ttl_seconds, 900);
+    assert_eq!(parsed.video_artifacts.max_artifact_bytes, 256 * 1024 * 1024);
+    assert_eq!(
+        parsed.video_artifacts.max_total_bytes,
+        2 * 1024 * 1024 * 1024
+    );
+    assert!(parsed.video_callbacks.enabled);
+    assert_eq!(
+        parsed.video_callbacks.allowed_hosts,
+        vec![
+            "hooks.example.test".to_owned(),
+            "*.callbacks.example.test".to_owned()
+        ]
+    );
+    assert_eq!(parsed.video_callbacks.timeout_seconds, 15);
+    assert_eq!(parsed.video_callbacks.max_attempts, 4);
+    assert_eq!(parsed.video_callbacks.max_concurrent, 6);
+    assert_eq!(
+        parsed.video_callbacks.signing_secret_file.as_deref(),
+        Some("/etc/keystone/video-webhook.secret")
+    );
+
+    // Standalone document + `--set` overrides for video policies.
+    let standalone_yaml = r#"
+schema_version: 1
+kind: standalone
+name: local-video
+server:
+  video_artifacts:
+    ttl_seconds: 600
+    max_artifact_bytes: 128MiB
+    max_total_bytes: 1GiB
+  video_callbacks:
+    enabled: false
+    allowed_hosts: ["127.0.0.1"]
+host:
+  connection: embedded
+"#;
+    let doc = keystone_config::parse_document(standalone_yaml).unwrap();
+    let sets = vec![
+        "server.video_artifacts.ttl_seconds=1200".to_string(),
+        "server.video_callbacks.enabled=true".to_string(),
+        "server.video_callbacks.allow_http_loopback=true".to_string(),
+    ];
+    let overrides = SettingOverrides::parse(ConfigKind::Standalone, &sets, &[]).unwrap();
+    let doc = overrides.apply_and_validate(doc).unwrap();
+    let artifacts = video_artifacts_policy(&doc["server"]).unwrap();
+    let callbacks = video_callbacks_policy(&doc["server"]).unwrap();
+    assert_eq!(artifacts.ttl_seconds, 1200);
+    assert_eq!(artifacts.max_artifact_bytes, 128 * 1024 * 1024);
+    assert!(callbacks.enabled);
+    assert!(callbacks.allow_http_loopback);
+    let _ = Source::Set;
+
+    // Invalid ranges and malformed host/path are rejected before startup.
+    let bad_ttl = serde_json::json!({ "video_artifacts": { "ttl_seconds": 10 } });
+    assert!(video_artifacts_policy(&bad_ttl).is_err());
+
+    let bad_quota = serde_json::json!({
+        "video_artifacts": { "max_artifact_bytes": "1GiB", "max_total_bytes": "512MiB" }
+    });
+    assert!(video_artifacts_policy(&bad_quota).is_err());
+
+    let bad_host = serde_json::json!({
+        "video_callbacks": { "enabled": true, "allowed_hosts": ["https://hooks.example.test"] }
+    });
+    assert!(video_callbacks_policy(&bad_host).is_err());
+
+    let bad_secret = serde_json::json!({
+        "video_callbacks": { "signing_secret_file": "relative/secret" }
+    });
+    assert!(video_callbacks_policy(&bad_secret).is_err());
+}
+
+#[test]
+fn video_manifest_required_inputs_must_be_subset_of_inputs() {
+    let valid_yaml = r#"
+kind: custom_engine
+schema_version: 1
+api: videos
+inputs: [audio, image, text]
+required_inputs: [audio, image]
+args: ["--host", "{host}", "--port", "{port}", "--model-dir", "{model_dir}"]
+health: /health
+"#;
+    let parsed = CustomManifest::parse(valid_yaml).expect("valid required_inputs");
+    assert_eq!(
+        parsed.video_required_inputs(),
+        vec![VideoInputKind::Image, VideoInputKind::Audio]
+    );
+
+    // Ensure the custom-engines schema admits `required_inputs` inside custom manifests.
+    let engines_doc = serde_json::json!({
+        "schema_version": 1,
+        "kind": "custom_engines",
+        "runtime_profiles": {
+            "vidu-s3-mini": {
+                "engine": "custom",
+                "executable": "/opt/vidu/serve",
+                "custom": {
+                    "manifest": serde_json::to_value(&parsed).unwrap(),
+                    "manifest_digest": parsed.digest(),
+                    "installation_digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                }
+            }
+        }
+    });
+    keystone_config::validate(
+        &engines_doc.to_string(),
+        keystone_config::ConfigKind::CustomEngines,
+    )
+    .expect("custom_engines schema admits required_inputs");
+
+    // Refused when required_inputs names a modality not in inputs.
+    let not_subset = r#"
+kind: custom_engine
+schema_version: 1
+api: videos
+inputs: [text, image]
+required_inputs: [audio]
+args: ["--host", "{host}", "--port", "{port}", "--model-dir", "{model_dir}"]
+health: /health
+"#;
+    assert!(CustomManifest::parse(not_subset).is_err());
+
+    // Refused on non-video manifests.
+    let non_video = r#"
+kind: custom_engine
+schema_version: 1
+api: chat
+required_inputs: [text]
+args: ["--host", "{host}", "--port", "{port}", "--model-dir", "{model_dir}"]
+health: /health
+"#;
+    assert!(CustomManifest::parse(non_video).is_err());
+}
+
+#[test]
+fn video_artifacts_accept_integer_bytes_and_callbacks_validate_cidr_ipv6_and_signing_file() {
+    use keystone_config::remote_roles::ServerConfig;
+    use keystone_config::setting_overrides::SettingOverrides;
+    use keystone_config::videos::{load_signing_secret_file, video_callbacks_policy};
+    use keystone_config::ConfigKind;
+
+    let server_yaml = r#"
+schema_version: 1
+kind: server
+name: video-int-bytes
+state_dir: /var/lib/keystone/server
+identity_dir: /var/lib/keystone/server/identity
+listeners:
+  management: { bind: "127.0.0.1:7443", authentication: token }
+  inference: { bind: "0.0.0.0:8443", authentication: api_key }
+  bootstrap: { bind: "127.0.0.1:7444", authentication: server_tls }
+  control: { bind: "127.0.0.1:7445", authentication: mutual_tls }
+enrollment:
+  bootstrap_address: "https://127.0.0.1:7444"
+  control_address: "https://127.0.0.1:7445"
+video_artifacts:
+  ttl_seconds: 1200
+  max_artifact_bytes: 536870912
+  max_total_bytes: 1073741824
+video_callbacks:
+  enabled: true
+  allowed_hosts: ["10.20.0.0/16", "2001:db8::/32", "::1", "hooks.example.test"]
+  allow_http_loopback: true
+"#;
+    keystone_config::validate(server_yaml, ConfigKind::Server)
+        .expect("strict schema accepts integer byte counts and CIDR/IPv6 allowed_hosts");
+    let parsed = ServerConfig::parse(server_yaml).expect("parse server config");
+    assert_eq!(parsed.video_artifacts.max_artifact_bytes, 536_870_912);
+    assert_eq!(parsed.video_artifacts.max_total_bytes, 1_073_741_824);
+
+    // Setting overrides also accept raw integer bytes (via --set and KEYSTONE_SET__ env).
+    let sets = vec!["video_artifacts.max_artifact_bytes=268435456".to_string()];
+    let env_vars = vec![(
+        "KEYSTONE_SET__video_artifacts__max_total_bytes".to_string(),
+        "536870912".to_string(),
+    )];
+    let overrides = SettingOverrides::parse(ConfigKind::Server, &sets, &env_vars)
+        .expect("parse integer byte overrides");
+    let doc = keystone_config::parse_document(server_yaml).unwrap();
+    let doc = overrides.apply_and_validate(doc).unwrap();
+    let updated = keystone_config::videos::video_artifacts_policy(&doc).unwrap();
+    assert_eq!(updated.max_artifact_bytes, 268_435_456);
+    assert_eq!(updated.max_total_bytes, 536_870_912);
+
+    // Invalid CIDR prefix and enabled-with-empty-allowlist are rejected.
+    for bad in [
+        json!({ "video_callbacks": { "enabled": true, "allowed_hosts": [] } }),
+        json!({ "video_callbacks": { "enabled": true, "allowed_hosts": ["10.0.0.0/33"] } }),
+        json!({ "video_callbacks": { "enabled": true, "allowed_hosts": ["2001:db8::/129"] } }),
+        json!({ "video_callbacks": { "enabled": true, "allowed_hosts": ["hooks.example.test:8443"] } }),
+    ] {
+        assert!(
+            video_callbacks_policy(&bad).is_err(),
+            "expected invalid callback policy: {bad}"
+        );
+    }
+
+    // Signing secret file validation: private 0600 file succeeds; missing, empty,
+    // world-readable, or symlinked files fail closed.
+    let dir = tempfile::TempDir::new().unwrap();
+    let missing = dir.path().join("missing.secret");
+    assert!(load_signing_secret_file(missing.to_str().unwrap()).is_err());
+
+    let secret_path = dir.path().join("webhook.secret");
+    std::fs::write(&secret_path, "  top-secret-key \n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for bad_mode in [0o644, 0o700, 0o500] {
+            std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(bad_mode))
+                .unwrap();
+            assert!(
+                load_signing_secret_file(secret_path.to_str().unwrap()).is_err(),
+                "mode {bad_mode:o} must be rejected"
+            );
+        }
+        std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(
+        load_signing_secret_file(secret_path.to_str().unwrap()).unwrap(),
+        "top-secret-key"
+    );
+
+    let empty_path = dir.path().join("empty.secret");
+    std::fs::write(&empty_path, "   \n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&empty_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(load_signing_secret_file(empty_path.to_str().unwrap()).is_err());
+
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("link.secret");
+        std::os::unix::fs::symlink(&secret_path, &link_path).unwrap();
+        assert!(load_signing_secret_file(link_path.to_str().unwrap()).is_err());
+    }
+}

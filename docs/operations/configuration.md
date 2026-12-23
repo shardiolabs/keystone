@@ -929,6 +929,7 @@ The manifest's fields:
 | `api` | `chat`, `decisions`, `embeddings`, `extractions` or `videos`: what every deployment on the engine serves; a deployment's `api` must match. Extractions ([Extraction models](../guide/deploy.md#extraction-models)) and videos ([Video models](../guide/deploy.md#video-models)) require a custom engine. | required |
 | `field_types` | Distinct names from `text`, `number`, `date`, `time`, `datetime`, `duration`, `list`, `estimate`, `forecast`, stored in this canonical order; required and non-empty for `api: extractions`, refused for every other API (`custom_manifest_invalid`). The set participates in the manifest digest. | required only for extractions |
 | `inputs` | Accepted input kinds: for `api: extractions`, optional non-empty subset of `text`, `image`, `pdf` (defaults to all three); for `api: videos`, required non-empty subset of `text`, `image`, `audio`, `video`. Refused for other APIs (`custom_manifest_invalid`). Stored in canonical order and included in the manifest digest. | required for videos; optional for extractions |
+| `required_inputs` | Optional non-empty subset of `inputs` that every `POST /v1/videos` request must supply (for example `[image, audio]` for a talking-avatar model). Allowed only for `api: videos`; refused if not a subset of `inputs` or used on another API (`custom_manifest_invalid`). Stored in canonical order and included in the manifest digest when present. | none (videos only) |
 | `max_concurrent_jobs` | Simultaneous video jobs per deployment, `1..=16` (default `1`). Allowed only for `api: videos`; refused for other APIs (`custom_manifest_invalid`). | `1` (videos only) |
 | `args` | the argument list after the executable, run without a shell; must hold `{host}`, `{port}` and `{model_dir}`, and may hold `{served_name}`, `{context_length}` and `{api_key}` (`{{` and `}}` are literal braces) | required |
 | `version` | a version string, shown as the engine's version | `unversioned` |
@@ -994,6 +995,7 @@ a run with `--set` or `KEYSTONE_SET__…` (next section), and restart the role.
 | Enrollment addresses | server: `enrollment.bootstrap_address`, `enrollment.control_address` |
 | Idle, heartbeat, switching and shutdown bounds (unset, an idle timer is off: no idle model is stopped or parked) | server: `lifecycle_defaults`, `control`, `switching.drain_timeout` (standalone: `server.lifecycle_defaults`, `server.switching`); every role: `shutdown.drain_timeout` |
 | Response timing header | server: `observability.timing_header` (standalone: `server.observability`) |
+| Video artifact staging and completion callbacks ([below](#video-artifacts-and-callbacks)) | server: `video_artifacts`, `video_callbacks` (standalone: `server.video_artifacts`, `server.video_callbacks`) |
 | Private ingress | host: `ingress` |
 | Memory domains, devices, limits, queues, labels, parked growth | host: `resource_policy` (standalone derives its own: its document accepts `auto` values there, the memory limits `memory.system.managed_limit`, `free_reserve`, `parked_limit` and `host_kv_limit`, `parked_growth_limit`, `endpoint_port_range`, and the `queue` bounds of a host) |
 | Runtime profiles | host: `runtime_profiles`; or `keystone engine add` (its own flags: `--name`, `--deep-park`, `--drift`, `--arg`, `--approve-option`, `--approve-path`, `--allow-remote-code`; they write `engines.yaml`, which a host and standalone read alike); or `keystone engine add --custom` with `--manifest` and `--yes`, which writes `custom-engines.yaml` ([Custom engines](#custom-engines)) |
@@ -1159,6 +1161,51 @@ with `KEYSTONE_SET__ENGINE_TELEMETRY=allow`
 refuses the start. It applies to launches from the next start; an engine
 already running keeps the environment it started with. See
 [data retention](data-retention.md#nothing-reported-off-the-host).
+
+### Video artifacts and callbacks
+
+Video models (`api: videos` custom engines) produce asynchronous jobs whose
+finished MP4 files are staged privately in the server's state directory until
+they expire or a caller deletes them. Outbound completion callbacks are off by
+default and require an explicit host allowlist before any request can supply a
+`callback_url`.
+
+A server document (standalone: under `server:`):
+
+```yaml
+video_artifacts:
+  ttl_seconds: 3600               # 60 to 86400 (24 hours)
+  max_artifact_bytes: 512MiB      # integer bytes or size string; up to 2GiB and at most max_total_bytes
+  max_total_bytes: 4GiB           # total staged artifact quota across all jobs
+
+video_callbacks:
+  enabled: false                  # true | false (default false)
+  allowed_hosts: []               # hostnames, *.example.com wildcards, IPv4/IPv6 literals, or CIDRs
+  allow_http_loopback: false      # allow plain http:// callbacks to loopback only
+  timeout_seconds: 10             # 1 to 60
+  max_attempts: 3                 # 1 to 10
+  max_concurrent: 4               # 1 to 32
+  signing_secret_file: /etc/keystone/video-callback-secret   # optional private 0600/0400 absolute file path
+```
+
+Every scalar field can be set via `KEYSTONE_SET__…` environment overrides, and
+every non-secret scalar field can also be set for one run with `--set` (for
+example, `--set server.video_artifacts.ttl_seconds=1800` on standalone or
+`--set video_callbacks.enabled=true` on a server), and inspected with
+`keystone config show`. `signing_secret_file` is refused on `--set` (it must be
+declared in the role document or via `KEYSTONE_SET__…`), must be a regular
+single-link file owned by the service user or root with mode `0600` or `0400`
+(no execute, group, or world permissions), and fails closed if unreadable or
+empty.
+
+**Refused at start.** A `ttl_seconds` outside `60` to `86400`, a zero byte
+limit or `max_artifact_bytes` above `2GiB`, `max_total_bytes` smaller than
+`max_artifact_bytes`, `video_callbacks.enabled: true` with an empty
+`allowed_hosts`, a `timeout_seconds` outside `1` to `60`, `max_attempts`
+outside `1` to `10`, `max_concurrent` outside `1` to `32`, a non-boolean
+`enabled` or `allow_http_loopback`, a malformed `allowed_hosts` entry (scheme,
+port, invalid CIDR prefix or wildcard), or a relative, missing, unreadable,
+empty, or non-private `signing_secret_file`.
 
 ### Tracing
 

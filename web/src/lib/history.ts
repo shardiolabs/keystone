@@ -14,6 +14,7 @@ export interface Timings {
 export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
+  reasoning?: string;
   timings?: Timings;
 }
 
@@ -28,7 +29,11 @@ function isMessage(value: unknown): value is ChatMessage {
     return false;
   }
   const message = value as Record<string, unknown>;
-  return (message.role === 'user' || message.role === 'assistant') && typeof message.content === 'string';
+  return (
+    (message.role === 'user' || message.role === 'assistant') &&
+    typeof message.content === 'string' &&
+    (message.reasoning === undefined || typeof message.reasoning === 'string')
+  );
 }
 
 export function loadConversation(deploymentId: string): ChatMessage[] {

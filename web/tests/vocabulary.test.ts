@@ -120,6 +120,13 @@ const ROUTER_CODES = [
   'engine_rejected',
   'engine_error',
   'deadline_exceeded',
+  'input_unsupported',
+  'video_not_found',
+  'video_not_ready',
+  'video_expired',
+  'video_storage_full',
+  'video_callback_disabled',
+  'video_callback_disallowed',
 ];
 
 // SPEC R15: internal terms never reach the owner.

@@ -48,9 +48,32 @@
     return stopsFirst(hint) ? 'Stop and delete' : LABELS[hint.action];
   }
 
+  function unavailableReason(hint: ActionHint): string | null {
+    if (!hint.reason) return null;
+    if (hint.action === 'park' && hint.reason === 'unsupported_capability') {
+      return 'This model stops instead of parking.';
+    }
+    return describeRefusal({ code: hint.reason, message: hint.reason, envelope: 'management' }).reason;
+  }
+
   let busy = $state<string | null>(null);
   let menu = $state<HTMLDetailsElement>();
-  const primary = $derived(hints.find((h) => h.action === primaryAction(instance === undefined ? deployment.observed_state : deployment.instances.find((i) => i.index === instance)?.observed_state ?? deployment.observed_state) && h.available));
+  const currentState = $derived(
+    instance === undefined
+      ? deployment.observed_state
+      : (deployment.instances.find((i) => i.index === instance)?.observed_state ?? deployment.observed_state),
+  );
+  const primary = $derived.by(() => {
+    const preferred = primaryAction(currentState);
+    if (preferred !== null) {
+      const match = hints.find((h) => h.action === preferred && h.available);
+      if (match) return match;
+    }
+    if (currentState === 'ready') {
+      return hints.find((h) => h.action === 'stop' && h.available);
+    }
+    return undefined;
+  });
   $effect(() => { onbusy?.(busy); });
   let error = $state<ApiError | null>(null);
   let changedElsewhere = $state(false);
@@ -179,8 +202,11 @@
               {@const enabled = hint.available || stopsFirst(hint)}
               <div>
                 <button type="button" class:danger={hint.action === 'delete'} disabled={!enabled || busy !== null} onclick={() => press(hint)}>{label(hint)}</button>
-                {#if !enabled && hint.reason}
-                  <span class="why">{describeRefusal({ code: hint.reason, message: hint.reason, envelope: 'management' }).reason}</span>
+                {#if !enabled}
+                  {@const reason = unavailableReason(hint)}
+                  {#if reason}
+                    <span class="why">{reason}</span>
+                  {/if}
                 {/if}
               </div>
             {/each}

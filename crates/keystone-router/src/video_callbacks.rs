@@ -9,10 +9,31 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use keystone_config::videos::{
-    sign_callback_payload, validate_callback_url, validate_resolved_ip, VideoCallbacksPolicy,
+    load_signing_secret_file, sign_callback_payload, validate_callback_url, validate_resolved_ip,
+    VideoCallbacksPolicy,
 };
 use keystone_store::video_jobs::{CallbackStatus, VideoJobRow};
 use keystone_store::Store;
+
+/// ADR 0053 §8: fixed public error descriptions for video job failure codes.
+/// Never relay raw engine diagnostics or internal lifecycle terms into
+/// outbound webhooks or UI status banners.
+pub fn public_video_error_message(code: &str) -> &'static str {
+    match code {
+        "activation_failed" => "video deployment failed to start",
+        "lease_refused" | "capacity_blocked" => {
+            "video deployment could not accept the request right now"
+        }
+        "engine_unavailable" => "video engine endpoint is not available",
+        "video_job_timeout" => "video generation exceeded the job timeout",
+        "controller_restarted" => "video job was interrupted by a controller restart",
+        "artifact_too_large" => "generated video exceeded the configured artifact size limit",
+        "engine_rejected" => "video engine rejected the request",
+        "engine_error" => "video engine reported a generation failure",
+        "internal" => "internal error while processing the video job",
+        _ => "video generation failed",
+    }
+}
 
 /// Status-only callback event delivered when a video job reaches a terminal state.
 #[derive(Debug, Clone)]
@@ -47,12 +68,12 @@ impl CallbackEvent {
     }
 
     fn payload_bytes(&self) -> Vec<u8> {
-        let error = match (&self.error_code, &self.error_message) {
-            (Some(code), Some(message)) => {
-                serde_json::json!({ "code": code, "message": message })
-            }
-            (Some(code), None) => serde_json::json!({ "code": code, "message": code }),
-            _ => serde_json::Value::Null,
+        let error = match &self.error_code {
+            Some(code) => serde_json::json!({
+                "code": code,
+                "message": public_video_error_message(code),
+            }),
+            None => serde_json::Value::Null,
         };
         let event_name = format!("video.{}", self.status);
         let body = serde_json::json!({
@@ -93,14 +114,21 @@ pub async fn deliver(
         record_status(&store, &event.job_id, CallbackStatus::Failed, 1, None);
         return;
     };
-    let resolved_secret = signing_secret.filter(|s| !s.is_empty()).or_else(|| {
-        policy
-            .signing_secret_file
-            .as_deref()
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-    });
+    let resolved_secret = if let Some(secret) = signing_secret.filter(|s| !s.is_empty()) {
+        Some(secret)
+    } else if let Some(path) = policy.signing_secret_file.as_deref() {
+        // ADR 0053 §7: configured webhook signing must fail closed; never send
+        // an unsigned callback when `signing_secret_file` is unreadable or unsafe.
+        match load_signing_secret_file(path) {
+            Ok(secret) => Some(secret),
+            Err(_) => {
+                record_status(&store, &event.job_id, CallbackStatus::Failed, 1, None);
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     let body = event.payload_bytes();
     let max_attempts = policy.max_attempts.max(1);

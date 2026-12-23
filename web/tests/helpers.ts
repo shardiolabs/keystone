@@ -6,6 +6,7 @@ export interface Call {
   method: string;
   headers: Headers;
   body: string | null;
+  formData: FormData | null;
   signal: AbortSignal | null;
   // The address bar's fragment when the request was sent.
   hash: string;
@@ -24,6 +25,7 @@ export function installFetch(handler: Handler): Call[] {
         method: init.method ?? 'GET',
         headers: new Headers(init.headers),
         body: typeof init.body === 'string' ? init.body : null,
+        formData: init.body instanceof FormData ? init.body : null,
         signal: init.signal ?? null,
         hash: window.location.hash,
       };

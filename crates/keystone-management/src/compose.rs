@@ -608,13 +608,15 @@ fn browser_checks(request: &Request, public_origin: Option<&str>) -> bool {
             .get(header::CONTENT_LENGTH)
             .is_some_and(|length| length != "0");
     if has_body {
-        let json = single(headers, header::CONTENT_TYPE.as_str()).is_some_and(|value| {
-            value
-                .split(';')
-                .next()
-                .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("application/json"))
-        });
-        if !json {
+        let allowed_content_type =
+            single(headers, header::CONTENT_TYPE.as_str()).is_some_and(|value| {
+                let essence = value.split(';').next().map(str::trim);
+                essence.is_some_and(|ct| ct.eq_ignore_ascii_case("application/json"))
+                    || (request.method() == Method::POST
+                        && request.uri().path() == "/management/v1/playground/videos"
+                        && essence.is_some_and(|ct| ct.eq_ignore_ascii_case("multipart/form-data")))
+            });
+        if !allowed_content_type {
             return false;
         }
     }

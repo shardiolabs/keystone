@@ -62,6 +62,10 @@ fn validate(
                 .map_err(server_invalid)?;
             keystone_config::remote_roles::timing_header(&document["server"])
                 .map_err(server_invalid)?;
+            keystone_config::videos::video_artifacts_policy(&document["server"])
+                .map_err(server_invalid)?;
+            keystone_config::videos::video_callbacks_policy(&document["server"])
+                .map_err(server_invalid)?;
             keystone_config::standalone::inference_bind(&document)?;
             keystone_config::standalone::management_listener(&document)?;
             keystone_config::standalone::inference_auth(&document, false)?;

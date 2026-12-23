@@ -23,6 +23,22 @@ describe('U20 model action grammar', () => {
     if (state === 'failed') expect(card.querySelector('.why-link')?.textContent).toBe('Why?');
   });
 
+  it('offers Stop as the primary action when a ready model does not support parking', async () => {
+    role({ snapshots: [snapshotWith([deployment({ observed_state: 'ready', actions: [
+      { action: 'start', available: false, reason: 'deployment_already_running' },
+      { action: 'stop', available: true },
+      { action: 'park', available: false, reason: 'unsupported_capability' },
+      { action: 'preinitialize', available: true },
+      { action: 'delete', available: false, reason: 'delete_requires_cleanup' },
+    ] })])] });
+    await open('/');
+    const card = document.querySelector('[data-model="chat"]')!;
+    const outsideMenu = [...card.querySelectorAll('button')].filter((b) => !b.closest('details, dialog'));
+    expect(outsideMenu.map((b) => b.textContent?.trim())).toEqual(['Stop']);
+    const menuText = card.querySelector('details')?.textContent ?? '';
+    expect(menuText).toContain('This model stops instead of parking.');
+  });
+
   it('puts the busy pill and spinner on the model card while the command is pending', async () => {
     role({ snapshots: [snapshotWith([deployment({ actions: [{ action: 'park', available: true }] })])] });
     await open('/');

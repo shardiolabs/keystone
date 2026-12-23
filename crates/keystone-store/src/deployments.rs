@@ -1031,6 +1031,33 @@ impl crate::Store {
         }
     }
 
+    /// ADR 0053 §2–§3: video input kinds marked mandatory by the current frozen
+    /// custom manifest (`required_inputs`), empty when omitted.
+    pub fn deployment_video_required_inputs(
+        &self,
+        deployment: &str,
+    ) -> Result<Vec<keystone_config::videos::VideoInputKind>, StoreError> {
+        let row: Option<(bool, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT e.effective_json IS NULL OR json_valid(e.effective_json), \
+             CASE WHEN json_valid(e.effective_json) THEN \
+             json_extract(e.effective_json,'$.profile.custom.manifest.required_inputs') END \
+             FROM deployments d LEFT JOIN effective_revisions e \
+             ON e.deployment_id=d.id AND e.revision=d.revision WHERE d.id=?1",
+                [deployment],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((false, _)) => Err(invalid_column("required_inputs")),
+            Some((true, Some(json))) => {
+                serde_json::from_str(&json).map_err(|_| invalid_column("required_inputs"))
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// ADR 0053 §2: effective `max_concurrent_jobs` declared by the frozen custom
     /// manifest, defaulting to 1.
     pub fn deployment_max_concurrent_jobs(&self, deployment: &str) -> Result<u32, StoreError> {

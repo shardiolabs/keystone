@@ -171,6 +171,23 @@ pub struct DeploymentSnapshot {
     /// for `chat` and for a revision that does not decode.
     #[serde(skip_serializing_if = "keystone_config::effective::DeploymentApi::is_chat")]
     pub api: keystone_config::effective::DeploymentApi,
+    /// ADR 0053 §2: declared input modalities for `api: videos` deployments in
+    /// canonical order (`text`, `image`, `audio`, `video`). Additive; absent
+    /// for non-video APIs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub video_inputs: Vec<keystone_config::videos::VideoInputKind>,
+    /// ADR 0053 §2: subset of `video_inputs` required on every request.
+    /// Additive; absent when omitted or for non-video APIs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub video_required_inputs: Vec<keystone_config::videos::VideoInputKind>,
+    /// ADR 0041 §2: accepted source input kinds for `api: extractions`
+    /// deployments (`text`, `image`, `pdf`). Additive; absent for other APIs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extraction_inputs: Vec<keystone_config::extractions::InputKind>,
+    /// ADR 0041 §2: supported field types for `api: extractions` deployments.
+    /// Additive; absent for other APIs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extraction_field_types: Vec<keystone_config::extractions::FieldType>,
     /// ADR 0046: closed summaries from the same typed current frozen revision.
     /// Internal projection metadata, never the raw revision or a guessed API.
     #[serde(skip)]
@@ -214,17 +231,22 @@ pub struct DeploymentSnapshot {
 /// current revision. An embedded (standalone) checkpoint is read here, where
 /// the launch reads it; a revision placed on enrolled remote hosts is fitted by
 /// the host, so a host's path is never read on this machine.
-type LaunchStatus = (
-    Option<keystone_config::context_fit::ContextFit>,
-    Option<keystone_config::parsers::Parsers>,
-    keystone_config::effective::DeploymentApi,
-    Vec<String>,
-    Option<(
+#[derive(Default)]
+struct LaunchStatus {
+    context: Option<keystone_config::context_fit::ContextFit>,
+    parsers: Option<keystone_config::parsers::Parsers>,
+    api: keystone_config::effective::DeploymentApi,
+    video_inputs: Vec<keystone_config::videos::VideoInputKind>,
+    video_required_inputs: Vec<keystone_config::videos::VideoInputKind>,
+    extraction_inputs: Vec<keystone_config::extractions::InputKind>,
+    extraction_field_types: Vec<keystone_config::extractions::FieldType>,
+    notes: Vec<String>,
+    revision_summary: Option<(
         keystone_config::engine_policy::Engine,
         keystone_config::effective::DeploymentApi,
     )>,
-    Option<RevisionParks>,
-);
+    revision_parks: Option<RevisionParks>,
+}
 
 /// ADR 0024: the parsers are chosen where the context is fitted, the same way.
 /// ADR 0030 §1: the revision's API is read from the same decode. ADR 0039 §7:
@@ -239,9 +261,26 @@ fn context_status(
             .map(|error| error.detail)
             .into_iter()
             .collect();
-        return Ok((None, None, Default::default(), notes, None, None));
+        return Ok(LaunchStatus {
+            notes,
+            ..Default::default()
+        });
     };
     let summary = Some((effective.profile.engine, effective.api));
+    let custom = effective.profile.custom.as_ref().map(|c| &c.manifest);
+    let video_inputs = custom.map(|m| m.video_inputs()).unwrap_or_default();
+    let video_required_inputs = custom
+        .map(|m| m.video_required_inputs())
+        .unwrap_or_default();
+    let extraction_inputs = custom.map(|m| m.extraction_inputs()).unwrap_or_default();
+    let extraction_field_types =
+        if effective.api == keystone_config::effective::DeploymentApi::Extractions {
+            custom
+                .and_then(|m| m.field_types.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
     let parks = Some(if crate::ordinary_lifecycle::park::parks(&effective) {
         RevisionParks::Engine
     } else if effective.residency == keystone_config::effective::Residency::RestartOnly {
@@ -249,24 +288,30 @@ fn context_status(
     } else {
         RevisionParks::Never
     });
-    Ok(if remote {
+    let (context, parsers, notes) = if remote {
         (
             Some(keystone_config::context_fit::fit_on_remote_host(&effective)),
             keystone_config::parsers::parsers_on_remote_host(&effective),
-            effective.api,
             keystone_config::tensorfold_native::deployment_notes(&effective, false),
-            summary,
-            parks,
         )
     } else {
         (
             Some(keystone_config::context_fit::fit_for_effective(&effective)),
             keystone_config::parsers::parsers_for_effective(&effective),
-            effective.api,
             keystone_config::tensorfold_native::deployment_notes(&effective, true),
-            summary,
-            parks,
         )
+    };
+    Ok(LaunchStatus {
+        context,
+        parsers,
+        api: effective.api,
+        video_inputs,
+        video_required_inputs,
+        extraction_inputs,
+        extraction_field_types,
+        notes,
+        revision_summary: summary,
+        revision_parks: parks,
     })
 }
 
@@ -569,6 +614,9 @@ pub enum ActionRefusal {
     /// `LifecycleError::Stale`: the instance's incarnation is already being
     /// replaced by a stop in flight.
     Stale,
+    /// The deployment's engine or residency does not support this action (for
+    /// example, parking a `restart_only` deployment).
+    UnsupportedCapability,
 }
 
 /// ADR 0040 §8: one action and whether the current state lets it through.
@@ -1106,6 +1154,10 @@ impl Store {
                 context: None,
                 parsers: None,
                 api: Default::default(),
+                video_inputs: Vec::new(),
+                video_required_inputs: Vec::new(),
+                extraction_inputs: Vec::new(),
+                extraction_field_types: Vec::new(),
                 revision_summary: None,
                 revision_parks: None,
                 topology: None,
@@ -1154,14 +1206,17 @@ impl Store {
             entry.startup = crate::ordinary_lifecycle::startup::status(&tx, &entry.id)?;
             entry.parked = crate::ordinary_lifecycle::parked_charge::status(&tx, &entry.id)?;
             entry.topology = crate::ordinary_lifecycle::startup::topology_status(&tx, &entry.id)?;
-            (
-                entry.context,
-                entry.parsers,
-                entry.api,
-                entry.notes,
-                entry.revision_summary,
-                entry.revision_parks,
-            ) = context_status(&tx, &entry.id)?;
+            let status = context_status(&tx, &entry.id)?;
+            entry.context = status.context;
+            entry.parsers = status.parsers;
+            entry.api = status.api;
+            entry.video_inputs = status.video_inputs;
+            entry.video_required_inputs = status.video_required_inputs;
+            entry.extraction_inputs = status.extraction_inputs;
+            entry.extraction_field_types = status.extraction_field_types;
+            entry.notes = status.notes;
+            entry.revision_summary = status.revision_summary;
+            entry.revision_parks = status.revision_parks;
             entry.switch = crate::switch_state::status(&tx, &entry.id)?;
             entry.warm = crate::switch_state::is_warm(&tx, &entry.id)?;
             if crate::switch_state::is_explicit_activation(&tx, &entry.id)? {

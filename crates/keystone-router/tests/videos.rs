@@ -73,6 +73,7 @@ struct MockAuthority {
     endpoint: Mutex<Option<String>>,
     engine_key: String,
     video_inputs: Vec<VideoInputKind>,
+    required_inputs: Mutex<Vec<VideoInputKind>>,
     max_concurrent: u32,
     activations: AtomicUsize,
     open_leases: AtomicUsize,
@@ -101,6 +102,7 @@ impl MockAuthority {
             endpoint: Mutex::new(Some(endpoint)),
             engine_key,
             video_inputs,
+            required_inputs: Mutex::new(Vec::new()),
             max_concurrent,
             activations: AtomicUsize::new(0),
             open_leases: AtomicUsize::new(0),
@@ -189,6 +191,17 @@ impl LifecyclePort for MockAuthority {
     ) -> Result<Vec<VideoInputKind>, LifecycleFault> {
         if deployment == "dep-video" {
             Ok(self.video_inputs.clone())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn deployment_video_required_inputs(
+        &self,
+        deployment: &str,
+    ) -> Result<Vec<VideoInputKind>, LifecycleFault> {
+        if deployment == "dep-video" {
+            Ok(self.required_inputs.lock().unwrap().clone())
         } else {
             Ok(Vec::new())
         }
@@ -1318,4 +1331,277 @@ async fn t76_remote_host_ingress_forwards_video_lifecycle_and_streams_content() 
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(downloaded, mp4_bytes);
+}
+
+#[tokio::test]
+async fn required_inputs_reject_empty_or_invalid_json_media_before_activation() {
+    let dir = TempDir::new("req-inputs-json");
+    let engine = MockVideoEngine::start(b"mp4".to_vec(), true).await;
+    let authority = MockAuthority::new(
+        engine.endpoint.clone(),
+        vec![
+            VideoInputKind::Text,
+            VideoInputKind::Image,
+            VideoInputKind::Audio,
+        ],
+        1,
+    );
+    authority
+        .required_inputs
+        .lock()
+        .unwrap()
+        .extend([VideoInputKind::Image, VideoInputKind::Audio]);
+    let (router, _) = build_test_stack(
+        &dir,
+        authority.clone(),
+        VideoServiceConfig::default(),
+        false,
+    );
+
+    for payload in [
+        json!({"model": VIDEO_ROUTE, "prompt": "hi", "image": "", "audio": "data:audio/wav;base64,AA=="}),
+        json!({"model": VIDEO_ROUTE, "prompt": "hi", "image": false, "audio": "data:audio/wav;base64,AA=="}),
+        json!({"model": VIDEO_ROUTE, "prompt": "hi", "image": "data:image/png;base64,AA=="}),
+    ] {
+        let (status, _, _) = send_req(
+            &router,
+            "POST",
+            "/v1/videos",
+            None,
+            Some("application/json"),
+            serde_json::to_vec(&payload).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "payload={payload}");
+    }
+    assert_eq!(authority.activations.load(Ordering::SeqCst), 0);
+    let store = Store::open(&dir.path().join("srv.sqlite3")).unwrap();
+    assert_eq!(store.list_active_video_jobs().unwrap().len(), 0);
+    engine.shutdown();
+}
+
+#[tokio::test]
+async fn callback_signing_fails_closed_concurrency_is_bounded_and_failures_deliver_clean_callbacks()
+{
+    let dir = TempDir::new("cb-hardening");
+    // 1. Unreadable/missing signing_secret_file fails VideoService startup.
+    let bad_store = Store::open(&dir.path().join("bad.sqlite3")).unwrap();
+    let bad_artifacts = VideoArtifactStore::open(dir.path().join("bad-artifacts")).unwrap();
+    let bad_cfg = VideoServiceConfig {
+        callbacks: VideoCallbacksPolicy {
+            enabled: true,
+            allowed_hosts: vec!["127.0.0.1".into()],
+            allow_http_loopback: true,
+            signing_secret_file: Some(dir.path().join("nonexistent.secret").display().to_string()),
+            ..VideoCallbacksPolicy::default()
+        },
+        ..VideoServiceConfig::default()
+    };
+    assert!(VideoService::new(Arc::new(Mutex::new(bad_store)), bad_artifacts, bad_cfg).is_err());
+
+    // 2. Overlapping slow callbacks respect max_concurrent = 1, engine failures deliver
+    //    sanitized callbacks (no raw engine diagnostics), and callback_url is cleared after.
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let received_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wh_addr = listener.local_addr().unwrap();
+    let wh_in_flight = Arc::clone(&in_flight);
+    let wh_peak = Arc::clone(&peak_in_flight);
+    let wh_payloads = Arc::clone(&received_payloads);
+    let wh_app = Router::new().route(
+        "/cb",
+        post(move |body: axum::body::Bytes| {
+            let wh_in_flight = Arc::clone(&wh_in_flight);
+            let wh_peak = Arc::clone(&wh_peak);
+            let wh_payloads = Arc::clone(&wh_payloads);
+            async move {
+                let cur = wh_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                wh_peak.fetch_max(cur, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                    wh_payloads.lock().unwrap().push(v);
+                }
+                wh_in_flight.fetch_sub(1, Ordering::SeqCst);
+                StatusCode::OK
+            }
+        }),
+    );
+    let wh_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, wh_app).await;
+    });
+
+    let engine = MockVideoEngine::start(b"mp4".to_vec(), true).await;
+    engine.state.fail_on_poll.store(true, Ordering::SeqCst);
+    let authority = MockAuthority::new(engine.endpoint.clone(), vec![VideoInputKind::Text], 2);
+    let config = VideoServiceConfig {
+        callbacks: VideoCallbacksPolicy {
+            enabled: true,
+            allowed_hosts: vec!["127.0.0.1".into()],
+            allow_http_loopback: true,
+            max_concurrent: 1,
+            max_attempts: 1,
+            ..VideoCallbacksPolicy::default()
+        },
+        poll_interval: Duration::from_millis(10),
+        callback_backoff_base: Duration::from_millis(10),
+        ..VideoServiceConfig::default()
+    };
+    let (router, _) = build_test_stack(&dir, authority.clone(), config, false);
+    let hook_url = format!("http://{wh_addr}/cb");
+
+    let mut job_ids = Vec::new();
+    for i in 0..2 {
+        let (status, _, body) = send_req(
+            &router,
+            "POST",
+            "/v1/videos",
+            None,
+            Some("application/json"),
+            serde_json::to_vec(&json!({
+                "model": VIDEO_ROUTE,
+                "prompt": format!("fail job {i}"),
+                "callback_url": hook_url,
+            }))
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let created: Value = serde_json::from_slice(&body).unwrap();
+        job_ids.push(created["id"].as_str().unwrap().to_owned());
+    }
+
+    // 3. Also prove an activation/no-endpoint failure delivers a `video.failed` callback!
+    authority.stop_engine();
+    let (status, _, body) = send_req(
+        &router,
+        "POST",
+        "/v1/videos",
+        None,
+        Some("application/json"),
+        serde_json::to_vec(&json!({
+            "model": VIDEO_ROUTE,
+            "prompt": "no endpoint job",
+            "callback_url": hook_url,
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    job_ids.push(
+        serde_json::from_slice::<Value>(&body).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    );
+
+    for _ in 0..100 {
+        if received_payloads.lock().unwrap().len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let payloads = received_payloads.lock().unwrap().clone();
+    assert_eq!(payloads.len(), 3);
+    assert_eq!(
+        peak_in_flight.load(Ordering::SeqCst),
+        1,
+        "max_concurrent = 1 must serialize overlapping slow callbacks"
+    );
+    for p in &payloads {
+        assert_eq!(p["event"], "video.failed");
+        let msg = p["error"]["message"].as_str().unwrap();
+        assert!(
+            !msg.contains("synthetic engine OOM") && !msg.contains("lease"),
+            "callback payload must not leak raw engine diagnostics or internal terms: {msg}"
+        );
+    }
+
+    // callback_url is cleared in SQLite once delivery reaches terminal state.
+    let store = Store::open(&dir.path().join("srv.sqlite3")).unwrap();
+    for id in &job_ids {
+        for _ in 0..40 {
+            let row = store.get_video_job(id).unwrap().unwrap();
+            if row.callback_url.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let row = store.get_video_job(id).unwrap().unwrap();
+        assert!(
+            row.callback_url.is_none(),
+            "callback_url should be cleared after terminal delivery for {id}"
+        );
+    }
+
+    wh_task.abort();
+    engine.shutdown();
+
+    // 4. Restart recovery schedules a callback for orphaned active jobs settled on startup.
+    let dir_rec = TempDir::new("cb-recovery");
+    let rec_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rec_addr = rec_listener.local_addr().unwrap();
+    let rec_sink = Arc::clone(&rec_payloads);
+    let rec_app = Router::new().route(
+        "/rec",
+        post(move |body: axum::body::Bytes| {
+            let rec_sink = Arc::clone(&rec_sink);
+            async move {
+                if let Ok(v) = serde_json::from_slice::<Value>(&body) {
+                    rec_sink.lock().unwrap().push(v);
+                }
+                StatusCode::OK
+            }
+        }),
+    );
+    let rec_task = tokio::spawn(async move {
+        let _ = axum::serve(rec_listener, rec_app).await;
+    });
+    let rec_store = Store::open(&dir_rec.path().join("srv.sqlite3")).unwrap();
+    rec_store
+        .reserve_and_create_video_job(
+            &NewVideoJob {
+                id: "vid_01ORPHANCALLBACK0000000".into(),
+                deployment_id: "dep-video".into(),
+                model: VIDEO_ROUTE.into(),
+                owner_key_id: None,
+                reserved_artifact_bytes: 1024,
+                callback_url: Some(format!("http://{rec_addr}/rec")),
+            },
+            10_000_000,
+            1_000,
+        )
+        .unwrap();
+    let rec_artifacts = VideoArtifactStore::open(dir_rec.path().join("video_artifacts")).unwrap();
+    let rec_service = Arc::new(
+        VideoService::new(
+            Arc::new(Mutex::new(rec_store)),
+            rec_artifacts,
+            VideoServiceConfig {
+                callbacks: VideoCallbacksPolicy {
+                    enabled: true,
+                    allowed_hosts: vec!["127.0.0.1".into()],
+                    allow_http_loopback: true,
+                    max_attempts: 1,
+                    ..VideoCallbacksPolicy::default()
+                },
+                callback_backoff_base: Duration::from_millis(10),
+                ..VideoServiceConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    rec_service.spawn_recovery_callbacks();
+    for _ in 0..50 {
+        if !rec_payloads.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rec_seen = rec_payloads.lock().unwrap().clone();
+    assert_eq!(rec_seen.len(), 1);
+    assert_eq!(rec_seen[0]["event"], "video.failed");
+    assert_eq!(rec_seen[0]["error"]["code"], "controller_restarted");
+    rec_task.abort();
 }

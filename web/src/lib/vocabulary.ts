@@ -894,6 +894,10 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
     reason: 'This host runs an older Keystone that does not support separate kernel-build timing.',
     action: 'Update Keystone on the host and reconnect it, or remove timeouts.kernel_build settings from this deployment.',
   },
+  video_not_found: {
+    reason: 'That video job was not found.',
+    action: 'Check the job ID or start a new video request.',
+  },
   // ADR 0051: required, opt-in engine filesystem isolation refusals.
   engine_isolation_value_invalid: {
     reason: 'The isolation value is not supported.',
@@ -987,8 +991,8 @@ export const ROUTER_REFUSALS: Record<string, Refusal> = {
     action: 'Send it without the cache setting.',
   },
   api_mismatch: {
-    reason: 'This model answers a different kind of request (chat or decisions).',
-    action: 'Use the playground tab that matches the model.',
+    reason: 'This model answers a different kind of request.',
+    action: 'Choose a model that supports this kind of request.',
   },
   unsupported: {
     reason: 'The model’s engine cannot answer this kind of request.',
@@ -1033,6 +1037,34 @@ export const ROUTER_REFUSALS: Record<string, Refusal> = {
   engine_error: {
     reason: 'The model’s engine answered with an error.',
     action: 'Open the model’s page and check its engine log.',
+  },
+  input_unsupported: {
+    reason: 'This model does not accept one of the inputs you attached.',
+    action: 'Remove the unsupported input and send the request again.',
+  },
+  video_not_found: {
+    reason: 'That video job was not found.',
+    action: 'Start a new video request.',
+  },
+  video_not_ready: {
+    reason: 'The video is not ready to play yet.',
+    action: 'Wait for generation to finish, then try again.',
+  },
+  video_expired: {
+    reason: 'That video expired or was deleted.',
+    action: 'Generate a new video.',
+  },
+  video_storage_full: {
+    reason: 'The server’s temporary video storage is full.',
+    action: 'Delete an older video or wait for it to expire, then try again.',
+  },
+  video_callback_disabled: {
+    reason: 'Completion callbacks are turned off on this server.',
+    action: 'Send the request without a callback URL, or enable callbacks in the server configuration.',
+  },
+  video_callback_disallowed: {
+    reason: 'That callback URL is not allowed by the server’s callback settings.',
+    action: 'Use an allowed HTTPS callback host, or send the request without a callback URL.',
   },
 };
 

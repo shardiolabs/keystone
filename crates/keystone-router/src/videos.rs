@@ -2,7 +2,7 @@
 //! bounded per-deployment execution, private artifact staging with immediate
 //! GPU lease release, TTL sweeping, and decoupled callback delivery.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -65,7 +65,10 @@ pub struct VideoService {
     config: VideoServiceConfig,
     client: reqwest::Client,
     semaphores: Mutex<HashMap<(String, u32), Arc<Semaphore>>>,
+    callback_semaphore: Arc<Semaphore>,
     cancellations: Mutex<HashMap<String, watch::Sender<bool>>>,
+    scheduled_callbacks: Mutex<HashSet<String>>,
+    recovery_callbacks: Mutex<Vec<String>>,
 }
 
 impl VideoService {
@@ -76,22 +79,38 @@ impl VideoService {
         artifacts: VideoArtifactStore,
         config: VideoServiceConfig,
     ) -> Result<Self, ArtifactError> {
+        // ADR 0053 §7: fail startup if webhook signing is configured with an
+        // unreadable, non-private, or empty signing secret file.
+        if config.callbacks.enabled && config.callback_signing_secret.is_none() {
+            if let Some(path) = config.callbacks.signing_secret_file.as_deref() {
+                keystone_config::videos::load_signing_secret_file(path).map_err(|msg| {
+                    ArtifactError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+                })?;
+            }
+        }
         artifacts.sweep_orphan_temps();
         let now_ms = now_unix_ms();
+        let mut recovery_callbacks = Vec::new();
         if let Ok(guard) = store.lock() {
             if let Ok(active) = guard.list_active_video_jobs() {
                 for job in active {
                     match job.status {
                         VideoJobStatus::Cancelling => {
                             let _ = guard.finish_video_job_cancelled(&job.id, now_ms);
+                            if job.callback_url.is_some() {
+                                recovery_callbacks.push(job.id);
+                            }
                         }
                         VideoJobStatus::Queued | VideoJobStatus::InProgress => {
                             let _ = guard.fail_video_job(
                                 &job.id,
                                 "controller_restarted",
-                                "video job was interrupted by controller restart",
+                                video_callbacks::public_video_error_message("controller_restarted"),
                                 now_ms,
                             );
+                            if job.callback_url.is_some() {
+                                recovery_callbacks.push(job.id);
+                            }
                         }
                         _ => {}
                     }
@@ -103,18 +122,35 @@ impl VideoService {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("video HTTP client builds cleanly");
+        let callback_semaphore = Arc::new(Semaphore::new(config.callbacks.max_concurrent.max(1)));
         Ok(Self {
             store,
             artifacts: Arc::new(artifacts),
             config,
             client,
             semaphores: Mutex::new(HashMap::new()),
+            callback_semaphore,
             cancellations: Mutex::new(HashMap::new()),
+            scheduled_callbacks: Mutex::new(HashSet::new()),
+            recovery_callbacks: Mutex::new(recovery_callbacks),
         })
     }
 
+    /// Schedule outbound callbacks for any orphaned active jobs settled during
+    /// startup restart recovery. Idempotent; safe to call on service startup.
+    pub fn spawn_recovery_callbacks(self: &Arc<Self>) {
+        let ids: Vec<String> = self
+            .recovery_callbacks
+            .lock()
+            .map(|mut pending| std::mem::take(&mut *pending))
+            .unwrap_or_default();
+        for job_id in ids {
+            spawn_callback_if_configured(self, &job_id);
+        }
+    }
+
     /// Spawn the background TTL sweeper that deletes expired artifacts and frees
-    /// reserved disk quota.
+    /// reserved disk quota, and deliver any startup-reconciled job callbacks.
     pub fn spawn_sweeper(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let (_tx, rx) = watch::channel(false);
         self.spawn_sweeper_until(rx)
@@ -125,6 +161,7 @@ impl VideoService {
         self: &Arc<Self>,
         mut cancel: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
+        self.spawn_recovery_callbacks();
         let service = Arc::clone(self);
         let interval = self.config.sweep_interval.max(Duration::from_millis(50));
         tokio::spawn(async move {
@@ -278,6 +315,23 @@ pub(crate) async fn create_video(
                 "model {} does not accept `{}` inputs",
                 parsed.model,
                 unsupported.name()
+            ),
+        ));
+    }
+
+    let required_inputs = deps
+        .controller
+        .deployment_video_required_inputs(&deployment.id)
+        .map_err(crate::chat::map_controller)?;
+    if let Err(missing) = parsed.check_required_inputs(&required_inputs) {
+        let names: Vec<&str> = missing.iter().map(|kind| kind.name()).collect();
+        return Err(video_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            &format!(
+                "model {} requires {} input(s)",
+                parsed.model,
+                names.join(", ")
             ),
         ));
     }
@@ -530,9 +584,11 @@ pub(crate) async fn delete_video(
                     })?
                     .is_some()
             };
+            // Never schedule callbacks from DELETE directly: the job worker is
+            // the single owner of callback scheduling after releasing any GPU
+            // lease or queue permit.
             service.signal_cancellation(&row.id);
             if cancelled {
-                spawn_callback_if_configured(service, &row.id);
                 "cancelled"
             } else {
                 if let Ok(store) = service.store.lock() {
@@ -595,60 +651,81 @@ async fn run_video_job(
     parsed: ParsedVideoRequest,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
-    let semaphore = service.deployment_semaphore(&deployment_id, max_concurrent);
+    let _ = run_job_to_terminal(
+        &service,
+        &deps,
+        &job_id,
+        &deployment_id,
+        max_concurrent,
+        &parsed,
+        &mut cancel_rx,
+    )
+    .await;
+    service.remove_cancellation(&job_id);
+
+    // ADR 0053 §8: decoupled async callback delivery for every terminal
+    // transition (completed, failed, or cancelled), strictly after GPU release.
+    spawn_callback_if_configured(&service, &job_id);
+}
+
+async fn run_job_to_terminal(
+    service: &Arc<VideoService>,
+    deps: &RouterDeps,
+    job_id: &str,
+    deployment_id: &str,
+    max_concurrent: u32,
+    parsed: &ParsedVideoRequest,
+    cancel_rx: &mut watch::Receiver<bool>,
+) {
+    let semaphore = service.deployment_semaphore(deployment_id, max_concurrent);
     let permit = tokio::select! {
         res = semaphore.clone().acquire_owned() => match res {
             Ok(p) => p,
             Err(_) => {
-                finish_failed(&service, &job_id, "internal", "concurrency queue closed");
-                service.remove_cancellation(&job_id);
+                finish_failed(service, job_id, "internal", video_callbacks::public_video_error_message("internal"));
                 return;
             }
         },
         _ = cancel_rx.changed() => {
             if *cancel_rx.borrow() {
-                finish_cancelled(&service, &job_id);
-                service.remove_cancellation(&job_id);
+                finish_cancelled(service, job_id);
                 return;
             }
             match semaphore.acquire_owned().await {
                 Ok(p) => p,
                 Err(_) => {
-                    finish_failed(&service, &job_id, "internal", "concurrency queue closed");
-                    service.remove_cancellation(&job_id);
+                    finish_failed(service, job_id, "internal", video_callbacks::public_video_error_message("internal"));
                     return;
                 }
             }
         }
     };
 
-    if *cancel_rx.borrow() || job_is_cancelled_or_cancelling(&service, &job_id) {
-        finish_cancelled(&service, &job_id);
+    if *cancel_rx.borrow() || job_is_cancelled_or_cancelling(service, job_id) {
+        finish_cancelled(service, job_id);
         drop(permit);
-        service.remove_cancellation(&job_id);
         return;
     }
 
     let (lease, endpoint, generation) =
-        match acquire_engine_lease(&deps, &deployment_id, max_concurrent as usize).await {
+        match acquire_engine_lease(deps, deployment_id, max_concurrent as usize).await {
             Ok(acquired) => acquired,
             Err((code, msg)) => {
-                finish_failed(&service, &job_id, code, &msg);
+                finish_failed(service, job_id, code, &msg);
                 drop(permit);
-                service.remove_cancellation(&job_id);
                 return;
             }
         };
 
     let lease_id = lease.as_ref().map(|l| l.id().to_owned());
     let lease_end = execute_with_lease(
-        &service,
-        &job_id,
+        service,
+        job_id,
         &endpoint,
         generation.unwrap_or(0),
         lease_id.as_deref().unwrap_or(""),
-        &parsed,
-        &mut cancel_rx,
+        parsed,
+        cancel_rx,
     )
     .await;
 
@@ -659,10 +736,6 @@ async fn run_video_job(
         let _ = deps.controller.close_request_lease(lease, lease_end).await;
     }
     drop(permit);
-    service.remove_cancellation(&job_id);
-
-    // ADR 0053 §8: decoupled async callback delivery.
-    spawn_callback_if_configured(&service, &job_id);
 }
 
 async fn acquire_engine_lease(
@@ -696,10 +769,10 @@ async fn acquire_engine_lease(
         .controller
         .open_request_lease(deployment_id, max_per_deployment)
         .await
-        .map_err(|e| {
+        .map_err(|_| {
             (
                 "lease_refused",
-                format!("could not open request lease: {e:?}"),
+                video_callbacks::public_video_error_message("lease_refused").to_owned(),
             )
         })?;
     let endpoint = match deps.controller.runtime_endpoint(deployment_id) {
@@ -841,15 +914,17 @@ async fn execute_with_lease(
 
     if !create_resp.status().is_success() {
         let status = create_resp.status();
-        let detail = create_resp.text().await.unwrap_or_default();
         let code = if status.is_client_error() {
             "engine_rejected"
         } else {
             "engine_error"
         };
-        let msg = extract_engine_message(&detail)
-            .unwrap_or_else(|| format!("engine rejected video job with HTTP {status}"));
-        finish_failed(service, job_id, code, &msg);
+        finish_failed(
+            service,
+            job_id,
+            code,
+            video_callbacks::public_video_error_message(code),
+        );
         return LeaseEnd::Completed;
     }
 
@@ -963,15 +1038,12 @@ async fn execute_with_lease(
                         match status {
                             "completed" | "succeeded" => break,
                             "failed" => {
-                                let msg = v
-                                    .get("error")
-                                    .and_then(|e| {
-                                        e.get("message")
-                                            .and_then(serde_json::Value::as_str)
-                                            .or_else(|| e.as_str())
-                                    })
-                                    .unwrap_or("engine reported video generation failure");
-                                finish_failed(service, job_id, "engine_error", msg);
+                                finish_failed(
+                                    service,
+                                    job_id,
+                                    "engine_error",
+                                    video_callbacks::public_video_error_message("engine_error"),
+                                );
                                 return LeaseEnd::Completed;
                             }
                             "cancelled" | "canceled" => {
@@ -1214,6 +1286,14 @@ fn job_is_cancelled_or_cancelling(service: &VideoService, job_id: &str) -> bool 
 }
 
 fn spawn_callback_if_configured(service: &Arc<VideoService>, job_id: &str) {
+    {
+        let Ok(mut scheduled) = service.scheduled_callbacks.lock() else {
+            return;
+        };
+        if !scheduled.insert(job_id.to_owned()) {
+            return;
+        }
+    }
     let event = service
         .store
         .lock()
@@ -1225,7 +1305,11 @@ fn spawn_callback_if_configured(service: &Arc<VideoService>, job_id: &str) {
         let policy = service.config.callbacks.clone();
         let secret = service.config.callback_signing_secret.clone();
         let backoff = service.config.callback_backoff_base;
+        let semaphore = Arc::clone(&service.callback_semaphore);
         tokio::spawn(async move {
+            let Ok(_permit) = semaphore.acquire_owned().await else {
+                return;
+            };
             video_callbacks::deliver(store, policy, secret, event, backoff).await;
         });
     }
@@ -1318,10 +1402,12 @@ fn is_safe_job_id(id: &str) -> bool {
 }
 
 fn job_json(row: &VideoJobRow) -> serde_json::Value {
-    let error = match (&row.error_code, &row.error_message) {
-        (Some(code), Some(message)) => serde_json::json!({ "code": code, "message": message }),
-        (Some(code), None) => serde_json::json!({ "code": code, "message": code }),
-        _ => serde_json::Value::Null,
+    let error = match &row.error_code {
+        Some(code) => serde_json::json!({
+            "code": code,
+            "message": video_callbacks::public_video_error_message(code),
+        }),
+        None => serde_json::Value::Null,
     };
     let mut keystone = serde_json::json!({
         "callback_status": row.callback_status.map(|s| s.as_str()).unwrap_or("none"),
@@ -1351,14 +1437,6 @@ fn job_json(row: &VideoJobRow) -> serde_json::Value {
         "error": error,
         "keystone": keystone,
     })
-}
-
-fn extract_engine_message(body: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    v.get("error")
-        .and_then(|e| e.get("message").and_then(serde_json::Value::as_str))
-        .or_else(|| v.get("message").and_then(serde_json::Value::as_str))
-        .map(|s| s.chars().take(512).collect())
 }
 
 fn video_error(

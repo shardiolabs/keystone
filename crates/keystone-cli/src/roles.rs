@@ -2169,6 +2169,8 @@ async fn start_standalone_in(
         stated_host,
         group_stall_timeout,
         (server_tracing, host_tracing),
+        video_artifacts_policy,
+        video_callbacks_policy,
     ) = {
         // SPEC §§15.2–15.3: resolve and validate without generating defaults.
         let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
@@ -2237,6 +2239,12 @@ async fn start_standalone_in(
             // whole process; `host.observability.tracing` takes only
             // `engines`, exporting to the server block's loopback endpoint.
             keystone_config::tracing::standalone_tracing(&document)?,
+            // ADR 0053 §§6–7: staged video artifact retention/quota and opt-in
+            // outbound completion callbacks.
+            keystone_config::videos::video_artifacts_policy(&document["server"])
+                .map_err(server_invalid)?,
+            keystone_config::videos::video_callbacks_policy(&document["server"])
+                .map_err(server_invalid)?,
         )
     };
     // Owner decision 2026-10-20: `host.engine_logs` (validated by
@@ -2951,7 +2959,11 @@ async fn start_standalone_in(
         keystone_router::videos::VideoService::new(
             Arc::new(std::sync::Mutex::new(video_store)),
             video_artifacts,
-            keystone_router::videos::VideoServiceConfig::default(),
+            keystone_router::videos::VideoServiceConfig {
+                artifacts: video_artifacts_policy,
+                callbacks: video_callbacks_policy,
+                ..keystone_router::videos::VideoServiceConfig::default()
+            },
         )
         .map_err(|error| {
             StartError::Deploy(format!("video service failed to initialize: {error}"))

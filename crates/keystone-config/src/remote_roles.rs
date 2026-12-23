@@ -50,6 +50,10 @@ pub struct ServerConfig {
     /// ADR 0037 §12: `observability.tracing`, off unless an endpoint is named
     /// ([`crate::tracing::server_tracing`]). Role-local.
     pub tracing: crate::tracing::ServerTracing,
+    /// ADR 0053 §6: `video_artifacts`, private staged video retention and quota.
+    pub video_artifacts: crate::videos::VideoArtifactsPolicy,
+    /// ADR 0053 §7: `video_callbacks`, opt-in outbound completion webhook policy.
+    pub video_callbacks: crate::videos::VideoCallbacksPolicy,
 }
 /// SPEC §17 (M80): `observability.timing_header` of a server (or a standalone
 /// document's `server:` block). Omitted, off; anything but a boolean is refused.
@@ -726,6 +730,8 @@ impl ServerConfig {
             timing_header: timing_header(&v)?,
             tracing: crate::tracing::server_tracing(&v)?,
             groups: server_groups(&v)?,
+            video_artifacts: crate::videos::video_artifacts_policy(&v)?,
+            video_callbacks: crate::videos::video_callbacks_policy(&v)?,
         })
     }
     /// ADR 0028 §11: the stall timeout this run uses, `flag` > the variable

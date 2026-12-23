@@ -1035,7 +1035,11 @@ async fn serve_server(
         keystone_router::videos::VideoService::new(
             Arc::new(Mutex::new(video_store)),
             video_artifacts,
-            keystone_router::videos::VideoServiceConfig::default(),
+            keystone_router::videos::VideoServiceConfig {
+                artifacts: config.video_artifacts.clone(),
+                callbacks: config.video_callbacks.clone(),
+                ..keystone_router::videos::VideoServiceConfig::default()
+            },
         )
         .map_err(|_| unavailable())?,
     );
