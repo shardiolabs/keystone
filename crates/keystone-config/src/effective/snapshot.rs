@@ -481,15 +481,18 @@ pub(super) fn declared_engine_config(
         Some(member) => member_facts(member)?,
     };
     // ADR 0014 amendment A20: an engine that keeps the checkpoint's tables on
-    // disk records the whole checkpoint and its tables; `weights_bytes` is
-    // what stays in memory, re-derived from them.
-    let (weights_bytes, disk_tables) = match memory.get("disk_tables") {
-        None => (weights_bytes, None),
+    // disk or stages them in host RAM on a discrete GPU records the whole
+    // checkpoint and its tables; `weights_bytes` is what stays in memory,
+    // re-derived from them.
+    let (weights_bytes, disk_tables, snapshot_host_staged_tables) = match memory.get("disk_tables")
+    {
+        None => (weights_bytes, None, false),
         Some(recorded) => {
-            let (whole, tables) = disk_table_facts(recorded)?;
+            let (whole, tables, host_staged) = disk_table_facts(recorded)?;
             (
                 member_of.map_or(Some(whole), |_| weights_bytes),
                 Some(tables),
+                host_staged,
             )
         }
     };
@@ -525,6 +528,8 @@ pub(super) fn declared_engine_config(
             layout,
             member_of,
             disk_tables,
+            legacy_no_host_staged_tables: !snapshot_host_staged_tables,
+            snapshot_host_staged_tables,
             gguf,
             // A stored revision keeps the rules it was accepted under.
             accepted_revision: true,
@@ -626,7 +631,7 @@ fn layout_facts(
 /// snapshot's `memory.disk_tables` records.
 fn disk_table_facts(
     recorded: &Value,
-) -> Result<(i64, keystone_domain::disk_tables::CheckpointTables), ConfigError> {
+) -> Result<(i64, keystone_domain::disk_tables::CheckpointTables, bool), ConfigError> {
     let bad = || invalid("snapshot.engine_config", "disk_tables invalid");
     let bytes = |value: &Value, key: &str| value.get(key).and_then(Value::as_i64).ok_or_else(bad);
     let whole = bytes(recorded, "checkpoint_weights_bytes")?;
@@ -641,10 +646,14 @@ fn disk_table_facts(
         sharded_bytes: bytes(tables, "sharded_bytes")?,
         resident_largest_layer_bytes: bytes(tables, "resident_largest_layer_bytes")?,
     };
+    let host_staged = match recorded.get("host_staged") {
+        None => false,
+        Some(val) => val.as_bool().ok_or_else(bad)?,
+    };
     if whole < 0 || !parsed.is_valid() {
         return Err(bad());
     }
-    Ok((whole, parsed))
+    Ok((whole, parsed, host_staged))
 }
 
 fn quantity(value: &Value, suffix: &str) -> Result<String, ConfigError> {

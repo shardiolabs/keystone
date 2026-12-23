@@ -462,14 +462,34 @@ pub fn default_residency(
     deep_park: bool,
     discrete: Option<(Option<i64>, i64)>,
 ) -> crate::effective::Residency {
+    default_residency_with_host_tables(deep_park, discrete, 0)
+}
+
+/// Like [`default_residency`], accounting for discrete host-staged tables
+/// (`host_tables` bytes kept resident in the `system` domain across `host_backed`
+/// and `deep` parks). Falls back from `host_backed` to `deep`, and from `deep`
+/// to `restart_only` when `host_tables > 0` does not fit the system parked limit.
+pub fn default_residency_with_host_tables(
+    deep_park: bool,
+    discrete: Option<(Option<i64>, i64)>,
+    host_tables: i64,
+) -> crate::effective::Residency {
     use crate::effective::{Residency, ENGINE_HOST_OVERHEAD_PLACEHOLDER_BYTES as OVERHEAD};
+    let host_tables = host_tables.max(0);
     match (deep_park, discrete) {
         (false, _) => Residency::RestartOnly,
         (true, Some((Some(weights), parked_limit)))
-            if crate::effective::host_backed_copy_bytes(weights).saturating_add(OVERHEAD)
+            if crate::effective::host_backed_copy_bytes(weights)
+                .saturating_add(OVERHEAD)
+                .saturating_add(host_tables)
                 <= parked_limit =>
         {
             Residency::HostBacked
+        }
+        (true, Some((_, parked_limit)))
+            if host_tables > 0 && OVERHEAD.saturating_add(host_tables) > parked_limit =>
+        {
+            Residency::RestartOnly
         }
         (true, _) => Residency::Deep,
     }

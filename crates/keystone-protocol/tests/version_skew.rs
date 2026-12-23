@@ -196,6 +196,7 @@ fn launch(digest: bool, startup: bool) -> MemberAction {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        host_staged_tables: false,
         kernel_build_policy: None,
     })
 }
@@ -437,6 +438,8 @@ fn every_post_baseline_field_names_its_capability() {
             KERNEL_BUILD_PHASE_V1,
             // ADR 0051: required opt-in Landlock filesystem confinement.
             ENGINE_ISOLATION_V1,
+            // Discrete-GPU host-RAM-staged PLE tables.
+            HOST_STAGED_TABLES,
         ]
         .contains(name)
         {

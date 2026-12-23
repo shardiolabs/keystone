@@ -616,6 +616,15 @@ async fn activate(
         ) {
             preflight(capabilities::VLLM_DEVICE_REQUEST_NO_FLOOR)?;
         }
+        if resolution
+            .effective
+            .engine_config
+            .memory()
+            .disk_tables
+            .is_some_and(|recorded| recorded.host_staged)
+        {
+            preflight(capabilities::HOST_STAGED_TABLES)?;
+        }
         if matches!(
             resolution.effective.engine_config.common().cuda_graphs,
             Some(CudaGraphs::Phases { .. })
@@ -1250,6 +1259,9 @@ fn launch_commands(
                     &effective.engine_config,
                     LaunchSettings::Vllm(settings) if settings.device_request_floor_pct == Some(0)
                 ),
+                host_staged_tables: memory
+                    .disk_tables
+                    .is_some_and(|recorded| recorded.host_staged),
                 // ADR 0049 §§3, 5, 6: attach build-phase policy per member when
                 // supported by both the engine family and the member host,
                 // carrying unresident commitments on that host and local rank share.

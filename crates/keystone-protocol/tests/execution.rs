@@ -214,6 +214,7 @@ fn group_member_launch(
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        host_staged_tables: false,
         kernel_build_policy: None,
     }
 }
@@ -259,6 +260,7 @@ fn single_host_launch_binds_local_resolution_and_retained_grant() {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        host_staged_tables: false,
         kernel_build_policy: None,
     });
     typed.identity.payload_digest = typed.canonical_digest();
@@ -483,6 +485,7 @@ fn launch_single() -> MemberCommand {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        host_staged_tables: false,
         kernel_build_policy: None,
     });
     typed.identity.payload_digest = typed.canonical_digest();
@@ -1038,6 +1041,24 @@ mod groups {
             Some("host_capability_missing:vllm_device_request_no_floor")
         );
         assert_eq!(refusal(false, &current, &wire), None);
+        let mut host_staged_action = launch(sample_group_plan(GroupEngine::Vllm));
+        let MemberAction::Launch { member, .. } = &mut host_staged_action else {
+            unreachable!()
+        };
+        member.host_staged_tables = true;
+        let older_no_ple: BTreeSet<String> = current
+            .iter()
+            .filter(|name| name.as_str() != keystone_protocol::capabilities::HOST_STAGED_TABLES)
+            .cloned()
+            .collect();
+        let host_staged_wire = command_with(host_staged_action).to_wire();
+        assert!(required(&host_staged_wire)
+            .contains(&keystone_protocol::capabilities::HOST_STAGED_TABLES));
+        assert_eq!(
+            refusal(false, &older_no_ple, &host_staged_wire).as_deref(),
+            Some("host_capability_missing:host_staged_tables")
+        );
+        assert_eq!(refusal(false, &current, &host_staged_wire), None);
         let prepare = command_with(MemberAction::Prepare(sample_group_plan(GroupEngine::Vllm)));
         assert_eq!(required(&prepare.to_wire()), [ENGINE_GROUPS]);
         assert_eq!(refusal(false, &older, &prepare.to_wire()), None);

@@ -85,6 +85,7 @@ fn plan(lmcache: Option<LmcacheGrant>) -> SingleLaunchPlan {
         devices: Vec::new(),
         unified_total_bytes: None,
         vllm_device_request_no_floor: false,
+        host_staged_tables: false,
         kernel_build_policy: None,
     }
 }
