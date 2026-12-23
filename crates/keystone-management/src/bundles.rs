@@ -2552,38 +2552,6 @@ async fn build_bundle_plan(
     };
 
     // Approvals comparison against selected profile (if present).
-    // Honor trailing-`*` globs in `approved_env` while never treating
-    // Keystone-owned names as approved (matching `keystone_config::engine_env`),
-    // and reject `..` components in `approved_paths` comparisons (note: portable
-    // bundle paths are relative whereas host `approved_paths` are absolute).
-    let env_approved = |approved: &BTreeSet<String>, name: &str| -> bool {
-        if keystone_config::engine_env::is_owned(name) {
-            return false;
-        }
-        approved.iter().any(|pat| {
-            if let Some(prefix) = pat.strip_suffix('*') {
-                name.starts_with(prefix)
-            } else {
-                pat == name
-            }
-        })
-    };
-    let path_approved = |approved: &BTreeSet<String>, candidate: &str| -> bool {
-        let cand_path = std::path::Path::new(candidate);
-        if cand_path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-        {
-            return false;
-        }
-        approved.iter().any(|root| {
-            let root_path = std::path::Path::new(root);
-            !root_path
-                .components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-                && (root == candidate || cand_path.starts_with(root_path))
-        })
-    };
     let missing_approvals = if let Some(prof) = selected_profile {
         let missing_options: Vec<&String> = locked_variant
             .derived_approvals
@@ -2871,5 +2839,68 @@ async fn evaluate_bundle_fit(
             "reason": "fit_unavailable",
             "limit": null,
         }),
+    }
+}
+
+/// Honor trailing-`*` globs in `approved_env` while never treating
+/// Keystone-owned names as approved (matching `keystone_config::engine_env`).
+fn env_approved(approved: &BTreeSet<String>, name: &str) -> bool {
+    if keystone_config::engine_env::is_owned(name) {
+        return false;
+    }
+    approved.iter().any(|pat| {
+        if let Some(prefix) = pat.strip_suffix('*') {
+            name.starts_with(prefix)
+        } else {
+            pat == name
+        }
+    })
+}
+
+/// Match `approved_paths` by exact string or clean directory prefix while
+/// rejecting `..` components on either side (note: portable bundle paths are
+/// relative whereas host `approved_paths` are absolute).
+fn path_approved(approved: &BTreeSet<String>, candidate: &str) -> bool {
+    let cand_path = std::path::Path::new(candidate);
+    if cand_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    approved.iter().any(|root| {
+        let root_path = std::path::Path::new(root);
+        !root_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+            && (root == candidate || cand_path.starts_with(root_path))
+    })
+}
+
+#[cfg(test)]
+mod approval_matching_tests {
+    use super::*;
+
+    #[test]
+    fn env_and_path_approval_matching_respects_owned_names_and_parent_dir() {
+        let envs: BTreeSet<String> = ["VLLM_*", "K*", "P*", "EXACT_VAR"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(env_approved(&envs, "VLLM_LOGGING_LEVEL"));
+        assert!(env_approved(&envs, "EXACT_VAR"));
+        assert!(!env_approved(&envs, "OTHER_VAR"));
+        // Keystone-owned names are never approved even under wide globs.
+        assert!(!env_approved(&envs, "KEYSTONE_TOKEN"));
+        assert!(!env_approved(&envs, "PATH"));
+
+        let paths: BTreeSet<String> = ["/opt/models", "models", "/bad/../root"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert!(path_approved(&paths, "/opt/models/qwen"));
+        assert!(path_approved(&paths, "models/sub"));
+        assert!(!path_approved(&paths, "models/../../etc/passwd"));
+        assert!(!path_approved(&paths, "/bad/../root/file"));
     }
 }

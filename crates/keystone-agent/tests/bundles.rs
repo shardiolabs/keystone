@@ -347,4 +347,21 @@ fn corrupt_retained_snapshot_recovers_on_reimport_and_fresh_staging_is_kept() {
         recovered.verified.lock.bundle_digest,
         initial.verified.lock.bundle_digest
     );
+
+    // 5. Entire snapshot directory deleted -> verify_and_read_snapshot reports
+    //    `bundle_snapshot_corrupt` (not `snapshot_io_error`), and re-import recovers.
+    fs::remove_dir_all(&snap_dir).unwrap();
+    let err = verify_and_read_snapshot(
+        &state,
+        &initial.snapshot_dir,
+        &initial.verified.lock.bundle_digest,
+        &initial.verified.lock.source,
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "bundle_snapshot_corrupt", "{}", err.message);
+    let recovered = write_immutable_snapshot(&state, &staged).expect("recover deleted snap dir");
+    assert_eq!(
+        recovered.verified.lock.bundle_digest,
+        initial.verified.lock.bundle_digest
+    );
 }

@@ -125,8 +125,12 @@ fn openat_dir(parent: &File, name: &str) -> Result<File, BundleError> {
         let err = io::Error::last_os_error();
         let code = if err.raw_os_error() == Some(libc::ELOOP) {
             "bundle_symlink_refused"
-        } else {
+        } else if err.kind() == io::ErrorKind::NotFound {
+            "not_found"
+        } else if err.raw_os_error() == Some(libc::ENOTDIR) {
             "unsafe_bundle_entry"
+        } else {
+            "local_source_unreadable"
         };
         return Err(BundleError::new(
             code,
@@ -1539,6 +1543,13 @@ fn sweep_stale_staging_dirs(snapshots_root: &Path) {
     }
 }
 
+/// Classify corruption errors that `write_immutable_snapshot` may safely
+/// recover from by replacing an existing content snapshot atomically.
+///
+/// Symlink/hardlink/type-substitution refusals (`bundle_symlink_refused`,
+/// `bundle_hardlink_refused`, `unsafe_bundle_entry`) and transient/permission
+/// I/O errors (`snapshot_io_error`, `local_source_unreadable`) stay fail-closed
+/// so tampering or transient I/O faults never silently delete state.
 fn is_recoverable_snapshot_corruption(err: &BundleError) -> bool {
     matches!(
         err.code,
@@ -1547,8 +1558,6 @@ fn is_recoverable_snapshot_corruption(err: &BundleError) -> bool {
             | "not_found"
             | "invalid_bundle"
             | "invalid_content_manifest"
-            | "unsafe_bundle_path"
-            | "unsafe_local_entry"
             | "bundle_manifest_too_large"
             | "bundle_payload_too_large"
             | "bundle_payload_too_many_files"
@@ -1558,13 +1567,14 @@ fn is_recoverable_snapshot_corruption(err: &BundleError) -> bool {
 fn map_snapshot_open_err(err: BundleError, context: String) -> BundleError {
     if matches!(
         err.code,
-        "not_found" | "unsafe_bundle_path" | "unsafe_local_entry"
+        "not_found" | "unsafe_bundle_entry" | "bundle_symlink_refused"
     ) {
         BundleError::new("bundle_snapshot_corrupt", context)
     } else {
         BundleError::new("snapshot_io_error", format!("{context}: {}", err.message))
     }
 }
+
 /// Verify `staged` bytes and persist them atomically into an immutable
 /// owner-protected content snapshot directory under
 /// `<state_dir>/bundles/snapshots/<hex>`.
@@ -1698,10 +1708,21 @@ pub fn verify_and_read_snapshot(
 ) -> Result<RetainedSnapshot, BundleError> {
     let hex = validate_snapshot_rel(snapshot_rel)?;
     // Walk `bundles` -> `snapshots` -> `<hex>` with O_NOFOLLOW at every component.
-    // Separate transient/permission I/O errors (`snapshot_io_error`) from
-    // missing or unsafe snapshot structure (`bundle_snapshot_corrupt`).
+    // A missing/unreadable state directory is an I/O error (`snapshot_io_error`);
+    // missing or non-directory snapshot entries under `state_dir` are
+    // `bundle_snapshot_corrupt` while EACCES/EIO stay `snapshot_io_error`.
     let state_fd = open_root_dir(state_dir).map_err(|e| {
-        map_snapshot_open_err(e, "state directory is unavailable or unsafe".to_owned())
+        if e.code == "bundle_symlink_refused" {
+            BundleError::new(
+                "bundle_snapshot_corrupt",
+                "state directory is a symlink and cannot safely host snapshots",
+            )
+        } else {
+            BundleError::new(
+                "snapshot_io_error",
+                format!("state directory is unavailable: {}", e.message),
+            )
+        }
     })?;
     let bundles_fd = openat_dir(&state_fd, "bundles").map_err(|e| {
         map_snapshot_open_err(
