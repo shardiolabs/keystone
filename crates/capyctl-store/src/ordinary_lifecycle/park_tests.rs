@@ -116,6 +116,12 @@ impl Lab {
 
     /// Start `fence` and bring it Ready at `now` with the group from `base`.
     fn ready(&self, fence: &DeploymentFence, now: i64, base: u32) {
+        let _ = self.ready_step(fence, now, base);
+    }
+
+    /// Start `fence`, bring it Ready at `now` with the group from `base`, and
+    /// return the completed initialize step id.
+    fn ready_step(&self, fence: &DeploymentFence, now: i64, base: u32) -> String {
         let accepted = self
             .store
             .accept_start(&self.session, fence, now, now + 100_000)
@@ -162,6 +168,7 @@ impl Lab {
                 2_000,
             )
             .unwrap();
+        accepted.step_id
     }
 
     fn arm(&self, step: &str, now: i64) -> ResidencyArm {
@@ -1961,6 +1968,123 @@ fn a_revision_stored_before_device_coverage_still_decodes_stops_and_is_replaced(
             3_000,
         )
         .unwrap();
+}
+
+// T18 T20 T33 (SPEC §§6.1, 10): an async local readiness probe started before
+// a park or stop is accepted must never reopen dispatch while that lifecycle
+// run is queued, running, or uncertain.
+#[test]
+fn reverify_local_dispatch_refuses_during_planned_armed_or_uncertain_park_or_stop() {
+    use super::recovery::RemoteReadinessEvidence;
+    use crate::dispatch::{DispatchError, DispatchRequest};
+    let lab = Lab::new(|_| {});
+    let a = lab.deploy("reverify-park-race", |_| {});
+    let init_step = lab.ready_step(&a, 1_000, 800);
+    let (binding_id, incarnation): (String, String) = lab
+        .store
+        .conn
+        .query_row(
+            "SELECT id, incarnation FROM runtime_bindings WHERE deployment_id=?1 AND state='live'",
+            [&a.deployment_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let probe = |at: i64| RemoteReadinessEvidence {
+        binding_id: binding_id.clone(),
+        incarnation: incarnation.clone(),
+        identities: group(800),
+        observed_at_ms: at,
+        receipt: "fresh probe".into(),
+    };
+
+    // 1. Planned park: reverify must refuse and keep dispatch closed.
+    let park = lab.park(&a, "park-race", 1_100);
+    assert!(!lab.instance(&a.deployment_id).1);
+    assert!(matches!(
+        lab.store
+            .reverify_local_dispatch(&lab.session, &init_step, &probe(1_120), 1_120),
+        Err(LifecycleError::Conflict)
+    ));
+    assert!(!lab.instance(&a.deployment_id).1);
+
+    // 2. Armed park: reverify must refuse, dispatch stays closed, and grant_dispatch fails.
+    assert!(matches!(
+        lab.arm(&park.step_id, 1_150),
+        ResidencyArm::New(_)
+    ));
+    assert!(matches!(
+        lab.store
+            .reverify_local_dispatch(&lab.session, &init_step, &probe(1_160), 1_160),
+        Err(LifecycleError::Conflict)
+    ));
+    assert!(!lab.instance(&a.deployment_id).1);
+    let generation = lab.instance(&a.deployment_id).2;
+    assert!(matches!(
+        lab.store.grant_dispatch(
+            &lab.session,
+            DispatchRequest {
+                deployment_id: &a.deployment_id,
+                revision: a.revision,
+                generation,
+                max_per_deployment: 2,
+                max_total: 4,
+            },
+        ),
+        Err(DispatchError::Closed)
+    ));
+
+    // 3. Uncertain park: reverify must still refuse and keep dispatch closed.
+    assert!(lab
+        .store
+        .mark_residency_uncertain(&lab.session, &park.step_id, "lost engine during park")
+        .unwrap());
+    assert!(matches!(
+        lab.store
+            .reverify_local_dispatch(&lab.session, &init_step, &probe(1_170), 1_170),
+        Err(LifecycleError::Conflict)
+    ));
+    assert!(!lab.instance(&a.deployment_id).1);
+
+    // 4. Ordinary stop: reverify must refuse while the stop run is open and keep dispatch closed.
+    let stop_dep = lab.deploy("reverify-stop-race", |_| {});
+    let stop_init = lab.ready_step(&stop_dep, 2_000, 900);
+    let (stop_binding_id, stop_incarnation): (String, String) = lab
+        .store
+        .conn
+        .query_row(
+            "SELECT id, incarnation FROM runtime_bindings WHERE deployment_id=?1 AND state='live'",
+            [&stop_dep.deployment_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    lab.store
+        .accept_ordinary_stop_command(
+            &lab.session,
+            "scheduler",
+            &stop_dep.deployment_id,
+            stop_dep.revision,
+            "ord-stop-1",
+            2_100,
+            62_100,
+        )
+        .unwrap();
+    assert!(!lab.instance(&stop_dep.deployment_id).1);
+    let stop_probe = RemoteReadinessEvidence {
+        binding_id: stop_binding_id,
+        incarnation: stop_incarnation,
+        identities: group(900),
+        observed_at_ms: 2_120,
+        receipt: "fresh probe".into(),
+    };
+    assert!(
+        matches!(
+            lab.store
+                .reverify_local_dispatch(&lab.session, &stop_init, &stop_probe, 2_120),
+            Err(LifecycleError::Conflict | LifecycleError::Stale)
+        ),
+        "ordinary stop must refuse reverify"
+    );
+    assert!(!lab.instance(&stop_dep.deployment_id).1);
 }
 
 // ADR 0031 §6: cancelling requests on custom engines.
