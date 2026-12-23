@@ -4,18 +4,23 @@ Rust controller for managing inference-engine deployments on hardware that canno
 keep all model weights resident. The primary audience is home users and prosumers
 running models on GPU machines they own.
 
-Current phase: 0.4.0 is the latest release, cut from `main` and continued on
-`release/0.4`. Work on `main` is for 0.5.0 and need not match what a release
-binary supports. 0.4.0 shipped asynchronous video generation for custom engines
-(`api: videos`, ADR 0053), `model.draft`, capability-probed `cache_salt`
-isolation, `ple_file` / lazy-mode disk tables / `--moe-cache-mib` sizing for
-llama.cpp, installation job settings in the role document and CLI flags, and
-source-built llama.cpp install prefix registration.
-0.3.0 shipped engine installation, desktop permissions, named inference keys,
-harness set-up (Pi, omp and OpenCode), the vLLM and SGLang offline switches and
-pre-launch source check, and the removal of TensorRT-LLM. The kernel build
-phase, held start, files-level engine isolation, the admission check and
-bundles remain for the next minor.
+Current phase: 0.5.6 is the latest release, cut from `release/0.5`. Work on
+`main` is for 0.6.0 (`0.6.0-dev`) and need not match what a release binary
+supports. 0.5.0 renamed the project to Shardio Keystone (`keystone`, ADR 0054)
+and aligned the web UI; 0.5.1–0.5.6 shipped container GPU inventory scoping,
+launch-time `cache_salt` checking for native TensorFold, fail-closed llama.cpp
+CUDA init, and cgroup v1/v2 CPU-quota thread bounding against host online CPUs.
+0.4.0 shipped asynchronous video generation for custom engines (`api: videos`,
+ADR 0053), `model.draft`, capability-probed `cache_salt` isolation, `ple_file`
+/ lazy-mode disk tables / `--moe-cache-mib` sizing for llama.cpp, installation
+job settings in the role document and CLI flags, and source-built llama.cpp
+install prefix registration. 0.3.0 shipped engine installation, desktop
+permissions, named inference keys, harness set-up (Pi, omp and OpenCode), the
+vLLM and SGLang offline switches and pre-launch source check, and the removal
+of TensorRT-LLM. The start-admission query (ADR 0048), held starts and explicit
+resume (ADR 0047), kernel-build phase (ADR 0049), opt-in Landlock `files`
+engine isolation (ADR 0051), and model bundles & registries including Web UI
+(ADR 0045 S5–S7) are now on `main` for 0.6.0.
 Live qualification of the core 0.2 features is still incomplete; CPU and
 Fake-engine tests are not qualification. TensorRT-LLM was removed for 0.3.0
 (owner decision 2026-12-03). Keep its saved profiles readable and removable;
