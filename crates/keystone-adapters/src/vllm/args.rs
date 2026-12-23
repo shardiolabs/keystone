@@ -64,6 +64,8 @@ pub struct PlanInputVllm {
     pub tool_call_parser: Option<String>,
     pub reasoning_parser: Option<String>,
     pub enable_auto_tool_choice: bool,
+    /// ADR 0057: opt-in `--scheduling-policy priority`.
+    pub priority_scheduling: bool,
     /// CPU-offload budget in bytes; rendered as whole GiB (vLLM's unit).
     /// Zero means "no offload flag" (Step 3, Spec §3).
     pub cpu_offload_bytes: i64,
@@ -613,6 +615,9 @@ fn typed_args(input: &PlanInputVllm) -> Vec<String> {
     // ADR 0024: names verified registered in vLLM 0.29.0 and 0.30.0.
     value("--tool-call-parser", input.tool_call_parser.clone());
     value("--reasoning-parser", input.reasoning_parser.clone());
+    if input.priority_scheduling {
+        value("--scheduling-policy", Some("priority".into()));
+    }
     for (flag, on) in [
         ("--enforce-eager", input.enforce_eager),
         ("--language-model-only", input.language_model_only),

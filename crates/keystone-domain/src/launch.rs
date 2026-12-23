@@ -53,7 +53,19 @@ pub enum LaunchSettings {
     Custom(CustomLaunchSettings),
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 impl LaunchSettings {
+    pub fn priority_scheduling(&self) -> bool {
+        match self {
+            Self::Vllm(settings) => settings.priority_scheduling,
+            Self::Sglang(settings) => settings.priority_scheduling,
+            Self::Tensorfold(_) | Self::Llamacpp(_) | Self::Custom(_) => false,
+        }
+    }
+
     pub fn common(&self) -> &CommonEngineSettings {
         match self {
             Self::Vllm(settings) => &settings.common,
@@ -328,6 +340,10 @@ pub struct VllmLaunchSettings {
     /// Derived, reserved: sleep (development) mode is on only where the host
     /// leaves deep parking enabled and the deployment parks (SPEC §6.2, §9.1).
     pub enable_sleep_mode: bool,
+    /// ADR 0057: opt-in engine priority scheduling (`--scheduling-policy priority`).
+    /// Omitted when false so existing frozen snapshots keep their exact identity.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub priority_scheduling: bool,
     /// ADR 0014 §6: ordinary engine arguments the deployment accepted, already
     /// checked against the reserved and sensitive lists.
     pub extra_args: Vec<String>,
@@ -412,6 +428,10 @@ pub struct SglangLaunchSettings {
     pub memory_saver: bool,
     pub cpu_weight_backup: bool,
     pub weight_restore: String,
+    /// ADR 0057: opt-in engine priority scheduling (`--enable-priority-scheduling`).
+    /// Omitted when false so existing frozen snapshots keep their exact identity.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub priority_scheduling: bool,
     pub extra_args: Vec<String>,
     pub provenance: BTreeMap<String, SettingSource>,
 }

@@ -123,7 +123,8 @@ _PARSER_SETTINGS = ("tool_call_parser", "reasoning_parser")
 # present only on a traced single launch; it turns on the reserved
 # `enable_trace`, `otlp_traces_endpoint` and `otlp_service_name`.
 _OPTIONAL_SETTINGS = _PARSER_SETTINGS + ("max_mamba_cache_size", "group", "draft_model_path",
-                                         "lmcache_config_file", "is_embedding", "trace_endpoint")
+                                         "lmcache_config_file", "is_embedding", "trace_endpoint",
+                                         "priority_scheduling")
 # ADR 0028 §10: a member's group object (crates/keystone-adapters/src/sglang/
 # args.rs `public_group`); `gloo_socket_ifname` only when the host resolved one.
 _GROUP_KEYS = ("tp_size", "pp_size", "nnodes", "node_rank", "dist_init_addr", "host_ip")
@@ -255,6 +256,8 @@ def _validate_settings(settings):
             _reject()
     if "is_embedding" in settings:
         _literal(settings["is_embedding"], True)
+    if "priority_scheduling" in settings:
+        _literal(settings["priority_scheduling"], True)
     if "lmcache_config_file" in settings:
         config = _text(settings["lmcache_config_file"], 4096)
         # ADR 0033 §2: one private server on one machine; never a group member.

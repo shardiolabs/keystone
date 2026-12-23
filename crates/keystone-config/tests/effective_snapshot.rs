@@ -114,3 +114,52 @@ fn a_revision_frozen_with_sglang_graphs_off_by_default_keeps_them_off() {
         .get("cuda_graphs")
         .is_none());
 }
+
+/// ADR 0057 (M-10): omitting `priority_scheduling` and explicitly setting it to
+/// `false` produce the same normalized snapshot and `recipe_fingerprint`; setting
+/// `true` changes the fingerprint and round-trips through `decode_effective_snapshot`.
+#[test]
+fn priority_scheduling_config_normalization_and_fingerprint_stability() {
+    for (engine_key, fixture) in [
+        ("vllm", include_str!("fixtures/effective-vllm-golden.json")),
+        (
+            "sglang",
+            include_str!("fixtures/effective-sglang-golden.json"),
+        ),
+    ] {
+        let source: Value = serde_json::from_str(fixture).unwrap();
+        let host = &source["input"]["host"];
+        let base_dep = source["input"]["deployment"].clone();
+        let base = resolve_effective(&base_dep, host).unwrap();
+        let base_json = serde_json::to_value(&base).unwrap();
+        assert!(
+            base_json["engine_config"]
+                .get("priority_scheduling")
+                .is_none(),
+            "{engine_key}: unset priority_scheduling must be omitted from snapshot"
+        );
+
+        let mut dep_false = base_dep.clone();
+        dep_false["engine_config"][engine_key] = json!({"priority_scheduling": false});
+        let eff_false = resolve_effective(&dep_false, host).unwrap();
+        assert_eq!(
+            eff_false.recipe_fingerprint, base.recipe_fingerprint,
+            "{engine_key}: explicit false must preserve recipe_fingerprint"
+        );
+
+        let mut dep_true = base_dep.clone();
+        dep_true["engine_config"][engine_key] = json!({"priority_scheduling": true});
+        let eff_true = resolve_effective(&dep_true, host).unwrap();
+        assert_ne!(
+            eff_true.recipe_fingerprint, base.recipe_fingerprint,
+            "{engine_key}: enabling priority_scheduling must change recipe_fingerprint"
+        );
+        let true_json = serde_json::to_value(&eff_true).unwrap();
+        assert_eq!(
+            true_json["engine_config"]["priority_scheduling"],
+            json!(true)
+        );
+        let decoded = decode_effective_snapshot(&true_json.to_string()).unwrap();
+        assert_eq!(decoded, eff_true);
+    }
+}

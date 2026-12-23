@@ -530,6 +530,13 @@ pub const KEYSTONE_REQUEST_ID_HEADER: &str = "x-keystone-request-id";
 /// SPEC §10, ADR 0036 §10 / ADR 0041 §3: original charged body length, consumed only by ingress.
 pub const BODY_BYTES_HEADER: &str = "x-keystone-body-bytes";
 
+/// ADR 0057: engine priority value sent for interactive traffic when priority scheduling is enabled.
+pub const INTERACTIVE_ENGINE_PRIORITY: i64 = 0;
+/// ADR 0057: engine priority value sent for batch traffic when priority scheduling is enabled.
+/// Set above SGLang's default preemption threshold (10, where preemption triggers on
+/// `priority_diff > threshold`) so interactive arrivals can preempt running batch work.
+pub const BATCH_ENGINE_PRIORITY: i64 = 100;
+
 /// Holds only service-selected endpoint, model, and inference authentication.
 /// Intentionally no Debug implementation: credentials must never be formatted.
 pub(crate) struct ChatHttp {
@@ -547,6 +554,8 @@ pub(crate) struct ChatHttp {
     /// ADR 0032 §1–§2: how a chat request carries the ID its sink names
     /// ([`ChatSink::request_id`]).
     request_ids: RequestIdLane,
+    /// ADR 0057: whether the target engine was launched with priority scheduling enabled.
+    priority_scheduling: bool,
 }
 
 /// ADR 0033 §5: the domain separator of [`effective_cache_salt`]. A new
@@ -667,6 +676,7 @@ impl ChatHttp {
             key,
             cache_salt,
             request_ids: RequestIdLane::Absent,
+            priority_scheduling: false,
             client: client.build().expect("static client configuration"),
         }
     }
@@ -674,6 +684,13 @@ impl ChatHttp {
     /// ADR 0032 §1–§2: carry Keystone's request ID on this lane as `lane` says.
     pub(crate) fn with_request_ids(mut self, lane: RequestIdLane) -> Self {
         self.request_ids = lane;
+        self
+    }
+
+    /// ADR 0057: enable engine-level priority field injection on direct launches
+    /// whose engine was started with priority scheduling enabled.
+    pub(crate) fn with_priority_scheduling(mut self, enabled: bool) -> Self {
+        self.priority_scheduling = enabled;
         self
     }
 
@@ -755,6 +772,10 @@ impl ChatSink for Collecting<'_> {
     /// ADR 0037 §6: and its trace headers.
     fn trace_headers(&self) -> Option<&crate::traits::TraceHeaders> {
         self.observer.trace_headers()
+    }
+    /// ADR 0057: and its scheduling priority.
+    fn priority(&self) -> crate::traits::RequestPriority {
+        self.observer.priority()
     }
     async fn send(&mut self, chunk: String) -> Result<(), DeliveryFailed> {
         self.observer.collected(&chunk);
@@ -1333,6 +1354,7 @@ impl ChatHttp {
         body: &InferenceRequest,
         usage: Usage,
         rid: Option<&Value>,
+        priority: Option<&Value>,
         apply: impl FnOnce(&[(&str, &Value)]) -> Result<T, serde_json::Error>,
     ) -> Result<T, AdapterError> {
         let salt = match (
@@ -1356,7 +1378,7 @@ impl ChatHttp {
         let model = json!(self.model);
         let stream = json!(true);
         let include_usage = json!({"include_usage": true});
-        let mut replace = [("model", &model); 5];
+        let mut replace = [("model", &model); 6];
         replace[1] = ("stream", &stream);
         let mut len = 2;
         if let Some(salt) = &salt {
@@ -1369,6 +1391,10 @@ impl ChatHttp {
         }
         if let Some(rid) = rid {
             replace[len] = ("rid", rid);
+            len += 1;
+        }
+        if let Some(priority) = priority {
+            replace[len] = ("priority", priority);
             len += 1;
         }
         apply(&replace[..len]).map_err(|_| AdapterError::UnsupportedCapability)
@@ -1419,9 +1445,25 @@ impl ChatHttp {
             ) => Some(id.as_str()),
             _ => None,
         };
-        let request = self.with_chat_replacements(body, usage, rid.as_ref(), |replace| {
-            body.encode_without(replace, &["store"])
-        })?;
+        let engine_priority = if self.priority_scheduling
+            && matches!(
+                self.request_ids,
+                RequestIdLane::Absent | RequestIdLane::Engine
+            ) {
+            Some(json!(match sink.priority() {
+                crate::traits::RequestPriority::Interactive => INTERACTIVE_ENGINE_PRIORITY,
+                crate::traits::RequestPriority::Batch => BATCH_ENGINE_PRIORITY,
+            }))
+        } else {
+            None
+        };
+        let request = self.with_chat_replacements(
+            body,
+            usage,
+            rid.as_ref(),
+            engine_priority.as_ref(),
+            |replace| body.encode_without(replace, &["store"]),
+        )?;
         let (response, _) = self
             .post(
                 &self.endpoint,
@@ -1893,7 +1935,7 @@ impl crate::traits::ChatForward for EngineForward {
                     Usage::Requested
                 };
                 self.0
-                    .with_chat_replacements(body, usage, None, |replace| {
+                    .with_chat_replacements(body, usage, None, None, |replace| {
                         body.encoded_len_without(replace, &["store"])
                     })?
             }
@@ -2000,8 +2042,22 @@ pub fn engine_forwarder_on(
     cache_salt: CacheSalt,
     request_ids: RequestIdLane,
 ) -> std::sync::Arc<dyn crate::traits::ChatForward> {
+    engine_forwarder_with_priority(base, model, key, cache_salt, request_ids, false)
+}
+
+/// ADR 0057: build an engine forwarder with explicit engine-level priority scheduling state.
+pub fn engine_forwarder_with_priority(
+    base: reqwest::Url,
+    model: String,
+    key: Option<String>,
+    cache_salt: CacheSalt,
+    request_ids: RequestIdLane,
+    priority_scheduling: bool,
+) -> std::sync::Arc<dyn crate::traits::ChatForward> {
     std::sync::Arc::new(EngineForward(
-        ChatHttp::new(base, model, key, cache_salt).with_request_ids(request_ids),
+        ChatHttp::new(base, model, key, cache_salt)
+            .with_request_ids(request_ids)
+            .with_priority_scheduling(priority_scheduling),
     ))
 }
 
@@ -5130,5 +5186,131 @@ pub(crate) mod tests {
                 "expected Uncertain for {raw:?}, got {err:?}"
             );
         }
+    }
+
+    /// ADR 0057 (M-10): direct engine lanes inject `priority` (0 interactive, 100 batch)
+    /// when `priority_scheduling` is enabled, omit it when disabled, and never inject it on
+    /// host ingress lanes (which forward priority via header).
+    #[tokio::test]
+    async fn priority_scheduling_injects_engine_priority_only_on_direct_enabled_launches() {
+        use crate::forward::{BATCH_ENGINE_PRIORITY, INTERACTIVE_ENGINE_PRIORITY};
+        use crate::traits::{ChatSink, DeliveryFailed};
+        use axum::response::IntoResponse;
+
+        struct PrioritySink {
+            prio: crate::traits::RequestPriority,
+        }
+        #[async_trait::async_trait]
+        impl ChatSink for PrioritySink {
+            fn priority(&self) -> crate::traits::RequestPriority {
+                self.prio
+            }
+            async fn send(&mut self, _chunk: String) -> Result<(), DeliveryFailed> {
+                Ok(())
+            }
+        }
+
+        let captured: std::sync::Arc<std::sync::Mutex<Vec<Value>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cap_clone = captured.clone();
+        let router = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |body: axum::body::Bytes| {
+                let cap = cap_clone.clone();
+                async move {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    cap.lock().unwrap().push(v);
+                    let sse = "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    (
+                        axum::http::StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        sse,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let url: reqwest::Url = format!("http://{addr}").parse().unwrap();
+        let request: InferenceRequest =
+            json!({"model": "public", "messages": [{"role": "user", "content": "hi"}]}).into();
+
+        // 1. Direct lane, priority_scheduling = true -> interactive=0, batch=100
+        let direct_on = crate::forward::engine_forwarder_with_priority(
+            url.clone(),
+            "m".into(),
+            None,
+            crate::forward::CacheSalt::Refused,
+            crate::forward::RequestIdLane::Engine,
+            true,
+        );
+        direct_on
+            .forward_chat_observed(
+                &request,
+                &mut PrioritySink {
+                    prio: crate::traits::RequestPriority::Interactive,
+                },
+            )
+            .await
+            .unwrap();
+        direct_on
+            .forward_chat_observed(
+                &request,
+                &mut PrioritySink {
+                    prio: crate::traits::RequestPriority::Batch,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 2. Direct lane, priority_scheduling = false -> omitted
+        let direct_off = crate::forward::engine_forwarder_with_priority(
+            url.clone(),
+            "m".into(),
+            None,
+            crate::forward::CacheSalt::Refused,
+            crate::forward::RequestIdLane::Absent,
+            false,
+        );
+        direct_off
+            .forward_chat_observed(
+                &request,
+                &mut PrioritySink {
+                    prio: crate::traits::RequestPriority::Batch,
+                },
+            )
+            .await
+            .unwrap();
+
+        // 3. Ingress lane, priority_scheduling = true -> omitted from JSON body
+        let ingress_on = crate::forward::engine_forwarder_with_priority(
+            url,
+            "m".into(),
+            None,
+            crate::forward::CacheSalt::Refused,
+            crate::forward::RequestIdLane::Ingress,
+            true,
+        );
+        ingress_on
+            .forward_chat_observed(
+                &request,
+                &mut PrioritySink {
+                    prio: crate::traits::RequestPriority::Batch,
+                },
+            )
+            .await
+            .unwrap();
+
+        let seen = captured.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(
+            seen[0].get("priority"),
+            Some(&json!(INTERACTIVE_ENGINE_PRIORITY))
+        );
+        assert_eq!(seen[1].get("priority"), Some(&json!(BATCH_ENGINE_PRIORITY)));
+        assert_eq!(seen[2].get("priority"), None);
+        assert_eq!(seen[3].get("priority"), None);
     }
 }

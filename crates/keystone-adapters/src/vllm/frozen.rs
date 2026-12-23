@@ -242,6 +242,7 @@ pub fn plan_from_effective(
         tool_call_parser,
         reasoning_parser,
         enable_auto_tool_choice,
+        priority_scheduling: settings.priority_scheduling,
         // Reserved: CPU offload and swap are not offered to deployments.
         cpu_offload_bytes: 0,
         // ADR 0014 §5: the KV cache is the deployment's declared or derived

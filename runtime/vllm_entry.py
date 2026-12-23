@@ -107,7 +107,7 @@ LOGGING_DESTINATIONS = ("log_config_file", "logging_config")
 # VLLM_TYPED_OPTIONS); an extra argument may not restate or reverse them.
 TYPED = ("dtype", "quantization", "kv_cache_dtype", "max_model_len", "max_num_seqs",
          "enforce_eager", "language_model_only", "trust_remote_code", "block_size",
-         "max_num_batched_tokens", "safetensors_load_strategy")
+         "max_num_batched_tokens", "safetensors_load_strategy", "scheduling_policy")
 # Whole families, matched on every destination the parser defines.
 RESERVED_FAMILIES = ("ssl_", "data_parallel_")
 # ADR 0014 §4: reserved while sleep mode is on, where keystone always renders

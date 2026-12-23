@@ -645,6 +645,16 @@ pub struct TraceHeaders {
     pub tracestate: Option<String>,
 }
 
+/// ADR 0057: router and engine scheduling priority class.
+///
+/// Interactive traffic is always admitted ahead of waiting batch traffic.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RequestPriority {
+    #[default]
+    Interactive,
+    Batch,
+}
+
 /// A bounded, backpressure-aware destination for one decoded payload.
 #[async_trait]
 pub trait ChatSink: Send {
@@ -666,6 +676,10 @@ pub trait ChatSink: Send {
     /// ADR 0037 §6: the trace headers this forward sends. `None` sends none.
     fn trace_headers(&self) -> Option<&TraceHeaders> {
         None
+    }
+    /// ADR 0057: request scheduling priority class.
+    fn priority(&self) -> RequestPriority {
+        RequestPriority::Interactive
     }
 }
 

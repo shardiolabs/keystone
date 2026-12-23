@@ -184,6 +184,7 @@ _TYPED_DESTINATIONS = frozenset({
     "disable_decode_cuda_graph", "cuda_graph_backend_prefill",
     "cuda_graph_backend_decode", "language_model_only", "trust_remote_code",
     "max_total_tokens", "chunked_prefill_size", "tokenizer_worker_num",
+    "enable_priority_scheduling", "schedule_low_priority_values_first",
 })
 _FORBIDDEN_EXTRA = frozenset({*_RESERVED_CONSTANT, *_RESERVED_VERSIONED,
                               *_RESERVED_BOUND, *_RESERVED_DUMP,
@@ -435,6 +436,12 @@ def typed_keywords(settings):
         keywords["speculative_draft_model_path"] = settings["draft_model_path"]
     if settings["language_model_only"]:
         keywords["language_model_only"] = True
+    if settings.get("priority_scheduling") is True:
+        keywords["enable_priority_scheduling"] = True
+        # Keystone injects lower integer priority values for interactive work (0)
+        # than batch work (10), matching vLLM's polarity; SGLang defaults to
+        # higher-first unless schedule_low_priority_values_first is explicitly True.
+        keywords["schedule_low_priority_values_first"] = True
     # ADR 0014 §2 / #236: SGLang 0.5.22 ExecGraph's independent
     # --disable-{prefill,decode}-cuda-graph switches and backend equivalents.
     for phase in disabled_graph_phases(settings["cuda_graphs"]):

@@ -142,6 +142,7 @@ impl keystone_controller::LifecyclePort for Authority {
                 request_abort: false,
                 engine_trace: false,
                 cache_salt_supported: false,
+                priority_scheduling: false,
             }),
         )
     }

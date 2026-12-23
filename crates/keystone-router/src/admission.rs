@@ -5,17 +5,114 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+pub use keystone_adapters::traits::RequestPriority;
+
 use crate::RouterDeps;
 
-/// SPEC §10 (T19): requests waiting for an in-flight slot of one deployment,
-/// served strictly in arrival order.
+/// ADR 0057: caller header selecting a scheduling priority class.
+///
+/// Accepted values (case-insensitive): `interactive`, `normal` (default),
+/// `batch`, `low`. Callers may lower priority to batch, never raise it above
+/// interactive.
+pub const PRIORITY_HEADER: &str = "x-keystone-priority";
+
+/// Parse the optional `X-Keystone-Priority` request header.
+pub fn parse_priority(
+    headers: &HeaderMap,
+) -> Result<RequestPriority, (StatusCode, Json<serde_json::Value>)> {
+    let mut values = headers.get_all(PRIORITY_HEADER).iter();
+    let Some(first) = values.next() else {
+        return Ok(RequestPriority::Interactive);
+    };
+    if values.next().is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "invalid_request",
+                "message": "X-Keystone-Priority must be a single value"
+            })),
+        ));
+    }
+    let raw = first.to_str().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "invalid_request",
+                "message": "X-Keystone-Priority must be valid ASCII"
+            })),
+        )
+    })?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "interactive" | "normal" => Ok(RequestPriority::Interactive),
+        "batch" | "low" => Ok(RequestPriority::Batch),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "code": "invalid_request",
+                "message": "X-Keystone-Priority must be one of: interactive, normal, batch, low"
+            })),
+        )),
+    }
+}
+
+/// SPEC §10 (T19) / ADR 0057: requests waiting for an in-flight slot of one
+/// deployment, prioritized into interactive ahead of batch, strictly FIFO
+/// within each tier.
 #[derive(Default)]
 struct SlotQueue {
-    /// Tickets of the requests waiting, oldest first.
-    waiting: std::collections::VecDeque<u64>,
+    /// Interactive tickets waiting, oldest first.
+    interactive: std::collections::VecDeque<u64>,
+    /// Batch/low-priority tickets waiting, oldest first.
+    batch: std::collections::VecDeque<u64>,
     next_ticket: u64,
-    /// Woken whenever a slot frees or the head of the queue changes.
+    /// Woken whenever a slot frees or the head of either queue changes.
     changed: Arc<tokio::sync::Notify>,
+}
+
+impl SlotQueue {
+    fn is_empty(&self) -> bool {
+        self.interactive.is_empty() && self.batch.is_empty()
+    }
+
+    fn total_len(&self) -> usize {
+        self.interactive.len() + self.batch.len()
+    }
+
+    fn push(&mut self, priority: RequestPriority, ticket: u64) {
+        match priority {
+            RequestPriority::Interactive => self.interactive.push_back(ticket),
+            RequestPriority::Batch => self.batch.push_back(ticket),
+        }
+    }
+
+    fn is_next(&self, priority: RequestPriority, ticket: u64) -> bool {
+        match priority {
+            RequestPriority::Interactive => self.interactive.front() == Some(&ticket),
+            RequestPriority::Batch => {
+                self.interactive.is_empty() && self.batch.front() == Some(&ticket)
+            }
+        }
+    }
+
+    fn pop_next(&mut self, priority: RequestPriority) {
+        match priority {
+            RequestPriority::Interactive => {
+                self.interactive.pop_front();
+            }
+            RequestPriority::Batch => {
+                self.batch.pop_front();
+            }
+        }
+    }
+
+    fn remove(&mut self, priority: RequestPriority, ticket: u64) {
+        match priority {
+            RequestPriority::Interactive => self.interactive.retain(|t| *t != ticket),
+            RequestPriority::Batch => self.batch.retain(|t| *t != ticket),
+        }
+    }
 }
 
 /// Per-process in-flight registry. Server-restart durability is NOT
@@ -97,34 +194,76 @@ impl InFlight {
 
     /// Requests waiting for an in-flight slot of `deployment` now.
     pub fn slot_waiters(&self, deployment: &str) -> usize {
-        self.slots().get(deployment).map_or(0, |q| q.waiting.len())
+        self.slots().get(deployment).map_or(0, SlotQueue::total_len)
+    }
+
+    /// ADR 0057: waiting slot counts split as `(interactive, batch)`.
+    pub fn slot_waiters_by_priority(&self, deployment: &str) -> (usize, usize) {
+        self.slots()
+            .get(deployment)
+            .map_or((0, 0), |q| (q.interactive.len(), q.batch.len()))
     }
 
     /// SPEC §10 (T19): take one in-flight slot of `deployment`, waiting in
-    /// arrival order until `deadline` when the bound is reached. A request
-    /// arriving while others wait queues behind them, so a fresh arrival never
-    /// bypasses one that has waited. `None` once the deadline passes; no
-    /// accounting was taken. Dropping the future leaves the queue.
+    /// arrival order until `deadline` when the bound is reached.
     pub async fn acquire_arc(
         self: &Arc<Self>,
         deployment: &str,
         max: usize,
         deadline: tokio::time::Instant,
     ) -> Option<StaticStreamGuard> {
+        self.acquire_arc_with_priority(deployment, max, deadline, RequestPriority::Interactive)
+            .await
+    }
+
+    /// ADR 0057: compute the effective concurrent-slot ceiling for `priority`.
+    /// Multi-slot deployments (`max >= 2`) reserve one slot of interactive
+    /// headroom so batch bursts cannot saturate every concurrent slot.
+    pub(crate) fn priority_max(max: usize, priority: RequestPriority) -> usize {
+        match priority {
+            RequestPriority::Interactive => max,
+            RequestPriority::Batch => {
+                if max >= 2 {
+                    max - 1
+                } else {
+                    max
+                }
+            }
+        }
+    }
+
+    /// ADR 0057: take one in-flight slot of `deployment` under `priority`.
+    /// Interactive traffic is served strictly ahead of queued batch traffic,
+    /// FIFO order is preserved within each priority tier, and multi-slot
+    /// deployments (`max >= 2`) reserve one slot of interactive headroom so
+    /// batch bursts cannot saturate every concurrent slot.
+    pub async fn acquire_arc_with_priority(
+        self: &Arc<Self>,
+        deployment: &str,
+        max: usize,
+        deadline: tokio::time::Instant,
+        priority: RequestPriority,
+    ) -> Option<StaticStreamGuard> {
+        let priority_max = Self::priority_max(max, priority);
         let (ticket, changed) = {
             let mut slots = self.slots();
             let queue = slots.entry(deployment.to_owned()).or_default();
-            if queue.waiting.is_empty() && self.try_increment(deployment, max) {
+            let can_fast_path = match priority {
+                RequestPriority::Interactive => queue.interactive.is_empty(),
+                RequestPriority::Batch => queue.is_empty(),
+            };
+            if can_fast_path && self.try_increment(deployment, priority_max) {
                 return Some(self.static_guard(deployment));
             }
             let ticket = queue.next_ticket;
             queue.next_ticket += 1;
-            queue.waiting.push_back(ticket);
+            queue.push(priority, ticket);
             (ticket, queue.changed.clone())
         };
         let mut place = Place {
             inflight: self,
             deployment,
+            priority,
             ticket,
             queued: true,
         };
@@ -136,8 +275,8 @@ impl InFlight {
             {
                 let mut slots = self.slots();
                 let queue = slots.entry(deployment.to_owned()).or_default();
-                if queue.waiting.front() == Some(&ticket) && self.try_increment(deployment, max) {
-                    queue.waiting.pop_front();
+                if queue.is_next(priority, ticket) && self.try_increment(deployment, priority_max) {
+                    queue.pop_next(priority);
                     place.queued = false;
                     // The next in line may fit too.
                     queue.changed.notify_waiters();
@@ -174,6 +313,7 @@ impl InFlight {
 struct Place<'a> {
     inflight: &'a InFlight,
     deployment: &'a str,
+    priority: RequestPriority,
     ticket: u64,
     queued: bool,
 }
@@ -185,7 +325,7 @@ impl Drop for Place<'_> {
         }
         let mut slots = self.inflight.slots();
         if let Some(queue) = slots.get_mut(self.deployment) {
-            queue.waiting.retain(|t| *t != self.ticket);
+            queue.remove(self.priority, self.ticket);
             queue.changed.notify_waiters();
         }
     }
@@ -257,12 +397,30 @@ impl InFlight {
         deployment: &str,
         max: usize,
     ) -> Option<StaticStreamGuard> {
-        // SPEC §10 (T19): never ahead of a request already waiting for a slot.
+        self.try_guard_arc_with_priority(deployment, max, RequestPriority::Interactive)
+    }
+
+    /// ADR 0057: priority-aware fast path. Interactive traffic may enter as
+    /// long as no interactive request is already queued (jumping ahead of batch
+    /// waiters); batch traffic enters immediately only when both queues are empty.
+    pub fn try_guard_arc_with_priority(
+        self: &Arc<Self>,
+        deployment: &str,
+        max: usize,
+        priority: RequestPriority,
+    ) -> Option<StaticStreamGuard> {
+        // SPEC §10 (T19): never ahead of a same-or-higher priority waiter.
         let slots = self.slots();
-        if slots.get(deployment).is_some_and(|q| !q.waiting.is_empty()) {
+        let blocked = match priority {
+            RequestPriority::Interactive => slots
+                .get(deployment)
+                .is_some_and(|q| !q.interactive.is_empty()),
+            RequestPriority::Batch => slots.get(deployment).is_some_and(|q| !q.is_empty()),
+        };
+        if blocked {
             return None;
         }
-        if self.try_increment(deployment, max) {
+        if self.try_increment(deployment, Self::priority_max(max, priority)) {
             Some(StaticStreamGuard {
                 inflight: self.clone(),
                 deployment: deployment.to_string(),

@@ -882,3 +882,35 @@ fn request_and_output_logging_cannot_be_enabled() {
         );
     }
 }
+
+/// ADR 0057 (M-10): `priority_scheduling: true` renders `--scheduling-policy priority`
+/// after the user-args marker; unset/false renders nothing.
+#[test]
+fn priority_scheduling_renders_scheduling_policy_priority_only_when_enabled() {
+    let mut off = plan();
+    off.priority_scheduling = false;
+    let cmd_off = render_command(&off).unwrap();
+    assert!(
+        !cmd_off.argv.contains(&"--scheduling-policy".to_string()),
+        "priority_scheduling=false must not render --scheduling-policy"
+    );
+
+    let mut on = plan();
+    on.priority_scheduling = true;
+    let cmd_on = render_command(&on).unwrap();
+    let marker = cmd_on
+        .argv
+        .iter()
+        .position(|a| a == USER_ARGS_MARKER)
+        .unwrap();
+    assert_flag(&cmd_on, "--scheduling-policy", "priority");
+    let pos = cmd_on
+        .argv
+        .iter()
+        .position(|a| a == "--scheduling-policy")
+        .unwrap();
+    assert!(
+        pos > marker,
+        "--scheduling-policy must follow USER_ARGS_MARKER"
+    );
+}

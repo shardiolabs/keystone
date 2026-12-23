@@ -192,6 +192,8 @@ pub struct App {
     /// ADR 0053: asynchronous video generation service shared across inference
     /// listener modes and playground.
     video_service: Arc<keystone_router::videos::VideoService>,
+    /// ADR 0057: standalone batch inference and file staging service.
+    batch_service: Arc<keystone_router::batches::BatchService>,
     management: axum::Router,
     /// ADR 0040 §12: one shutdown gate for inference and playground work.
     admission: Arc<crate::shutdown::Admission>,
@@ -325,12 +327,13 @@ impl App {
             .set(crate::exposure::listener_view(bind, auth));
         match auth {
             InferenceAuth::ApiKey => self.router.clone(),
-            InferenceAuth::None => keystone_router::serve_router_with_videos(
+            InferenceAuth::None => keystone_router::serve_router_with_services(
                 keystone_router::RouterDeps {
                     inference_keys: None,
                     ..self.deps.clone()
                 },
-                self.video_service.clone(),
+                Some(self.video_service.clone()),
+                Some(self.batch_service.clone()),
             ),
         }
     }
@@ -377,6 +380,7 @@ impl App {
             router,
             management,
             video_service,
+            batch_service,
             store,
             ..
         } = self;
@@ -385,9 +389,13 @@ impl App {
         // switcher's follow-ups, then the coordinator's worker. Drop all
         // secondary SQLite handles before the coordinator closes so SQLite
         // checkpoints the WAL cleanly on graceful stop.
+        batch_service
+            .shutdown(std::time::Duration::from_secs(2))
+            .await;
         drop(router);
         drop(management);
         drop(video_service);
+        drop(batch_service);
         drop(store);
         supervision
             .join(crate::shutdown::SUPERVISION_JOIN_BOUND)
@@ -2961,7 +2969,7 @@ async fn start_standalone_in(
             video_artifacts,
             keystone_router::videos::VideoServiceConfig {
                 artifacts: video_artifacts_policy,
-                callbacks: video_callbacks_policy,
+                callbacks: video_callbacks_policy.clone(),
                 ..keystone_router::videos::VideoServiceConfig::default()
             },
         )
@@ -2970,17 +2978,43 @@ async fn start_standalone_in(
         })?,
     );
     supervision.supervise(video_service.spawn_sweeper_until(supervision.cancel_signal()));
-    let router = keystone_router::serve_router_with_videos(deps.clone(), video_service.clone());
+    // ADR 0057: standalone batch inference and file staging (`/v1/files`, `/v1/batches`).
+    let batch_store = keystone_store::Store::open(&db_path)
+        .map_err(|error| StartError::Deploy(format!("batch job store unavailable: {error}")))?;
+    let batch_files = keystone_store::batch_files::BatchFileStore::open(
+        server_dir.join("batch_files"),
+    )
+    .map_err(|error| StartError::Deploy(format!("batch file store unavailable: {error}")))?;
+    let batch_service = Arc::new(
+        keystone_router::batches::BatchService::new(
+            Arc::new(std::sync::Mutex::new(batch_store)),
+            batch_files,
+            keystone_router::batches::BatchServiceConfig {
+                callbacks: video_callbacks_policy,
+                ..keystone_router::batches::BatchServiceConfig::default()
+            },
+        )
+        .map_err(|error| {
+            StartError::Deploy(format!("batch service failed to initialize: {error}"))
+        })?,
+    );
+    supervision.supervise(batch_service.spawn_sweeper_until(supervision.cancel_signal()));
+    let router = keystone_router::serve_router_with_services(
+        deps.clone(),
+        Some(video_service.clone()),
+        Some(batch_service.clone()),
+    );
     // ADR 0040 §12 / KTD13: share lifecycle, wake joins and metrics, but
     // never resolve an inference credential on behalf of the browser.
     let admission = crate::shutdown::Admission::new();
     let playground = keystone_management::playground::router(admission.gate(
-        keystone_router::serve_router_with_videos(
+        keystone_router::serve_router_with_services(
             keystone_router::RouterDeps {
                 inference_keys: None,
                 ..deps.clone()
             },
-            video_service.clone(),
+            Some(video_service.clone()),
+            Some(batch_service.clone()),
         ),
     ));
     // ADR 0040 §2: every management route is authorized at one point.
@@ -3160,6 +3194,7 @@ async fn start_standalone_in(
         gpu_shape,
         router,
         video_service,
+        batch_service,
         management,
         admission,
         deps,

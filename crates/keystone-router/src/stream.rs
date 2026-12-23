@@ -187,6 +187,8 @@ pub(crate) struct ProgressOnly {
     request_id: Option<String>,
     /// ADR 0037 §6: the trace headers, on a lane that carries them only.
     trace: Option<keystone_adapters::traits::TraceHeaders>,
+    /// ADR 0057: scheduling priority carried to capable engines.
+    priority: keystone_adapters::traits::RequestPriority,
     /// ADR 0032 §3: set at a cut on a capable lane; from then on the response
     /// read after the abort is discarded and records nothing.
     discard: Arc<std::sync::atomic::AtomicBool>,
@@ -199,8 +201,18 @@ impl ProgressOnly {
             generated: None,
             request_id: None,
             trace: None,
+            priority: keystone_adapters::traits::RequestPriority::Interactive,
             discard: Arc::default(),
         }
+    }
+
+    /// ADR 0057: set the scheduling priority carried to capable engines.
+    pub(crate) fn with_priority(
+        mut self,
+        priority: keystone_adapters::traits::RequestPriority,
+    ) -> Self {
+        self.priority = priority;
+        self
     }
 
     /// ADR 0032 §1: name `request_id` to the forwarder (a capable lane's).
@@ -237,6 +249,10 @@ impl ChatSink for ProgressOnly {
 
     fn trace_headers(&self) -> Option<&keystone_adapters::traits::TraceHeaders> {
         self.trace.as_ref()
+    }
+
+    fn priority(&self) -> keystone_adapters::traits::RequestPriority {
+        self.priority
     }
 
     fn progressed(&mut self) {
@@ -282,6 +298,8 @@ struct ResponseSink {
     /// ADR 0037 §5: the stream's token counts and finish reasons, read only
     /// when the request is traced (§14: off costs nothing).
     usage: Option<crate::trace::Usage>,
+    /// ADR 0057: scheduling priority carried to capable engines.
+    priority: keystone_adapters::traits::RequestPriority,
     /// ADR 0032 §3: set when a stream on a capable lane is cut, by the router
     /// or by this sink's own failed delivery. From then on nothing more
     /// reaches the client, and what the forward reads is discarded.
@@ -324,6 +342,10 @@ impl ChatSink for ResponseSink {
 
     fn trace_headers(&self) -> Option<&keystone_adapters::traits::TraceHeaders> {
         self.trace.as_ref()
+    }
+
+    fn priority(&self) -> keystone_adapters::traits::RequestPriority {
+        self.priority
     }
 
     fn progressed(&mut self) {
@@ -610,11 +632,32 @@ pub fn stream_planned(
 /// `bounds` (SPEC §10).
 pub fn stream_planned_timed(
     first: crate::balance::Attempt,
+    plan: Option<crate::balance::Plan>,
+    body: keystone_adapters::request::InferenceRequest,
+    guard: StaticStreamGuard,
+    timing: crate::timing::RequestTiming,
+    bounds: StreamBounds,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    stream_planned_timed_with_priority(
+        first,
+        plan,
+        body,
+        guard,
+        timing,
+        bounds,
+        keystone_adapters::traits::RequestPriority::Interactive,
+    )
+}
+
+/// ADR 0057: as [`stream_planned_timed`], carrying `priority` to capable engines.
+pub fn stream_planned_timed_with_priority(
+    first: crate::balance::Attempt,
     mut plan: Option<crate::balance::Plan>,
     body: keystone_adapters::request::InferenceRequest,
     guard: StaticStreamGuard,
     timing: crate::timing::RequestTiming,
     bounds: StreamBounds,
+    priority: keystone_adapters::traits::RequestPriority,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(16);
     // ADR 0032 §3: a cut on a capable lane ends the client's stream at once
@@ -640,6 +683,7 @@ pub fn stream_planned_timed(
             request_id: None,
             trace: None,
             usage: None,
+            priority,
             cut: cut.clone(),
         };
         let mut attempt = first;

@@ -158,7 +158,8 @@ fn native_dimensions(
 /// bytes arrive; or the error given before any byte (a refusal before
 /// forwarding, `engine_rejected`, `engine_error`). `received` is when it
 /// arrived, `body_bytes` its size, `ids` its request IDs (SPEC §10).
-pub(crate) async fn dispatch(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_with_priority(
     deps: &RouterDeps,
     model: &str,
     body: keystone_adapters::request::InferenceRequest,
@@ -166,8 +167,9 @@ pub(crate) async fn dispatch(
     received: tokio::time::Instant,
     mut timing: RequestTiming,
     ids: Arc<RequestIds>,
+    priority: crate::admission::RequestPriority,
 ) -> Result<axum::response::Response, Refusal> {
-    let (deployment, guard, view) = crate::chat::admit_timed(
+    let (deployment, guard, view) = crate::chat::admit_timed_with_priority(
         deps,
         Endpoint::Embeddings,
         model,
@@ -175,6 +177,7 @@ pub(crate) async fn dispatch(
         received,
         &mut timing,
         &ids,
+        priority,
     )
     .await?;
     // ADR 0013 §10 (I3): choose an instance and open its lease. Nothing has

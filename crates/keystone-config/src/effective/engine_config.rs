@@ -460,6 +460,9 @@ struct RawVllmFields {
     tool_call_parser: Option<String>,
     #[serde(default)]
     reasoning_parser: Option<String>,
+    // ADR 0057: opt-in `--scheduling-policy priority`.
+    #[serde(default)]
+    priority_scheduling: Option<bool>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -476,6 +479,9 @@ struct RawSglangFields {
     tool_call_parser: Option<String>,
     #[serde(default)]
     reasoning_parser: Option<String>,
+    // ADR 0057: opt-in `--enable-priority-scheduling`.
+    #[serde(default)]
+    priority_scheduling: Option<bool>,
 }
 
 #[derive(Clone, Default, Deserialize)]
@@ -1664,7 +1670,7 @@ pub(super) fn normalize_engine_config(
     let vllm = raw.vllm.clone().unwrap_or_default();
     let sglang = raw.sglang.clone().unwrap_or_default();
     let tensorfold = raw.tensorfold.clone().unwrap_or_default();
-    let declared: [(&str, bool); 16] = [
+    let declared: [(&str, bool); 18] = [
         ("dtype", raw.dtype.is_some()),
         ("quantization", raw.quantization.is_some()),
         ("kv_cache_dtype", raw.kv_cache_dtype.is_some()),
@@ -1685,6 +1691,10 @@ pub(super) fn normalize_engine_config(
             "vllm.safetensors_load_strategy",
             vllm.safetensors_load_strategy.is_some(),
         ),
+        (
+            "vllm.priority_scheduling",
+            vllm.priority_scheduling.is_some(),
+        ),
         ("sglang.max_total_tokens", sglang.max_total_tokens.is_some()),
         (
             "sglang.chunked_prefill_size",
@@ -1693,6 +1703,10 @@ pub(super) fn normalize_engine_config(
         (
             "sglang.tokenizer_workers",
             sglang.tokenizer_workers.is_some(),
+        ),
+        (
+            "sglang.priority_scheduling",
+            sglang.priority_scheduling.is_some(),
         ),
         ("tensorfold.max_tokens", tensorfold.max_tokens.is_some()),
         ("tensorfold.thinking", tensorfold.thinking.is_some()),
@@ -2461,6 +2475,7 @@ pub(super) fn normalize_engine_config(
                 tool_call_parser,
                 reasoning_parser,
                 enable_sleep_mode: sleep_mode,
+                priority_scheduling: vllm.priority_scheduling.unwrap_or(false),
                 extra_args,
                 provenance,
             })
@@ -2525,6 +2540,7 @@ pub(super) fn normalize_engine_config(
                 memory_saver,
                 cpu_weight_backup,
                 weight_restore: weight_restore.into(),
+                priority_scheduling: sglang.priority_scheduling.unwrap_or(false),
                 extra_args,
                 provenance,
             })
@@ -2602,13 +2618,22 @@ pub(super) fn declared_engine_config(raw: &RawEngineConfig) -> Result<Value, Con
             if let Some(strategy) = v.safetensors_load_strategy {
                 block["safetensors_load_strategy"] = serde_json::json!(strategy);
             }
+            if v.priority_scheduling == Some(true) {
+                block["priority_scheduling"] = serde_json::json!(true);
+            }
             block
         }),
-        "sglang": raw.sglang.as_ref().map(|s| with_parsers(serde_json::json!({
-            "max_total_tokens": s.max_total_tokens,
-            "chunked_prefill_size": s.chunked_prefill_size,
-            "tokenizer_workers": s.tokenizer_workers,
-        }), &s.tool_call_parser, &s.reasoning_parser)),
+        "sglang": raw.sglang.as_ref().map(|s| {
+            let mut block = with_parsers(serde_json::json!({
+                "max_total_tokens": s.max_total_tokens,
+                "chunked_prefill_size": s.chunked_prefill_size,
+                "tokenizer_workers": s.tokenizer_workers,
+            }), &s.tool_call_parser, &s.reasoning_parser);
+            if s.priority_scheduling == Some(true) {
+                block["priority_scheduling"] = serde_json::json!(true);
+            }
+            block
+        }),
         "tensorfold": raw.tensorfold.as_ref().map(|t| serde_json::json!({
             "max_tokens": t.max_tokens, "thinking": t.thinking,
         })),

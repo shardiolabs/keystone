@@ -206,6 +206,7 @@ fn frozen_restoring(endpoint: String, executable: &str, weight_restore: &str) ->
             memory_saver: true,
             cpu_weight_backup: false,
             weight_restore: weight_restore.into(),
+            priority_scheduling: false,
             extra_args: Vec::new(),
             provenance: Default::default(),
         },

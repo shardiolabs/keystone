@@ -206,6 +206,7 @@ fn frozen_with(endpoint: String, weight_restore: &str) -> NativeLaunch {
             memory_saver: true,
             cpu_weight_backup: false,
             weight_restore: weight_restore.into(),
+            priority_scheduling: false,
             extra_args: Vec::new(),
             provenance: Default::default(),
         },

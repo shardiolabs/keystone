@@ -93,36 +93,37 @@ impl CallbackEvent {
     }
 }
 
-/// Deliver a terminal job callback asynchronously with DNS-pinned IP validation,
-/// no redirects, bounded timeout, optional HMAC-SHA256 signature, and bounded
-/// retries. Updates the job's `callback_status` in SQLite.
-pub async fn deliver(
-    store: Arc<Mutex<Store>>,
+/// Deliver an arbitrary status-only JSON callback payload using the exact
+/// SSRF-hardened, DNS-pinned, HMAC-signed egress policy. Invokes `on_update`
+/// after each retryable failure and on terminal delivery outcome.
+pub(crate) async fn deliver_raw<F>(
     policy: VideoCallbacksPolicy,
     signing_secret: Option<String>,
-    event: CallbackEvent,
+    callback_url: String,
+    body: Vec<u8>,
     backoff_base: Duration,
-) {
-    let validated = match validate_callback_url(&event.callback_url, &policy) {
+    mut on_update: F,
+) where
+    F: FnMut(CallbackStatus, u32, Option<u16>) + Send,
+{
+    let validated = match validate_callback_url(&callback_url, &policy) {
         Ok(v) => v,
         Err(_) => {
-            record_status(&store, &event.job_id, CallbackStatus::Failed, 1, None);
+            on_update(CallbackStatus::Failed, 1, None);
             return;
         }
     };
     let Ok(url) = reqwest::Url::parse(&validated.raw) else {
-        record_status(&store, &event.job_id, CallbackStatus::Failed, 1, None);
+        on_update(CallbackStatus::Failed, 1, None);
         return;
     };
     let resolved_secret = if let Some(secret) = signing_secret.filter(|s| !s.is_empty()) {
         Some(secret)
     } else if let Some(path) = policy.signing_secret_file.as_deref() {
-        // ADR 0053 §7: configured webhook signing must fail closed; never send
-        // an unsigned callback when `signing_secret_file` is unreadable or unsafe.
         match load_signing_secret_file(path) {
             Ok(secret) => Some(secret),
             Err(_) => {
-                record_status(&store, &event.job_id, CallbackStatus::Failed, 1, None);
+                on_update(CallbackStatus::Failed, 1, None);
                 return;
             }
         }
@@ -130,7 +131,6 @@ pub async fn deliver(
         None
     };
 
-    let body = event.payload_bytes();
     let max_attempts = policy.max_attempts.max(1);
     let timeout = Duration::from_secs(policy.timeout_seconds.max(1));
     let mut last_status_code: Option<u16> = None;
@@ -148,25 +148,13 @@ pub async fn deliver(
         .await
         {
             Ok(code) => {
-                record_status(
-                    &store,
-                    &event.job_id,
-                    CallbackStatus::Delivered,
-                    attempt,
-                    Some(code),
-                );
+                on_update(CallbackStatus::Delivered, attempt, Some(code));
                 return;
             }
             Err(status_code) => {
                 last_status_code = status_code;
                 if attempt < max_attempts {
-                    record_status(
-                        &store,
-                        &event.job_id,
-                        CallbackStatus::Pending,
-                        attempt,
-                        last_status_code,
-                    );
+                    on_update(CallbackStatus::Pending, attempt, last_status_code);
                     let shift = (attempt - 1).min(5);
                     let delay = backoff_base.saturating_mul(1u32 << shift);
                     tokio::time::sleep(delay).await;
@@ -175,13 +163,33 @@ pub async fn deliver(
         }
     }
 
-    record_status(
-        &store,
-        &event.job_id,
-        CallbackStatus::Failed,
-        max_attempts,
-        last_status_code,
-    );
+    on_update(CallbackStatus::Failed, max_attempts, last_status_code);
+}
+
+/// Deliver a terminal job callback asynchronously with DNS-pinned IP validation,
+/// no redirects, bounded timeout, optional HMAC-SHA256 signature, and bounded
+/// retries. Updates the job's `callback_status` in SQLite.
+pub async fn deliver(
+    store: Arc<Mutex<Store>>,
+    policy: VideoCallbacksPolicy,
+    signing_secret: Option<String>,
+    event: CallbackEvent,
+    backoff_base: Duration,
+) {
+    let job_id = event.job_id.clone();
+    let callback_url = event.callback_url.clone();
+    let body = event.payload_bytes();
+    deliver_raw(
+        policy,
+        signing_secret,
+        callback_url,
+        body,
+        backoff_base,
+        |status, attempts, code| {
+            record_status(&store, &job_id, status, attempts, code);
+        },
+    )
+    .await;
 }
 
 async fn send_once(

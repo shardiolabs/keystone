@@ -483,6 +483,8 @@ const VLLM_TYPED_OPTIONS: &[(&str, &str)] = &[
         "--safetensors-load-strategy",
         "vllm.safetensors_load_strategy",
     ),
+    // ADR 0057: opt-in priority scheduling.
+    ("--scheduling-policy", "vllm.priority_scheduling"),
 ];
 const SGLANG_TYPED_OPTIONS: &[(&str, &str)] = &[
     ("--dtype", "dtype"),
@@ -504,6 +506,12 @@ const SGLANG_TYPED_OPTIONS: &[(&str, &str)] = &[
     ("--max-total-tokens", "sglang.max_total_tokens"),
     ("--chunked-prefill-size", "sglang.chunked_prefill_size"),
     ("--tokenizer-worker-num", "sglang.tokenizer_workers"),
+    // ADR 0057: opt-in priority scheduling (keeps lower-value-first polarity aligned).
+    ("--enable-priority-scheduling", "sglang.priority_scheduling"),
+    (
+        "--schedule-low-priority-values-first",
+        "sglang.priority_scheduling",
+    ),
 ];
 
 /// ADR 0014 §8 (owner decision Q10): why an option needs named host approval.

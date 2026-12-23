@@ -14,6 +14,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use keystone_adapters::traits::RequestPriority;
+
 /// Bounds on waiting requests. Defaults are the host queue policy's defaults
 /// (`resource_policy.queue`, SPEC §16.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -57,8 +59,11 @@ pub enum WaitRefusal {
 #[derive(Default)]
 struct Counts {
     per: HashMap<String, usize>,
+    per_batch: HashMap<String, usize>,
     total: usize,
+    total_batch: usize,
     bytes: usize,
+    bytes_batch: usize,
 }
 
 /// The router's waiting requests.
@@ -120,11 +125,51 @@ impl WaitQueue {
         deployment: &str,
         bytes: usize,
     ) -> Result<WaitTicket, WaitRefusal> {
+        self.enter_with_priority(deployment, bytes, RequestPriority::Interactive)
+    }
+
+    /// ADR 0057: admit one waiting request under `priority`. Batch waiters are
+    /// capped at half the waiting pool (when the bound is at least 2) so a
+    /// burst of background batch work cannot exhaust interactive wait slots.
+    pub fn enter_with_priority(
+        self: &Arc<Self>,
+        deployment: &str,
+        bytes: usize,
+        priority: RequestPriority,
+    ) -> Result<WaitTicket, WaitRefusal> {
         let limits = self.limits();
         let mut counts = self.lock();
         let here = counts.per.get(deployment).copied().unwrap_or(0);
         if here >= limits.max_pending_per_deployment || counts.total >= limits.max_pending_total {
             return Err(WaitRefusal::Full);
+        }
+        if priority == RequestPriority::Batch {
+            let batch_per_cap = if limits.max_pending_per_deployment >= 2 {
+                limits.max_pending_per_deployment / 2
+            } else {
+                limits.max_pending_per_deployment
+            };
+            let batch_total_cap = if limits.max_pending_total >= 2 {
+                limits.max_pending_total / 2
+            } else {
+                limits.max_pending_total
+            };
+            let here_batch = counts.per_batch.get(deployment).copied().unwrap_or(0);
+            if here_batch >= batch_per_cap || counts.total_batch >= batch_total_cap {
+                return Err(WaitRefusal::Full);
+            }
+            let batch_bytes_cap = if limits.max_buffered_bytes_total >= 2 {
+                limits.max_buffered_bytes_total / 2
+            } else {
+                limits.max_buffered_bytes_total
+            };
+            if counts
+                .bytes_batch
+                .checked_add(bytes)
+                .is_none_or(|b| b > batch_bytes_cap)
+            {
+                return Err(WaitRefusal::Bytes);
+            }
         }
         if counts
             .bytes
@@ -135,10 +180,16 @@ impl WaitQueue {
         }
         *counts.per.entry(deployment.to_owned()).or_default() += 1;
         counts.total += 1;
+        if priority == RequestPriority::Batch {
+            *counts.per_batch.entry(deployment.to_owned()).or_default() += 1;
+            counts.total_batch += 1;
+            counts.bytes_batch += bytes;
+        }
         counts.bytes += bytes;
         Ok(WaitTicket {
             queue: self.clone(),
             deployment: deployment.to_owned(),
+            priority,
             bytes,
         })
     }
@@ -148,6 +199,7 @@ impl WaitQueue {
 pub struct WaitTicket {
     queue: Arc<WaitQueue>,
     deployment: String,
+    priority: RequestPriority,
     bytes: usize,
 }
 
@@ -161,6 +213,16 @@ impl Drop for WaitTicket {
             }
         }
         counts.total = counts.total.saturating_sub(1);
+        if self.priority == RequestPriority::Batch {
+            if let Some(n) = counts.per_batch.get_mut(&self.deployment) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    counts.per_batch.remove(&self.deployment);
+                }
+            }
+            counts.total_batch = counts.total_batch.saturating_sub(1);
+            counts.bytes_batch = counts.bytes_batch.saturating_sub(self.bytes);
+        }
         counts.bytes = counts.bytes.saturating_sub(self.bytes);
     }
 }

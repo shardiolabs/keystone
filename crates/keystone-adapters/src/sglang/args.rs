@@ -514,6 +514,9 @@ fn public_settings(s: &SglangLaunchSettings) -> Result<Value, RuntimeError> {
             rendered[key] = json!(name);
         }
     }
+    if s.priority_scheduling {
+        rendered["priority_scheduling"] = json!(true);
+    }
     Ok(rendered)
 }
 

@@ -376,6 +376,7 @@ fn restate_engine_fields(
             "safetensors_load_strategy",
             "tool_call_parser",
             "reasoning_parser",
+            "priority_scheduling",
         ],
         Some("sglang") => &[
             "max_total_tokens",
@@ -383,6 +384,7 @@ fn restate_engine_fields(
             "tokenizer_workers",
             "tool_call_parser",
             "reasoning_parser",
+            "priority_scheduling",
         ],
         Some("tensorfold") => &["max_tokens", "thinking"],
         Some("llamacpp") => &[
