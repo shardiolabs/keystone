@@ -593,10 +593,7 @@ pub(crate) async fn apply_recall(
         Ok(Some(pair)) => pair,
         Ok(None) => return Ok((body, false)),
         Err(_) => {
-            ctx.service
-                .metrics()
-                .errors_total
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.service.record_error_for_deployment(deployment_id);
             return Ok((body, false));
         }
     };
@@ -605,24 +602,44 @@ pub(crate) async fn apply_recall(
     let service = ctx.service;
     let owner_key_id = ctx.owner_key_id;
     let dep_id = deployment_id.to_owned();
-    let original = body.clone();
-    match tokio::task::spawn_blocking(move || {
-        service
-            .maybe_rewrite(
-                body,
+    let service_on_join_err = service.clone();
+    let dep_on_join_err = dep_id.clone();
+    tokio::task::spawn_blocking(move || {
+        // Borrow `&body` inside `catch_unwind` so a panic in recall fails open
+        // with the original request untouched and without cloning `body` on the
+        // hot path (ADR 0058 §3.6).
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            service.try_rewrite(
+                &body,
                 &cfg,
                 &dep_id,
                 revision,
                 owner_key_id.as_deref(),
                 conversation.as_deref(),
             )
-            .into_parts()
+        }));
+        match outcome {
+            Ok(Some(rewritten)) => (rewritten, true),
+            Ok(None) => (body, false),
+            Err(_) => {
+                service.record_error_for_deployment(&dep_id);
+                (body, false)
+            }
+        }
     })
     .await
-    {
-        Ok(result) => Ok(result),
-        Err(_) => Ok((original, false)),
-    }
+    .map_err(|_| {
+        service_on_join_err.record_error_for_deployment(&dep_on_join_err);
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": {
+                    "code": "internal",
+                    "message": "recall worker task aborted",
+                }
+            })),
+        )
+    })
 }
 
 /// ADR 0057: as [`dispatch_timed`], under explicit `priority`.

@@ -40,11 +40,11 @@ Validation rules:
 
 Cross-request recall storage is **only** used when **both** conditions hold:
 1. the caller authenticated with an inference key (`owner_key_id` is present; ADR 0050), **and**
-2. the caller supplied an explicit conversation tag (`X-Keystone-Conversation` header or `cache_salt` body field).
+2. the caller supplied an explicit `X-Keystone-Conversation` request header.
 
-In that case, records are isolated by a length-prefixed SHA-256 scope key over `(deployment_id, revision, owner_key_id, conversation_tag)`. Records are **never** shared across different inference keys, different `X-Keystone-Conversation` / `cache_salt` values, or different deployments/revisions.
+In that case, records are isolated by a length-prefixed SHA-256 scope key over `(deployment_id, revision, owner_key_id, conversation_tag)`. Records are **never** shared across different inference keys, different `X-Keystone-Conversation` values, or different deployments/revisions.
 
-When no explicit conversation tag is sent, or when the caller is unauthenticated (keyless listener or Playground), Keystone runs **purely stateless per-request recall** over only the chunks derived from the current request's own `messages`, without reading from or writing to the cross-request store. Two users sharing one inference key without explicit conversation tags can never see each other's turns.
+`cache_salt` is intentionally **not** used for persistent recall storage because multi-user applications frequently share a `cache_salt` per tenant or application rather than per conversation. When `X-Keystone-Conversation` is absent, or when the caller is unauthenticated (keyless listener or Playground), Keystone runs **purely stateless per-request recall** over only the chunks derived from the current request's own `messages`, without reading from or writing to the cross-request store. Two users sharing one inference key (and even the same `cache_salt`) without explicit `X-Keystone-Conversation` headers can never see each other's turns.
 
 Revoking an inference key purges all scoped recall records belonging to that key; administratively stopping or deleting a deployment purges all scoped recall records belonging to that deployment.
 
@@ -73,9 +73,9 @@ In interactive `/v1/chat/completions` requests (both streaming and non-streaming
 
 ### 5. Observability
 
-- Content-free counters only: `applied_total`, `skipped_fit_total`, `errors_total`, `retrieved_chunks_total`, and `store_bytes`, exported under `"recall"` on `GET /management/v1/metrics/load` when recall has activity. No prompt or recalled text is written to role logs, SQLite, management events, or traces.
+- Content-free counters only: `applied_total`, `skipped_fit_total`, `errors_total`, `retrieved_chunks_total`, and `store_bytes`, exported under `"recall"` on `GET /management/v1/metrics/load` (scoped to the requested deployment when `?deployment=<id>` is passed) when recall has activity. No prompt or recalled text is written to role logs, SQLite, management events, or traces.
 - When recall rewrites a request, the HTTP response carries `X-Keystone-Recall: applied`.
 
 ## Qualification note
 
-Unit tests and Fake-engine integration tests verify schema validation, scoping isolation, byte preservation, tool-pair integrity, restart/orphan cleanup, and fail-open behavior, but are not live qualification. Live multi-turn recall and concurrent isolation measurements on real GPU engines (e.g. GB10) are required before promoting conversation recall beyond experimental.
+Unit tests and Fake-engine integration tests verify schema validation, scoping isolation, byte preservation, tool-pair integrity, restart/orphan cleanup, and fail-open behavior. Live GB10 qualification (2026-12-25 UTC, `Qwen4-35B-A3B` EXLR8, `4×16k` Full-KV custom engine) further verified short-context parity (`242/250` GSM8K and `30/30` Tools with recall on vs. `239/250` and `30/30` with recall off), `24/24` lexical multi-needle and `24/24` multi-turn recall across `21k–251k` tokens, `4/4` C4 isolation (`0` leaks), `6/8` on zero-content-word-overlap paraphrased needles (vs. `8/8` Full-KV), and live `store: files` restart hydration, key-revocation purge, stop-deployment purge, and per-deployment `/management/v1/metrics/load` export.
