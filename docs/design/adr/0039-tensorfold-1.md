@@ -1403,15 +1403,16 @@ change. CPU and Fake-engine tests are not qualification.
     installs alongside reserved `--myelin*`) and `--auto-serve-tuner`
     (`off|shadow|canary` closed-loop serving tuner conflicting with Keystone
     budgets alongside reserved `--auto-fit`).
-  - **Ordinary under `accept_extra_args`:** `--dsv41-assets`,
-    `--dsv41-engram-dir`, `--experimental`, `--decode-gap`, `--moe-top-k`,
-    `--queue-depth`, `--usage-spec` (matching A4's existing overlay/runtime
-    precedent for `--hc-cascade`/`--loop-adapter`; extra asset/engram memory
-    must be covered by the operator's declared budget; tightening
-    `--dsv41-assets`/`--dsv41-engram-dir` to path-approved remains an open
-    owner decision). `NativeRelease::V1_4_10` and `FLAGS_1_4_10` in
-    `crates/keystone-testkit/src/tensorfold_native.rs` exercise the 1.4.10
-    command-line surface against the adapter.
+  - **Approval-gated external directories (owner decision 2026-12-25):**
+    `--dsv41-assets` and `--dsv41-engram-dir` require explicit
+    `security.approved_options` approval, lexical `security.approved_paths`
+    containment at resolution, and canonical symlink containment at launch
+    (`tensorfold::plan_from_effective`), matching `--drafter`. Extra
+    asset/engram memory must be covered by the operator's declared budget.
+  - **Ordinary under `accept_extra_args`:** `--experimental`, `--decode-gap`,
+    `--moe-top-k`, `--queue-depth`, `--usage-spec`. `NativeRelease::V1_4_10`
+    and `FLAGS_1_4_10` in `crates/keystone-testkit/src/tensorfold_native.rs`
+    exercise the 1.4.10 command-line surface against the adapter.
 - **Closed environment (`REFUSED_ENV`):** Added 9 release-scoped 1.4.10
   variables covering peer TP (`TF_LING_RANK`, `TF_LING_WORLD`), SSD KV/expert
   spill and disk cache writes (`TF_ACTIVE_KV_SSD_SPILL`,

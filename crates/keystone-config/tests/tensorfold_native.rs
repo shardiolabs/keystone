@@ -286,6 +286,33 @@ fn release_137_ordinary_options_resolve_without_certification() {
             "{args:?} should be reserved: {error}"
         );
     }
+    // ADR 0039 amendment A6 (owner decision 2026-12-25): `--dsv41-assets` and
+    // `--dsv41-engram-dir` load external directories on CUDA and require both
+    // `security.approved_options` and `security.approved_paths`.
+    for flag in ["--dsv41-assets", "--dsv41-engram-dir"] {
+        let (mut deployment, host) = native();
+        with_extra(&mut deployment, &[flag, "/srv/dsv41"]);
+        let error = resolve_effective(&deployment, &host).unwrap_err();
+        assert!(
+            error.detail.contains("approved_options"),
+            "{flag} without option approval should fail: {error}"
+        );
+        let (mut deployment, mut host) = native();
+        host["runtime_profiles"]["local"]["security"]["approved_options"] = json!([flag]);
+        host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/allowed"]);
+        with_extra(&mut deployment, &[flag, "/srv/outside"]);
+        let error = resolve_effective(&deployment, &host).unwrap_err();
+        assert!(
+            error.detail.contains("approved_paths"),
+            "{flag} outside approved_paths should fail: {error}"
+        );
+        let (mut deployment, mut host) = native();
+        host["runtime_profiles"]["local"]["security"]["approved_options"] = json!([flag]);
+        host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/allowed"]);
+        with_extra(&mut deployment, &[flag, "/srv/allowed/pack"]);
+        resolve_effective(&deployment, &host)
+            .unwrap_or_else(|error| panic!("{flag} inside approved_paths should pass: {error}"));
+    }
 }
 
 // T41 T21 T37: no named or wildcard approval can restore these content

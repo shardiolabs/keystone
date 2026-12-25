@@ -453,15 +453,19 @@ impl Shape<'_> {
 
     /// ADR 0034, 2026-12-25: 0.6.0rc2 moves `ObjectKeyIdentity` into
     /// `lmcache.v1.common.identity`. Follow the import when present, and fail
-    /// closed if `importer` also defines a local `ObjectKeyIdentity` that
-    /// shadows the import.
+    /// closed if `importer` also shadows `ObjectKeyIdentity` via a local class,
+    /// assignment, or conflicting import alias.
     fn object_key_identity_source(&mut self, importer: &str) -> Option<String> {
         const COMMON: &str = "lmcache/v1/common/identity.py";
         if imported_modules(importer)
             .iter()
             .any(|module| module == "lmcache.v1.common.identity.ObjectKeyIdentity")
         {
-            if defines_class(importer, "ObjectKeyIdentity") {
+            if shadows_symbol(
+                importer,
+                "ObjectKeyIdentity",
+                "lmcache.v1.common.identity.ObjectKeyIdentity",
+            ) {
                 return None;
             }
             self.required(self.lmcache, COMMON)
@@ -510,23 +514,28 @@ impl Shape<'_> {
                     continue;
                 }
                 let copies = body.is_some_and(|body| {
-                    body.lines().any(|line| {
-                        let Some((name, source)) =
-                            line.split('#').next().unwrap_or_default().split_once('=')
-                        else {
+                    let cleaned = strip_python_comments_and_docstrings(body);
+                    cleaned.lines().any(|line| {
+                        let Some((name, source)) = line.split_once('=') else {
                             return false;
                         };
                         let name = name.trim();
-                        source.trim() == "ipc_key.cache_salt"
+                        !source.starts_with('=')
+                            && source.trim() == "ipc_key.cache_salt"
                             && !name.is_empty()
                             && name.chars().all(is_identifier)
-                            && call_has_argument_value(body, "ObjectKey", "cache_salt", Some(name))
+                            && call_has_argument_value(
+                                &cleaned,
+                                "ObjectKey",
+                                "cache_salt",
+                                Some(name),
+                            )
                     }) || call_has_argument_value(
-                        body,
+                        &cleaned,
                         "ObjectKey",
                         "cache_salt",
                         Some("ipc_key.cache_salt"),
-                    ) || (for_chunks_ok && copies_salt_via_for_chunks(body))
+                    ) || (for_chunks_ok && copies_salt_via_for_chunks(&cleaned))
                 });
                 if !copies {
                     self.note(format!(
@@ -1401,9 +1410,203 @@ fn every_call_passes_value(
             .all(|args| args_pass_value(args, positional_index, keyword, expected))
 }
 
+/// Whether `text` rebinds or shadows `symbol` at module scope via a local
+/// `class`, top-level assignment, or an `import ... as <symbol>` from a module
+/// other than `allowed_import`.
+fn shadows_symbol(text: &str, symbol: &str, allowed_import: &str) -> bool {
+    let cleaned = strip_python_comments_and_docstrings(text);
+    if defines_class(&cleaned, symbol) {
+        return true;
+    }
+    let prefix_def = format!("def {symbol}(");
+    for line in cleaned.lines() {
+        if line.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with(&prefix_def) {
+            return true;
+        }
+        if let Some(rest) = trimmed.strip_prefix(symbol) {
+            let rest = rest.trim_start();
+            if rest.starts_with('=') && !rest.starts_with("==") {
+                return true;
+            }
+            if let Some(after_colon) = rest.strip_prefix(':') {
+                if after_colon.contains('=') {
+                    return true;
+                }
+            }
+        }
+    }
+    // Check `import ... as <symbol>` or `from mod import X as <symbol>` where
+    // the imported target is not `allowed_import`.
+    let mut lines = cleaned.lines();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("import ") && !trimmed.starts_with("from ") {
+            continue;
+        }
+        let mut statement = trimmed.trim_end().to_owned();
+        let open = |s: &str| s.matches('(').count() > s.matches(')').count();
+        while open(&statement) || statement.ends_with('\\') {
+            let Some(next) = lines.next() else { break };
+            statement = statement.trim_end_matches('\\').to_owned();
+            statement.push(' ');
+            statement.push_str(next.trim());
+        }
+        let tokens: Vec<&str> = statement
+            .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ','))
+            .filter(|t| !t.is_empty())
+            .collect();
+        match tokens.as_slice() {
+            ["from", base, "import", names @ ..] => {
+                let mut i = 0;
+                while i < names.len() {
+                    let item = names[i];
+                    if i + 2 < names.len() && names[i + 1] == "as" {
+                        let alias = names[i + 2];
+                        let full = format!("{base}.{item}");
+                        if alias == symbol && full != allowed_import {
+                            return true;
+                        }
+                        i += 3;
+                    } else {
+                        let full = format!("{base}.{item}");
+                        if item == symbol && full != allowed_import {
+                            return true;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            ["import", names @ ..] => {
+                let mut i = 0;
+                while i < names.len() {
+                    let item = names[i];
+                    if i + 2 < names.len() && names[i + 1] == "as" {
+                        let alias = names[i + 2];
+                        if alias == symbol && item != allowed_import {
+                            return true;
+                        }
+                        i += 3;
+                    } else {
+                        if item == symbol && item != allowed_import {
+                            return true;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether any statement line in `body` assigns directly to `target`
+/// (`target = ...`, `target: T = ...`, or tuple LHS containing `target`).
+fn assigns_identifier(body: &str, target: &str) -> bool {
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut depth = 0usize;
+        let eq = trimmed.char_indices().find_map(|(idx, c)| match c {
+            '(' | '[' | '{' => {
+                depth += 1;
+                None
+            }
+            ')' | ']' | '}' => {
+                depth = depth.saturating_sub(1);
+                None
+            }
+            '=' if depth == 0
+                && bytes.get(idx + 1) != Some(&b'=')
+                && idx > 0
+                && !matches!(bytes[idx - 1], b'=' | b'!' | b'<' | b'>' | b':') =>
+            {
+                Some(idx)
+            }
+            _ => None,
+        });
+        let Some(eq) = eq else { continue };
+        let lhs = trimmed[..eq].trim();
+        let lhs = lhs.split(':').next().unwrap_or(lhs);
+        if lhs
+            .split(|c: char| !is_identifier(c))
+            .any(|tok| tok == target)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Given the slice returned by `block_body` for a `def ...(` block whose
+/// signature may span multiple lines, return the portion after the closing
+/// `)...:` of the signature.
+fn after_def_signature(block: &str) -> &str {
+    // If the opening `def name(...)` already closed on the header line, the
+    // first non-empty line is already part of the body. Otherwise `block`
+    // begins inside the open parameter list (`depth = 1`).
+    let first_non_empty = block.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let looks_like_signature_cont = first_non_empty.trim_start().starts_with("cls")
+        || first_non_empty.trim_start().starts_with("self")
+        || first_non_empty.trim_start().starts_with("ipc_key")
+        || first_non_empty.trim_start().starts_with(')');
+    if !looks_like_signature_cont {
+        return block;
+    }
+    let mut depth = 1usize;
+    let mut offset = 0usize;
+    for line in block.split_inclusive('\n') {
+        offset += line.len();
+        for c in line.chars() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if depth == 0 && line.trim_end().ends_with(':') {
+            return &block[offset..];
+        }
+    }
+    block
+}
+
+/// Whether `text` contains a standalone occurrence of `cache_salt` other than
+/// `ipc_key.cache_salt` (allowing `cache_salt=ipc_key.cache_salt` as a keyword
+/// argument).
+fn has_non_ipc_cache_salt(text: &str) -> bool {
+    let compact = compact_code(text);
+    let word = "cache_salt";
+    let mut from = 0;
+    while let Some(found) = compact[from..].find(word) {
+        let at = from + found;
+        let end = at + word.len();
+        from = end;
+        let left_id = compact[..at].chars().next_back().is_some_and(is_identifier);
+        let right_id = compact[end..].chars().next().is_some_and(is_identifier);
+        if left_id || right_id {
+            continue;
+        }
+        let is_ipc_attr = compact[..at].ends_with("ipc_key.");
+        let is_kw_ipc = compact[end..].starts_with("=ipc_key.cache_salt");
+        if !is_ipc_attr && !is_kw_ipc {
+            return true;
+        }
+    }
+    false
+}
+
 /// ADR 0034 (LMCache 0.6.0rc2): `ObjectKeyIdentity.for_chunks` builds one
 /// identity per chunk and preserves `cache_salt` across every `cls(...)` call
-/// and `_with_chunk(...)` cloning.
+/// and `_with_chunk(...)` cloning, without local `cache_salt` rebinding or
+/// unchecked `replace`/`ObjectKeyIdentity` reconstruction.
 fn identity_for_chunks_preserves_salt(identity_source: &str) -> bool {
     let fields = class_fields(identity_source, "ObjectKeyIdentity");
     let Some(salt_field_index) = fields.iter().position(|f| f == "cache_salt") else {
@@ -1428,8 +1631,12 @@ fn identity_for_chunks_preserves_salt(identity_source: &str) -> bool {
             let name = param.split([':', '=']).next().unwrap_or_default();
             name == "cache_salt"
         });
+    let for_chunks_body = after_def_signature(for_chunks);
+    let no_rebind = !assigns_identifier(for_chunks_body, "cache_salt")
+        && call_arguments(for_chunks_body, "replace").is_empty()
+        && call_arguments(for_chunks_body, "ObjectKeyIdentity").is_empty();
     let constructs = every_call_passes_value(
-        for_chunks,
+        for_chunks_body,
         "cls",
         salt_field_index,
         "cache_salt",
@@ -1440,16 +1647,25 @@ fn identity_for_chunks_preserves_salt(identity_source: &str) -> bool {
         code.contains("vars(identity).update(vars(self),chunk_hash=chunk_hash,kv_rank=kv_rank)")
             && !code.contains("cache_salt")
     };
-    sig_ok && constructs && clones
+    sig_ok && no_rebind && constructs && clones
 }
 
 /// ADR 0034 (LMCache 0.6.0rc2): `ipc_key_to_object_keys` and
 /// `ipc_key_to_grouped_object_keys` build identities via
 /// `ObjectKeyIdentity.for_chunks(..., ipc_key.cache_salt, ...)` and wrap each
-/// identity in `ObjectKey(identity=<ident>, ...)` with no positional arguments
-/// and no `cache_salt` override.
+/// identity in `ObjectKey(identity=<ident>, ...)` with no positional arguments,
+/// no `replace(...)`/direct `ObjectKeyIdentity(...)` reconstruction, and no
+/// `cache_salt` reference other than `ipc_key.cache_salt`.
 fn copies_salt_via_for_chunks(body: &str) -> bool {
     let cleaned = strip_python_comments_and_docstrings(body);
+    let fn_body = after_def_signature(&cleaned);
+    if !call_arguments(fn_body, "replace").is_empty()
+        || !call_arguments(fn_body, "ObjectKeyIdentity").is_empty()
+        || assigns_identifier(fn_body, "cache_salt")
+        || has_non_ipc_cache_salt(fn_body)
+    {
+        return false;
+    }
     let calls_ok = every_call_passes_value(
         &cleaned,
         "ObjectKeyIdentity.for_chunks",
@@ -1490,8 +1706,11 @@ fn defines_function(text: &str, name: &str) -> bool {
     })
 }
 
-/// Match a keyword's value as well when checking a salt-preserving hop.
+/// Match a keyword's value as well when checking a salt-preserving hop
+/// (ignoring Python comments and triple-quoted docstrings).
 fn call_has_argument_value(text: &str, callee: &str, argument: &str, value: Option<&str>) -> bool {
+    let cleaned = strip_python_comments_and_docstrings(text);
+    let text = cleaned.as_str();
     let opener = format!("{callee}(");
     let keyword = format!("{argument}=");
     let mut from = 0;
