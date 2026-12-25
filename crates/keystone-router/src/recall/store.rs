@@ -466,15 +466,25 @@ impl RecallStore {
             }
             if let Some(payload) = persist_payload {
                 write_scope_file(dir, &scope_id, &payload)?;
-                // Mark persisted ONLY after atomic write succeeds.
-                if let Ok(mut inner) = self.inner.lock() {
+                // Mark persisted ONLY after atomic write succeeds; if a
+                // concurrent key revocation or deployment purge removed the
+                // entry while the write was in flight, delete the file now.
+                let still_live = if let Ok(mut inner) = self.inner.lock() {
                     if let Some(entry) = inner
                         .deployments
                         .get_mut(&scope.deployment_id)
                         .and_then(|b| b.entries.get_mut(&scope_id))
                     {
                         entry.persisted = true;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    true
+                };
+                if !still_live {
+                    let _ = std::fs::remove_file(scope_file_path(dir, &scope_id));
                 }
             }
         }
@@ -577,13 +587,23 @@ impl RecallStore {
             for scope_id in files_to_delete {
                 let _ = std::fs::remove_file(scope_file_path(dir, &scope_id));
             }
-            // Also clean any stray temp files left behind by an abrupt crash.
+            // Also clean stale temp files (> 60s old) left behind by an abrupt
+            // crash without disturbing any concurrent in-flight write.
             if let Ok(read_dir) = std::fs::read_dir(dir) {
+                let cutoff = SystemTime::now()
+                    .checked_sub(Duration::from_secs(60))
+                    .unwrap_or(UNIX_EPOCH);
                 for entry in read_dir.flatten() {
                     let path = entry.path();
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                         if name.starts_with('.') && name.contains(".tmp.") {
-                            let _ = std::fs::remove_file(&path);
+                            let is_stale = entry
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .is_ok_and(|mtime| mtime < cutoff);
+                            if is_stale {
+                                let _ = std::fs::remove_file(&path);
+                            }
                         }
                     }
                 }
@@ -699,14 +719,13 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn write_scope_file(dir: &Path, scope_id: &str, scope: &PersistedScope) -> Result<(), String> {
     ensure_private_dir(dir)?;
     let final_path = scope_file_path(dir, scope_id);
-    let tmp_path = dir.join(format!(
-        ".{scope_id}.tmp.{}.{}",
-        std::process::id(),
-        unix_now_secs()
-    ));
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!(".{scope_id}.tmp.{}.{seq}", std::process::id(),));
     let bytes = serde_json::to_vec(scope).map_err(|e| format!("serialize recall scope: {e}"))?;
 
     #[cfg(unix)]
@@ -714,9 +733,8 @@ fn write_scope_file(dir: &Path, scope_id: &str, scope: &PersistedScope) -> Resul
         use std::io::Write;
         use std::os::unix::fs::OpenOptionsExt;
         let mut f = std::fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .write(true)
-            .truncate(true)
             .mode(0o600)
             .open(&tmp_path)
             .map_err(|e| format!("open recall tmp: {e}"))?;
