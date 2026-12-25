@@ -1,0 +1,254 @@
+--- a/csrc/core.h
++++ b/csrc/core.h
+@@ -8,6 +8,7 @@
+ #include <vector>
+ #include "utils.h"
+ #include "macro.h"
++#include "snapshot.h"
+ #include "cpu_backup.h"
+ #include "disk_backend.h"
+ 
+@@ -67,6 +68,8 @@
+ 
+     cudaError_t pause(const std::string& tag);
+     cudaError_t resume(const std::string& tag);
++
++    uint32_t snapshot(TmsSnapshotRecordV1* records, uint32_t capacity, uint32_t* count);
+     void set_memory_margin_bytes(uint64_t value) {
+ #if defined(USE_XPU)
+         if (value != 0) {
+@@ -106,6 +109,20 @@
+     TorchMemorySaver(const TorchMemorySaver&) = delete;
+     TorchMemorySaver& operator=(const TorchMemorySaver&) = delete;
+ 
++    // These fields observe transitions; they do not decide allocation policy.
++    class MutationGuard {
++    public:
++        explicit MutationGuard(TorchMemorySaver& saver);
++        ~MutationGuard() noexcept;
++        MutationGuard(const MutationGuard&) = delete;
++        MutationGuard& operator=(const MutationGuard&) = delete;
++    private:
++        TorchMemorySaver& saver_;
++        int exceptions_;
++        bool counted_ = false;
++    };
++    uint64_t mutations_in_flight_ = 0;
++    std::atomic<bool> observation_invalid_{false};
+     std::mutex allocator_metadata_mutex_;
+     std::unordered_map<void*, AllocationMetadata> allocation_metadata_;
+     std::atomic<uint64_t> memory_margin_bytes_ = 0;
+--- a/csrc/core.cpp
++++ b/csrc/core.cpp
+@@ -2,6 +2,39 @@
+ #include "utils.h"
+ #include "macro.h"
+ #include "api_forwarder.h"
++#include <cstring>
++#include <limits>
++#include <exception>
++
++TorchMemorySaver::MutationGuard::MutationGuard(TorchMemorySaver& saver)
++    : saver_(saver), exceptions_(std::uncaught_exceptions()) {
++    try {
++        const std::lock_guard<std::mutex> lock(saver_.allocator_metadata_mutex_);
++        if (saver_.mutations_in_flight_ == std::numeric_limits<uint64_t>::max()) {
++            saver_.observation_invalid_ = true;
++        } else {
++            ++saver_.mutations_in_flight_;
++            counted_ = true;
++        }
++    } catch (...) {
++        saver_.observation_invalid_ = true;
++        throw;
++    }
++}
++
++TorchMemorySaver::MutationGuard::~MutationGuard() noexcept {
++    try {
++        const std::lock_guard<std::mutex> lock(saver_.allocator_metadata_mutex_);
++        if (std::uncaught_exceptions() > exceptions_) saver_.observation_invalid_ = true;
++        if (counted_) {
++            if (saver_.mutations_in_flight_ == 0) saver_.observation_invalid_ = true;
++            else --saver_.mutations_in_flight_;
++        }
++    } catch (...) {
++        // A failed bookkeeping lock must not make later snapshots look complete.
++        saver_.observation_invalid_ = true;
++    }
++}
+ 
+ TorchMemorySaver::TorchMemorySaver()
+     : disk_backend_(compute_disk_backup_dir_from_env(), compute_disk_chunk_bytes_from_env()) {
+@@ -44,6 +77,7 @@
+     return XPUImplementation::xpu_malloc(ptr, device, raw_size, tag, enable_cpu_backup, allocation_metadata_, allocator_metadata_mutex_);
+ 
+ #else
++    MutationGuard mutation(*this);
+     const size_t allocation_size = CUDAUtils::cu_mem_get_allocation_size(raw_size, device);
+     const uint64_t memory_margin_bytes = memory_margin_bytes_.load();
+     if (memory_margin_bytes > 0) {
+@@ -72,13 +106,14 @@
+ 
+     {
+         const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
+-        allocation_metadata_.emplace(
++        const auto inserted = allocation_metadata_.emplace(
+             *ptr,
+             AllocationMetadata{
+                 raw_size, device, tag, AllocationState::ACTIVE,
+                 enable_cpu_backup, CpuBackupSlot{cpu_backup_kind, nullptr, 0},
+                 enable_disk_backup, DiskBackupSlot{}, allocation_size, allocHandle}
+         );
++        if (!inserted.second) observation_invalid_ = true;
+     }
+ 
+ #ifdef TMS_DEBUG_LOG
+@@ -101,11 +136,14 @@
+     return XPUImplementation::xpu_free(ptr, allocation_metadata_, allocator_metadata_mutex_);
+ 
+ #else
++    MutationGuard mutation(*this);
+     AllocationMetadata metadata;
+     {
+         const std::lock_guard <std::mutex> lock(allocator_metadata_mutex_);
+         if (allocation_metadata_.count(ptr) == 0) {
+-            return APIForwarder::call_real_cuda_free(ptr);
++            const auto result = APIForwarder::call_real_cuda_free(ptr);
++            if (result != cudaSuccess) observation_invalid_ = true;
++            return result;
+         }
+ 
+         metadata = allocation_metadata_[ptr];
+@@ -169,6 +207,7 @@
+     return XPUImplementation::xpu_pause(tag, allocation_metadata_, allocator_metadata_mutex_);
+ 
+ #else
++    MutationGuard mutation(*this);
+     const std::lock_guard <std::mutex> lock(allocator_metadata_mutex_);
+ 
+     for (auto it = allocation_metadata_.begin(); it != allocation_metadata_.end(); ++it) {
+@@ -220,6 +259,7 @@
+     return XPUImplementation::xpu_resume(tag, allocation_metadata_, allocator_metadata_mutex_);
+ 
+ #else
++    MutationGuard mutation(*this);
+     const std::lock_guard <std::mutex> lock(allocator_metadata_mutex_);
+     const bool retain_cpu_backup = retain_cpu_backup_.load();
+ 
+@@ -311,3 +351,52 @@
+               << std::endl;
+     exit(1);
+ }
++
++uint32_t TorchMemorySaver::snapshot(TmsSnapshotRecordV1* records, uint32_t capacity, uint32_t* count) {
++#if defined(USE_ROCM) || defined(USE_XPU)
++    return TMS_SNAPSHOT_UNSUPPORTED;
++#else
++    std::unique_lock<std::mutex> lock(allocator_metadata_mutex_, std::try_to_lock);
++    if (!lock.owns_lock()) return TMS_SNAPSHOT_BUSY;
++    if (observation_invalid_) return TMS_SNAPSHOT_INVALID;
++    if (mutations_in_flight_ != 0) return TMS_SNAPSHOT_BUSY;
++    if (allocation_metadata_.size() > capacity) return TMS_SNAPSHOT_OVERFLOW;
++
++    // Validate the entire map before exposing any record to the caller.
++    for (const auto& item : allocation_metadata_) {
++        const auto address = reinterpret_cast<uintptr_t>(item.first);
++        const auto& metadata = item.second;
++        if (metadata.enable_disk_backup) return TMS_SNAPSHOT_UNSUPPORTED;
++        if (address == 0 || metadata.raw_size == 0 || metadata.allocation_size == 0 ||
++            metadata.raw_size > metadata.allocation_size ||
++            metadata.allocation_size > std::numeric_limits<uint64_t>::max() - address ||
++            metadata.device < 0 || metadata.tag.size() > 63 ||
++            metadata.tag.find('\0') != std::string::npos ||
++            (metadata.state != AllocationState::ACTIVE && metadata.state != AllocationState::PAUSED) ||
++            (!metadata.enable_cpu_backup &&
++                (metadata.cpu_backup.data != nullptr || metadata.cpu_backup.size != 0)) ||
++            ((metadata.cpu_backup.data == nullptr) != (metadata.cpu_backup.size == 0)) ||
++            (metadata.cpu_backup.data != nullptr && metadata.cpu_backup.size != metadata.raw_size) ||
++            (metadata.enable_cpu_backup && metadata.state == AllocationState::PAUSED &&
++                metadata.cpu_backup.data == nullptr)) {
++            return TMS_SNAPSHOT_INVALID;
++        }
++    }
++    uint32_t index = 0;
++    for (const auto& item : allocation_metadata_) {
++        const auto& metadata = item.second;
++        TmsSnapshotRecordV1 record{};
++        record.address = reinterpret_cast<uintptr_t>(item.first);
++        record.size_bytes = metadata.allocation_size;
++        record.backup_bytes = metadata.cpu_backup.data != nullptr ? metadata.cpu_backup.size : 0;
++        record.device = metadata.device;
++        record.state = metadata.state == AllocationState::ACTIVE ? 1 : 2;
++        record.backup_enabled = metadata.enable_cpu_backup ? 1 : 0;
++        record.tag_length = static_cast<uint32_t>(metadata.tag.size());
++        std::memcpy(record.tag, metadata.tag.data(), metadata.tag.size());
++        records[index++] = record;
++    }
++    *count = index;
++    return TMS_SNAPSHOT_OK;
++#endif
++}
+--- a/csrc/entrypoint.cpp
++++ b/csrc/entrypoint.cpp
+@@ -224,4 +224,21 @@
+     return static_cast<int>(TorchMemorySaver::instance().free(const_cast<void*>(ptr)));
+ }
+ #endif
++
++extern "C" uint32_t tms_snapshot_v1(
++    uint32_t abi_version, uint32_t record_size,
++    TmsSnapshotRecordV1* records, uint32_t capacity, uint32_t* count) noexcept {
++    if (count == nullptr) return TMS_SNAPSHOT_INVALID;
++    *count = 0;
++    if (abi_version != 1 || record_size != sizeof(TmsSnapshotRecordV1) ||
++        records == nullptr || capacity == 0 || capacity > 4096) {
++        return TMS_SNAPSHOT_INVALID;
++    }
++    try {
++        return TorchMemorySaver::instance().snapshot(records, capacity, count);
++    } catch (...) {
++        *count = 0;
++        return TMS_SNAPSHOT_INTERNAL;
++    }
++}
+ }
+--- /dev/null
++++ b/csrc/snapshot.h
+@@ -0,0 +1,36 @@
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <type_traits>
++
++// Read-only CUDA allocation-map ABI; addresses are private to this process.
++enum TmsSnapshotStatus : uint32_t {
++    TMS_SNAPSHOT_OK = 0, TMS_SNAPSHOT_BUSY = 1,
++    TMS_SNAPSHOT_INVALID = 2, TMS_SNAPSHOT_OVERFLOW = 3,
++    TMS_SNAPSHOT_UNSUPPORTED = 4, TMS_SNAPSHOT_INTERNAL = 5
++};
++struct TmsSnapshotRecordV1 {
++    uint64_t address;
++    uint64_t size_bytes;
++    uint64_t backup_bytes;
++    int32_t device;
++    uint32_t state;
++    uint32_t backup_enabled;
++    uint32_t tag_length;
++    char tag[64];
++};
++static_assert(sizeof(void*) == 8, "snapshot ABI requires 64-bit pointers");
++static_assert(std::is_standard_layout<TmsSnapshotRecordV1>::value);
++static_assert(sizeof(TmsSnapshotRecordV1) == 104);
++static_assert(offsetof(TmsSnapshotRecordV1, address) == 0);
++static_assert(offsetof(TmsSnapshotRecordV1, size_bytes) == 8);
++static_assert(offsetof(TmsSnapshotRecordV1, backup_bytes) == 16);
++static_assert(offsetof(TmsSnapshotRecordV1, device) == 24);
++static_assert(offsetof(TmsSnapshotRecordV1, state) == 28);
++static_assert(offsetof(TmsSnapshotRecordV1, backup_enabled) == 32);
++static_assert(offsetof(TmsSnapshotRecordV1, tag_length) == 36);
++static_assert(offsetof(TmsSnapshotRecordV1, tag) == 40);
++
++extern "C" uint32_t tms_snapshot_v1(
++    uint32_t abi_version, uint32_t record_size,
++    TmsSnapshotRecordV1* records, uint32_t capacity, uint32_t* count) noexcept;

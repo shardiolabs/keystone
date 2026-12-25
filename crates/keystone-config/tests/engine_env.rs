@@ -73,6 +73,8 @@ fn owned_names_are_never_settable() {
         "PYTHONSTARTUP",
         "PYTHONPATH",
         "VLLM_PLUGINS",
+        "VLLM_USE_RUST_FRONTEND",
+        "VLLM_RUST_FRONTEND_PATH",
         "VLLM_SERVER_DEV_MODE",
         "VLLM_API_KEY",
         "TENSORFOLD_API_KEY",
@@ -92,6 +94,10 @@ fn owned_names_are_never_settable() {
         "SGLANG_RUST_SERVER",
         "SGLANG_HTTP_SERVER_APP_PATH",
         "SGLANG_GRPC_PORT",
+        "SGLANG_HICACHE_NIXL_BACKEND_PLUGIN",
+        "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF",
+        "SGLANG_EXPERT_PACK_PATH",
+        "SGLANG_RUST_REQUEST_LOG_FULL_BUFFER",
     ] {
         let e = resolve_engine_env(&map(&[]), &a, &map(&[(name, "x")])).unwrap_err();
         assert_eq!(e.code(), format!("engine_env_reserved:{name}"));
@@ -129,9 +135,15 @@ fn owned_names_are_never_settable() {
 #[test]
 fn sglang_server_selection_cannot_be_approved() {
     for name in [
+        "VLLM_USE_RUST_FRONTEND",
+        "VLLM_RUST_FRONTEND_PATH",
         "SGLANG_RUST_SERVER",
         "SGLANG_HTTP_SERVER_APP_PATH",
         "SGLANG_GRPC_PORT",
+        "SGLANG_HICACHE_NIXL_BACKEND_PLUGIN",
+        "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF",
+        "SGLANG_EXPERT_PACK_PATH",
+        "SGLANG_RUST_REQUEST_LOG_FULL_BUFFER",
     ] {
         let error = ApprovedEnv::parse(&[name.to_owned()]).unwrap_err();
         assert_eq!(error.code(), format!("engine_env_reserved:{name}"));

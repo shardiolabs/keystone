@@ -156,12 +156,16 @@ pub const RESERVED_FLAGS: &[&str] = &[
     "--prefill-from",
     "--mcdma-link",
     "--mcdma-produce",
-    // Live Metal 4 kernel synthesis exposes mutable `/v1/myelin/*` control
-    // routes and a kernel cache directory.
+    // Live Metal 4 / CUDA kernel synthesis exposes mutable `/v1/myelin/*`
+    // control routes, live archive installs, and a kernel cache directory.
     "--myelin",
     "--myelin-cache-dir",
     "--myelin-day0",
     "--myelin-no-cache",
+    "--allow-myelin-install",
+    // ADR 0039 amendment A6 (1.4.10): closed-loop serving tuner conflicts with
+    // Keystone's declared resource budgets and lifecycle ownership.
+    "--auto-serve-tuner",
 ];
 
 /// The protected entry's own family, refused as on every line.
@@ -729,6 +733,53 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
     (
         "TF_TP_WORLD",
         "the native line serves one GPU and no peer group",
+    ),
+    // ADR 0039 amendment A6 (2026-12-25): source/interface audit through 1.4.10
+    // (peer TP, SSD expert/KV spill, external weight/vector loaders, and
+    // out-of-band persistent caches).
+    (
+        "TF_LING_RANK",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_LING_WORLD",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_ACTIVE_KV_SSD_SPILL",
+        "it spills active KV cache state to disk outside Keystone retention",
+    ),
+    (
+        "TF_DSV41_SSD_EXPERTS_DIR",
+        "it loads external SSD routed-expert packs outside the measured checkpoint",
+    ),
+    (
+        "TF_DSV41_SSD_EXPERTS_GIB",
+        "it configures external SSD routed-expert residency outside Keystone budgets",
+    ),
+    (
+        "TF_FLASHNEXT_PLE_NF4",
+        "it writes packed NF4 n-gram cache files beside the model directory",
+    ),
+    (
+        "TF_QWEN_IMAGE_LORA",
+        "it loads external LoRA weights outside the measured checkpoint",
+    ),
+    (
+        "TF_MUSE_GLIMMER_CVEC",
+        "it loads external steering vectors outside the measured checkpoint",
+    ),
+    (
+        "TF_ANE_CACHE",
+        "it toggles persistent ANE compile caching outside Keystone",
+    ),
+    (
+        "XDG_CACHE_HOME",
+        "it redirects persistent compile caches outside Keystone",
+    ),
+    (
+        "XDG_CONFIG_HOME",
+        "it redirects engine configuration reads/writes outside Keystone",
     ),
 ];
 

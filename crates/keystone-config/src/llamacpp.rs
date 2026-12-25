@@ -30,6 +30,8 @@ pub const RELEASE_COMMITS: &[(&str, &str)] = &[
     ("0.9.0", "cd959ba"),
     ("1.0.0", "b1b770d9"),
     ("1.1.0", "17152752"),
+    ("1.1.1", "1579b025"),
+    ("1.2.0", "7b923e60"),
 ];
 
 /// Git's shortest abbreviation; a commit compared with a tag's is at least
@@ -198,9 +200,10 @@ pub const RESERVED_NEVER_RENDERED: &[&[&str]] = &[
     &["--models-max"],
     &["--models-autoload", "--no-models-autoload"],
     &["--models-memory-margin"],
-    // ADR 0029 §6: no tunnel around the owned listener boundary.
+    // ADR 0029 §6: no tunnel or control socket around the owned listener boundary.
     &["--connect"],
     &["--connect-code"],
+    &["--service-sock"],
     &["--rpc"],
     &["--slot-save-path"],
     // ADR 0029 release audit: ngram-cache saves generated request state on exit.

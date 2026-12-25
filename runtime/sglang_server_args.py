@@ -137,14 +137,27 @@ _RESERVED_VERSIONED = {
     "attn_dp_size": 1,
     # SGLang 1.0.0 (fields/parallel.py): attention-DP weight sharding stays off.
     "kda_dwdp_size": None,
-    # SPEC §8.2 / T21, SGLang 1.0.0 (fields/mm.py): client media defaults to
-    # allowing local file paths / file:// URLs; pin off when declared.
+    # SGLang 1.0.1 (fields/parallel.py): DWDP and vocab-parallel LM-head
+    # sharding replacements for `kda_dwdp_size` stay off.
+    "dense_dwdp_size": None,
+    "shared_experts_dwdp_size": None,
+    "lm_head_vp_size": 1,
+    # SPEC §8.2 / T21, SGLang 1.0.0–1.0.1 (fields/mm.py): client media local
+    # files, local-media path allowlists, and private-IP media fetches stay off.
     "allow_local_media_files": False,
+    "allow_private_media_hosts": False,
+    "allowed_local_media_paths": None,
     "gated_launch_port": None,
     "enable_http_worker_reuseport": False,
     # SPEC §9.1 / T21: the new weight-cache daemon has its own TCP rendezvous
     # and IPC control socket; a protected launch never starts or connects to it.
     "weight_cache_mode": "off", "weight_cache_socket": None,
+    "weight_cache_transport": "auto",
+    # SGLang 1.0.1 (fields/serving.py, fields/exec_.py): startup checkpoint
+    # pause and on-disk Foundry CUDA-graph archives stay off.
+    "checkpoint_prepare_on_startup": False,
+    "cuda_graph_persistence": None,
+    "cuda_graph_persistence_config": None,
 }
 _RESERVED_BOUND = ("host", "port", "api_key", "admin_api_key", "model_path",
                    "tokenizer_path", "served_model_name", "base_gpu_id",
@@ -155,7 +168,8 @@ _RESERVED_BOUND = ("host", "port", "api_key", "admin_api_key", "model_path",
 # extra arguments and never set by keystone, so a version without one of them
 # (0.5.21 has no watermark_config) is not a drift (engine_policy.rs
 # SGLANG_DUMP_RESERVED).
-_RESERVED_DUMP = ("watermark_config", "debug_tensor_dump_output_folder",
+_RESERVED_DUMP = ("watermark_config", "watermark_algorithm",
+                  "debug_tensor_dump_output_folder",
                   "debug_tensor_dump_layers", "debug_tensor_dump_input_file",
                   "msprobe_dump_config", "export_metrics_to_file",
                   "export_metrics_to_file_dir", "spec_trace_dir")

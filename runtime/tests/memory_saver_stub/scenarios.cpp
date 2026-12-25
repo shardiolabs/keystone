@@ -33,6 +33,14 @@ int main(int argc, char** argv) {
     auto snapshot = [&](uint32_t capacity = 4) {
         return snapshot_probe(1, sizeof(Record), records, capacity, &count);
     };
+    auto do_malloc = [&](void** ptr, CUdevice dev, size_t size, const std::string& tag, bool backup) {
+#ifdef TMS_STUB_V010
+        return TorchMemorySaver::instance().malloc(
+            ptr, dev, size, tag, backup, kDefaultCpuBackupKind, false);
+#else
+        return TorchMemorySaver::instance().malloc(ptr, dev, size, tag, backup);
+#endif
+    };
     if (scenario == "abi") {
         assert(snapshot() == 0 && count == 0);
         assert(snapshot(4096) == 0 && count == 0);
@@ -50,9 +58,9 @@ int main(int argc, char** argv) {
     } else if (scenario == "records") {
         auto& saver = TorchMemorySaver::instance();
         void *weights, *kv, *backup;
-        saver.malloc(&weights, 0, 4096, "weights", false);
-        saver.malloc(&kv, 1, 8192, "kv", false);
-        saver.malloc(&backup, 0, 1024, "other", true);
+        do_malloc(&weights, 0, 4096, "weights", false);
+        do_malloc(&kv, 1, 8192, "kv", false);
+        do_malloc(&backup, 0, 1024, "other", true);
         const auto calls = stub::calls();
         assert(snapshot() == 0 && count == 3);
         assert(stub::calls() == calls);
@@ -86,17 +94,40 @@ int main(int argc, char** argv) {
         assert(snapshot() == 0 && count == 3);
         for (uint32_t i = 0; i < count; ++i) {
             assert(records[i].state == 1);
+#ifdef TMS_STUB_V010
+            if (records[i].backup_enabled) assert(records[i].backup_bytes == 0);
+#else
             if (records[i].backup_enabled) assert(records[i].backup_bytes == 1024);
+#endif
         }
         saver.free(weights); saver.free(kv); saver.free(backup);
         assert(snapshot() == 0 && count == 0);
-    } else if (scenario == "maximum_capacity") {
+#ifdef TMS_STUB_V010
+    } else if (scenario == "retain_cpu_backup") {
         auto& saver = TorchMemorySaver::instance();
+        saver.set_retain_cpu_backup(true);
+        void* backup;
+        do_malloc(&backup, 0, 1024, "weights", true);
+        saver.pause("weights");
+        assert(snapshot() == 0 && count == 1 && records[0].state == 2 && records[0].backup_bytes == 1024);
+        saver.resume("weights");
+        assert(snapshot() == 0 && count == 1 && records[0].state == 1 && records[0].backup_bytes == 1024);
+        saver.free(backup);
+        assert(snapshot() == 0 && count == 0);
+    } else if (scenario == "disk_backup_unsupported") {
+        auto& saver = TorchMemorySaver::instance();
+        void* disk_ptr;
+        assert(saver.malloc(&disk_ptr, 0, 4096, "weights", false, kDefaultCpuBackupKind, true) == 0);
+        assert(snapshot() == 4 && count == 0);
+        saver.free(disk_ptr);
+        assert(snapshot() == 0 && count == 0);
+#endif
+    } else if (scenario == "maximum_capacity") {
         void* pointer;
-        for (unsigned i = 0; i < 4096; ++i) saver.malloc(&pointer, 0, 1, "", false);
+        for (unsigned i = 0; i < 4096; ++i) do_malloc(&pointer, 0, 1, "", false);
         std::vector<Record> all(4096);
         assert(snapshot_probe(1, 104, all.data(), 4096, &count) == 0 && count == 4096);
-        saver.malloc(&pointer, 1, 1, std::string(63, 'x'), false);
+        do_malloc(&pointer, 1, 1, std::string(63, 'x'), false);
         std::memset(all.data(), 0x5a, all.size() * sizeof(Record));
         assert(snapshot_probe(1, 104, all.data(), 4096, &count) == 3 && count == 0);
         const auto* bytes = reinterpret_cast<const unsigned char*>(all.data());
@@ -117,11 +148,25 @@ int main(int argc, char** argv) {
     } else if (scenario == "metadata_corruption") {
         auto& saver = TorchMemorySaver::instance();
         void* pointer;
-        saver.malloc(&pointer, 0, 4096, "weights", false);
+        do_malloc(&pointer, 0, 4096, "weights", false);
         auto& metadata = saver.allocation_metadata_.at(pointer);
         metadata.state = static_cast<AllocationState>(99);
         assert(snapshot() == 2 && count == 0);
         metadata.state = AllocationState::ACTIVE;
+#ifdef TMS_STUB_V010
+        metadata.cpu_backup.data = reinterpret_cast<void*>(0x2000);
+        metadata.cpu_backup.size = 4096;
+        assert(snapshot() == 2 && count == 0);
+        metadata.cpu_backup.data = nullptr;
+        metadata.cpu_backup.size = 0;
+        metadata.enable_cpu_backup = true;
+        metadata.state = AllocationState::PAUSED;
+        assert(snapshot() == 2 && count == 0);
+        metadata.state = AllocationState::ACTIVE;
+        metadata.allocation_size = UINT64_MAX;
+        assert(snapshot() == 2 && count == 0);
+        metadata.allocation_size = 4096;
+#else
         metadata.cpu_backup = reinterpret_cast<void*>(0x2000);
         assert(snapshot() == 2 && count == 0);
         metadata.cpu_backup = nullptr;
@@ -132,6 +177,7 @@ int main(int argc, char** argv) {
         metadata.size = UINT64_MAX;
         assert(snapshot() == 2 && count == 0);
         metadata.size = 4096;
+#endif
         auto entry = saver.allocation_metadata_.extract(pointer);
         entry.key() = nullptr;
         saver.allocation_metadata_.insert(std::move(entry));
@@ -176,7 +222,7 @@ int main(int argc, char** argv) {
         auto& saver = TorchMemorySaver::instance();
         void* pointer;
         if (scenario != "fallback") {
-            saver.malloc(&pointer, 0, 4096, "weights", false);
+            do_malloc(&pointer, 0, 4096, "weights", false);
             if (scenario == "resume_contention") saver.pause("weights");
         }
         stub::arm(scenario == "pause_contention" ? "unmap" : scenario == "resume_contention" ? "access" : "fallback_free");
@@ -196,12 +242,12 @@ int main(int argc, char** argv) {
         const bool exception = scenario.rfind("exception_", 0) == 0;
         const auto action = scenario.substr(exception ? 10 : 6);
         void* pointer = nullptr;
-        if (action != "malloc" && action != "fallback") saver.malloc(&pointer, 0, 4096, "weights", true);
+        if (action != "malloc" && action != "fallback") do_malloc(&pointer, 0, 4096, "weights", true);
         if (action == "resume") saver.pause("weights");
         stub::fail(action == "malloc" || action == "resume" ? "access" : action == "fallback" ? "fallback_free" : "release", exception);
         bool caught = false;
         try {
-            if (action == "malloc") saver.malloc(&pointer, 0, 4096, "weights", false);
+            if (action == "malloc") do_malloc(&pointer, 0, 4096, "weights", false);
             else if (action == "free") saver.free(pointer);
             else if (action == "pause") saver.pause("weights");
             else if (action == "resume") saver.resume("weights");
@@ -216,15 +262,15 @@ int main(int argc, char** argv) {
         assert(snapshot() == 2 && count == 0 && "exception after physical effects must invalidate observation");
         // Surviving later mutations keep their upstream behavior; invalidity stays latched.
         void* other;
-        saver.malloc(&other, 1, 128, "later", false);
+        do_malloc(&other, 1, 128, "later", false);
         assert(snapshot() == 2 && count == 0);
     } else if (scenario.rfind("invalid_", 0) == 0) {
         void* pointer;
         std::string tag = "valid";
         if (scenario == "invalid_tag_length") tag = std::string(64, 'a');
         if (scenario == "invalid_tag_nul") tag = std::string("x\0y", 3);
-        TorchMemorySaver::instance().malloc(&pointer, scenario == "invalid_device" ? -1 : 0,
-                                           scenario == "invalid_size" ? 0 : 4096, tag, false);
+        do_malloc(&pointer, scenario == "invalid_device" ? -1 : 0,
+                  scenario == "invalid_size" ? 0 : 4096, tag, false);
         std::memset(records, 0x5a, sizeof(records));
         Record untouched[4]; std::memcpy(untouched, records, sizeof(records));
         assert(snapshot() == 2 && count == 0);

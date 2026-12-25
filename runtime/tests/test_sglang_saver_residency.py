@@ -277,6 +277,7 @@ class SaverResidencyTests(unittest.TestCase):
     def test_topology_accepts_sglang_100_attn_dp_size_without_legacy_flag(self):
         v1_fields = tuple(name for name in FIELDS if name != "enable_dp_attention") + (
             "attn_dp_size", "kda_dwdp_size",
+            "dense_dwdp_size", "shared_experts_dwdp_size", "lm_head_vp_size",
         )
 
         class ServerArgsV1:
@@ -288,7 +289,8 @@ class SaverResidencyTests(unittest.TestCase):
                                 enable_weights_cpu_backup=False,
                                 enable_draft_weights_cpu_backup=False,
                                 admin_api_key="a" * 64, attn_dp_size=1,
-                                kda_dwdp_size=None)
+                                kda_dwdp_size=None, dense_dwdp_size=None,
+                                shared_experts_dwdp_size=None, lm_head_vp_size=1)
                 defaults.pop("enable_dp_attention")
                 defaults.update(values)
                 for name in v1_fields:
@@ -298,7 +300,9 @@ class SaverResidencyTests(unittest.TestCase):
         sys.modules["sglang.srt.server_args"].ServerArgs = ServerArgsV1
         fakes.scheduler.server_args = ServerArgsV1()
         residency.topology(fakes.scheduler)
-        for bad in ({"attn_dp_size": 2}, {"attn_dp_size": True}, {"kda_dwdp_size": 2}):
+        for bad in ({"attn_dp_size": 2}, {"attn_dp_size": True}, {"kda_dwdp_size": 2},
+                    {"dense_dwdp_size": 2}, {"shared_experts_dwdp_size": 2},
+                    {"lm_head_vp_size": 2}):
             fakes.scheduler.server_args = ServerArgsV1(**bad)
             with self.subTest(bad=bad), self.assertRaisesRegex(BridgeError, "topology"):
                 residency.topology(fakes.scheduler)

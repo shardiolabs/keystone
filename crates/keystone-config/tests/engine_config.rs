@@ -1494,3 +1494,65 @@ fn profile_env_build_limits_are_positive_integers() {
         );
     }
 }
+
+// T21 / ADR 0018 amendment A11: vLLM 0.36.0 `--model-share-config` and SGLang
+// 1.0.1 DWDP/vocab-parallel, media, weight-cache, startup-checkpoint,
+// CUDA-graph persistence, and watermark options stay reserved; `--hi-engram-config`
+// requires approval (and abbreviations fail closed). CPU policy test only.
+#[test]
+fn vllm_0360_and_sglang_101_policy_boundaries_hold() {
+    use keystone_config::engine_policy::{
+        validate_extra_args, Engine, ExtraArgsContext, ProfileArgError,
+    };
+    use keystone_config::tensorfold_native::TensorfoldLine;
+    use std::collections::BTreeSet;
+
+    let none = BTreeSet::new();
+    let vllm_ctx = ExtraArgsContext {
+        engine: Engine::Vllm,
+        api: keystone_config::effective::DeploymentApi::Chat,
+        line: TensorfoldLine::Python,
+        sleep_mode: false,
+        approved_options: &none,
+        approved_paths: &[],
+        checkpoint_root: None,
+        host_fixed: &none,
+    };
+    assert!(matches!(
+        validate_extra_args(
+            &["--model-share-config".into(), "{\"port\":29700}".into()],
+            &vllm_ctx,
+        ),
+        Err(ProfileArgError::Reserved(_))
+    ));
+
+    let sglang_ctx = ExtraArgsContext {
+        engine: Engine::Sglang,
+        ..vllm_ctx
+    };
+    for opt in [
+        "--dense-dwdp-size",
+        "--shared-experts-dwdp-size",
+        "--lm-head-vp-size",
+        "--allow-private-media-hosts",
+        "--no-allow-private-media-hosts",
+        "--allowed-local-media-paths",
+        "--weight-cache-transport",
+        "--checkpoint-prepare-on-startup",
+        "--cuda-graph-persistence",
+        "--cuda-graph-persistence-config",
+        "--watermark-algorithm",
+    ] {
+        assert!(
+            matches!(
+                validate_extra_args(&[opt.into(), "1".into()], &sglang_ctx),
+                Err(ProfileArgError::Reserved(_))
+            ),
+            "SGLang 1.0.1 {opt} should be reserved"
+        );
+    }
+    assert!(matches!(
+        validate_extra_args(&["--hi-engram-conf".into(), "{}".into()], &sglang_ctx),
+        Err(ProfileArgError::Sensitive(_))
+    ));
+}

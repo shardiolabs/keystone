@@ -49,6 +49,9 @@ uint64_t calls() { return call_count.load(); }
 void reuse_next_address(uint64_t address) { next_address = address; }
 }
 CUresult cuDeviceGetAttribute(int* value, int, CUdevice) { *value = 0; return operation("attribute"); }
+CUresult cuMemGetAllocationGranularity(size_t* granularity, const CUmemAllocationProp*, int) {
+    *granularity = 1; return operation("granularity");
+}
 CUresult cuMemCreate(CUmemGenericAllocationHandle* handle, size_t, const CUmemAllocationProp*, unsigned long long) {
     *handle = next_handle++; return operation("create");
 }
@@ -66,6 +69,12 @@ CUresult cuDeviceGet(CUdevice* device, int ordinal) { *device = ordinal; return 
 cudaError_t cudaMallocHost(void** pointer, size_t) { *pointer = reinterpret_cast<void*>(0x2000); return operation("host_alloc"); }
 cudaError_t cudaFreeHost(void*) { return operation("host_free"); }
 cudaError_t cudaMemcpy(void*, const void*, size_t, int) { return operation("copy"); }
+cudaError_t cudaMemGetInfo(size_t* free_bytes, size_t* total_bytes) {
+    *free_bytes = 1ULL << 34; *total_bytes = 1ULL << 34; return operation("mem_get_info");
+}
+cudaError_t cudaDeviceSynchronize() { return operation("sync"); }
+cudaError_t cudaGetDevice(int* device) { *device = 0; return operation("get_device"); }
+cudaError_t cudaSetDevice(int) { return operation("set_device"); }
 const char* cudaGetErrorString(cudaError_t) { return "injected failure"; }
 namespace APIForwarder {
 cudaError_t call_real_cuda_malloc(void** pointer, size_t) {
@@ -74,7 +83,14 @@ cudaError_t call_real_cuda_malloc(void** pointer, size_t) {
 cudaError_t call_real_cuda_free(void*) { return operation("fallback_free"); }
 }
 extern "C" int stub_allocate(uint64_t size, int device, const char* tag, bool backup, void** pointer) {
-    try { return TorchMemorySaver::instance().malloc(pointer, device, size, tag, backup); }
+    try {
+#ifdef TMS_STUB_V010
+        return TorchMemorySaver::instance().malloc(
+            pointer, device, size, tag, backup, kDefaultCpuBackupKind, false);
+#else
+        return TorchMemorySaver::instance().malloc(pointer, device, size, tag, backup);
+#endif
+    }
     catch (...) { return -1; }
 }
 extern "C" int stub_free(void* pointer) {

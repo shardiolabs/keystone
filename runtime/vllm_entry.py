@@ -89,7 +89,9 @@ RESERVED_IF_PRESENT = ("nnodes", "node_rank", "master_addr", "master_port",
                        "enable_extensible_kv_cache", "checkpoint_prepare_on_startup",
                        # ADR 0018 amendment A6 / T21: vLLM 0.35.0 controls.
                        "tokens_only", "mm_tensor_refs_config",
-                       "mm_shm_cache_buffer_name")
+                       "mm_shm_cache_buffer_name",
+                       # ADR 0018 amendment A11 / T21: vLLM 0.36.0 peer weight-share listener.
+                       "model_share_config")
 # ADR 0017 §2 (version skew): vLLM 0.31.0 moved logging into the nested
 # `--logging-config` dotted config (vllm/config/logging.py, `LoggingConfig`:
 # log_level, configure_logging, pylogging_config_file). The serve parser
@@ -604,6 +606,10 @@ def main(argv=None, runtime=None, stderr=None):
             raise LaunchError("invalid_extra_approvals") from None
         # ADR 0012 / T21: no plugin loads; a foreign one refuses the launch.
         os.environ["VLLM_PLUGINS"] = ""
+        # ADR 0018 amendment A11 / SPEC §9.1 (vLLM 0.36.0): keep the protected
+        # Python ASGI frontend so `--middleware keystone_vllm_guard.RequireEngineKey`
+        # always guards dev routes; never auto-select or force the Rust frontend.
+        os.environ["VLLM_USE_RUST_FRONTEND"] = "0"
         if runtime is None:
             check_plugins()
         # ADR 0028 §10: a group member keeps its rendered own address and gloo

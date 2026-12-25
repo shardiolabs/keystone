@@ -1383,3 +1383,36 @@ not qualification.
 |---|---|
 | TF15 | Native 1.1.5+ with `model.draft`: Keystone materializes and sizes the drafter, renders `--drafter <dir>`, serves streamed and collected chat, and passes read-only Landlock isolation under `engine_isolation: files`. |
 | TF16 | Native 1.0.0 with `model.draft` or `--drafter`: refused at deploy time with `capability_missing` before any download or launch. |
+
+## Amendment A6 (2026-12-25): native 1.4.8–1.4.10 compatibility audit, not certification
+
+Source/interface audit comparing published
+[v1.4.7](https://github.com/ashhart/TensorFold/tree/v1.4.7) (`beb7f1f4`) with
+[v1.4.10](https://github.com/ashhart/TensorFold/tree/v1.4.10) (`32e087d2`,
+covering 1.4.8, 1.4.9, and 1.4.10) across `zig/src/server/*.zig`,
+`docs/api.md`, and `docs/environment-names*.md`. No release binary was
+downloaded or executed; `CERTIFICATIONS` and TF qualification tables do not
+change. CPU and Fake-engine tests are not qualification.
+
+- **Required flags and existing contracts:** Zero flags removed; all 12
+  `REQUIRED_FLAGS`, `TENSORFOLD_CUDA_MEMORY_LIMIT_GB`, `--drafter`, and
+  `capabilities.cache_salt` remain intact. `TF_CUDA_VMM_SLEEP_WAKE` still does
+  not enable deep park; native TensorFold stays `restart_only`.
+- **New CLI options (9 added):**
+  - **Reserved:** `--allow-myelin-install` (enables live signed Myelin archive
+    installs alongside reserved `--myelin*`) and `--auto-serve-tuner`
+    (`off|shadow|canary` closed-loop serving tuner conflicting with Keystone
+    budgets alongside reserved `--auto-fit`).
+  - **Ordinary under `accept_extra_args`:** `--dsv41-assets`,
+    `--dsv41-engram-dir`, `--experimental`, `--decode-gap`, `--moe-top-k`,
+    `--queue-depth`, `--usage-spec` (matching existing overlay/runtime policy;
+    extra asset/engram memory must still be covered by the operator's declared
+    budget).
+- **Closed environment (`REFUSED_ENV`):** Added 11 release-scoped 1.4.10
+  variables covering peer TP (`TF_LING_RANK`, `TF_LING_WORLD`), SSD KV/expert
+  spill and disk cache writes (`TF_ACTIVE_KV_SSD_SPILL`,
+  `TF_DSV41_SSD_EXPERTS_DIR`, `TF_DSV41_SSD_EXPERTS_GIB`,
+  `TF_FLASHNEXT_PLE_NF4`, `TF_ANE_CACHE`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`),
+  and external weight/steering loaders (`TF_QWEN_IMAGE_LORA`,
+  `TF_MUSE_GLIMMER_CVEC`). Note: `TF_LILICORR_DRAFTER` was removed upstream; it
+  stays in `REFUSED_ENV` for 1.4.7 compatibility.

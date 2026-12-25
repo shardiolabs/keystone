@@ -451,6 +451,20 @@ impl Shape<'_> {
         self.required(self.lmcache, path).map(|text| (path, text))
     }
 
+    /// ADR 0034, 2026-12-25: 0.6.0rc2 moves `ObjectKeyIdentity` into
+    /// `lmcache.v1.common.identity`. Follow the import when present.
+    fn object_key_identity_source(&mut self, importer: &str) -> Option<String> {
+        const COMMON: &str = "lmcache/v1/common/identity.py";
+        if imported_modules(importer)
+            .iter()
+            .any(|module| module == "lmcache.v1.common.identity.ObjectKeyIdentity")
+        {
+            self.required(self.lmcache, COMMON)
+        } else {
+            Some(importer.to_owned())
+        }
+    }
+
     /// ADR 0033 §5: LMCache keys its objects by the salt: the IPC key the
     /// connectors send carries `cache_salt`, the object key declares it, and
     /// the server copies one into the other.
@@ -468,13 +482,19 @@ impl Shape<'_> {
             } else {
                 false
             };
+            let identity_source = self.object_key_identity_source(&text);
             if !class_declares_field(&text, "ObjectKey", "cache_salt")
-                && !identity_backed_salt(&text)
+                && !identity_source
+                    .as_deref()
+                    .is_some_and(|identity| identity_backed_salt(&text, identity))
             {
                 self.note(format!(
                     "no cache_salt support: {API} declares no cache_salt field on ObjectKey"
                 ));
             }
+            let for_chunks_ok = identity_source
+                .as_deref()
+                .is_some_and(identity_for_chunks_preserves_salt);
             for function in ["ipc_key_to_object_keys", "ipc_key_to_grouped_object_keys"] {
                 let body = function_body(&text, function);
                 // The relocated 0.5.8 shape requires both conversion paths.
@@ -501,7 +521,7 @@ impl Shape<'_> {
                         "ObjectKey",
                         "cache_salt",
                         Some("ipc_key.cache_salt"),
-                    )
+                    ) || (for_chunks_ok && copies_salt_via_for_chunks(body))
                 });
                 if !copies {
                     self.note(format!(
@@ -1127,16 +1147,17 @@ fn declares_field(text: &str, field: &str) -> bool {
     })
 }
 
-/// ADR 0033 §5: 0.5.7 moves matching fields into an immutable identity.
+/// ADR 0033 §5: 0.5.7 moves matching fields into an immutable identity, and
+/// 0.6.0rc2 moves `ObjectKeyIdentity` to `lmcache/v1/common/identity.py`.
 /// A getter alone is not enough: flat construction and replacement must
 /// preserve the supplied salt in the identity that ObjectKey stores.
-fn identity_backed_salt(text: &str) -> bool {
-    if !class_declares_field(text, "ObjectKeyIdentity", "cache_salt")
-        || !class_declares_field(text, "ObjectKey", "identity")
+fn identity_backed_salt(api: &str, identity_source: &str) -> bool {
+    if !class_declares_field(identity_source, "ObjectKeyIdentity", "cache_salt")
+        || !class_declares_field(api, "ObjectKey", "identity")
     {
         return false;
     }
-    let Some(class) = class_body(text, "ObjectKey") else {
+    let Some(class) = class_body(api, "ObjectKey") else {
         return false;
     };
     let getter = class.contains("    @property\n    def cache_salt(")
@@ -1158,6 +1179,181 @@ fn identity_backed_salt(text: &str) -> bool {
             || code.contains("object.__setattr__(self,'identity',identity)"))
     });
     getter && constructor
+}
+
+/// The dataclass field names declared directly inside `class`, in order.
+fn class_fields(text: &str, class: &str) -> Vec<String> {
+    let Some(body) = class_body(text, class) else {
+        return Vec::new();
+    };
+    body.lines()
+        .filter_map(|line| {
+            let statement = line.strip_prefix("    ")?;
+            if statement.starts_with(char::is_whitespace) || statement.starts_with('#') {
+                return None;
+            }
+            let (name, _) = statement.split_once(':')?;
+            let name = name.trim();
+            (!name.is_empty() && name.chars().all(is_identifier)).then(|| name.to_owned())
+        })
+        .collect()
+}
+
+/// Top-level arguments of the first call to `callee(...)` inside `text`
+/// matching a predicate, returned with whitespace removed per argument.
+fn call_arguments(text: &str, callee: &str) -> Vec<Vec<String>> {
+    let opener = format!("{callee}(");
+    let mut found_calls = Vec::new();
+    let mut from = 0;
+    while let Some(found) = text[from..].find(&opener) {
+        let at = from + found;
+        from = at + opener.len();
+        if text[..at].chars().next_back().is_some_and(is_identifier) {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut end = None;
+        for (index, c) in text[from..].char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(from + index);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            break;
+        };
+        let compact = compact_code(&text[from..end]);
+        let mut args = Vec::new();
+        let mut arg_start = 0usize;
+        let mut arg_depth = 0usize;
+        for (index, c) in compact.char_indices() {
+            match c {
+                '(' | '[' | '{' => arg_depth += 1,
+                ')' | ']' | '}' => arg_depth = arg_depth.saturating_sub(1),
+                ',' if arg_depth == 0 => {
+                    let piece = &compact[arg_start..index];
+                    if !piece.is_empty() {
+                        args.push(piece.to_owned());
+                    }
+                    arg_start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        let tail = &compact[arg_start..];
+        if !tail.is_empty() {
+            args.push(tail.to_owned());
+        }
+        found_calls.push(args);
+    }
+    found_calls
+}
+
+/// Whether `callee(...)` passes `expected` either as keyword `keyword=expected`
+/// or as positional argument `positional_index` (when not preceded by a keyword).
+fn call_passes_value(
+    text: &str,
+    callee: &str,
+    positional_index: usize,
+    keyword: &str,
+    expected: &str,
+) -> bool {
+    let kw_prefix = format!("{keyword}=");
+    call_arguments(text, callee).into_iter().any(|args| {
+        let mut saw_keyword = false;
+        for (i, arg) in args.iter().enumerate() {
+            let mut depth = 0usize;
+            let eq = arg.char_indices().find_map(|(idx, c)| match c {
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    None
+                }
+                ')' | ']' | '}' => {
+                    depth = depth.saturating_sub(1);
+                    None
+                }
+                '=' if depth == 0 && arg.as_bytes().get(idx + 1) != Some(&b'=') => Some(idx),
+                _ => None,
+            });
+            if let Some(idx) = eq {
+                saw_keyword = true;
+                if arg.starts_with(&kw_prefix)
+                    && arg[idx + 1..].trim_matches(['(', ')']) == expected
+                {
+                    return true;
+                }
+            } else if !saw_keyword
+                && i == positional_index
+                && arg.trim_matches(['(', ')']) == expected
+            {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// ADR 0034 (LMCache 0.6.0rc2): `ObjectKeyIdentity.for_chunks` builds one
+/// identity per chunk and preserves `cache_salt` across both the initial
+/// `cls(...)` call and `_with_chunk(...)` cloning.
+fn identity_for_chunks_preserves_salt(identity_source: &str) -> bool {
+    let fields = class_fields(identity_source, "ObjectKeyIdentity");
+    let Some(salt_field_index) = fields.iter().position(|f| f == "cache_salt") else {
+        return false;
+    };
+    let Some(class) = class_body(identity_source, "ObjectKeyIdentity") else {
+        return false;
+    };
+    let Some(for_chunks) = block_body(class, "    def for_chunks") else {
+        return false;
+    };
+    let Some(with_chunk) = block_body(class, "    def _with_chunk") else {
+        return false;
+    };
+    // Verify `for_chunks` signature declares `cache_salt` at index 4 (after `cls`,
+    // matching the 4th caller argument after `cls` at index 3).
+    let sig_ok = call_arguments(class, "def for_chunks")
+        .first()
+        .and_then(|params| params.get(4))
+        .is_some_and(|param| {
+            let name = param.split([':', '=']).next().unwrap_or_default();
+            name == "cache_salt"
+        });
+    let constructs = call_passes_value(
+        for_chunks,
+        "cls",
+        salt_field_index,
+        "cache_salt",
+        "cache_salt",
+    );
+    let clones = {
+        let code = compact_code(with_chunk);
+        code.contains("vars(identity).update(vars(self),chunk_hash=chunk_hash,kv_rank=kv_rank)")
+            && !code.contains("cache_salt=")
+    };
+    sig_ok && constructs && clones
+}
+
+/// ADR 0034 (LMCache 0.6.0rc2): `ipc_key_to_object_keys` and
+/// `ipc_key_to_grouped_object_keys` build identities via
+/// `ObjectKeyIdentity.for_chunks(..., ipc_key.cache_salt, ...)` and wrap them
+/// in `ObjectKey(identity=...)` without clearing `cache_salt`.
+fn copies_salt_via_for_chunks(body: &str) -> bool {
+    call_passes_value(
+        body,
+        "ObjectKeyIdentity.for_chunks",
+        3,
+        "cache_salt",
+        "ipc_key.cache_salt",
+    ) && call_has_argument_value(body, "ObjectKey", "identity", None)
+        && !call_has_argument_value(body, "ObjectKey", "cache_salt", None)
 }
 
 /// A top-level `def name(`.
