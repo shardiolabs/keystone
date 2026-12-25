@@ -194,7 +194,8 @@ fn never_a_default_drafter_a_kv_dtype_or_idle_unload() {
         .ends_with(&strings(&["--drafter", "none"])));
 }
 
-// T41 T37 (ADR 0039 A5): launch-time symlink escape on native `--drafter` is refused.
+// T41 T37 (ADR 0039 A5, A6): launch-time symlink escape on native `--drafter`,
+// `--dsv41-assets`, and `--dsv41-engram-dir` is refused.
 #[test]
 fn native_approved_drafter_refuses_symlink_escape() {
     use keystone_adapters::tensorfold::TensorfoldPlanError;
@@ -212,32 +213,34 @@ fn native_approved_drafter_refuses_symlink_escape() {
         "../../keystone-config/tests/fixtures/f2-deployment.json"
     ))
     .expect("fixture JSON");
-    let plan_for = |drafter: &std::path::Path| {
-        let (mut deployment, mut host) = (all["deployment"].clone(), all["host"].clone());
-        let profile = &mut host["runtime_profiles"]["local"];
-        profile["engine"] = json!("tensorfold");
-        profile["line"] = json!("native");
-        profile["executable"] = json!("/opt/tf-1.1.5/bin/tensorfold-native");
-        profile["build_fingerprint"] = json!("1.1.5");
-        profile["args"] = json!([]);
-        profile["security"]["deep_park"] = json!("disabled");
-        profile["security"]["approved_options"] = json!(["--drafter"]);
-        profile["security"]["approved_paths"] = json!([approved.to_str().unwrap()]);
-        deployment["residency"] = json!("restart_only");
-        deployment["engine_config"] = json!({
-            "context_length": 8192,
-            "accept_extra_args": true,
-            "extra_args": ["--drafter", drafter.to_str().unwrap()],
-        });
-        let effective = resolve_effective(&deployment, &host).unwrap();
-        plan_from_effective(&effective, 8101, "/var/log/i.log".into(), None)
-    };
-    plan_for(&real).unwrap();
-    let error = plan_for(&escape).unwrap_err();
-    assert!(
-        matches!(error, TensorfoldPlanError::PathNotApproved(ref name) if name == "--drafter"),
-        "{error:?}"
-    );
+    for flag in ["--drafter", "--dsv41-assets", "--dsv41-engram-dir"] {
+        let plan_for = |target: &std::path::Path| {
+            let (mut deployment, mut host) = (all["deployment"].clone(), all["host"].clone());
+            let profile = &mut host["runtime_profiles"]["local"];
+            profile["engine"] = json!("tensorfold");
+            profile["line"] = json!("native");
+            profile["executable"] = json!("/opt/tf-1.4.10/bin/tensorfold-native");
+            profile["build_fingerprint"] = json!("1.4.10");
+            profile["args"] = json!([]);
+            profile["security"]["deep_park"] = json!("disabled");
+            profile["security"]["approved_options"] = json!([flag]);
+            profile["security"]["approved_paths"] = json!([approved.to_str().unwrap()]);
+            deployment["residency"] = json!("restart_only");
+            deployment["engine_config"] = json!({
+                "context_length": 8192,
+                "accept_extra_args": true,
+                "extra_args": [flag, target.to_str().unwrap()],
+            });
+            let effective = resolve_effective(&deployment, &host).unwrap();
+            plan_from_effective(&effective, 8101, "/var/log/i.log".into(), None)
+        };
+        plan_for(&real).unwrap_or_else(|e| panic!("{flag} real: {e:?}"));
+        let error = plan_for(&escape).unwrap_err();
+        assert!(
+            matches!(error, TensorfoldPlanError::PathNotApproved(ref name) if name == flag),
+            "{flag}: {error:?}"
+        );
+    }
 }
 
 // T41 T21 (ADR 0039 §4): each reserved option is refused by its exact name,
