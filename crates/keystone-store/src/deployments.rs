@@ -966,6 +966,50 @@ impl crate::Store {
         Ok(request_limit(&self.conn, deployment)?)
     }
 
+    /// ADR 0058 §1: this deployment's frozen conversation recall config and
+    /// revision, or `None` when recall is off or absent.
+    pub fn deployment_recall(
+        &self,
+        deployment: &str,
+    ) -> Result<Option<(i64, keystone_config::recall::EffectiveRecall)>, StoreError> {
+        let row: Option<(i64, bool, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT d.revision, e.effective_json IS NULL OR json_valid(e.effective_json), \
+                 CASE WHEN json_valid(e.effective_json) THEN \
+                 json_extract(e.effective_json,'$.recall') END \
+                 FROM deployments d LEFT JOIN effective_revisions e \
+                 ON e.deployment_id=d.id AND e.revision=d.revision WHERE d.id=?1",
+                [deployment],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some((_, false, _)) => Err(invalid_column("recall")),
+            Some((rev, true, Some(json))) => {
+                let cfg: keystone_config::recall::EffectiveRecall =
+                    serde_json::from_str(&json).map_err(|_| invalid_column("recall"))?;
+                Ok((!cfg.mode.is_off()).then_some((rev, cfg)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn record_effective_json_for_test(
+        &self,
+        deployment_id: &str,
+        revision: i64,
+        effective_json: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO effective_revisions(deployment_id,revision,effective_json,fingerprint) \
+             VALUES(?1, ?2, ?3, 'fp-test')",
+            rusqlite::params![deployment_id, revision, effective_json],
+        )?;
+        Ok(())
+    }
+
     /// ADR 0041 §3: contracts use the frozen manifest even when admission is closed.
     pub fn deployment_field_types(
         &self,

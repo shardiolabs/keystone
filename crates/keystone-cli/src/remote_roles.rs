@@ -1062,22 +1062,27 @@ async fn serve_server(
         .map_err(|_| unavailable())?,
     );
     supervision.supervise(batch_service.spawn_sweeper_until(supervision.cancel_signal()));
+    let recall_service = Arc::new(keystone_router::recall::RecallService::new(Some(
+        config.state_dir.join("recall"),
+    )));
     // ADR 0040 §12 / KTD13: both inference entrances share one shutdown
     // gate, lifecycle, activation join and metrics; only the key check differs.
     let admission = crate::shutdown::Admission::new();
-    let inference = admission.gate(keystone_router::serve_router_with_services(
+    let inference = admission.gate(keystone_router::serve_router_with_services_and_recall(
         deps.clone(),
         Some(video_service.clone()),
         Some(batch_service.clone()),
+        recall_service.clone(),
     ));
     let playground = keystone_management::playground::router(admission.gate(
-        keystone_router::serve_router_with_services(
+        keystone_router::serve_router_with_services_and_recall(
             keystone_router::RouterDeps {
                 inference_keys: None,
                 ..deps
             },
             Some(video_service),
             Some(batch_service),
+            recall_service,
         ),
     ));
     // SPEC §4.3: the explicit drain of an enrolled host. Owner decision 4: an

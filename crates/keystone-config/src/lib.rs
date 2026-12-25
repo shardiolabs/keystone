@@ -48,6 +48,8 @@ pub mod llamacpp;
 pub mod local_source;
 // ADR 0033: LMCache, a private KV cache server per deployment instance.
 pub mod lmcache;
+// ADR 0058: opt-in router-level conversation recall for long chat histories.
+pub mod recall;
 // ADR 0019, design §9: the one-time move of the old loopback inference bind.
 // ADR 0008: declared model sources and the host's model-source policy.
 pub mod model_source;

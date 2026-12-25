@@ -51,6 +51,24 @@ fn transformed_length_matches_encoding_without_changing_the_request() {
     }
 }
 
+#[test]
+fn with_member_replaced_preserves_other_members_byte_for_byte() {
+    let raw = Bytes::from_static(
+        br#"{ "model":"public", "nested":{"z":2,"a":1}, "messages":[{"role":"user","content":"old"}], "tools":[{"b":2,"a":1}] }"#,
+    );
+    let parsed = InferenceRequest::parse(raw).unwrap();
+    let new_messages = serde_json::json!([{"role": "user", "content": "new"}]);
+    let rewritten = parsed
+        .with_member_replaced("messages", new_messages)
+        .unwrap();
+    let encoded = String::from_utf8(rewritten.encode(&[]).unwrap()).unwrap();
+    assert!(encoded.contains(r#""nested":{"z":2,"a":1}"#));
+    assert!(encoded.contains(r#""tools":[{"b":2,"a":1}]"#));
+    assert!(encoded.contains(r#""content":"new""#));
+    assert!(!encoded.contains(r#""content":"old""#));
+    assert_eq!(rewritten.value()["messages"][0]["content"], "new");
+}
+
 struct Count(usize);
 impl std::io::Write for Count {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -75,6 +93,33 @@ impl InferenceRequest {
     /// The parsed request.
     pub fn value(&self) -> &Value {
         &self.value
+    }
+
+    /// ADR 0058 §3: return a copy of this request with one top-level member
+    /// replaced in place while preserving every other member's exact raw bytes
+    /// and key order.
+    pub fn with_member_replaced(
+        &self,
+        key: &str,
+        replacement: Value,
+    ) -> Result<Self, serde_json::Error> {
+        let mut value = self.value.clone();
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(key.to_owned(), replacement.clone());
+        } else {
+            return Err(<serde_json::Error as de::Error>::custom(
+                "expected one JSON object",
+            ));
+        }
+        let raw = match &self.raw {
+            Some(bytes) => Some(Bytes::from(splice_without(
+                bytes,
+                &[(key, &replacement)],
+                &[],
+            )?)),
+            None => None,
+        };
+        Ok(Self { value, raw })
     }
 
     /// SPEC §10: bytes charged for the original caller body, before rewriting.

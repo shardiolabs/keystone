@@ -172,6 +172,29 @@ pub(super) fn snapshot_inputs(
     if let Some(pool) = value.get("lmcache_pool_bytes") {
         deployment["lmcache_pool"] = json!(quantity(pool, "B")?);
     }
+    // ADR 0058 §1: restore opt-in conversation recall block from its frozen
+    // normalized representation so exact-equality snapshot verification passes.
+    if let Some(recall) = value.get("recall") {
+        let mut raw = serde_json::Map::new();
+        for key in [
+            "mode",
+            "budget_tokens",
+            "keep_recent_turns",
+            "top_k",
+            "store",
+        ] {
+            if let Some(v) = recall.get(key) {
+                raw.insert(key.into(), v.clone());
+            }
+        }
+        if let Some(ttl_secs) = recall.get("ttl_secs") {
+            raw.insert("ttl".into(), json!(quantity(ttl_secs, "s")?));
+        }
+        if let Some(max_bytes) = recall.get("max_bytes") {
+            raw.insert("max_bytes".into(), json!(quantity(max_bytes, "B")?));
+        }
+        deployment["recall"] = Value::Object(raw);
+    }
     // ADR 0028 §2.1: the deployment's engine environment is stored with its
     // values in `engine_env`; its deployment entries are restated as declared,
     // and the exact-equality check below proves the claim.

@@ -2999,22 +2999,27 @@ async fn start_standalone_in(
         })?,
     );
     supervision.supervise(batch_service.spawn_sweeper_until(supervision.cancel_signal()));
-    let router = keystone_router::serve_router_with_services(
+    let recall_service = Arc::new(keystone_router::recall::RecallService::new(Some(
+        server_dir.join("recall"),
+    )));
+    let router = keystone_router::serve_router_with_services_and_recall(
         deps.clone(),
         Some(video_service.clone()),
         Some(batch_service.clone()),
+        recall_service.clone(),
     );
     // ADR 0040 §12 / KTD13: share lifecycle, wake joins and metrics, but
     // never resolve an inference credential on behalf of the browser.
     let admission = crate::shutdown::Admission::new();
     let playground = keystone_management::playground::router(admission.gate(
-        keystone_router::serve_router_with_services(
+        keystone_router::serve_router_with_services_and_recall(
             keystone_router::RouterDeps {
                 inference_keys: None,
                 ..deps.clone()
             },
             Some(video_service.clone()),
             Some(batch_service.clone()),
+            recall_service,
         ),
     ));
     // ADR 0040 §2: every management route is authorized at one point.

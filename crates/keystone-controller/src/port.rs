@@ -144,6 +144,15 @@ pub trait LifecyclePort: Send + Sync {
         Ok(None)
     }
 
+    /// ADR 0058 §1: this deployment's frozen conversation recall config and
+    /// revision, or `None` when recall is off or absent.
+    fn deployment_recall(
+        &self,
+        _deployment: &str,
+    ) -> Result<Option<(i64, keystone_config::recall::EffectiveRecall)>, LifecycleFault> {
+        Ok(None)
+    }
+
     /// SPEC §10 (T19, T47): the live durable request-body bound. `None`
     /// leaves an unmanaged authority's router default in force.
     fn inference_body_limit(&self) -> Result<Option<usize>, LifecycleFault> {
@@ -539,6 +548,16 @@ impl LifecyclePort for Controller {
             .unwrap()
             .deployment_api(deployment)?
             .ok_or_else(|| LifecycleFault::NotFound(deployment.to_owned()))
+    }
+    fn deployment_recall(
+        &self,
+        deployment: &str,
+    ) -> Result<Option<(i64, keystone_config::recall::EffectiveRecall)>, LifecycleFault> {
+        self.store_ref()
+            .lock()
+            .unwrap()
+            .deployment_recall(deployment)
+            .map_err(Into::into)
     }
     fn inference_body_limit(&self) -> Result<Option<usize>, LifecycleFault> {
         self.store_ref()
