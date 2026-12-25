@@ -1505,6 +1505,48 @@ fn lmcache_060rc2_passes_with_relocated_identity_for_chunks_and_refuses_dropped_
             "from lmcache.v1.common.custom_types import IPCCacheServerKey",
             "from lmcache.v1.common.custom_types import IPCCacheServerKey\nclass ObjectKeyIdentity:\n    pass",
         ),
+        // Partial `cls(...)`: a second `cls(...)` without `cache_salt` fails closed.
+        (
+            "lmcache/v1/common/identity.py",
+            "            if identities:\n                identities.append(identities[0]._with_chunk(chunk_hash, kv_rank))",
+            "            if identities:\n                identities.append(cls(chunk_hash, kv_rank, model_name, object_group_id, \"\", {}))",
+        ),
+        // Local `cache_salt = ""` rebinding inside `for_chunks` fails closed.
+        (
+            "lmcache/v1/common/identity.py",
+            "        identities: list[ObjectKeyIdentity] = []",
+            "        cache_salt = \"\"\n        identities: list[ObjectKeyIdentity] = []",
+        ),
+        // Direct `ObjectKeyIdentity(...)` rebuild inside `for_chunks` fails closed.
+        (
+            "lmcache/v1/common/identity.py",
+            "        return identities",
+            "        return [ObjectKeyIdentity(i.chunk_hash, i.kv_rank, i.model_name, i.object_group_id, \"\") for i in identities]",
+        ),
+        // Pre-rebinding `identities = [replace(x, cache_salt="") ...]` in `api.py` fails closed.
+        (
+            "lmcache/v1/distributed/api.py",
+            "        num_chunks = len(chunk_hashes)",
+            "        identities = [replace(x, cache_salt=\"\") for x in identities]\n        num_chunks = len(chunk_hashes)",
+        ),
+        // Import-alias shadowing (`from other import Fake as ObjectKeyIdentity`) fails closed.
+        (
+            "lmcache/v1/distributed/api.py",
+            "from lmcache.v1.common.custom_types import IPCCacheServerKey",
+            "from lmcache.v1.common.custom_types import IPCCacheServerKey\nfrom other import Fake as ObjectKeyIdentity",
+        ),
+        // Top-level assignment shadowing (`ObjectKeyIdentity = Fake`) fails closed.
+        (
+            "lmcache/v1/distributed/api.py",
+            "from lmcache.v1.common.custom_types import IPCCacheServerKey",
+            "from lmcache.v1.common.custom_types import IPCCacheServerKey\nObjectKeyIdentity = object",
+        ),
+        // Legacy comment-only `ObjectKey(cache_salt=ipc_key.cache_salt)` must not bypass a dropped salt.
+        (
+            "lmcache/v1/distributed/api.py",
+            "            ipc_key.cache_salt,\n            tags,\n        )\n        keys.append(",
+            "            \"\",\n            tags,\n        )\n        # ObjectKey(cache_salt=ipc_key.cache_salt)\n        keys.append(",
+        ),
     ] {
         for engine in [Engine::Vllm, Engine::Sglang] {
             let env = Env::with_lmcache(engine, "0.6.0rc2");

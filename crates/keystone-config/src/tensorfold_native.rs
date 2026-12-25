@@ -183,6 +183,19 @@ pub const TYPED_OPTIONS: &[(&str, &str)] = &[
 /// approval and an approved path when passed in `extra_args`, or is rendered
 /// by Keystone from `model.draft`.
 pub const DRAFTER: &str = "--drafter";
+/// ADR 0039 amendment A6 (owner decision 2026-12-25): external asset/engram
+/// directory options added in 1.4.10 require `security.approved_options`,
+/// lexical `security.approved_paths`, and launch-time symlink containment.
+pub const DSV41_ASSETS: &str = "--dsv41-assets";
+pub const DSV41_ENGRAM_DIR: &str = "--dsv41-engram-dir";
+pub const PATH_APPROVED_OPTIONS: [&str; 3] = [DRAFTER, DSV41_ASSETS, DSV41_ENGRAM_DIR];
+
+/// Whether `name` is a native path-bearing option that requires explicit
+/// `security.approved_options` approval, `security.approved_paths` containment,
+/// and launch-time symlink verification.
+pub fn is_path_approved_option(name: &str) -> bool {
+    PATH_APPROVED_OPTIONS.contains(&name)
+}
 
 /// ADR 0039 amendment A5: why `model.draft` or `--drafter` is refused on a
 /// native build that does not advertise `--drafter` (such as 1.0.0).
@@ -812,13 +825,13 @@ pub fn validate_args(
         if reserved(&name) {
             return Err(ProfileArgError::Reserved(name));
         }
-        if name == DRAFTER {
+        if is_path_approved_option(&name) {
             let value = option
                 .value
                 .as_deref()
                 .ok_or_else(|| ProfileArgError::MissingValue(name.clone()))?;
             if let Some(context) = context {
-                if !context.approved_options.contains(DRAFTER) {
+                if !context.approved_options.contains(name.as_str()) {
                     return Err(ProfileArgError::Sensitive(name));
                 }
                 if !context
