@@ -8,6 +8,7 @@
 
 namespace {
 std::atomic<uint64_t> call_count{0}, next_address{0x100000}, next_handle{1};
+std::atomic<size_t> allocation_granularity{1};
 std::mutex gate_mutex;
 std::condition_variable gate_condition;
 std::string gated_operation, failed_operation;
@@ -47,10 +48,11 @@ void fail(const std::string& name, bool exception) {
 }
 uint64_t calls() { return call_count.load(); }
 void reuse_next_address(uint64_t address) { next_address = address; }
+void set_granularity(size_t granularity) { allocation_granularity.store(granularity); }
 }
 CUresult cuDeviceGetAttribute(int* value, int, CUdevice) { *value = 0; return operation("attribute"); }
 CUresult cuMemGetAllocationGranularity(size_t* granularity, const CUmemAllocationProp*, int) {
-    *granularity = 1; return operation("granularity");
+    *granularity = allocation_granularity.load(); return operation("granularity");
 }
 CUresult cuMemCreate(CUmemGenericAllocationHandle* handle, size_t, const CUmemAllocationProp*, unsigned long long) {
     *handle = next_handle++; return operation("create");
@@ -96,4 +98,17 @@ extern "C" int stub_allocate(uint64_t size, int device, const char* tag, bool ba
 extern "C" int stub_free(void* pointer) {
     try { return TorchMemorySaver::instance().free(pointer); }
     catch (...) { return -1; }
+}
+extern "C" void stub_set_granularity(uint64_t granularity) {
+    stub::set_granularity(static_cast<size_t>(granularity));
+}
+extern "C" int stub_pause(const char* tag) {
+    try {
+#ifdef TMS_STUB_V010
+        return TorchMemorySaver::instance().pause(tag ? std::string(tag) : "");
+#else
+        TorchMemorySaver::instance().pause(tag ? std::string(tag) : "");
+        return 0;
+#endif
+    } catch (...) { return -1; }
 }

@@ -121,6 +121,19 @@ int main(int argc, char** argv) {
         assert(snapshot() == 4 && count == 0);
         saver.free(disk_ptr);
         assert(snapshot() == 0 && count == 0);
+    } else if (scenario == "granularity_alignment") {
+        auto& saver = TorchMemorySaver::instance();
+        stub::set_granularity(2u * 1024u * 1024u);
+        void* backup;
+        do_malloc(&backup, 0, 1000, "weights", true);
+        saver.pause("weights");
+        assert(snapshot() == 0 && count == 1);
+        assert(records[0].size_bytes == 2u * 1024u * 1024u);
+        assert(records[0].backup_bytes == 1000);
+        assert(records[0].state == 2 && records[0].backup_enabled == 1);
+        saver.free(backup);
+        stub::set_granularity(1);
+        assert(snapshot() == 0 && count == 0);
 #endif
     } else if (scenario == "maximum_capacity") {
         void* pointer;

@@ -1405,14 +1405,21 @@ change. CPU and Fake-engine tests are not qualification.
     budgets alongside reserved `--auto-fit`).
   - **Ordinary under `accept_extra_args`:** `--dsv41-assets`,
     `--dsv41-engram-dir`, `--experimental`, `--decode-gap`, `--moe-top-k`,
-    `--queue-depth`, `--usage-spec` (matching existing overlay/runtime policy;
-    extra asset/engram memory must still be covered by the operator's declared
-    budget).
-- **Closed environment (`REFUSED_ENV`):** Added 11 release-scoped 1.4.10
+    `--queue-depth`, `--usage-spec` (matching A4's existing overlay/runtime
+    precedent for `--hc-cascade`/`--loop-adapter`; extra asset/engram memory
+    must be covered by the operator's declared budget; tightening
+    `--dsv41-assets`/`--dsv41-engram-dir` to path-approved remains an open
+    owner decision). `NativeRelease::V1_4_10` and `FLAGS_1_4_10` in
+    `crates/keystone-testkit/src/tensorfold_native.rs` exercise the 1.4.10
+    command-line surface against the adapter.
+- **Closed environment (`REFUSED_ENV`):** Added 9 release-scoped 1.4.10
   variables covering peer TP (`TF_LING_RANK`, `TF_LING_WORLD`), SSD KV/expert
   spill and disk cache writes (`TF_ACTIVE_KV_SSD_SPILL`,
   `TF_DSV41_SSD_EXPERTS_DIR`, `TF_DSV41_SSD_EXPERTS_GIB`,
-  `TF_FLASHNEXT_PLE_NF4`, `TF_ANE_CACHE`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`),
-  and external weight/steering loaders (`TF_QWEN_IMAGE_LORA`,
-  `TF_MUSE_GLIMMER_CVEC`). Note: `TF_LILICORR_DRAFTER` was removed upstream; it
-  stays in `REFUSED_ENV` for 1.4.7 compatibility.
+  `TF_FLASHNEXT_PLE_NF4`, `TF_ANE_CACHE`), and external weight/steering loaders
+  (`TF_QWEN_IMAGE_LORA`, `TF_MUSE_GLIMMER_CVEC`). `XDG_CACHE_HOME` (Apple ANE
+  only upstream; explicitly allowed for shared caches under ADR 0051) and
+  `XDG_CONFIG_HOME` (`tool, test`-scoped upstream) are deliberately left out
+  of `REFUSED_ENV` to avoid breaking existing CUDA profiles or ADR 0051 cache
+  overrides. Note: `TF_LILICORR_DRAFTER` was removed upstream; it stays in
+  `REFUSED_ENV` for 1.4.7 compatibility.

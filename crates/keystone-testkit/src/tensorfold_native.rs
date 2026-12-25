@@ -43,6 +43,7 @@ pub enum NativeRelease {
     V1_2_6,
     V1_3_7,
     V1_4_7,
+    V1_4_10,
 }
 
 impl NativeRelease {
@@ -53,6 +54,7 @@ impl NativeRelease {
             Self::V1_2_6 => "1.2.6",
             Self::V1_3_7 => "1.3.7",
             Self::V1_4_7 => "1.4.7",
+            Self::V1_4_10 => "1.4.10",
         }
     }
 
@@ -61,7 +63,7 @@ impl NativeRelease {
     fn unserved_tail(self) -> &'static str {
         match self {
             Self::V1_0_0 => "serve this command with --engine python",
-            Self::V1_1_5 | Self::V1_2_6 | Self::V1_3_7 | Self::V1_4_7 => {
+            Self::V1_1_5 | Self::V1_2_6 | Self::V1_3_7 | Self::V1_4_7 | Self::V1_4_10 => {
                 "the Python engine 0.6.6 serves it: python -m pip install \
                  git+https://github.com/ashhart/TensorFold.git@v0.6.6"
             }
@@ -71,19 +73,26 @@ impl NativeRelease {
     fn flags(self) -> impl Iterator<Item = &'static Flag> {
         let base = match self {
             Self::V1_0_0 => FLAGS_1_0_0,
-            Self::V1_1_5 | Self::V1_2_6 | Self::V1_3_7 | Self::V1_4_7 => FLAGS_1_1_5,
+            Self::V1_1_5 | Self::V1_2_6 | Self::V1_3_7 | Self::V1_4_7 | Self::V1_4_10 => {
+                FLAGS_1_1_5
+            }
         };
-        let v137 = if matches!(self, Self::V1_3_7 | Self::V1_4_7) {
+        let v137 = if matches!(self, Self::V1_3_7 | Self::V1_4_7 | Self::V1_4_10) {
             FLAGS_1_3_7
         } else {
             &[]
         };
-        let v147 = if self == Self::V1_4_7 {
+        let v147 = if matches!(self, Self::V1_4_7 | Self::V1_4_10) {
             FLAGS_1_4_7
         } else {
             &[]
         };
-        v147.iter().chain(v137).chain(base)
+        let v1410 = if self == Self::V1_4_10 {
+            FLAGS_1_4_10
+        } else {
+            &[]
+        };
+        v1410.iter().chain(v147).chain(v137).chain(base)
     }
 }
 
@@ -428,6 +437,20 @@ const FLAGS_1_4_7: &[Flag] = &[
         native_values: Some(BACKEND_VALUES),
         ..served("--backend")
     },
+];
+
+/// ADR 0039 amendment A6 (2026-12-25): v1.4.10 additions (`cli.zig`,
+/// `cli_dsv41.zig`, `cli_gpu_flags.zig`) as a Linux CUDA build sees them.
+const FLAGS_1_4_10: &[Flag] = &[
+    switch("--allow-myelin-install", true),
+    choice("--auto-serve-tuner", &["off", "shadow", "canary"], true),
+    served("--decode-gap"),
+    served("--dsv41-assets"),
+    served("--dsv41-engram-dir"),
+    choice("--experimental", &["deepseek"], true),
+    served("--moe-top-k"),
+    served("--queue-depth"),
+    switch("--usage-spec", true),
 ];
 
 /// What a `serve` command line the fake accepted says.
@@ -814,7 +837,10 @@ async fn models(State(shared): State<Arc<Shared>>) -> Json<Value> {
             // ADR 0039: 1.2.6 discovery extensions preserve model identity.
             if matches!(
                 shared.release,
-                NativeRelease::V1_2_6 | NativeRelease::V1_3_7 | NativeRelease::V1_4_7
+                NativeRelease::V1_2_6
+                    | NativeRelease::V1_3_7
+                    | NativeRelease::V1_4_7
+                    | NativeRelease::V1_4_10
             ) {
                 model["capabilities"] = json!({"reasoning": true, "tools": true});
                 model["context_length"] = json!(32768);
@@ -822,7 +848,7 @@ async fn models(State(shared): State<Arc<Shared>>) -> Json<Value> {
             }
             if matches!(
                 shared.release,
-                NativeRelease::V1_3_7 | NativeRelease::V1_4_7
+                NativeRelease::V1_3_7 | NativeRelease::V1_4_7 | NativeRelease::V1_4_10
             ) {
                 model["input_types"] = json!(["text"]);
                 model["capabilities"]["reasoning_optional"] = json!(false);
@@ -870,7 +896,7 @@ async fn metrics(State(shared): State<Arc<Shared>>) -> Response {
     );
     let body = if matches!(
         shared.release,
-        NativeRelease::V1_3_7 | NativeRelease::V1_4_7
+        NativeRelease::V1_3_7 | NativeRelease::V1_4_7 | NativeRelease::V1_4_10
     ) {
         format!("{body}tensorfold:engine_parked 0\ntensorfold:open_connections 7\n")
     } else {

@@ -98,6 +98,9 @@ fn owned_names_are_never_settable() {
         "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF",
         "SGLANG_EXPERT_PACK_PATH",
         "SGLANG_RUST_REQUEST_LOG_FULL_BUFFER",
+        "SGLANG_ENABLE_REQUEST_TRACE_LEVEL",
+        "TMS_DISK_BACKUP_DIR",
+        "TMS_DISK_BACKUP_CHUNK_MB",
     ] {
         let e = resolve_engine_env(&map(&[]), &a, &map(&[(name, "x")])).unwrap_err();
         assert_eq!(e.code(), format!("engine_env_reserved:{name}"));
@@ -144,6 +147,9 @@ fn sglang_server_selection_cannot_be_approved() {
         "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF",
         "SGLANG_EXPERT_PACK_PATH",
         "SGLANG_RUST_REQUEST_LOG_FULL_BUFFER",
+        "SGLANG_ENABLE_REQUEST_TRACE_LEVEL",
+        "TMS_DISK_BACKUP_DIR",
+        "TMS_DISK_BACKUP_CHUNK_MB",
     ] {
         let error = ApprovedEnv::parse(&[name.to_owned()]).unwrap_err();
         assert_eq!(error.code(), format!("engine_env_reserved:{name}"));

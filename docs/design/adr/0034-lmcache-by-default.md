@@ -1317,10 +1317,14 @@ and Fake-engine tests are not qualification.
   `ipc_key_to_grouped_object_keys` to construct identities via
   `ObjectKeyIdentity.for_chunks(..., ipc_key.cache_salt, tags)` and wrap them
   in `ObjectKey(identity=i, ...)`. `crates/keystone-agent/src/lmcache_install.rs`
-  now follows the `lmcache.v1.common.identity.ObjectKeyIdentity` import and
-  verifies the entire `for_chunks` → `cls(..., cache_salt, ...)` →
-  `_with_chunk` → `ObjectKey(identity=...)` chain fail-closed, covered by a
-  verbatim `lmcache-0.6.0rc2` test fixture and salt-drop mutation tests.
+  now follows the `lmcache.v1.common.identity.ObjectKeyIdentity` import (failing
+  closed if shadowed by a local `class ObjectKeyIdentity`), strips Python
+  comments and triple-quoted docstrings before matching calls, and verifies the
+  recognized `for_chunks` → every `cls(..., cache_salt, ...)` →
+  `_with_chunk` (no `cache_salt` mutation) → every keyword-only
+  `ObjectKey(identity=<ident>, ...)` chain fail-closed, covered by a
+  `lmcache-0.6.0rc2` source-excerpt fixture (`identity.py` verbatim) and
+  salt-drop mutation tests across both vLLM and SGLang.
 - **Unchanged 0.6.x surfaces:** `--transport` still declares `choices=("grpc",)`,
   `ExtraConfigDefault` keeps `mp_transfer_mode` and `use_vmm_api = False`,
   `UnifiedLMCacheMPConnector` keeps `operation.cache_salt` and

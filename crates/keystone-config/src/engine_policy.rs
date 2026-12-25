@@ -316,7 +316,6 @@ const SGLANG_RESERVED_ALIASES: &[&str] = &[
     "--moe-data-parallel-size",
     "--grpc-http-sidecar-port",
     "--no-allow-local-media-files",
-    "--no-allow-private-media-hosts",
 ];
 
 /// ADR 0023 §3: TensorFold 0.6.0 to 0.6.5 `serve` options keystone renders or forbids

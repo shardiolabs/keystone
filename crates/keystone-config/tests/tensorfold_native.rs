@@ -340,8 +340,6 @@ fn release_137_environment_escapes_are_refused_even_when_approved() {
         "TF_QWEN_IMAGE_LORA",
         "TF_MUSE_GLIMMER_CVEC",
         "TF_ANE_CACHE",
-        "XDG_CACHE_HOME",
-        "XDG_CONFIG_HOME",
     ] {
         let (mut deployment, mut host) = native();
         host["runtime_profiles"]["local"]["security"]["approved_env"] = json!([
@@ -350,8 +348,7 @@ fn release_137_environment_escapes_are_refused_even_when_approved() {
             "GLM_*",
             "HF_*",
             "HUGGING_*",
-            "DYLD_*",
-            "XDG_*"
+            "DYLD_*"
         ]);
         deployment["engine_config"]["env"] = json!({name: "x"});
         let error = resolve_effective(&deployment, &host).unwrap_err();

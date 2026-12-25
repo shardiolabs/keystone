@@ -452,13 +452,18 @@ impl Shape<'_> {
     }
 
     /// ADR 0034, 2026-12-25: 0.6.0rc2 moves `ObjectKeyIdentity` into
-    /// `lmcache.v1.common.identity`. Follow the import when present.
+    /// `lmcache.v1.common.identity`. Follow the import when present, and fail
+    /// closed if `importer` also defines a local `ObjectKeyIdentity` that
+    /// shadows the import.
     fn object_key_identity_source(&mut self, importer: &str) -> Option<String> {
         const COMMON: &str = "lmcache/v1/common/identity.py";
         if imported_modules(importer)
             .iter()
             .any(|module| module == "lmcache.v1.common.identity.ObjectKeyIdentity")
         {
+            if defines_class(importer, "ObjectKeyIdentity") {
+                return None;
+            }
             self.required(self.lmcache, COMMON)
         } else {
             Some(importer.to_owned())
@@ -1181,9 +1186,75 @@ fn identity_backed_salt(api: &str, identity_source: &str) -> bool {
     getter && constructor
 }
 
-/// The dataclass field names declared directly inside `class`, in order.
+/// Strip Python `#` comments and triple-quoted string literals (preserving
+/// newlines so line/indentation structure stays intact) so docstrings and
+/// comments can never satisfy call-shape checks.
+fn strip_python_comments_and_docstrings(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if (b == b'"' || b == b'\'')
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b
+            && bytes[i + 2] == b
+        {
+            let q = b;
+            i += 3;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i + 1] == b'\n' {
+                        out.push('\n');
+                    }
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q && i + 2 < bytes.len() && bytes[i + 1] == q && bytes[i + 2] == q {
+                    i += 3;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+        } else if b == b'"' || b == b'\'' {
+            let q = b;
+            out.push(q as char);
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && i + 1 < bytes.len() {
+                    out.push(c as char);
+                    out.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                out.push(c as char);
+                i += 1;
+                if c == q || c == b'\n' {
+                    break;
+                }
+            }
+        } else {
+            let ch = text[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// The dataclass field names declared directly inside `class`, in order
+/// (excluding `ClassVar` annotations).
 fn class_fields(text: &str, class: &str) -> Vec<String> {
-    let Some(body) = class_body(text, class) else {
+    let stripped = strip_python_comments_and_docstrings(text);
+    let Some(body) = class_body(&stripped, class) else {
         return Vec::new();
     };
     body.lines()
@@ -1192,16 +1263,23 @@ fn class_fields(text: &str, class: &str) -> Vec<String> {
             if statement.starts_with(char::is_whitespace) || statement.starts_with('#') {
                 return None;
             }
-            let (name, _) = statement.split_once(':')?;
+            let (name, rhs) = statement.split_once(':')?;
             let name = name.trim();
+            let rhs = rhs.trim_start();
+            if rhs.starts_with("ClassVar") || rhs.starts_with("typing.ClassVar") {
+                return None;
+            }
             (!name.is_empty() && name.chars().all(is_identifier)).then(|| name.to_owned())
         })
         .collect()
 }
 
-/// Top-level arguments of the first call to `callee(...)` inside `text`
-/// matching a predicate, returned with whitespace removed per argument.
+/// Top-level arguments of every call to `callee(...)` inside `text`
+/// (with comments and triple-quoted docstrings stripped first), returned
+/// with whitespace removed per argument.
 fn call_arguments(text: &str, callee: &str) -> Vec<Vec<String>> {
+    let cleaned = strip_python_comments_and_docstrings(text);
+    let text = cleaned.as_str();
     let opener = format!("{callee}(");
     let mut found_calls = Vec::new();
     let mut from = 0;
@@ -1256,59 +1334,83 @@ fn call_arguments(text: &str, callee: &str) -> Vec<Vec<String>> {
     found_calls
 }
 
-/// Whether `callee(...)` passes `expected` either as keyword `keyword=expected`
-/// or as positional argument `positional_index` (when not preceded by a keyword).
-fn call_passes_value(
+/// Split a single call argument into `(keyword_name, value)` if it is a
+/// top-level keyword argument (`name=value`, excluding `==`, `!=`, `<=`, `>=`, `:=`).
+fn split_keyword_arg(arg: &str) -> Option<(&str, &str)> {
+    let bytes = arg.as_bytes();
+    let mut depth = 0usize;
+    let eq = arg.char_indices().find_map(|(idx, c)| match c {
+        '(' | '[' | '{' => {
+            depth += 1;
+            None
+        }
+        ')' | ']' | '}' => {
+            depth = depth.saturating_sub(1);
+            None
+        }
+        '=' if depth == 0
+            && bytes.get(idx + 1) != Some(&b'=')
+            && idx > 0
+            && !matches!(bytes[idx - 1], b'=' | b'!' | b'<' | b'>' | b':') =>
+        {
+            Some(idx)
+        }
+        _ => None,
+    })?;
+    let name = &arg[..eq];
+    (!name.is_empty() && name.chars().all(is_identifier)).then_some((name, &arg[eq + 1..]))
+}
+
+/// Whether one parsed argument list passes `expected` either as keyword
+/// `keyword=expected` or as positional argument `positional_index` (when not
+/// preceded by a keyword).
+fn args_pass_value(
+    args: &[String],
+    positional_index: usize,
+    keyword: &str,
+    expected: &str,
+) -> bool {
+    let mut saw_keyword = false;
+    for (i, arg) in args.iter().enumerate() {
+        if let Some((name, val)) = split_keyword_arg(arg) {
+            saw_keyword = true;
+            if name == keyword && val.trim_matches(['(', ')']) == expected {
+                return true;
+            }
+        } else if !saw_keyword && i == positional_index && arg.trim_matches(['(', ')']) == expected
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether every call to `callee(...)` inside `text` (at least one) passes
+/// `expected` either as `keyword=expected` or at `positional_index`.
+fn every_call_passes_value(
     text: &str,
     callee: &str,
     positional_index: usize,
     keyword: &str,
     expected: &str,
 ) -> bool {
-    let kw_prefix = format!("{keyword}=");
-    call_arguments(text, callee).into_iter().any(|args| {
-        let mut saw_keyword = false;
-        for (i, arg) in args.iter().enumerate() {
-            let mut depth = 0usize;
-            let eq = arg.char_indices().find_map(|(idx, c)| match c {
-                '(' | '[' | '{' => {
-                    depth += 1;
-                    None
-                }
-                ')' | ']' | '}' => {
-                    depth = depth.saturating_sub(1);
-                    None
-                }
-                '=' if depth == 0 && arg.as_bytes().get(idx + 1) != Some(&b'=') => Some(idx),
-                _ => None,
-            });
-            if let Some(idx) = eq {
-                saw_keyword = true;
-                if arg.starts_with(&kw_prefix)
-                    && arg[idx + 1..].trim_matches(['(', ')']) == expected
-                {
-                    return true;
-                }
-            } else if !saw_keyword
-                && i == positional_index
-                && arg.trim_matches(['(', ')']) == expected
-            {
-                return true;
-            }
-        }
-        false
-    })
+    let calls = call_arguments(text, callee);
+    !calls.is_empty()
+        && calls
+            .iter()
+            .all(|args| args_pass_value(args, positional_index, keyword, expected))
 }
 
 /// ADR 0034 (LMCache 0.6.0rc2): `ObjectKeyIdentity.for_chunks` builds one
-/// identity per chunk and preserves `cache_salt` across both the initial
-/// `cls(...)` call and `_with_chunk(...)` cloning.
+/// identity per chunk and preserves `cache_salt` across every `cls(...)` call
+/// and `_with_chunk(...)` cloning.
 fn identity_for_chunks_preserves_salt(identity_source: &str) -> bool {
     let fields = class_fields(identity_source, "ObjectKeyIdentity");
     let Some(salt_field_index) = fields.iter().position(|f| f == "cache_salt") else {
         return false;
     };
-    let Some(class) = class_body(identity_source, "ObjectKeyIdentity") else {
+    let cleaned = strip_python_comments_and_docstrings(identity_source);
+    let Some(class) = class_body(&cleaned, "ObjectKeyIdentity") else {
         return false;
     };
     let Some(for_chunks) = block_body(class, "    def for_chunks") else {
@@ -1326,7 +1428,7 @@ fn identity_for_chunks_preserves_salt(identity_source: &str) -> bool {
             let name = param.split([':', '=']).next().unwrap_or_default();
             name == "cache_salt"
         });
-    let constructs = call_passes_value(
+    let constructs = every_call_passes_value(
         for_chunks,
         "cls",
         salt_field_index,
@@ -1336,24 +1438,48 @@ fn identity_for_chunks_preserves_salt(identity_source: &str) -> bool {
     let clones = {
         let code = compact_code(with_chunk);
         code.contains("vars(identity).update(vars(self),chunk_hash=chunk_hash,kv_rank=kv_rank)")
-            && !code.contains("cache_salt=")
+            && !code.contains("cache_salt")
     };
     sig_ok && constructs && clones
 }
 
 /// ADR 0034 (LMCache 0.6.0rc2): `ipc_key_to_object_keys` and
 /// `ipc_key_to_grouped_object_keys` build identities via
-/// `ObjectKeyIdentity.for_chunks(..., ipc_key.cache_salt, ...)` and wrap them
-/// in `ObjectKey(identity=...)` without clearing `cache_salt`.
+/// `ObjectKeyIdentity.for_chunks(..., ipc_key.cache_salt, ...)` and wrap each
+/// identity in `ObjectKey(identity=<ident>, ...)` with no positional arguments
+/// and no `cache_salt` override.
 fn copies_salt_via_for_chunks(body: &str) -> bool {
-    call_passes_value(
-        body,
+    let cleaned = strip_python_comments_and_docstrings(body);
+    let calls_ok = every_call_passes_value(
+        &cleaned,
         "ObjectKeyIdentity.for_chunks",
         3,
         "cache_salt",
         "ipc_key.cache_salt",
-    ) && call_has_argument_value(body, "ObjectKey", "identity", None)
-        && !call_has_argument_value(body, "ObjectKey", "cache_salt", None)
+    );
+    let ok_calls = call_arguments(&cleaned, "ObjectKey");
+    let wrap_ok = !ok_calls.is_empty()
+        && ok_calls.iter().all(|args| {
+            let mut has_plain_identity = false;
+            for arg in args {
+                let Some((name, val)) = split_keyword_arg(arg) else {
+                    // Reject positional arguments (which could override `cache_salt`).
+                    return false;
+                };
+                if name == "cache_salt" {
+                    return false;
+                }
+                if name == "identity" {
+                    let ident = val.trim_matches(['(', ')']);
+                    if ident.is_empty() || !ident.chars().all(is_identifier) {
+                        return false;
+                    }
+                    has_plain_identity = true;
+                }
+            }
+            has_plain_identity
+        });
+    calls_ok && wrap_ok
 }
 
 /// A top-level `def name(`.

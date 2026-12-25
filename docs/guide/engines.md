@@ -2045,13 +2045,14 @@ own fails its first start with LMCache and starts again without it (below).
 keystone engine add ~/vllm-0.32.0-venv --name vllm032
 ```
 
-**LMCache 0.5.8 and 0.6.0rc1 are source-audited, not qualified.** Register the
+**LMCache 0.5.8, 0.5.9, 0.6.0rc1, and 0.6.0rc2 are source-audited, not qualified.** Register the
 engine again after installation so the profile records LMCache's exact version
 and package digest. The audit retains the RAM-only configuration, salt isolation
 and sleep guards; it does not add a certified parking combination. CPU and
 Fake-engine tests are not qualification. See the
-[0.5.8 audit](../design/adr/0034-lmcache-by-default.md#amendment-a4-of-2026-12-01-lmcache-058-source-audit)
-and [0.6.0rc1 audit](../design/adr/0034-lmcache-by-default.md#amendment-a5-of-2026-12-08-lmcache-060rc1-source-audit).
+[0.5.8 audit](../design/adr/0034-lmcache-by-default.md#amendment-a4-of-2026-12-01-lmcache-058-source-audit),
+[0.6.0rc1 audit](../design/adr/0034-lmcache-by-default.md#amendment-a5-of-2026-12-08-lmcache-060rc1-source-audit),
+and [0.5.9 / 0.6.0rc2 audit](../design/adr/0034-lmcache-by-default.md#amendment-a7-of-2026-12-25-lmcache-059-and-060rc2-source-audit).
 
 LMCache 0.6.x serves its request port over gRPC only, so Keystone 0.3.0 and
 0.3.1, which start every server with ZMQ, cannot start a 0.6.x server

@@ -747,7 +747,7 @@ are not qualification.
 | Option or variable | Policy | Reason |
 |---|---|---|
 | `--model-share-config` | reserved | New `ModelShareConfig` (`vllm/config/model_share.py`) opens a TCP weight-sharing listener (`port=29700`), dials peer `host:base_port` addresses, and reads `token_file`. Reserved in `VLLM_RESERVED_FLAGS` and `vllm_entry.py` (`RESERVED_IF_PRESENT`). |
-| `VLLM_USE_RUST_FRONTEND`, `VLLM_RUST_FRONTEND_PATH` | owned environment variables; pinned off | `vllm/entrypoints/cli/serve.py` adds `select_frontend(args, headless=...)` supporting `auto`/`1`. Although `VLLM_USE_RUST_FRONTEND` defaults to `False`, selecting the Rust frontend bypasses Python ASGI `--middleware keystone_vllm_guard.RequireEngineKey`. Both variables are added to `engine_env::OWNED_NAMES`, and `runtime/vllm_entry.py` pins `VLLM_USE_RUST_FRONTEND=0` before importing vLLM. |
+| `VLLM_USE_RUST_FRONTEND`, `VLLM_RUST_FRONTEND_PATH` | owned environment variables; pinned off | Both variables already existed in vLLM 0.35.0 `envs.py` (gap carried from A6); 0.36.0 adds `auto` and `select_frontend(args, headless=...)` in `vllm/entrypoints/cli/serve.py`. Although `VLLM_USE_RUST_FRONTEND` defaults to `False`, selecting the Rust frontend bypasses Python ASGI `--middleware keystone_vllm_guard.RequireEngineKey`. Both variables are added to `engine_env::OWNED_NAMES`, and `runtime/vllm_entry.py` pins `VLLM_USE_RUST_FRONTEND=0` in `main()` before `InstalledVllm` imports vLLM. Note: forcing `0` also means vLLM will refuse Rust-frontend-only models and `--grpc-port` (which stays reserved). |
 | `--enable-prompt-token-ids`, `--endpoint-plugin-stop-timeout`, `--release-weight-page-cache`, `--enable-prefill-hold`, `--prefill-hold-max-wait`, `--prefill-hold-ttft-weight`, `--all2all-timeout-seconds`, `--mm-encoder-fp8-scale-save-every-wrap` | ordinary | Scheduling, page-cache release, timeout, or modifier flags (`--mm-encoder-fp8-scale-save-every-wrap` only modifies `--mm-encoder-fp8-scale-save-path`, which is already path-gated by `_path`). |
 
 `SpeculativeConfig` adds `draft_temperature_scale` and
@@ -772,6 +772,8 @@ intact. Upstream requirements move to `transformers>=5.18.0,<5.28.0`,
 | `--hi-engram-config` | sensitive (`Config`) | Added to `SGLANG_SHAPED` so abbreviations fail closed without explicit host approval. |
 | `SGLANG_HICACHE_NIXL_BACKEND_PLUGIN`, `SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF`, `SGLANG_EXPERT_PACK_PATH` | owned environment variables | External plugin, encoder handoff, and expert-pack loader variables in `environ.py`; added to `engine_env::OWNED_NAMES`. |
 | `SGLANG_RUST_REQUEST_LOG_FULL_BUFFER` | reserved dump variable | Rust request-log buffer policy (`environ.py`); added to `engine_env::DUMP_RESERVED_NAMES`. |
+| `SGLANG_ENABLE_REQUEST_TRACE_LEVEL` | reserved tracing variable | Request-level tracing toggle (`environ.py`); added to `engine_env::TRACING_RESERVED_NAMES` (ADR 0037 §7). |
+| `TMS_DISK_BACKUP_DIR`, `TMS_DISK_BACKUP_CHUNK_MB` | reserved dump variables | `torch-memory-saver` 0.0.10 on-disk GPU weight/KV backup settings; added to `engine_env::DUMP_RESERVED_NAMES` so host approvals cannot write GPU memory to disk. |
 
 `http_server.py` retains `launch_server(..., run_scheduler_process_func=...)`
 and all four deep-park routes; `torch_memory_saver_adapter.py` retains the

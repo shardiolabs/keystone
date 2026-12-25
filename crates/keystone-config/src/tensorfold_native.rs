@@ -773,14 +773,6 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "TF_ANE_CACHE",
         "it toggles persistent ANE compile caching outside Keystone",
     ),
-    (
-        "XDG_CACHE_HOME",
-        "it redirects persistent compile caches outside Keystone",
-    ),
-    (
-        "XDG_CONFIG_HOME",
-        "it redirects engine configuration reads/writes outside Keystone",
-    ),
 ];
 
 /// Why `name` is never carried into a native engine's environment, or `None`.

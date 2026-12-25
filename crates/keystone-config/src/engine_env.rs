@@ -149,6 +149,14 @@ pub const DUMP_RESERVED_NAMES: &[(&str, &str)] = &[
         "SGLANG_RUST_REQUEST_LOG_FULL_BUFFER",
         "configures the Rust server's request-log buffer policy",
     ),
+    (
+        "TMS_DISK_BACKUP_DIR",
+        "writes torch-memory-saver GPU weight/KV backups to disk",
+    ),
+    (
+        "TMS_DISK_BACKUP_CHUNK_MB",
+        "configures torch-memory-saver on-disk backup chunking",
+    ),
 ];
 
 /// ADR 0033 §11: LMCache's configuration variables. Its 0.5.6 vLLM helper
@@ -200,6 +208,11 @@ pub const TRACING_RESERVED_NAMES: &[(&str, &str)] = &[
     (
         "TRACESTATE",
         "trace state beside a fixed trace parent; Keystone passes trace context per request",
+    ),
+    (
+        "SGLANG_ENABLE_REQUEST_TRACE_LEVEL",
+        "SGLang 1.0.1 request-level tracing switch; Keystone renders engine tracing from \
+         `observability.tracing.engines`",
     ),
 ];
 
