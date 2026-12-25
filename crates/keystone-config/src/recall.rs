@@ -127,13 +127,11 @@ pub fn resolve_recall(
             ),
         ));
     }
-    if raw.store == RecallStoreKind::Files
-        && (deployment_retention == Retention::Zero || host_retention == Retention::Zero)
-    {
+    if deployment_retention == Retention::Zero || host_retention == Retention::Zero {
         return Err(invalid(
-            "recall.store",
-            "retention_zero:recall: `retention: zero` refuses `recall.store: files`; \
-             use `store: memory` or `mode: off`",
+            "recall.mode",
+            "retention_zero:recall: `retention: zero` refuses `recall.mode: prompt`; \
+             use `mode: off`",
         ));
     }
 
@@ -300,49 +298,46 @@ mod tests {
     }
 
     #[test]
-    fn refuses_files_under_zero_retention_but_allows_memory() {
-        let files = RawRecallConfig {
-            mode: RecallMode::Prompt,
-            store: RecallStoreKind::Files,
-            ..Default::default()
-        };
-        let err = resolve_recall(
-            Some(files.clone()),
-            DeploymentApi::Chat,
-            Retention::Zero,
-            Retention::Standard,
-            Some(32768),
-        )
-        .unwrap_err();
-        assert!(err.detail.contains("retention_zero:recall"));
+    fn refuses_prompt_recall_under_zero_retention_for_both_stores() {
+        for store in [RecallStoreKind::Memory, RecallStoreKind::Files] {
+            let cfg = RawRecallConfig {
+                mode: RecallMode::Prompt,
+                store,
+                ..Default::default()
+            };
+            let dep_err = resolve_recall(
+                Some(cfg.clone()),
+                DeploymentApi::Chat,
+                Retention::Zero,
+                Retention::Standard,
+                Some(32768),
+            )
+            .unwrap_err();
+            assert!(dep_err.detail.contains("retention_zero:recall"));
 
-        let host_err = resolve_recall(
-            Some(files),
-            DeploymentApi::Chat,
-            Retention::Standard,
-            Retention::Zero,
-            Some(32768),
-        )
-        .unwrap_err();
-        assert!(host_err.detail.contains("retention_zero:recall"));
+            let host_err = resolve_recall(
+                Some(cfg),
+                DeploymentApi::Chat,
+                Retention::Standard,
+                Retention::Zero,
+                Some(32768),
+            )
+            .unwrap_err();
+            assert!(host_err.detail.contains("retention_zero:recall"));
+        }
 
-        let mem = RawRecallConfig {
-            mode: RecallMode::Prompt,
-            store: RecallStoreKind::Memory,
-            budget_tokens: Some(8192),
-            ..Default::default()
-        };
-        let resolved = resolve_recall(
-            Some(mem),
-            DeploymentApi::Chat,
-            Retention::Zero,
-            Retention::Zero,
-            Some(16384),
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(resolved.budget_tokens, 8192);
-        assert_eq!(resolved.store, RecallStoreKind::Memory);
+        // `mode: off` remains allowed under `retention: zero`.
+        assert_eq!(
+            resolve_recall(
+                Some(RawRecallConfig::default()),
+                DeploymentApi::Chat,
+                Retention::Zero,
+                Retention::Zero,
+                Some(16384),
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]

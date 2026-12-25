@@ -572,11 +572,10 @@ async fn chat_completion(
         owner_key_id,
         resolved: _,
     } = receive(deps, headers, ids, body, endpoint).await?;
-    let conversation = parse_conversation_header(headers)?;
     let recall_ctx = chat::RecallContext {
-        service: recall.as_ref(),
-        owner_key_id: owner_key_id.as_deref(),
-        conversation: conversation.as_deref(),
+        service: recall.clone(),
+        owner_key_id,
+        conversation: parse_conversation_header(headers),
     };
     if v["stream"].as_bool() == Some(true) {
         // Streaming path: resolve + activate, then bridge the engine's SSE.
@@ -597,7 +596,7 @@ async fn chat_completion(
         )
         .await?;
         let (v, recall_applied) =
-            chat::apply_recall(deps, Some(recall_ctx), endpoint, &deployment_id, v);
+            chat::apply_recall(deps, Some(recall_ctx), endpoint, &deployment_id, v).await?;
         let forward_bytes = v.body_bytes();
         // ADR 0013 §10 (I3): choose an instance; SPEC §10: its durable lease is
         // held from before the first byte reaches the engine until the backend

@@ -168,8 +168,10 @@ async fn revoke(
     }) {
         return error(StatusCode::BAD_REQUEST, "invalid_request", false);
     }
+    let notifier = state.clone();
     write(state, principal, move |keys, store, actor| {
         let key = keys.revoke(store, &selector, ui_sessions::now_ms(), actor)?;
+        notifier.notify_inference_key_revoked(&key.id);
         Ok(Json(json!({"api_version":"1","key":key,"revoked":true})))
     })
     .await

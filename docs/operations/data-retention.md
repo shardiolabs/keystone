@@ -37,7 +37,7 @@ Extraction deployments have LMCache off.
 | Web UI sessions and sign-in links | A SHA-256 digest of each session token and sign-in link token; a session's id, browser name (from its user agent), creation and last-use times | Server or standalone database | A sign-in link: works once, within 10 minutes; deleted when the next link is issued after that. A session: until signed out or revoked, or the admin token is replaced and the role restarted | Revoke sessions in the UI's Settings |
 | Inference keys | Stable ID, name, SHA-256 fingerprint, creation and revocation times | Server or standalone database; the original default secret also remains in the protected credentials file | Rows are retained after revocation; only active keys authenticate | Revoke a key to stop new requests. Revoke again after restoring a backup taken before revocation. |
 | Video jobs and staged artifacts | Job metadata (job ID, deployment, model, owner key ID, status, artifact size, SHA-256, expiry, and transient `callback_url` while delivery is pending) and completed MP4 files (`0700` directory, `0600` files); no prompts or uploaded inputs | Server or standalone database (`video_jobs`) and `<server state>/video_artifacts/` | Staged MP4 files are deleted on `DELETE /v1/videos/{id}` or when the artifact TTL expires (default 1 hour, max 24 hours; default caps 512 MiB per artifact up to 2 GiB, 4 GiB total; configurable under `video_artifacts`). `callback_url` is cleared once callback delivery reaches a terminal state; remaining job metadata rows stay in SQLite | Delete artifacts after download with `DELETE /v1/videos/{id}`, or lower `video_artifacts` limits |
-| Conversation recall excerpts (opt-in, ADR 0058) | Chunked text excerpts of older chat turns, scoped by deployment, revision, inference key ID, conversation tag / `cache_salt`, and chain hash; never multimodal image bytes, never in SQLite or logs | Router memory (`store: memory`, default) or `<state dir>/recall/` (`store: files`, `0700` directory, `0600` files, atomic rename) | Evicted on TTL expiry (default 24 hours, max 7 days), `max_bytes` LRU bound (default 2 GiB), key revocation, or deployment stop/removal; `store: memory` clears on restart | Off by default (`recall.mode: off`); use `store: memory` or `retention: zero` (which refuses `store: files`) |
+| Conversation recall excerpts (opt-in, ADR 0058) | Chunked text excerpts of older chat turns when an authenticated caller supplies `X-Keystone-Conversation` or `cache_salt`, scoped by deployment, revision, inference key ID, and conversation tag (untagged or keyless requests run statelessly and store nothing); never multimodal image bytes, never in SQLite or logs | Router memory (`store: memory`, default) or `<state dir>/recall/` (`store: files`, `0700` directory, `0600` files, atomic rename) | Evicted on TTL expiry (default 24 hours, max 7 days; swept every 60s and at startup), per-deployment `max_bytes` LRU bound (default 2 GiB), key revocation, or deployment stop/removal; `store: memory` clears on restart | Off by default (`recall.mode: off`); refused altogether under `retention: zero` (`retention_zero:recall`) |
 
 ## Request records
 
@@ -309,6 +309,9 @@ it:
 - turns engine tracing off for the deployment
   (`engine tracing: off (retention_zero)`), and no trace header reaches its
   engine.
+- refuses opt-in conversation recall (`recall.mode: prompt`, both `store: memory`
+  and `store: files`, with `retention_zero:recall`), so no prompt excerpts are
+  retained in router memory or `<state dir>/recall/`.
 - on TensorFold's native line, refuses a deployment whose own or engine
   arguments carry `--compact-at`, `--compact-keep` or `--compact-memory`
   (`retention_zero:compaction`), or an option that writes request state to

@@ -372,6 +372,7 @@ async fn fails_open_on_store_write_error() {
                 .method("POST")
                 .uri("/v1/chat/completions")
                 .header("Authorization", "Bearer k-one")
+                .header(HEADER_CONVERSATION, "fail-open-conv")
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(body))
                 .unwrap(),
@@ -383,4 +384,113 @@ async fn fails_open_on_store_write_error() {
     let forwarded = String::from_utf8(recorder.take().pop().unwrap()).unwrap();
     assert!(!forwarded.contains("Keystone Recalled Context"));
     assert_eq!(svc.metrics().snapshot().errors_total, 1);
+}
+
+#[tokio::test]
+async fn recall_off_ignores_conversation_header_and_untouched_same_key_sessions_never_leak() {
+    // 1. Deployment with recall OFF must NOT reject a blank/malformed
+    //    X-Keystone-Conversation header.
+    let (router_off, _, _) =
+        setup(None, None, Some(keystone_testkit::inference_keys("k-one"))).await;
+    let res = router_off
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("Authorization", "Bearer k-one")
+                .header(HEADER_CONVERSATION, "   ")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"model":"m1","messages":[{"role":"user","content":"hi"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+
+    // 2. Two untagged conversations under the SAME inference key, SAME system
+    //    prompt, and SAME opening must run statelessly and never share state.
+    let cfg = EffectiveRecall {
+        mode: RecallMode::Prompt,
+        budget_tokens: 650,
+        keep_recent_turns: 2,
+        top_k: 4,
+        store: RecallStoreKind::Memory,
+        ttl_secs: 3600,
+        max_bytes: 8 * 1024 * 1024,
+    };
+    let (router_on, recorder, svc) = setup(
+        Some(cfg),
+        None,
+        Some(keystone_testkit::inference_keys("k-shared")),
+    )
+    .await;
+
+    let filler = "routine subsystem check ok latency 24us.\n".repeat(120);
+    let conv_a = json!({
+        "model": "m1",
+        "messages": [
+            {"role": "system", "content": "Shared app."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"},
+            {"role": "user", "content": "My private keycode is USER-A-9910."},
+            {"role": "assistant", "content": "Noted."},
+            {"role": "user", "content": filler},
+            {"role": "assistant", "content": "Ok."},
+            {"role": "user", "content": "What is my private keycode?"}
+        ]
+    })
+    .to_string();
+    let res_a = router_on
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("Authorization", "Bearer k-shared")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(conv_a))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_a.status(), axum::http::StatusCode::OK);
+    let _ = recorder.take();
+    assert_eq!(svc.metrics().snapshot().store_bytes, 0);
+
+    let conv_b = json!({
+        "model": "m1",
+        "messages": [
+            {"role": "system", "content": "Shared app."},
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hello!"},
+            {"role": "user", "content": "Nothing sensitive here."},
+            {"role": "assistant", "content": "Ok."},
+            {"role": "user", "content": filler},
+            {"role": "assistant", "content": "Ok."},
+            {"role": "user", "content": "What is my private keycode?"}
+        ]
+    })
+    .to_string();
+    let res_b = router_on
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("Authorization", "Bearer k-shared")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(conv_b))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_b.status(), axum::http::StatusCode::OK);
+    let forwarded_b = String::from_utf8(recorder.take().pop().unwrap()).unwrap();
+    assert!(!forwarded_b.contains("USER-A-9910"));
+
+    // 3. Metrics attach cleanly to the load report once recall has activity.
+    let mut report = json!({"deployments": []});
+    keystone_router::capacity::attach_recall_metrics(&mut report, &svc);
+    assert_eq!(report["recall"]["applied_total"], 2);
 }

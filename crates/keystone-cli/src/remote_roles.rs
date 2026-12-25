@@ -661,6 +661,7 @@ pub(crate) fn load_source(
     owner: Arc<Mutex<keystone_controller::OwnedCoordinatorState>>,
     inflight: Arc<keystone_router::admission::InFlight>,
     loads: Arc<keystone_controller::load_table::LoadTable>,
+    recall: Option<Arc<keystone_router::recall::RecallService>>,
 ) -> Arc<dyn keystone_management::metrics::LoadSource> {
     use keystone_management::metrics::LoadRead;
     Arc::new(move |deployment: Option<&str>| {
@@ -670,13 +671,19 @@ pub(crate) fn load_source(
         };
         match read {
             Ok(found) if deployment.is_some() && found.is_empty() => LoadRead::UnknownDeployment,
-            Ok(found) => LoadRead::Report(keystone_router::capacity::capacity_report(
-                &found,
-                &inflight,
-                keystone_domain::launch::MAX_REQUESTS_PER_DEPLOYMENT as usize,
-                Some(&loads),
-                keystone_protocol::now_unix_ms(),
-            )),
+            Ok(found) => {
+                let mut report = keystone_router::capacity::capacity_report(
+                    &found,
+                    &inflight,
+                    keystone_domain::launch::MAX_REQUESTS_PER_DEPLOYMENT as usize,
+                    Some(&loads),
+                    keystone_protocol::now_unix_ms(),
+                );
+                if let Some(recall) = &recall {
+                    keystone_router::capacity::attach_recall_metrics(&mut report, recall);
+                }
+                LoadRead::Report(report)
+            }
             Err(_) => LoadRead::Unavailable,
         }
     })
@@ -929,10 +936,18 @@ async fn serve_server(
             ..Default::default()
         },
     ));
+    let recall_service = Arc::new(keystone_router::recall::RecallService::new(Some(
+        config.state_dir.join("recall"),
+    )));
+    supervision.supervise(recall_service.spawn_sweeper_until(supervision.cancel_signal()));
     let actions = Arc::new(
         keystone_management::actions::OwnedActionSource::new(configuration, coordinator.commands())
             .map_err(|_| unavailable())?
-            .with_switcher(switcher.clone()),
+            .with_switcher(switcher.clone())
+            .with_on_deployment_purge({
+                let recall = recall_service.clone();
+                Arc::new(move |dep_id: &str| recall.purge_deployment(dep_id))
+            }),
     );
     let profile_retirements = Arc::new(keystone_management::engines::StoreRetirements::new(
         actions.clone(),
@@ -970,7 +985,12 @@ async fn serve_server(
     };
     // SPEC §§10, 17 (owner decision 2026-10-08): live load, read by an
     // operator or an external router.
-    let load = load_source(owner.clone(), inflight.clone(), sessions.load_table());
+    let load = load_source(
+        owner.clone(),
+        inflight.clone(),
+        sessions.load_table(),
+        Some(recall_service.clone()),
+    );
     // SPEC §10 step 1, §16.2 (W10 gap b): waiting requests are bounded by the
     // hosts' published `resource_policy.queue` (the tightest of them), read
     // again as hosts enroll and publish.
@@ -1003,6 +1023,10 @@ async fn serve_server(
             .map_err(|_| unavailable())?,
     )
     .map_err(|_| unavailable())?;
+    session_verifier.on_inference_key_revoked({
+        let recall = recall_service.clone();
+        Arc::new(move |key_id: &str| recall.purge_key(key_id))
+    });
     let deps = keystone_router::RouterDeps {
         controller: controller.clone(),
         forwards: Arc::new(keystone_router::forwarders::LiveForwarders::new(controller)),
@@ -1062,9 +1086,6 @@ async fn serve_server(
         .map_err(|_| unavailable())?,
     );
     supervision.supervise(batch_service.spawn_sweeper_until(supervision.cancel_signal()));
-    let recall_service = Arc::new(keystone_router::recall::RecallService::new(Some(
-        config.state_dir.join("recall"),
-    )));
     // ADR 0040 §12 / KTD13: both inference entrances share one shutdown
     // gate, lifecycle, activation join and metrics; only the key check differs.
     let admission = crate::shutdown::Admission::new();

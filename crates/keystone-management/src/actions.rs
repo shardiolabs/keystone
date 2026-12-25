@@ -222,6 +222,8 @@ pub trait ActionSource: Send + Sync + 'static {
     }
 }
 
+type DeploymentPurgeHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Construction rejects mismatched state before a router receives authority.
 /// This handle does not own the worker shutdown task or create any new session.
 pub struct OwnedActionSource {
@@ -229,6 +231,9 @@ pub struct OwnedActionSource {
     commands: CoordinatorCommands,
     /// Owner decision 2026-09-23: runs `start --evict`.
     switcher: Option<Arc<keystone_controller::switching::Switcher>>,
+    /// ADR 0058 §2: invoked on administrative stop or deployment deletion to
+    /// purge deployment-scoped router recall state.
+    on_deployment_purge: Option<DeploymentPurgeHook>,
     pub(crate) refusals: crate::desktop::Refusals,
 }
 impl OwnedActionSource {
@@ -243,6 +248,7 @@ impl OwnedActionSource {
             configuration,
             commands,
             switcher: None,
+            on_deployment_purge: None,
             refusals: Default::default(),
         })
     }
@@ -254,6 +260,13 @@ impl OwnedActionSource {
         switcher: Arc<keystone_controller::switching::Switcher>,
     ) -> Self {
         self.switcher = Some(switcher);
+        self
+    }
+
+    /// ADR 0058 §2: register a purge callback invoked when a deployment is
+    /// administratively stopped or deleted.
+    pub fn with_on_deployment_purge(mut self, hook: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        self.on_deployment_purge = Some(hook);
         self
     }
 
@@ -714,6 +727,9 @@ impl OwnedActionSource {
                         command.deadline_ms,
                     )
                     .map_err(|error| self.gone_or(deployment, error))?;
+                if let Some(hook) = &self.on_deployment_purge {
+                    hook(deployment);
+                }
                 Ok(ActionReceipt {
                     operation_id: receipt.operation_id().into(),
                     deployment_id: deployment.into(),
@@ -741,6 +757,9 @@ impl OwnedActionSource {
                         }
                         other => command_failure(other),
                     })?;
+                if let Some(hook) = &self.on_deployment_purge {
+                    hook(deployment);
+                }
                 Ok(ActionReceipt {
                     operation_id: receipt.operation_id,
                     deployment_id: receipt.deployment_id,

@@ -35,18 +35,19 @@ pub fn tokenize(text: &str) -> Vec<String> {
                     | '!'
                     | '|'
                     | '`'
+                    | '='
             )
     }) {
         let trimmed = raw.trim_matches(|c: char| !c.is_alphanumeric());
         if trimmed.len() < 2 {
             continue;
         }
-        let lower = trimmed.to_ascii_lowercase();
+        let lower = trimmed.to_lowercase();
         out.push(lower.clone());
         // Emit sub-tokens for compound identifiers so partial matches also score.
         if lower.contains(['-', '_', '.', ':', '/']) {
             for part in lower.split(['-', '_', '.', ':', '/']) {
-                if part.len() >= 2 && part != lower {
+                if part.len() >= 2 {
                     out.push(part.to_owned());
                 }
             }
@@ -206,5 +207,12 @@ mod tests {
         let hits = rank("What is the current canary_port for ORION-123?", &docs, 2);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].doc_id, 1, "later superseding turn must rank first");
+    }
+
+    #[test]
+    fn key_value_equals_tokenizes_parts() {
+        let toks = tokenize("Active config has canary_port=8931.");
+        assert!(toks.contains(&"canary_port".to_owned()));
+        assert!(toks.contains(&"8931".to_owned()));
     }
 }

@@ -561,41 +561,68 @@ pub async fn dispatch_timed(
 }
 
 /// ADR 0058: optional caller/conversation context for router-level recall.
-#[derive(Clone, Copy)]
-pub struct RecallContext<'a> {
-    pub service: &'a crate::recall::RecallService,
-    pub owner_key_id: Option<&'a str>,
-    pub conversation: Option<&'a str>,
+pub struct RecallContext {
+    pub service: std::sync::Arc<crate::recall::RecallService>,
+    pub owner_key_id: Option<String>,
+    /// Pre-parsed `X-Keystone-Conversation` header; errors are surfaced ONLY
+    /// when the target deployment actually has `recall.mode: prompt` enabled.
+    pub conversation: Result<Option<String>, (StatusCode, Json<serde_json::Value>)>,
 }
 
 /// ADR 0058 §3: apply conversation recall on an admitted chat request when
-/// opted in on `deployment_id`. Fails open on lookup or rewrite errors.
-pub(crate) fn apply_recall(
+/// opted in on `deployment_id`. Offloads recall indexing/scoring/file I/O onto
+/// a blocking worker thread (`spawn_blocking`) and fails open on lookup or
+/// store errors.
+pub(crate) async fn apply_recall(
     deps: &RouterDeps,
-    recall_ctx: Option<RecallContext<'_>>,
+    recall_ctx: Option<RecallContext>,
     endpoint: Endpoint,
     deployment_id: &str,
     body: keystone_adapters::request::InferenceRequest,
-) -> (keystone_adapters::request::InferenceRequest, bool) {
+) -> Result<
+    (keystone_adapters::request::InferenceRequest, bool),
+    (StatusCode, Json<serde_json::Value>),
+> {
     if endpoint != Endpoint::ChatCompletions {
-        return (body, false);
+        return Ok((body, false));
     }
     let Some(ctx) = recall_ctx else {
-        return (body, false);
+        return Ok((body, false));
     };
-    let Ok(Some((revision, cfg))) = deps.controller.deployment_recall(deployment_id) else {
-        return (body, false);
+    let (revision, cfg) = match deps.controller.deployment_recall(deployment_id) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return Ok((body, false)),
+        Err(_) => {
+            ctx.service
+                .metrics()
+                .errors_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok((body, false));
+        }
     };
-    ctx.service
-        .maybe_rewrite(
-            body,
-            &cfg,
-            deployment_id,
-            revision,
-            ctx.owner_key_id,
-            ctx.conversation,
-        )
-        .into_parts()
+    // Validate X-Keystone-Conversation ONLY when recall is enabled on this deployment.
+    let conversation = ctx.conversation?;
+    let service = ctx.service;
+    let owner_key_id = ctx.owner_key_id;
+    let dep_id = deployment_id.to_owned();
+    let original = body.clone();
+    match tokio::task::spawn_blocking(move || {
+        service
+            .maybe_rewrite(
+                body,
+                &cfg,
+                &dep_id,
+                revision,
+                owner_key_id.as_deref(),
+                conversation.as_deref(),
+            )
+            .into_parts()
+    })
+    .await
+    {
+        Ok(result) => Ok(result),
+        Err(_) => Ok((original, false)),
+    }
 }
 
 /// ADR 0057: as [`dispatch_timed`], under explicit `priority`.
@@ -634,7 +661,7 @@ pub(crate) async fn dispatch_timed_with_recall(
     timing: RequestTiming,
     ids: std::sync::Arc<crate::request_id::RequestIds>,
     priority: RequestPriority,
-    recall: Option<RecallContext<'_>>,
+    recall: Option<RecallContext>,
 ) -> Result<
     (keystone_adapters::answer::EngineAnswer, RequestTiming, bool),
     (StatusCode, Json<serde_json::Value>),
@@ -687,7 +714,7 @@ async fn dispatch_resolved_timed_with_recall(
         keystone_config::effective::DeploymentApi,
     )>,
     priority: RequestPriority,
-    recall_ctx: Option<RecallContext<'_>>,
+    recall_ctx: Option<RecallContext>,
 ) -> Result<
     (keystone_adapters::answer::EngineAnswer, RequestTiming, bool),
     (StatusCode, Json<serde_json::Value>),
@@ -707,7 +734,8 @@ async fn dispatch_resolved_timed_with_recall(
     .await?;
     // ADR 0058 §3: apply opt-in conversation recall after admission and before
     // body-size check and forwarding.
-    let (body, recall_applied) = apply_recall(deps, recall_ctx, endpoint, &deployment_id, body);
+    let (body, recall_applied) =
+        apply_recall(deps, recall_ctx, endpoint, &deployment_id, body).await?;
     let forward_bytes = body.body_bytes();
     // ADR 0013 §10 (I3): choose an instance, open its lease and resolve its
     // forwarder. Nothing has been sent yet: a refusal releases the guard on drop.

@@ -67,6 +67,28 @@ pub fn capacity_report(
     })
 }
 
+/// ADR 0058 §5: attach content-free conversation recall counters to a
+/// `GET /management/v1/metrics/load` report when recall has activity.
+pub fn attach_recall_metrics(report: &mut Value, recall: &crate::recall::RecallService) {
+    let metrics = recall.metrics();
+    if !metrics.has_activity() {
+        return;
+    }
+    let snap = metrics.snapshot();
+    if let Some(obj) = report.as_object_mut() {
+        obj.insert(
+            "recall".into(),
+            json!({
+                "applied_total": snap.applied_total,
+                "skipped_fit_total": snap.skipped_fit_total,
+                "errors_total": snap.errors_total,
+                "retrieved_chunks_total": snap.retrieved_chunks_total,
+                "store_bytes": snap.store_bytes,
+            }),
+        );
+    }
+}
+
 fn instance_report(
     deployment: &str,
     instance: &InstanceCapacity,
