@@ -34,6 +34,8 @@ pub mod video_request;
 pub mod videos;
 // ADR 0057: standalone Files (`/v1/files`) and Batch (`/v1/batches`) API.
 pub mod batches;
+// ADR 0058: opt-in router-level conversation recall for long chat histories.
+pub mod recall;
 
 pub use switch::WakeJoin;
 
@@ -84,10 +86,11 @@ struct AppState {
     deps: RouterDeps,
     videos: Option<Arc<videos::VideoService>>,
     batches: Option<Arc<batches::BatchService>>,
+    recall: Arc<recall::RecallService>,
 }
 
 pub fn serve_router(deps: RouterDeps) -> axum::Router {
-    serve_router_inner(deps, None, None)
+    serve_router_inner(deps, None, None, Arc::new(recall::RecallService::new(None)))
 }
 
 /// Build the inference router with ADR 0053 asynchronous video generation
@@ -96,7 +99,12 @@ pub fn serve_router_with_videos(
     deps: RouterDeps,
     video_service: Arc<videos::VideoService>,
 ) -> axum::Router {
-    serve_router_inner(deps, Some(video_service), None)
+    serve_router_inner(
+        deps,
+        Some(video_service),
+        None,
+        Arc::new(recall::RecallService::new(None)),
+    )
 }
 
 /// Build the inference router with ADR 0057 standalone Batch/Files API
@@ -105,7 +113,12 @@ pub fn serve_router_with_batches(
     deps: RouterDeps,
     batch_service: Arc<batches::BatchService>,
 ) -> axum::Router {
-    serve_router_inner(deps, None, Some(batch_service))
+    serve_router_inner(
+        deps,
+        None,
+        Some(batch_service),
+        Arc::new(recall::RecallService::new(None)),
+    )
 }
 
 /// Build the inference router with both video and batch services enabled.
@@ -114,18 +127,35 @@ pub fn serve_router_with_services(
     video_service: Option<Arc<videos::VideoService>>,
     batch_service: Option<Arc<batches::BatchService>>,
 ) -> axum::Router {
-    serve_router_inner(deps, video_service, batch_service)
+    serve_router_inner(
+        deps,
+        video_service,
+        batch_service,
+        Arc::new(recall::RecallService::new(None)),
+    )
+}
+
+/// Build the inference router with video, batch, and ADR 0058 conversation recall services.
+pub fn serve_router_with_services_and_recall(
+    deps: RouterDeps,
+    video_service: Option<Arc<videos::VideoService>>,
+    batch_service: Option<Arc<batches::BatchService>>,
+    recall_service: Arc<recall::RecallService>,
+) -> axum::Router {
+    serve_router_inner(deps, video_service, batch_service, recall_service)
 }
 
 fn serve_router_inner(
     deps: RouterDeps,
     videos: Option<Arc<videos::VideoService>>,
     batches: Option<Arc<batches::BatchService>>,
+    recall: Arc<recall::RecallService>,
 ) -> axum::Router {
     let state = AppState {
         deps,
         videos,
         batches,
+        recall,
     };
     axum::Router::new()
         .route("/v1/models", get(list_models))
@@ -307,6 +337,8 @@ struct Received {
     endpoint: endpoint::Endpoint,
     /// ADR 0057: scheduling priority parsed from `X-Keystone-Priority`.
     priority: admission::RequestPriority,
+    /// ADR 0050 / ADR 0058: authenticated inference key id for tenant scoping.
+    owner_key_id: Option<String>,
     resolved: Option<(
         keystone_store::deployments::DeploymentRow,
         keystone_config::effective::DeploymentApi,
@@ -341,12 +373,12 @@ async fn receive(
     let at = tokio::time::Instant::now();
     // SPEC §17 (M80): the router's clock starts when the handler does.
     let timing = timing::RequestTiming::start(deps.inflight.latency.clone());
-    if !authorized(headers, deps) {
+    let Some(owner_key_id) = authorize_identity(headers, deps) else {
         return Err(err_json(
             "unauthorized",
             "missing or valid api key required",
         ));
-    }
+    };
     // ADR 0037 §2: the trace headers are read only after authentication, so
     // an unauthenticated client cannot make Keystone record or export
     // anything; a malformed one is ignored, never refused.
@@ -469,8 +501,40 @@ async fn receive(
         body_bytes,
         endpoint,
         priority,
+        owner_key_id,
         resolved,
     })
+}
+
+fn parse_conversation_header(
+    headers: &HeaderMap,
+) -> Result<Option<String>, (StatusCode, Json<serde_json::Value>)> {
+    let mut vals = headers.get_all(recall::HEADER_CONVERSATION).iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(err_json(
+            "invalid_request",
+            "duplicate X-Keystone-Conversation header",
+        ));
+    }
+    let s = first
+        .to_str()
+        .map_err(|_| {
+            err_json(
+                "invalid_request",
+                "X-Keystone-Conversation must be valid ASCII",
+            )
+        })?
+        .trim();
+    if s.is_empty() || s.len() > 256 || !s.bytes().all(|b| b.is_ascii_graphic() || b == b' ') {
+        return Err(err_json(
+            "invalid_request",
+            "X-Keystone-Conversation must be 1..=256 printable ASCII characters",
+        ));
+    }
+    Ok(Some(s.to_owned()))
 }
 
 /// `POST /v1/chat/completions` — authenticate → resolve → admit → dispatch.
@@ -482,7 +546,7 @@ async fn chat_completions(
     body: axum::body::Body,
 ) -> axum::response::Response {
     let ids = Arc::new(request_id::RequestIds::read(&headers));
-    let outcome = chat_completion(&state.deps, &headers, body, &ids).await;
+    let outcome = chat_completion(&state.deps, &state.recall, &headers, body, &ids).await;
     // ADR 0037 §3: the request span ends with the answer (a stream's at its
     // own end).
     ids.end_trace(&outcome);
@@ -491,6 +555,7 @@ async fn chat_completions(
 
 async fn chat_completion(
     deps: &RouterDeps,
+    recall: &Arc<recall::RecallService>,
     headers: &HeaderMap,
     body: axum::body::Body,
     ids: &Arc<request_id::RequestIds>,
@@ -504,8 +569,14 @@ async fn chat_completion(
         body_bytes,
         endpoint: _,
         priority,
+        owner_key_id,
         resolved: _,
     } = receive(deps, headers, ids, body, endpoint).await?;
+    let recall_ctx = chat::RecallContext {
+        service: recall.clone(),
+        owner_key_id,
+        conversation: parse_conversation_header(headers),
+    };
     if v["stream"].as_bool() == Some(true) {
         // Streaming path: resolve + activate, then bridge the engine's SSE.
         // SPEC §10 step 1 and T19: a request that must wait holds its body's
@@ -524,6 +595,9 @@ async fn chat_completion(
             priority,
         )
         .await?;
+        let (v, recall_applied) =
+            chat::apply_recall(deps, Some(recall_ctx), endpoint, &deployment_id, v).await?;
+        let forward_bytes = v.body_bytes();
         // ADR 0013 §10 (I3): choose an instance; SPEC §10: its durable lease is
         // held from before the first byte reaches the engine until the backend
         // stream ends. Refusals before any offer are ordinary HTTP errors.
@@ -535,7 +609,7 @@ async fn chat_completion(
             view,
             ids.clone(),
             deadline,
-            body_bytes,
+            forward_bytes,
         )?;
         timing.selected(started.elapsed());
         let started = std::time::Instant::now();
@@ -562,9 +636,15 @@ async fn chat_completion(
         if let Some(value) = header.and_then(|h| h.parse().ok()) {
             response.headers_mut().insert(timing::TIMING_HEADER, value);
         }
+        if recall_applied {
+            response.headers_mut().insert(
+                axum::http::header::HeaderName::from_static(recall::HEADER_RECALL),
+                axum::http::HeaderValue::from_static(recall::HEADER_RECALL_APPLIED),
+            );
+        }
         return Ok(response);
     }
-    let (mut answer, timing) = chat::dispatch_timed_with_priority(
+    let (mut answer, timing, recall_applied) = chat::dispatch_timed_with_recall(
         deps,
         endpoint,
         &model,
@@ -574,13 +654,21 @@ async fn chat_completion(
         timing,
         ids.clone(),
         priority,
+        Some(recall_ctx),
     )
     .await?;
     // ADR 0037 §5: the answer's token counts and finish reasons.
     trace::record_answer(ids, &answer);
     // SPEC §17 (owner decision 2026-10-09): every answer carries its figures.
     engine_metrics::attach(&mut answer, &timing);
-    Ok(with_timing(chat::relay(&answer)?, &timing))
+    let mut response = with_timing(chat::relay(&answer)?, &timing);
+    if recall_applied {
+        response.headers_mut().insert(
+            axum::http::header::HeaderName::from_static(recall::HEADER_RECALL),
+            axum::http::HeaderValue::from_static(recall::HEADER_RECALL_APPLIED),
+        );
+    }
+    Ok(response)
 }
 
 /// `POST /v1/systemone` — ADR 0041 §3: decisions and extractions are admitted,

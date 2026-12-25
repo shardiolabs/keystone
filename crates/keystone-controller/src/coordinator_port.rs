@@ -1111,6 +1111,14 @@ impl LifecyclePort for CoordinatorLifecycle {
             .read(|store| store.deployment_request_limit(deployment))
     }
 
+    fn deployment_recall(
+        &self,
+        deployment: &str,
+    ) -> Result<Option<(i64, keystone_config::recall::EffectiveRecall)>, LifecycleFault> {
+        self.commands
+            .read(|store| store.deployment_recall(deployment))
+    }
+
     fn is_building_kernels(&self, deployment: &str) -> bool {
         self.commands
             .startup_observations()

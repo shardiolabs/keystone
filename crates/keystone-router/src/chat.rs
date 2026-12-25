@@ -560,6 +560,71 @@ pub async fn dispatch_timed(
     .await
 }
 
+/// ADR 0058: optional caller/conversation context for router-level recall.
+pub struct RecallContext {
+    pub service: std::sync::Arc<crate::recall::RecallService>,
+    pub owner_key_id: Option<String>,
+    /// Pre-parsed `X-Keystone-Conversation` header; errors are surfaced ONLY
+    /// when the target deployment actually has `recall.mode: prompt` enabled.
+    pub conversation: Result<Option<String>, (StatusCode, Json<serde_json::Value>)>,
+}
+
+/// ADR 0058 §3: apply conversation recall on an admitted chat request when
+/// opted in on `deployment_id`. Offloads recall indexing/scoring/file I/O onto
+/// a blocking worker thread (`spawn_blocking`) and fails open on lookup or
+/// store errors.
+pub(crate) async fn apply_recall(
+    deps: &RouterDeps,
+    recall_ctx: Option<RecallContext>,
+    endpoint: Endpoint,
+    deployment_id: &str,
+    body: keystone_adapters::request::InferenceRequest,
+) -> Result<
+    (keystone_adapters::request::InferenceRequest, bool),
+    (StatusCode, Json<serde_json::Value>),
+> {
+    if endpoint != Endpoint::ChatCompletions {
+        return Ok((body, false));
+    }
+    let Some(ctx) = recall_ctx else {
+        return Ok((body, false));
+    };
+    let (revision, cfg) = match deps.controller.deployment_recall(deployment_id) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return Ok((body, false)),
+        Err(_) => {
+            ctx.service
+                .metrics()
+                .errors_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Ok((body, false));
+        }
+    };
+    // Validate X-Keystone-Conversation ONLY when recall is enabled on this deployment.
+    let conversation = ctx.conversation?;
+    let service = ctx.service;
+    let owner_key_id = ctx.owner_key_id;
+    let dep_id = deployment_id.to_owned();
+    let original = body.clone();
+    match tokio::task::spawn_blocking(move || {
+        service
+            .maybe_rewrite(
+                body,
+                &cfg,
+                &dep_id,
+                revision,
+                owner_key_id.as_deref(),
+                conversation.as_deref(),
+            )
+            .into_parts()
+    })
+    .await
+    {
+        Ok(result) => Ok(result),
+        Err(_) => Ok((original, false)),
+    }
+}
+
 /// ADR 0057: as [`dispatch_timed`], under explicit `priority`.
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_timed_with_priority(
@@ -576,8 +641,33 @@ pub async fn dispatch_timed_with_priority(
     (keystone_adapters::answer::EngineAnswer, RequestTiming),
     (StatusCode, Json<serde_json::Value>),
 > {
-    dispatch_resolved_timed_with_priority(
-        deps, endpoint, model, body, body_bytes, received, timing, ids, None, priority,
+    let (answer, timing, _) = dispatch_resolved_timed_with_recall(
+        deps, endpoint, model, body, body_bytes, received, timing, ids, None, priority, None,
+    )
+    .await?;
+    Ok((answer, timing))
+}
+
+/// ADR 0058: as [`dispatch_timed_with_priority`], applying opt-in conversation
+/// recall after admission and returning whether recall rewrote `messages`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_timed_with_recall(
+    deps: &RouterDeps,
+    endpoint: Endpoint,
+    model: &str,
+    body: keystone_adapters::request::InferenceRequest,
+    body_bytes: usize,
+    received: tokio::time::Instant,
+    timing: RequestTiming,
+    ids: std::sync::Arc<crate::request_id::RequestIds>,
+    priority: RequestPriority,
+    recall: Option<RecallContext>,
+) -> Result<
+    (keystone_adapters::answer::EngineAnswer, RequestTiming, bool),
+    (StatusCode, Json<serde_json::Value>),
+> {
+    dispatch_resolved_timed_with_recall(
+        deps, endpoint, model, body, body_bytes, received, timing, ids, None, priority, recall,
     )
     .await
 }
@@ -591,7 +681,7 @@ pub(crate) async fn dispatch_resolved_timed_with_priority(
     body: keystone_adapters::request::InferenceRequest,
     body_bytes: usize,
     received: tokio::time::Instant,
-    mut timing: RequestTiming,
+    timing: RequestTiming,
     ids: std::sync::Arc<crate::request_id::RequestIds>,
     resolved: Option<(
         keystone_store::deployments::DeploymentRow,
@@ -600,6 +690,33 @@ pub(crate) async fn dispatch_resolved_timed_with_priority(
     priority: RequestPriority,
 ) -> Result<
     (keystone_adapters::answer::EngineAnswer, RequestTiming),
+    (StatusCode, Json<serde_json::Value>),
+> {
+    let (answer, timing, _) = dispatch_resolved_timed_with_recall(
+        deps, endpoint, model, body, body_bytes, received, timing, ids, resolved, priority, None,
+    )
+    .await?;
+    Ok((answer, timing))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_resolved_timed_with_recall(
+    deps: &RouterDeps,
+    endpoint: Endpoint,
+    model: &str,
+    body: keystone_adapters::request::InferenceRequest,
+    body_bytes: usize,
+    received: tokio::time::Instant,
+    mut timing: RequestTiming,
+    ids: std::sync::Arc<crate::request_id::RequestIds>,
+    resolved: Option<(
+        keystone_store::deployments::DeploymentRow,
+        keystone_config::effective::DeploymentApi,
+    )>,
+    priority: RequestPriority,
+    recall_ctx: Option<RecallContext>,
+) -> Result<
+    (keystone_adapters::answer::EngineAnswer, RequestTiming, bool),
     (StatusCode, Json<serde_json::Value>),
 > {
     // SPEC §10 step 1 and T19: resolve, wait if needed, take an in-flight slot.
@@ -615,12 +732,17 @@ pub(crate) async fn dispatch_resolved_timed_with_priority(
         priority,
     )
     .await?;
+    // ADR 0058 §3: apply opt-in conversation recall after admission and before
+    // body-size check and forwarding.
+    let (body, recall_applied) =
+        apply_recall(deps, recall_ctx, endpoint, &deployment_id, body).await?;
+    let forward_bytes = body.body_bytes();
     // ADR 0013 §10 (I3): choose an instance, open its lease and resolve its
     // forwarder. Nothing has been sent yet: a refusal releases the guard on drop.
     let started = std::time::Instant::now();
     let deadline = received + deps.inflight.waiting.limits().deadline;
     let mut plan =
-        crate::balance::Plan::new(deps, &deployment_id, view, ids, deadline, body_bytes)?;
+        crate::balance::Plan::new(deps, &deployment_id, view, ids, deadline, forward_bytes)?;
     timing.selected(started.elapsed());
     let started = std::time::Instant::now();
     let first = plan
@@ -878,7 +1000,7 @@ pub(crate) async fn dispatch_resolved_timed_with_priority(
         let _ = reply.send(Err(refused));
     });
     match answer.await {
-        Ok(Ok(response)) => Ok(response),
+        Ok(Ok((response, timing))) => Ok((response, timing, recall_applied)),
         // T17 T38: every offer was refused before forwarding (a host shutting
         // down, a refused connection, a gate that closed). Nothing reached an
         // engine, so this is a retryable 503 with each lease already closed.

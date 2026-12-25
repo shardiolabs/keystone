@@ -816,6 +816,19 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 ("retention", SCALAR),
                 // ADR 0051 §1: opt-in required filesystem confinement (`off` | `files`).
                 ("engine_isolation", SCALAR),
+                // ADR 0058 §1: opt-in router-level conversation recall (`off` by default).
+                (
+                    "recall",
+                    FieldSpec::Struct(&[
+                        ("mode", SCALAR),
+                        ("budget_tokens", SCALAR),
+                        ("keep_recent_turns", SCALAR),
+                        ("top_k", SCALAR),
+                        ("store", SCALAR),
+                        ("ttl", DURATION),
+                        ("max_bytes", SCALAR),
+                    ]),
+                ),
                 // ADR 0013 §2: `host` is shorthand for `placement.hosts: [host]`.
                 ("host", SCALAR),
                 ("instances", SCALAR),

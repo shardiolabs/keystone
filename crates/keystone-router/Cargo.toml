@@ -26,8 +26,12 @@ async-stream = "0.3"
 async-trait = { workspace = true }
 # SPEC §10: the Keystone request ID of a request refused before any lease.
 ulid = { workspace = true }
+# ADR 0058: tenant-scoped recall hashing.
+sha2 = { workspace = true }
+hex = { workspace = true }
 
 [dev-dependencies]
+tempfile = { workspace = true }
 # #343: exercise the real authenticated host inference boundary.
 keystone-agent = { workspace = true }
 keystone-testkit = { workspace = true }

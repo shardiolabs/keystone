@@ -232,6 +232,10 @@ pub struct EffectiveDeployment {
     /// or `deployment`), omitted when `default`.
     #[serde(skip_serializing_if = "is_default_isolation_source")]
     pub engine_isolation_source: EngineIsolationSource,
+    /// ADR 0058 §1: opt-in router-level conversation recall, omitted when `off`
+    /// so every revision without recall keeps byte-identical encoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recall: Option<crate::recall::EffectiveRecall>,
     pub model: ModelIdentity,
     pub routes: Vec<String>,
     pub recipe: String,
@@ -1170,6 +1174,9 @@ struct DeploymentInput {
     /// ADR 0051 §1: optional; overrides `host.engine_isolation` (`off` | `files`).
     #[serde(default)]
     engine_isolation: Option<String>,
+    /// ADR 0058 §1: optional opt-in conversation recall (`off` by default).
+    #[serde(default)]
+    recall: Option<crate::recall::RawRecallConfig>,
     model: RawModel,
     routes: Vec<String>,
     runtime_profile: String,
@@ -2662,6 +2669,13 @@ fn resolve_with(
     if !facts.accepted_revision {
         core::validate_device_coverage(&recipe.resources)?;
     }
+    let recall = crate::recall::resolve_recall(
+        d.recall,
+        recipe.api,
+        recipe.retention,
+        host.retention,
+        engine_config.common().context_length.map(u64::from),
+    )?;
     let recipe_fingerprint =
         core::recipe_fingerprint(&recipe, &profile, &engine_config, &engine_env, &host)?;
     Ok(EffectiveDeployment {
@@ -2674,6 +2688,7 @@ fn resolve_with(
         retention: recipe.retention,
         engine_isolation,
         engine_isolation_source,
+        recall,
         model: recipe.model,
         routes: d.routes,
         recipe: recipe.recipe,

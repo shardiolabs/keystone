@@ -131,6 +131,8 @@ impl std::ops::Deref for SessionStore {
     }
 }
 
+type KeyRevocationHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// ADR 0040 §2: the role's one session verifier, shared by every router of
 /// its management listener.
 pub struct SessionVerifier {
@@ -143,6 +145,7 @@ pub struct SessionVerifier {
     revocations: broadcast::Sender<Revocation>,
     exchanges: Arc<Semaphore>,
     pub(crate) grants: Arc<crate::desktop_grants::Grants>,
+    inference_key_revoked_hooks: RwLock<Vec<KeyRevocationHook>>,
 }
 
 /// A session the composition resolved from a cookie.
@@ -196,7 +199,27 @@ impl SessionVerifier {
             revocations: broadcast::channel(64).0,
             exchanges: Arc::new(Semaphore::new(4)),
             grants,
+            inference_key_revoked_hooks: RwLock::new(Vec::new()),
         }))
+    }
+
+    /// ADR 0058 §2: register a callback invoked with the revoked inference
+    /// key ID whenever an inference key is revoked (e.g. to purge recall data).
+    pub fn on_inference_key_revoked(&self, hook: Arc<dyn Fn(&str) + Send + Sync>) {
+        if let Ok(mut hooks) = self.inference_key_revoked_hooks.write() {
+            hooks.push(hook);
+        }
+    }
+
+    pub(crate) fn notify_inference_key_revoked(&self, key_id: &str) {
+        let hooks = self
+            .inference_key_revoked_hooks
+            .read()
+            .map(|h| h.clone())
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(key_id);
+        }
     }
 
     pub(crate) fn accepts_admin(&self, request: &Request) -> bool {

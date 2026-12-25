@@ -2657,10 +2657,18 @@ async fn start_standalone_in(
     // ADR 0040 §§2, 7: the role's one session verifier, on its own store
     // connection. Opening it deletes the sessions and sign-in links another
     // admin token issued, then loads the session table.
+    let recall_service = Arc::new(keystone_router::recall::RecallService::new(Some(
+        server_dir.join("recall"),
+    )));
+    supervision.supervise(recall_service.spawn_sweeper_until(supervision.cancel_signal()));
     let session_verifier = keystone_management::ui_sessions::SessionVerifier::open_owned(
         credentials,
         keystone_controller::ownership::OwnedStoreConnection::open(owner.clone())?,
     )?;
+    session_verifier.on_inference_key_revoked({
+        let recall = recall_service.clone();
+        Arc::new(move |key_id: &str| recall.purge_key(key_id))
+    });
     // SPEC §4.3 (P3): the Ready engines a previous run left running are adopted
     // by the coordinator at start; this supervisor re-proves each one locally
     // before dispatch reopens.
@@ -2756,7 +2764,11 @@ async fn start_standalone_in(
             coordinator.commands(),
         )
         .map_err(|_| StartError::Deploy("management actions unavailable".into()))?
-        .with_switcher(switcher.clone()),
+        .with_switcher(switcher.clone())
+        .with_on_deployment_purge({
+            let recall = recall_service.clone();
+            Arc::new(move |dep_id: &str| recall.purge_deployment(dep_id))
+        }),
     );
     // SPEC §13.3 / T21: an instance's engine log, read in-process from the
     // embedded host's log directory (no agent session in a standalone role).
@@ -2853,7 +2865,12 @@ async fn start_standalone_in(
         })
     };
     supervision.supervise(embedded_load.spawn_until(supervision.cancel_signal()));
-    let load = crate::remote_roles::load_source(load_owner, inflight.clone(), engine_load.clone());
+    let load = crate::remote_roles::load_source(
+        load_owner,
+        inflight.clone(),
+        engine_load.clone(),
+        Some(recall_service.clone()),
+    );
     // ADR 0018 §4, §5: removal retires through the store, as a server does.
     let retirements = Arc::new(keystone_management::engines::StoreRetirements::new(
         source.clone(),
@@ -2999,22 +3016,24 @@ async fn start_standalone_in(
         })?,
     );
     supervision.supervise(batch_service.spawn_sweeper_until(supervision.cancel_signal()));
-    let router = keystone_router::serve_router_with_services(
+    let router = keystone_router::serve_router_with_services_and_recall(
         deps.clone(),
         Some(video_service.clone()),
         Some(batch_service.clone()),
+        recall_service.clone(),
     );
     // ADR 0040 §12 / KTD13: share lifecycle, wake joins and metrics, but
     // never resolve an inference credential on behalf of the browser.
     let admission = crate::shutdown::Admission::new();
     let playground = keystone_management::playground::router(admission.gate(
-        keystone_router::serve_router_with_services(
+        keystone_router::serve_router_with_services_and_recall(
             keystone_router::RouterDeps {
                 inference_keys: None,
                 ..deps.clone()
             },
             Some(video_service.clone()),
             Some(batch_service.clone()),
+            recall_service,
         ),
     ));
     // ADR 0040 §2: every management route is authorized at one point.
