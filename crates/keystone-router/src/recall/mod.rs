@@ -73,9 +73,16 @@ pub struct RecallService {
 
 impl RecallService {
     pub fn new(files_dir: Option<PathBuf>) -> Self {
+        let store = RecallStore::new(files_dir);
+        let metrics = RecallMetrics::default();
+        // Hydrate global `store_bytes` immediately from startup scan so both
+        // unfiltered and per-deployment `/management/v1/metrics/load` agree.
+        metrics
+            .store_bytes
+            .store(store.total_bytes(), Ordering::Relaxed);
         Self {
-            store: RecallStore::new(files_dir),
-            metrics: RecallMetrics::default(),
+            store,
+            metrics,
             deployment_metrics: RwLock::new(HashMap::new()),
         }
     }
@@ -157,24 +164,23 @@ impl RecallService {
         })
     }
 
-    /// Apply ADR 0058 conversation recall to `request` if needed.
-    /// Never modifies `request` when the prompt fits `cfg.budget_tokens`, and
-    /// fails open on any error.
+    /// Apply ADR 0058 conversation recall to `request` if needed without
+    /// taking ownership of `request` on the unchanged/fail-open path.
+    /// Returns `Some(rewritten)` when recall rewrote `messages`, or `None` when
+    /// the prompt fits, cannot be safely rewritten, or encountered a store error.
     #[allow(clippy::too_many_arguments)]
-    pub fn maybe_rewrite(
+    pub fn try_rewrite(
         &self,
-        request: InferenceRequest,
+        request: &InferenceRequest,
         cfg: &EffectiveRecall,
         deployment_id: &str,
         revision: i64,
         owner_key_id: Option<&str>,
         conversation_header: Option<&str>,
-    ) -> RecallOutcome {
-        let Some(messages) = request.value().get("messages").and_then(Value::as_array) else {
-            return RecallOutcome::Unchanged(request);
-        };
+    ) -> Option<InferenceRequest> {
+        let messages = request.value().get("messages").and_then(Value::as_array)?;
         if messages.is_empty() {
-            return RecallOutcome::Unchanged(request);
+            return None;
         }
 
         let tools_tokens = request
@@ -192,11 +198,11 @@ impl RecallService {
             dep_metrics
                 .skipped_fit_total
                 .fetch_add(1, Ordering::Relaxed);
-            return RecallOutcome::Unchanged(request);
+            return None;
         }
 
         match self.rewrite_inner(
-            &request,
+            request,
             messages,
             cfg,
             deployment_id,
@@ -214,14 +220,44 @@ impl RecallService {
                 dep_metrics
                     .retrieved_chunks_total
                     .fetch_add(retrieved_count as u64, Ordering::Relaxed);
-                RecallOutcome::Applied(rewritten)
+                Some(rewritten)
             }
-            Ok(None) => RecallOutcome::Unchanged(request),
+            Ok(None) => None,
             Err(_) => {
                 self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                 dep_metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Apply ADR 0058 conversation recall to `request` if needed.
+    /// Never modifies `request` when the prompt fits `cfg.budget_tokens`, and
+    /// fails open on any error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn maybe_rewrite(
+        &self,
+        request: InferenceRequest,
+        cfg: &EffectiveRecall,
+        deployment_id: &str,
+        revision: i64,
+        owner_key_id: Option<&str>,
+        conversation_header: Option<&str>,
+    ) -> RecallOutcome {
+        let errors_before = self.metrics.errors_total.load(Ordering::Relaxed);
+        match self.try_rewrite(
+            &request,
+            cfg,
+            deployment_id,
+            revision,
+            owner_key_id,
+            conversation_header,
+        ) {
+            Some(rewritten) => RecallOutcome::Applied(rewritten),
+            None if self.metrics.errors_total.load(Ordering::Relaxed) > errors_before => {
                 RecallOutcome::FailOpen(request)
             }
+            None => RecallOutcome::Unchanged(request),
         }
     }
 

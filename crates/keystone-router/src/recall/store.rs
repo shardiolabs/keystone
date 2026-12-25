@@ -646,7 +646,7 @@ impl RecallStore {
         metrics.store_bytes.store(total_after, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
+    /// Total bytes currently accounted across all deployments.
     pub fn total_bytes(&self) -> u64 {
         self.inner.lock().map(|g| g.total_bytes).unwrap_or(0)
     }
@@ -1120,5 +1120,67 @@ mod tests {
             .unwrap();
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].text, "fresh fact");
+    }
+
+    #[test]
+    fn expired_persisted_scope_is_dropped_on_hit_and_replaced_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let recall_dir = dir.path().join("recall");
+        let store = RecallStore::new(Some(recall_dir.clone()));
+        let metrics = RecallMetrics::default();
+        let scope = RecallScopeKey {
+            deployment_id: "dep-exp-files".into(),
+            revision: 1,
+            owner_key_id: "key-a".into(),
+            conversation_tag: "conv-exp-files".into(),
+        };
+        store
+            .upsert_and_list(
+                &scope,
+                vec![mk_chunk(1, "stale persisted secret")],
+                true,
+                Duration::from_secs(60),
+                1024 * 1024,
+                &metrics,
+            )
+            .unwrap();
+        {
+            let mut inner = store.inner.lock().unwrap();
+            let entry = inner
+                .deployments
+                .get_mut("dep-exp-files")
+                .unwrap()
+                .entries
+                .get_mut(&scope.digest_hex())
+                .unwrap();
+            entry.last_access_unix_secs = 1;
+        }
+        let chunks = store
+            .upsert_and_list(
+                &scope,
+                vec![mk_chunk(2, "fresh persisted fact")],
+                true,
+                Duration::from_secs(60),
+                1024 * 1024,
+                &metrics,
+            )
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].text, "fresh persisted fact");
+
+        // Reload from disk after restart: only the fresh fact exists.
+        let reloaded = RecallStore::new(Some(recall_dir));
+        let loaded = reloaded
+            .upsert_and_list(
+                &scope,
+                vec![],
+                true,
+                Duration::from_secs(60),
+                1024 * 1024,
+                &metrics,
+            )
+            .unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].text, "fresh persisted fact");
     }
 }

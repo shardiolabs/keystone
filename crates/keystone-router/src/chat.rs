@@ -602,20 +602,34 @@ pub(crate) async fn apply_recall(
     let service = ctx.service;
     let owner_key_id = ctx.owner_key_id;
     let dep_id = deployment_id.to_owned();
+    let service_on_join_err = service.clone();
+    let dep_on_join_err = dep_id.clone();
     tokio::task::spawn_blocking(move || {
-        service
-            .maybe_rewrite(
-                body,
+        // Borrow `&body` inside `catch_unwind` so a panic in recall fails open
+        // with the original request untouched and without cloning `body` on the
+        // hot path (ADR 0058 §3.6).
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            service.try_rewrite(
+                &body,
                 &cfg,
                 &dep_id,
                 revision,
                 owner_key_id.as_deref(),
                 conversation.as_deref(),
             )
-            .into_parts()
+        }));
+        match outcome {
+            Ok(Some(rewritten)) => (rewritten, true),
+            Ok(None) => (body, false),
+            Err(_) => {
+                service.record_error_for_deployment(&dep_id);
+                (body, false)
+            }
+        }
     })
     .await
     .map_err(|_| {
+        service_on_join_err.record_error_for_deployment(&dep_on_join_err);
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
