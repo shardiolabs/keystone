@@ -824,3 +824,26 @@ silently loaded the model onto CPU while passing HTTP readiness.
   `rejected_options`), and `llamacpp::initialize` stops any still-live GPU-offloaded launch
   whose bounded log records `ggml_cuda_init: failed to initialize CUDA` with gone evidence
   before reporting `cuda_init_failed`.
+
+## Amendment A4 of 2026-12-25: v1.1.1 and v1.2.0 source audit
+
+Source-only audit of [v1.1.1](https://github.com/ggml-org/llama.cpp/tree/v1.1.1)
+(`1579b02545274244eb159d204218d8dfab37baf0`) and
+[v1.2.0](https://github.com/ggml-org/llama.cpp/tree/v1.2.0)
+(`7b923e60af99239b876f33c192b736623ab573cf`) against `v1.1.0` (`17152752`).
+No binary was installed, built, or run; neither version enters `VERIFIED`.
+CPU and Fake-engine tests are not qualification.
+
+- **`RELEASE_COMMITS`:** Added `("1.1.1", "1579b025")` and `("1.2.0", "7b923e60")`
+  in `crates/keystone-config/src/llamacpp.rs` so tag builds normalize to their
+  release version without qualifying them.
+- **Server options (`common/arg.cpp`):** `v1.1.1` adds and removes zero server
+  options or environment mappings. `v1.2.0` adds:
+  - `--service-sock` (`LLAMA_ARG_SERVICE_SOCK`): opens a UNIX domain `.sock`
+    control endpoint for `llama service`. Added to `RESERVED_NEVER_RENDERED`
+    (`LLAMA_ARG_SERVICE_SOCK` is already refused by the `LLAMA_ARG_` family).
+  - `--chat-input-special` / `--no-chat-input-special`
+    (`LLAMA_ARG_CHAT_INPUT_SPECIAL`): ordinary pass-through option.
+- **Fixture:** Checked in `crates/keystone-config/tests/fixtures/llama-server-1.2.0-options.txt`
+  for `the_tables_cover_every_spelling_of_their_options`. Live qualification on
+  both unified-memory `aarch64` and discrete-GPU `x86_64` hosts remains owed.

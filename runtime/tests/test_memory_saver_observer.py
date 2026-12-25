@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 STUB = ROOT / "runtime/tests/memory_saver_stub"
 PATCH = ROOT / "runtime/patches/torch-memory-saver-0.0.9.post1-observer.patch"
 SOURCE_SHA256 = "25fd4b691ed3242c3a18b2bef0dbe9de84d2e7068b96a37686a923d55c274f43"
+PATCH_010 = ROOT / "runtime/patches/torch-memory-saver-0.0.10-observer.patch"
+SOURCE_010_SHA256 = "480fe8e35e5b8cb5005d816d21e5382a1dc970c47d405dd36d8c5a21844dc427"
 
 
 def compile_fixture(command):
@@ -27,24 +29,29 @@ def compile_fixture(command):
         raise AssertionError(result.stdout + result.stderr)
 
 
-def extract_source(archive, destination):
+def extract_source(archive, destination, *,
+                   expected_sha256=None,
+                   root_dir="torch_memory_saver-0.0.9.post1",
+                   env_name="TMS_SOURCE_ARCHIVE"):
+    if expected_sha256 is None:
+        expected_sha256 = SOURCE_SHA256
     if not archive or not Path(archive).is_file():
-        raise AssertionError("Prerequisite: set TMS_SOURCE_ARCHIVE to the pinned source archive")
+        raise AssertionError(f"Prerequisite: set {env_name} to the pinned source archive")
     with open(archive, "rb") as stream:
         digest = hashlib.sha256()
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-    if digest.hexdigest() != SOURCE_SHA256:
+    if digest.hexdigest() != expected_sha256:
         raise AssertionError("Source archive SHA-256 mismatch")
     with tarfile.open(archive, "r:gz") as source:
         for member in source.getmembers():
             path = PurePosixPath(member.name)
             if (path.is_absolute() or ".." in path.parts or
                     not (member.isfile() or member.isdir()) or
-                    not path.parts or path.parts[0] != "torch_memory_saver-0.0.9.post1"):
+                    not path.parts or path.parts[0] != root_dir):
                 raise AssertionError("Unsafe source archive member")
         source.extractall(destination)
-    return destination / "torch_memory_saver-0.0.9.post1"
+    return destination / root_dir
 
 
 class NativeTests(unittest.TestCase):
@@ -152,6 +159,69 @@ class NativeTests(unittest.TestCase):
         finally:
             for library, pointer in zip(libraries, pointers):
                 self.assertEqual(library.stub_free(pointer), 0)
+
+
+class NativeV010Tests(NativeTests):
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory(prefix="keystone-tms010-observer-")
+        cls.addClassCleanup(cls.temporary.cleanup)
+        cls.build = Path(cls.temporary.name)
+        source = extract_source(
+            os.environ.get("TMS_010_SOURCE_ARCHIVE"),
+            cls.build,
+            expected_sha256=SOURCE_010_SHA256,
+            root_dir="torch_memory_saver-0.0.10",
+            env_name="TMS_010_SOURCE_ARCHIVE",
+        )
+        if not PATCH_010.is_file():
+            raise AssertionError("Missing 0.0.10 observer patch")
+        result = subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", str(PATCH_010)],
+                                cwd=source, capture_output=True, text=True)
+        if result.returncode:
+            raise AssertionError(result.stdout + result.stderr)
+        common = ["g++", "-std=c++17", "-pthread", "-DUSE_CUDA", "-DTMS_STUB_V010",
+                  "-Wall", "-Wextra", "-Wno-unused-function", "-Wno-unused-parameter",
+                  "-Werror", "-I", str(STUB), "-I", str(source / "csrc"),
+                  str(source / "csrc/core.cpp"), str(source / "csrc/disk_backend.cpp"),
+                  str(source / "csrc/entrypoint.cpp"), str(STUB / "driver.cpp")]
+        cls.binary = cls.build / "scenarios"
+        compile_fixture(common + [str(STUB / "scenarios.cpp"), "-o", str(cls.binary)])
+        cls.libraries = []
+        for mode in ("TORCH", "PRELOAD"):
+            library = cls.build / f"saver_{mode.lower()}.so"
+            compile_fixture(common + [f"-DTMS_HOOK_MODE_{mode}", "-shared", "-fPIC",
+                                      "-Wl,-Bsymbolic", "-o", str(library)])
+            cls.libraries.append(library)
+
+    def test_retain_cpu_backup_and_disk_backup_refusal(self):
+        for scenario in ("retain_cpu_backup", "disk_backup_unsupported", "granularity_alignment"):
+            with self.subTest(scenario=scenario):
+                self.run_scenario(scenario)
+
+    def test_granularity_aligned_backup_bytes_with_python_reader(self):
+        reader = importlib.import_module("runtime.memory_saver_observer")
+        library = ctypes.CDLL(str(self.libraries[0]))
+        library.stub_set_granularity.argtypes = [ctypes.c_uint64]
+        library.stub_allocate.argtypes = [ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p,
+                                          ctypes.c_bool, ctypes.POINTER(ctypes.c_void_p)]
+        library.stub_pause.argtypes = [ctypes.c_char_p]
+        library.stub_free.argtypes = [ctypes.c_void_p]
+        library.stub_set_granularity(2 * 1024 * 1024)
+        pointer = ctypes.c_void_p()
+        self.assertEqual(library.stub_allocate(1000, 0, b"weights", True, ctypes.byref(pointer)), 0)
+        try:
+            self.assertEqual(library.stub_pause(b"weights"), 0)
+            result = reader.observe_saver(library, require_no_backup=False)
+            self.assertEqual(result.virtual_bytes, 2 * 1024 * 1024)
+            self.assertEqual(result.mapped_bytes, 0)
+            self.assertEqual(result.backup_bytes, 1000)
+            with self.assertRaises(reader.ObservationError) as raised:
+                reader.observe_saver(library, require_no_backup=True)
+            self.assertEqual(raised.exception.status, "backup_disallowed")
+        finally:
+            self.assertEqual(library.stub_free(pointer), 0)
+            library.stub_set_granularity(1)
 
 
 def record(*, address=0x100000, size=4096, backup=0, device=0, state=1,
@@ -264,6 +334,7 @@ class ReaderTests(unittest.TestCase):
             record(address=0), record(size=0), record(address=2**64 - 1, size=2),
             record(device=-1), record(state=0), record(state=3), record(enabled=2),
             record(backup=1), record(enabled=0, backup=4096),
+            record(enabled=1, size=4096, backup=4097),
             record(state=2, enabled=1, backup=0), record(length=64),
             record(tag=b"a\0b"), record(tag=b"\xff"), record(padding=b"nonzero"),
         ]

@@ -54,9 +54,10 @@ including any failures or checks you could not run. Automated checks supplement
 this evidence; they do not replace it.
 
 Python runtime changes also need Python 3.11+, `g++` with C++17 support and `patch`.
-The full runtime suite requires the exact legacy saver source archive described
-in [runtime/patches/README.md](runtime/patches/README.md); tests verify its hash
-and do not download it. Fetch and verify the fixture without installing an engine:
+The full runtime suite requires both pinned saver source archives described
+in [runtime/patches/README.md](runtime/patches/README.md) (`0.0.9.post1` and `0.0.10`);
+tests verify their hashes and do not download them. Fetch and verify the fixtures
+without installing an engine:
 
 ```bash
 export TMS_SOURCE_ARCHIVE=/tmp/torch_memory_saver-0.0.9.post1.tar.gz
@@ -65,6 +66,13 @@ curl -fL --retry 3 --output "$TMS_SOURCE_ARCHIVE" \
 printf '%s  %s\n' \
   25fd4b691ed3242c3a18b2bef0dbe9de84d2e7068b96a37686a923d55c274f43 \
   "$TMS_SOURCE_ARCHIVE" | sha256sum -c -
+
+export TMS_010_SOURCE_ARCHIVE=/tmp/torch_memory_saver-0.0.10.tar.gz
+curl -fL --retry 3 --output "$TMS_010_SOURCE_ARCHIVE" \
+  https://files.pythonhosted.org/packages/82/54/88f020fd9bd55303931ca51ee297a4a156208a6ce868e3f473b4fb13272d/torch_memory_saver-0.0.10.tar.gz
+printf '%s  %s\n' \
+  480fe8e35e5b8cb5005d816d21e5382a1dc970c47d405dd36d8c5a21844dc427 \
+  "$TMS_010_SOURCE_ARCHIVE" | sha256sum -c -
 ```
 
 After the checksum passes, run:

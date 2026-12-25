@@ -8,11 +8,11 @@ available; you can install more than one engine, each in its own environment.
 
 | Engine | Versions this release knows | Environment used below |
 |---|---|---|
-| vLLM | verified: 0.35.0, 0.32.0, 0.31.0, 0.30.0, 0.29.0; source-audited (`CUSTOM yes` pending live qualification): 0.34.0, 0.33.0 | `~/venvs/vllm` |
-| SGLang | verified: 1.0.0, 0.5.22, 0.5.21, 0.5.20; source-audited (`CUSTOM yes` pending live qualification): 0.5.23 | `~/venvs/sglang` |
+| vLLM | verified: 0.35.0, 0.32.0, 0.31.0, 0.30.0, 0.29.0; source-audited (`CUSTOM yes` pending live qualification): 0.36.0, 0.34.0, 0.33.0 | `~/venvs/vllm` |
+| SGLang | verified: 1.0.0, 0.5.22, 0.5.21, 0.5.20; source-audited (`CUSTOM yes` pending live qualification): 1.0.1, 0.5.23 | `~/venvs/sglang` |
 | TensorFold | 0.6.6, 0.6.5, 0.6.3, 0.6.2, 0.6.1, 0.6.0 | `~/venvs/tensorfold` |
-| TensorFold native | 1.2.6 (compatibility target; not certified) | Complete release archive |
-| llama.cpp | v1.1.0 (newest audited), v1.0.0, v0.9.0, v0.7.0, v0.6.0 (every build lists as `CUSTOM yes` pending live qualification) | `~/llama.cpp` (a build, no environment) |
+| TensorFold native | 1.4.10 (newest source-audited; not certified) | Complete release archive |
+| llama.cpp | v1.2.0 (newest audited), v1.1.1, v1.1.0, v1.0.0, v0.9.0, v0.7.0, v0.6.0 (every build lists as `CUSTOM yes` pending live qualification) | `~/llama.cpp` (a build, no environment) |
 
 Another version still runs, but `keystone engine detect` shows it as
 `CUSTOM yes` ([Custom builds](engines.md#custom-builds)). Pin the version as

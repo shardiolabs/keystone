@@ -145,6 +145,9 @@ pub const VLLM_RESERVED_FLAGS: &[&str] = &[
     "--tokens-only",
     "--mm-tensor-refs-config",
     "--mm-shm-cache-buffer-name",
+    // ADR 0018 amendment A11 / SPEC §8.2: 0.36.0 `--model-share-config` opens a
+    // TCP weight-sharing listener (`port=29700`), dials peers, and reads `token_file`.
+    "--model-share-config",
     // ADR 0036 §2: Keystone renders `--runner pooling` on an embeddings
     // deployment and nothing on any other, so neither a chat deployment's
     // extra arguments nor an embeddings one's may choose the runner or the
@@ -230,9 +233,16 @@ pub const SGLANG_RESERVED_FIELDS: &[&str] = &[
     "attn_dp_size",
     // SGLang 1.0.0 (fields/parallel.py): attention-DP weight sharding stays off.
     "kda_dwdp_size",
-    // SPEC §8.2 / T21, SGLang 1.0.0 (fields/mm.py): client media defaults to
-    // allowing local filesystem paths / file:// URLs; Keystone pins it off.
+    // SGLang 1.0.1 (fields/parallel.py): DWDP and vocab-parallel LM-head
+    // sharding replacements for `kda_dwdp_size` stay off.
+    "dense_dwdp_size",
+    "shared_experts_dwdp_size",
+    "lm_head_vp_size",
+    // SPEC §8.2 / T21, SGLang 1.0.0–1.0.1 (fields/mm.py): client media local
+    // files, local-media path allowlists, and private-IP media fetches stay off.
     "allow_local_media_files",
+    "allow_private_media_hosts",
+    "allowed_local_media_paths",
     "mem_fraction_static",
     "cpu_offload_gb",
     "enable_memory_saver",
@@ -249,6 +259,12 @@ pub const SGLANG_RESERVED_FIELDS: &[&str] = &[
     // The newer weight-cache daemon has a separate rendezvous and control socket.
     "weight_cache_mode",
     "weight_cache_socket",
+    "weight_cache_transport",
+    // SGLang 1.0.1 (fields/serving.py, fields/exec_.py): startup checkpoint
+    // pause and on-disk Foundry CUDA-graph archives stay owned/off.
+    "checkpoint_prepare_on_startup",
+    "cuda_graph_persistence",
+    "cuda_graph_persistence_config",
     "fastapi_root_path",
     "enable_http2",
     "enable_ssl_refresh",
@@ -425,6 +441,10 @@ pub const SGLANG_DUMP_RESERVED: &[(&str, &str)] = &[
         "watermark_config",
         "0.5.22: names the file or JSON holding the watermark key that marks \
          every answer (sampling/watermarking/config.py)",
+    ),
+    (
+        "watermark_algorithm",
+        "1.0.1: selects the response-watermarking algorithm beside watermark_config",
     ),
     (
         "debug_tensor_dump_output_folder",
@@ -1167,9 +1187,10 @@ const SGLANG_SHAPED: &[&str] = &[
     "--model-loader-extra-config",
     "--kv-events-config",
     "--custom-weight-loader",
-    // SGLang 1.0.0 (fields/mm.py, fields/exec_.py).
+    // SGLang 1.0.0–1.0.1 (fields/mm.py, fields/exec_.py, fields/memory.py).
     "--allowed-media-domains",
     "--engram-config",
+    "--hi-engram-config",
     "--moe-ascend-ops-config",
 ];
 const VLLM_SHAPED: &[&str] = &[

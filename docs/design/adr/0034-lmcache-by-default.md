@@ -1296,3 +1296,38 @@ no `deep` row on unified memory and no `restart_only` row (LC18) has run on
   of the need.
 - A deployment whose KV grant cannot hold one context of its
   `context_length` is accepted and fails in the engine.
+
+## Amendment A7 of 2026-12-25: LMCache 0.5.9 and 0.6.0rc2 source audit
+
+Source-only audit of [v0.5.9](https://github.com/LMCache/LMCache/tree/v0.5.9)
+(`1f3b3a4732d912fb91d93828f83f2e374a234671`, against `v0.5.8`) and
+[v0.6.0rc2](https://github.com/LMCache/LMCache/tree/v0.6.0rc2)
+(`c6a810d74f9aac7ba56dbb90516e5e32f5b61c73`, against `v0.6.0rc1`). No upstream
+package was installed, imported, or executed; no certified row is added. CPU
+and Fake-engine tests are not qualification.
+
+- **0.5.9:** Switches the default `--transport` to `grpc` and deprecates ZMQ,
+  while keeping `choices=("zmq", "grpc")`, so Keystone's `0.5.x → zmq` render
+  remains compatible with static shape checks. `requirements/common.txt` still
+  caps `opentelemetry-api <= 1.40.0`, so vLLM 0.34+ remains dependency-blocked
+  on 0.5.x.
+- **0.6.0rc2 `ObjectKeyIdentity` relocation and `for_chunks` salt path:**
+  `v0.6.0rc2` moves `ObjectKeyIdentity` from `lmcache/v1/distributed/api.py` to
+  `lmcache/v1/common/identity.py` and rewrites `ipc_key_to_object_keys` and
+  `ipc_key_to_grouped_object_keys` to construct identities via
+  `ObjectKeyIdentity.for_chunks(..., ipc_key.cache_salt, tags)` and wrap them
+  in `ObjectKey(identity=i, ...)`. `crates/keystone-agent/src/lmcache_install.rs`
+  now follows the `lmcache.v1.common.identity.ObjectKeyIdentity` import (failing
+  closed if shadowed by a local `class ObjectKeyIdentity`), strips Python
+  comments and triple-quoted docstrings before matching calls, and verifies the
+  recognized `for_chunks` → every `cls(..., cache_salt, ...)` →
+  `_with_chunk` (no `cache_salt` mutation) → every keyword-only
+  `ObjectKey(identity=<ident>, ...)` chain fail-closed, covered by a
+  `lmcache-0.6.0rc2` source-excerpt fixture (`identity.py` verbatim) and
+  salt-drop mutation tests across both vLLM and SGLang.
+- **Unchanged 0.6.x surfaces:** `--transport` still declares `choices=("grpc",)`,
+  `ExtraConfigDefault` keeps `mp_transfer_mode` and `use_vmm_api = False`,
+  `UnifiedLMCacheMPConnector` keeps `operation.cache_salt` and
+  `lmcache.mp.mp_transfer_mode`, `requirements/common.txt` keeps
+  `opentelemetry-api >= 1.20.0`, and socket/SHM cleanup names are unchanged.
+  Live LC13–LC18 qualification on 0.6.0rc2 remains owed.

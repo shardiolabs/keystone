@@ -84,6 +84,12 @@ def _topology(scheduler):
         expected["attn_dp_size"] = 1
     if "kda_dwdp_size" in values:
         expected["kda_dwdp_size"] = None
+    if "dense_dwdp_size" in values:
+        expected["dense_dwdp_size"] = None
+    if "shared_experts_dwdp_size" in values:
+        expected["shared_experts_dwdp_size"] = None
+    if "lm_head_vp_size" in values:
+        expected["lm_head_vp_size"] = 1
     if any(name not in values or type(values[name]) is not type(value)
            or values[name] != value for name, value in expected.items()):
         raise BridgeError("topology")
