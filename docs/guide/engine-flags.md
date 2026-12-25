@@ -134,6 +134,7 @@ of every request). Keystone renders engine tracing from the host's
 | Context length | `--max-model-len` | typed | `engine_config.context_length` |
 | Max running requests | `--max-num-seqs` | typed | `engine_config.max_concurrent_requests` |
 | Batched tokens per step | `--max-num-batched-tokens` | typed | `engine_config.vllm.max_num_batched_tokens` |
+| Priority scheduling | `--scheduling-policy` | typed | `engine_config.vllm.priority_scheduling` |
 | Mamba / state cache | `--mamba-cache-dtype`, `--mamba-ssm-cache-dtype`, `--mamba-block-size` | extra | vLLM has no state slot count; it takes the state from the KV cache budget (`memory.kv_cache`). Upstream removed `--mamba-cache-mode` in 0.35.0. |
 | GPU memory fraction | `--gpu-memory-utilization` | typed | `engine_config.memory.share` fixes it exactly; otherwise Keystone derives it from the byte grant. |
 | KV cache size | `--kv-cache-memory-bytes` | reserved | `engine_config.memory.kv_cache` |
@@ -173,6 +174,7 @@ of every request). Keystone renders engine tracing from the host's
 | Tool-call parser | `--tool-call-parser` | extra | Usually set with `engine_config.sglang.tool_call_parser`. Use the field or the option, not both. |
 | Context length | `--context-length` | typed | `engine_config.context_length` |
 | Max running requests | `--max-running-requests` | typed | `engine_config.max_concurrent_requests` |
+| Priority scheduling | `--enable-priority-scheduling`, `--schedule-low-priority-values-first` | typed | `engine_config.sglang.priority_scheduling` |
 | KV pool in tokens | `--max-total-tokens` | typed | `engine_config.sglang.max_total_tokens`. Without it Keystone computes it from `memory.kv_cache`. |
 | Mamba / state cache | `--max-mamba-cache-size`, `--mamba-full-memory-ratio`, `--mamba-ssm-dtype` | extra | On a gated-delta-net hybrid Keystone sets `--max-mamba-cache-size` itself from `max_concurrent_requests`. If you pass either of the first two, it leaves the state pool to you, and `memory.request` must hold it. A stated `memory.request` that cannot hold the state `--max-mamba-cache-size` fixes, with the weights, the KV cache, SGLang's own allocations and the margin, is refused before the start, naming the request that does. |
 | Static memory fraction | `--mem-fraction-static` | typed | `engine_config.memory.share` fixes it exactly; otherwise Keystone derives it from byte grants. See [Reproducing a fixed memory share](#reproducing-a-fixed-memory-share). |
