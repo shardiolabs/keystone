@@ -1198,6 +1198,72 @@ class LocalTensorParallelTests(LaunchFixture, unittest.TestCase):
             checked.revalidate()
         self.assertEqual(caught.exception.code, "effective_args_mismatch")
 
+    # T21 T22 / ADR 0018 amendment A11: SGLang 1.0.1 replaces kda_dwdp_size with
+    # dense_dwdp_size / shared_experts_dwdp_size / lm_head_vp_size and adds
+    # media, weight-cache-transport, startup-checkpoint, cuda-graph-persistence,
+    # and watermark_algorithm fields; all are pinned off/default and refused as extras.
+    def test_sglang_101_new_reserved_fields_are_pinned_and_refused(self):
+        class Sglang101Args(SyntheticArgs):
+            __struct_fields__ = tuple(
+                name for name in SyntheticArgs.__struct_fields__
+                if name not in ("enable_dp_attention", "smg_grpc_mode",
+                                "smg_http_sidecar_port")
+            ) + (
+                "attn_dp_size", "allow_local_media_files",
+                "dense_dwdp_size", "shared_experts_dwdp_size", "lm_head_vp_size",
+                "allow_private_media_hosts", "allowed_local_media_paths",
+                "weight_cache_transport", "checkpoint_prepare_on_startup",
+                "cuda_graph_persistence", "cuda_graph_persistence_config",
+                "watermark_algorithm",
+            )
+
+            @classmethod
+            def add_cli_args(cls, parser):
+                super().add_cli_args(parser)
+                parser.add_argument("--allow-local-media-files",
+                                    action=argparse.BooleanOptionalAction)
+                parser.add_argument("--allow-private-media-hosts",
+                                    action=argparse.BooleanOptionalAction)
+                parser.add_argument("--allowed-local-media-paths", nargs="*")
+                parser.add_argument("--dense-dwdp-size", type=int)
+                parser.add_argument("--shared-experts-dwdp-size", type=int)
+                parser.add_argument("--lm-head-vp-size", type=int)
+                parser.add_argument("--weight-cache-transport")
+                parser.add_argument("--checkpoint-prepare-on-startup", action="store_true")
+                parser.add_argument("--cuda-graph-persistence")
+                parser.add_argument("--cuda-graph-persistence-config")
+                parser.add_argument("--watermark-algorithm")
+
+        checked = construct(self.build(), self.placement(), Sglang101Args)
+        self.assertIsNone(checked._native.dense_dwdp_size)
+        self.assertIsNone(checked._native.shared_experts_dwdp_size)
+        self.assertEqual(checked._native.lm_head_vp_size, 1)
+        self.assertIs(checked._native.allow_private_media_hosts, False)
+        self.assertIsNone(checked._native.allowed_local_media_paths)
+        self.assertEqual(checked._native.weight_cache_transport, "auto")
+        self.assertIs(checked._native.checkpoint_prepare_on_startup, False)
+        self.assertIsNone(checked._native.cuda_graph_persistence)
+        self.assertIsNone(checked._native.cuda_graph_persistence_config)
+        for extras in (
+            ["--dense-dwdp-size", "2"],
+            ["--shared-experts-dwdp-size", "2"],
+            ["--lm-head-vp-size", "2"],
+            ["--allow-private-media-hosts"],
+            ["--allowed-local-media-paths", "/tmp"],
+            ["--weight-cache-transport", "vmm_fd"],
+            ["--checkpoint-prepare-on-startup"],
+            ["--cuda-graph-persistence", "save"],
+            ["--cuda-graph-persistence-config", "/tmp/foundry.toml"],
+            ["--watermark-algorithm", "synthid"],
+        ):
+            public = tp_public()
+            public["settings"]["extra_args"] = extras
+            spec = self.build(self.argv(public), self.payloads(public))
+            with self.subTest(extras=extras), \
+                    self.assertRaises(mapping.ServerArgsError) as caught:
+                construct(spec, self.placement(), Sglang101Args)
+            self.assertEqual(caught.exception.code, "effective_args_mismatch")
+
 
     # T46 T22 (ADR 0035 §4): the observed namespace must list the plan's GPUs
     # in rank order from index 0.

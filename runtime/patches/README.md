@@ -1,10 +1,12 @@
 # Memory saver observer patch
 
 This is a local, CPU-tested prerequisite for F2B, not an installed or deployable
-CUDA artifact. It carries a minimal patch against `torch_memory_saver-0.0.9.post1`;
-the complete upstream source is not vendored.
+CUDA artifact. It carries minimal patches against `torch_memory_saver-0.0.9.post1`
+and `torch_memory_saver-0.0.10`; the complete upstream source is not vendored.
 
 ## Source and application
+
+### `torch_memory_saver-0.0.9.post1`
 
 The exact source archive has SHA-256:
 
@@ -12,11 +14,36 @@ The exact source archive has SHA-256:
 25fd4b691ed3242c3a18b2bef0dbe9de84d2e7068b96a37686a923d55c274f43
 ```
 
-The observer patch in this module has SHA-256:
+The observer patch (`runtime/patches/torch-memory-saver-0.0.9.post1-observer.patch`) has SHA-256:
 
 ```text
 8afc3e68a6b11a5c0d6bb3e7ab78eb7afb1175178ced33012d558a817be54851
 ```
+
+### `torch_memory_saver-0.0.10`
+
+The exact source archive has SHA-256:
+
+```text
+480fe8e35e5b8cb5005d816d21e5382a1dc970c47d405dd36d8c5a21844dc427
+```
+
+The observer patch (`runtime/patches/torch-memory-saver-0.0.10-observer.patch`) has SHA-256:
+
+```text
+f23ab87947ee3414783c52a53fcd20fdcc83bbb2e70d00e22be4abf4fcb425a7
+```
+
+Relative to `0.0.9.post1`, `0.0.10` tracks `raw_size` and VMM-aligned
+`allocation_size`, stores CPU backups in `CpuBackupSlot` (released on resume
+unless `TMS_RETAIN_CPU_BACKUP` is enabled), and adds `enable_disk_backup` and
+Intel XPU (`USE_XPU`). The `0.0.10` observer patch exports the same 104-byte
+`tms_snapshot_v1` C ABI layout: `size_bytes` reports VMM-aligned
+`allocation_size`, `backup_bytes` reports active `CpuBackupSlot.size` (the
+unaligned `raw_size`, so `0 < backup_bytes <= size_bytes` when a CPU backup is
+present), and `snapshot` returns `TMS_SNAPSHOT_UNSUPPORTED` on ROCm, Intel XPU,
+or any allocation with `enable_disk_backup` enabled so disk-backed state is
+never silently misreported.
 
 The implementation archive was `<saver-source-archive>`.
 Keep the original archive unchanged. Supply its path explicitly; the tests never
@@ -24,11 +51,15 @@ download and fail with a prerequisite error if it is absent. The test extractor
 verifies the hash before extraction and rejects absolute paths, parent traversal,
 links and non-file/non-directory members.
 
-After verifying and safely extracting that archive into a fresh scratch directory,
-apply from its `torch_memory_saver-0.0.9.post1` root:
+After verifying and safely extracting the selected archive into a fresh scratch
+directory, apply from its extracted root:
 
 ```bash
+# torch_memory_saver-0.0.9.post1
 patch --batch --fuzz=0 -p1 -i /absolute/path/to/runtime/patches/torch-memory-saver-0.0.9.post1-observer.patch
+
+# torch_memory_saver-0.0.10
+patch --batch --fuzz=0 -p1 -i /absolute/path/to/runtime/patches/torch-memory-saver-0.0.10-observer.patch
 ```
 
 The patch adds `csrc/snapshot.h` and changes only `core.h`, `core.cpp`, and the
@@ -43,7 +74,10 @@ counter overflow, duplicate metadata insertion or a failed fallback free.
 From the repository root, with Python 3.9+ and a C++17 `g++` compiler:
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 TMS_SOURCE_ARCHIVE=<saver-source-archive> python3 -m unittest discover -s runtime/tests -p test_memory_saver_observer.py -v
+PYTHONDONTWRITEBYTECODE=1 \
+  TMS_SOURCE_ARCHIVE=<saver-0.0.9.post1-archive> \
+  TMS_010_SOURCE_ARCHIVE=<saver-0.0.10-archive> \
+  python3 -m unittest discover -s runtime/tests -p test_memory_saver_observer.py -v
 git diff --check -- runtime/
 ```
 

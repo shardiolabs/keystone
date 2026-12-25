@@ -204,6 +204,15 @@ class SchedulerBridgeTests(unittest.TestCase):
         self.scheduler.process_input_requests([])
         self.assertEqual(bridge.poll("kda").status, "uncertain")
 
+        self.scheduler.server_args.kda_dwdp_size = None
+        for attr, bad_val in (("dense_dwdp_size", 2), ("shared_experts_dwdp_size", 2),
+                              ("lm_head_vp_size", 2)):
+            setattr(self.scheduler.server_args, attr, bad_val)
+            bridge.request(attr, timeout_ms=1000)
+            self.scheduler.process_input_requests([])
+            self.assertEqual(bridge.poll(attr).status, "uncertain")
+            delattr(self.scheduler.server_args, attr)
+
         del self.scheduler.server_args.attn_dp_size
         self.scheduler.server_args.kda_dwdp_size = None
         bridge.request("missing", timeout_ms=1000)

@@ -58,17 +58,26 @@ pub const OWNED_NAMES: &[&str] = &[
     "HF_HUB_OFFLINE",
     "TRANSFORMERS_OFFLINE",
     "VLLM_PLUGINS",
+    // ADR 0018 amendment A11 / SPEC §9.1 (vLLM 0.36.0): keep the protected
+    // Python ASGI frontend so `--middleware keystone_vllm_guard.RequireEngineKey`
+    // always runs; never switch to or point at the Rust frontend via env.
+    "VLLM_USE_RUST_FRONTEND",
+    "VLLM_RUST_FRONTEND_PATH",
     // ADR 0008 amendment 2026-10-17: SGLang's plugin and platform selection.
     "SGLANG_PLUGINS",
     "SGLANG_PLATFORM",
     // SPEC §9.1 / T21, ADR 0017 §2: only the protected Python HTTP server;
     // no alternate app or native gRPC listener selected through the environment,
-    // and no ambient admin key (SGLang 1.0.0 reads SGLANG_ADMIN_API_KEY when
-    // admin_api_key is unset, e.g. on group workers).
+    // no ambient admin key (SGLang 1.0.0 reads SGLANG_ADMIN_API_KEY when
+    // admin_api_key is unset, e.g. on group workers), and no external plugin,
+    // encoder handoff, or expert-pack loader (SGLang 1.0.1).
     "SGLANG_RUST_SERVER",
     "SGLANG_HTTP_SERVER_APP_PATH",
     "SGLANG_GRPC_PORT",
     "SGLANG_ADMIN_API_KEY",
+    "SGLANG_HICACHE_NIXL_BACKEND_PLUGIN",
+    "SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF",
+    "SGLANG_EXPERT_PACK_PATH",
     "VLLM_SERVER_DEV_MODE",
     "VLLM_API_KEY",
     // TensorFold reads this key (`server/authentication.py`) and then refuses
@@ -136,6 +145,18 @@ pub const DUMP_RESERVED_NAMES: &[(&str, &str)] = &[
         "SGLANG_TORCH_PROFILER_DIR",
         "where profiler traces are written",
     ),
+    (
+        "SGLANG_RUST_REQUEST_LOG_FULL_BUFFER",
+        "configures the Rust server's request-log buffer policy",
+    ),
+    (
+        "TMS_DISK_BACKUP_DIR",
+        "writes torch-memory-saver GPU weight/KV backups to disk",
+    ),
+    (
+        "TMS_DISK_BACKUP_CHUNK_MB",
+        "configures torch-memory-saver on-disk backup chunking",
+    ),
 ];
 
 /// ADR 0033 §11: LMCache's configuration variables. Its 0.5.6 vLLM helper
@@ -187,6 +208,11 @@ pub const TRACING_RESERVED_NAMES: &[(&str, &str)] = &[
     (
         "TRACESTATE",
         "trace state beside a fixed trace parent; Keystone passes trace context per request",
+    ),
+    (
+        "SGLANG_ENABLE_REQUEST_TRACE_LEVEL",
+        "SGLang 1.0.1 request-level tracing switch; Keystone renders engine tracing from \
+         `observability.tracing.engines`",
     ),
 ];
 

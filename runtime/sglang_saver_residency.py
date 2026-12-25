@@ -128,6 +128,12 @@ def topology(scheduler, weight_restore="disk_reload", group=None, tensor_paralle
             expected["attn_dp_size"] = 1
         if "kda_dwdp_size" in declared:
             expected["kda_dwdp_size"] = None
+        if "dense_dwdp_size" in declared:
+            expected["dense_dwdp_size"] = None
+        if "shared_experts_dwdp_size" in declared:
+            expected["shared_experts_dwdp_size"] = None
+        if "lm_head_vp_size" in declared:
+            expected["lm_head_vp_size"] = 1
         for name, value in expected.items():
             current = server_arg(args, name)
             if (name == "speculative_algorithm" and weight_restore == "resident"

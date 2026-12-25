@@ -68,6 +68,7 @@ fn all_releases_accept(argv: &[String]) {
         NativeRelease::V1_2_6,
         NativeRelease::V1_3_7,
         NativeRelease::V1_4_7,
+        NativeRelease::V1_4_10,
     ] {
         parse_serve(release, &argv[2..]).unwrap_or_else(|e| panic!("{release:?}: {e}"));
     }
@@ -479,6 +480,23 @@ fn release_147_ordinary_options_render_and_parse() {
     let parsed = parse_serve(NativeRelease::V1_4_7, &command.argv[2..]).unwrap();
     assert_eq!(parsed.name, "nemotron");
     assert_eq!(parsed.parallel, "8");
+    // ADR 0039 amendment A6 (1.4.10): new ordinary controls pass through and
+    // parse cleanly on V1_4_10.
+    let mut plan_1410 = native_plan();
+    plan_1410.extra_args = strings(&[
+        "--decode-gap",
+        "10",
+        "--moe-top-k",
+        "8",
+        "--queue-depth",
+        "64",
+        "--usage-spec",
+        "--experimental",
+        "deepseek",
+    ]);
+    let cmd_1410 = render_command(&plan_1410).unwrap();
+    let parsed_1410 = parse_serve(NativeRelease::V1_4_10, &cmd_1410.argv[2..]).unwrap();
+    assert_eq!(parsed_1410.name, "nemotron");
 }
 
 fn fixture() -> (Value, Value) {

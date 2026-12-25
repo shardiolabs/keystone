@@ -113,7 +113,7 @@ def observe_saver(cdll, *, require_no_backup=True):
                 record.size_bytes > _MAX_U64 - record.address or
                 record.device < 0 or record.state not in (1, 2) or
                 record.backup_enabled not in (0, 1) or
-                record.backup_bytes not in (0, record.size_bytes) or
+                record.backup_bytes > record.size_bytes or
                 (not record.backup_enabled and record.backup_bytes != 0) or
                 (record.backup_enabled and record.state == 2 and record.backup_bytes == 0) or
                 record.tag_length > 63):

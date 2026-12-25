@@ -16,6 +16,8 @@ SHELLCHECK_SHA_X86_64=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e
 SHELLCHECK_SHA_AARCH64=12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588
 TMS_URL=https://files.pythonhosted.org/packages/81/fd/42aad783d433fd69dc108b1b2ee5860fcf33e20e5440b899bc004ff97d70/torch_memory_saver-0.0.9.post1.tar.gz
 TMS_SHA=25fd4b691ed3242c3a18b2bef0dbe9de84d2e7068b96a37686a923d55c274f43
+TMS_010_URL=https://files.pythonhosted.org/packages/82/54/88f020fd9bd55303931ca51ee297a4a156208a6ce868e3f473b4fb13272d/torch_memory_saver-0.0.10.tar.gz
+TMS_010_SHA=480fe8e35e5b8cb5005d816d21e5382a1dc970c47d405dd36d8c5a21844dc427
 
 CI_STEPS=(fmt name clippy unit runtime shellcheck installer changes web)
 DEEP_STEPS=(core workspace)
@@ -189,8 +191,10 @@ step_workspace() {
 }
 step_runtime() {
   local archive="$cache_dir/torch_memory_saver-0.0.9.post1.tar.gz"
+  local archive_010="$cache_dir/torch_memory_saver-0.0.10.tar.gz"
   fetch_verified "$TMS_URL" "$TMS_SHA" "$archive"
-  TMS_SOURCE_ARCHIVE="$archive" limited python3 -m unittest discover -s runtime/tests -p 'test_*.py' -v
+  fetch_verified "$TMS_010_URL" "$TMS_010_SHA" "$archive_010"
+  TMS_SOURCE_ARCHIVE="$archive" TMS_010_SOURCE_ARCHIVE="$archive_010" limited python3 -m unittest discover -s runtime/tests -p 'test_*.py' -v
 }
 step_shellcheck() {
   local sc
