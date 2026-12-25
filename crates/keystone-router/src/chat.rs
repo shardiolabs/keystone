@@ -593,10 +593,7 @@ pub(crate) async fn apply_recall(
         Ok(Some(pair)) => pair,
         Ok(None) => return Ok((body, false)),
         Err(_) => {
-            ctx.service
-                .metrics()
-                .errors_total
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ctx.service.record_error_for_deployment(deployment_id);
             return Ok((body, false));
         }
     };
@@ -605,8 +602,7 @@ pub(crate) async fn apply_recall(
     let service = ctx.service;
     let owner_key_id = ctx.owner_key_id;
     let dep_id = deployment_id.to_owned();
-    let original = body.clone();
-    match tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         service
             .maybe_rewrite(
                 body,
@@ -619,10 +615,17 @@ pub(crate) async fn apply_recall(
             .into_parts()
     })
     .await
-    {
-        Ok(result) => Ok(result),
-        Err(_) => Ok((original, false)),
-    }
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": {
+                    "code": "internal",
+                    "message": "recall worker task aborted",
+                }
+            })),
+        )
+    })
 }
 
 /// ADR 0057: as [`dispatch_timed`], under explicit `priority`.

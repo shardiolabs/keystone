@@ -680,7 +680,11 @@ pub(crate) fn load_source(
                     keystone_protocol::now_unix_ms(),
                 );
                 if let Some(recall) = &recall {
-                    keystone_router::capacity::attach_recall_metrics(&mut report, recall);
+                    keystone_router::capacity::attach_recall_metrics(
+                        &mut report,
+                        recall,
+                        deployment,
+                    );
                 }
                 LoadRead::Report(report)
             }

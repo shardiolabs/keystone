@@ -489,8 +489,16 @@ async fn recall_off_ignores_conversation_header_and_untouched_same_key_sessions_
     let forwarded_b = String::from_utf8(recorder.take().pop().unwrap()).unwrap();
     assert!(!forwarded_b.contains("USER-A-9910"));
 
-    // 3. Metrics attach cleanly to the load report once recall has activity.
-    let mut report = json!({"deployments": []});
-    keystone_router::capacity::attach_recall_metrics(&mut report, &svc);
-    assert_eq!(report["recall"]["applied_total"], 2);
+    // 3. Metrics attach cleanly to the load report (both global and filtered by deployment).
+    let mut global_report = json!({"deployments": []});
+    keystone_router::capacity::attach_recall_metrics(&mut global_report, &svc, None);
+    assert_eq!(global_report["recall"]["applied_total"], 2);
+
+    let mut unrelated_report = json!({"deployments": []});
+    keystone_router::capacity::attach_recall_metrics(
+        &mut unrelated_report,
+        &svc,
+        Some("nonexistent-dep"),
+    );
+    assert!(unrelated_report.get("recall").is_none());
 }

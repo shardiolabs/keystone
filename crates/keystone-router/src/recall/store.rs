@@ -80,6 +80,17 @@ struct ScopeEntry {
     persisted: bool,
 }
 
+/// Lightweight metadata captured during startup directory scan so each file's
+/// chunk payload is dropped immediately rather than held in RAM simultaneously.
+struct ScannedScopeMeta {
+    scope_id: String,
+    deployment_id: String,
+    owner_key_id: String,
+    last_access_unix_secs: u64,
+    ttl_secs: u64,
+    byte_len: u64,
+}
+
 #[derive(Default)]
 struct DeploymentBucket {
     entries: HashMap<String, ScopeEntry>,
@@ -199,7 +210,7 @@ impl RecallStore {
             return;
         };
         let now_secs = unix_now_secs();
-        let mut discovered: Vec<(String, PersistedScope, u64)> = Vec::new();
+        let mut discovered: Vec<ScannedScopeMeta> = Vec::new();
 
         for entry in read_dir.flatten() {
             let path = entry.path();
@@ -219,7 +230,15 @@ impl RecallStore {
             match load_scope_file_at(&path, now_secs) {
                 Ok(Some(scope)) => {
                     let bytes = estimate_chunks_bytes(&scope.chunks);
-                    discovered.push((scope_id.to_owned(), scope, bytes));
+                    // Drop `scope.chunks` immediately so startup peak RAM stays O(file count).
+                    discovered.push(ScannedScopeMeta {
+                        scope_id: scope_id.to_owned(),
+                        deployment_id: scope.deployment_id,
+                        owner_key_id: scope.owner_key_id,
+                        last_access_unix_secs: scope.last_access_unix_secs,
+                        ttl_secs: scope.ttl_secs,
+                        byte_len: bytes,
+                    });
                 }
                 Ok(None) | Err(_) => {
                     // Expired or corrupt files are already removed by load_scope_file_at.
@@ -231,28 +250,28 @@ impl RecallStore {
             return;
         }
         // Order oldest-accessed first so LRU sequence matches disk timestamps.
-        discovered.sort_by_key(|(_, s, _)| s.last_access_unix_secs);
+        discovered.sort_by_key(|m| m.last_access_unix_secs);
 
         if let Ok(mut guard) = self.inner.lock() {
             let inner = &mut *guard;
-            for (scope_id, scope, bytes) in discovered {
+            for meta in discovered {
                 let seq = inner.alloc_seq();
-                let dep_id = scope.deployment_id.clone();
-                let bucket = inner.deployments.entry(dep_id.clone()).or_default();
-                if bucket.entries.contains_key(&scope_id) {
+                let dep_id = meta.deployment_id;
+                let bucket = inner.deployments.entry(dep_id).or_default();
+                if bucket.entries.contains_key(&meta.scope_id) {
                     continue;
                 }
-                bucket.total_bytes = bucket.total_bytes.saturating_add(bytes);
-                inner.total_bytes = inner.total_bytes.saturating_add(bytes);
-                bucket.touch_lru(&scope_id, None, seq);
+                bucket.total_bytes = bucket.total_bytes.saturating_add(meta.byte_len);
+                inner.total_bytes = inner.total_bytes.saturating_add(meta.byte_len);
+                bucket.touch_lru(&meta.scope_id, None, seq);
                 bucket.entries.insert(
-                    scope_id,
+                    meta.scope_id,
                     ScopeEntry {
-                        owner_key_id: scope.owner_key_id,
-                        last_access_unix_secs: scope.last_access_unix_secs,
+                        owner_key_id: meta.owner_key_id,
+                        last_access_unix_secs: meta.last_access_unix_secs,
                         access_seq: seq,
-                        ttl_secs: scope.ttl_secs,
-                        byte_len: bytes,
+                        ttl_secs: meta.ttl_secs,
+                        byte_len: meta.byte_len,
                         chunks: None,
                         seen_hashes: HashSet::new(),
                         persisted: true,
@@ -289,7 +308,11 @@ impl RecallStore {
                 .get(&scope.deployment_id)
                 .and_then(|b| b.entries.get(&scope_id))
             {
-                Some(entry) => entry.chunks.is_none(),
+                Some(entry) => {
+                    let expired =
+                        now_secs.saturating_sub(entry.last_access_unix_secs) >= entry.ttl_secs;
+                    !expired && entry.chunks.is_none()
+                }
                 None => persist_files,
             }
         };
@@ -359,6 +382,17 @@ impl RecallStore {
                         },
                     );
                 }
+            }
+
+            // Drop any expired in-memory entry on hit rather than reviving stale
+            // chunks before the next periodic sweeper tick.
+            let expired_in_memory = inner
+                .deployments
+                .get(&dep_id)
+                .and_then(|b| b.entries.get(&scope_id))
+                .is_some_and(|e| now_secs.saturating_sub(e.last_access_unix_secs) >= e.ttl_secs);
+            if expired_in_memory && inner.remove_entry(&dep_id, &scope_id) == Some(true) {
+                files_to_delete.push(scope_id.clone());
             }
 
             // If metadata-only entry existed but disk file vanished/expired, drop stale metadata.
@@ -617,7 +651,7 @@ impl RecallStore {
         self.inner.lock().map(|g| g.total_bytes).unwrap_or(0)
     }
 
-    #[cfg(test)]
+    /// Bytes currently accounted to `deployment_id`.
     pub fn deployment_bytes(&self, deployment_id: &str) -> u64 {
         self.inner
             .lock()
@@ -1038,5 +1072,53 @@ mod tests {
             "post-restart purge_key must remove unvisited persisted files"
         );
         assert_eq!(restarted.total_bytes(), 0);
+    }
+
+    #[test]
+    fn expired_in_memory_scope_is_dropped_on_hit_not_revived() {
+        let store = RecallStore::new(None);
+        let metrics = RecallMetrics::default();
+        let scope = RecallScopeKey {
+            deployment_id: "dep-exp".into(),
+            revision: 1,
+            owner_key_id: "key-a".into(),
+            conversation_tag: "conv-exp".into(),
+        };
+        store
+            .upsert_and_list(
+                &scope,
+                vec![mk_chunk(1, "old expired secret")],
+                false,
+                Duration::from_secs(60),
+                1024 * 1024,
+                &metrics,
+            )
+            .unwrap();
+
+        // Backdate last_access_unix_secs so the scope is expired before any sweeper runs.
+        {
+            let mut inner = store.inner.lock().unwrap();
+            let entry = inner
+                .deployments
+                .get_mut("dep-exp")
+                .unwrap()
+                .entries
+                .get_mut(&scope.digest_hex())
+                .unwrap();
+            entry.last_access_unix_secs = 1;
+        }
+
+        let chunks = store
+            .upsert_and_list(
+                &scope,
+                vec![mk_chunk(2, "fresh fact")],
+                false,
+                Duration::from_secs(60),
+                1024 * 1024,
+                &metrics,
+            )
+            .unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].text, "fresh fact");
     }
 }

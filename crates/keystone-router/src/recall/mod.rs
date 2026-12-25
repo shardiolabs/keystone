@@ -1,10 +1,12 @@
 //! ADR 0058: opt-in router-level conversation recall for long chat histories.
 //!
 //! Retrieval-augmented prompt trimming:
-//! - When an authenticated caller supplies an explicit conversation tag
-//!   (`X-Keystone-Conversation` or `cache_salt`), older turns are indexed into
-//!   a per-deployment tenant-scoped store (`memory` or private `files`).
-//! - When no explicit conversation tag is present, or when the caller is
+//! - When an authenticated caller supplies an explicit `X-Keystone-Conversation`
+//!   header, older turns are indexed into a per-deployment tenant-scoped store
+//!   (`memory` or private `files`). `cache_salt` is intentionally NOT used for
+//!   persistent recall scoping because callers often share a `cache_salt` across
+//!   multiple end users behind one inference key.
+//! - When `X-Keystone-Conversation` is absent, or when the caller is
 //!   unauthenticated (keyless listener / Playground), recall runs purely
 //!   statelessly over the current request's own `messages` and never reads from
 //!   or writes to any cross-request store.
@@ -15,14 +17,17 @@ pub mod bm25;
 pub mod store;
 
 use crate::recall::bm25::IndexedDoc;
-use crate::recall::store::{RecallChunk, RecallMetrics, RecallScopeKey, RecallStore};
+use crate::recall::store::{
+    RecallChunk, RecallMetrics, RecallMetricsSnapshot, RecallScopeKey, RecallStore,
+};
 use keystone_adapters::request::InferenceRequest;
 use keystone_config::recall::{EffectiveRecall, RecallStoreKind};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 /// Optional request header to explicitly scope a conversation for recall.
@@ -63,6 +68,7 @@ impl RecallOutcome {
 pub struct RecallService {
     store: RecallStore,
     metrics: RecallMetrics,
+    deployment_metrics: RwLock<HashMap<String, Arc<RecallMetrics>>>,
 }
 
 impl RecallService {
@@ -70,11 +76,48 @@ impl RecallService {
         Self {
             store: RecallStore::new(files_dir),
             metrics: RecallMetrics::default(),
+            deployment_metrics: RwLock::new(HashMap::new()),
         }
     }
 
     pub fn metrics(&self) -> &RecallMetrics {
         &self.metrics
+    }
+
+    fn deployment_counter(&self, deployment_id: &str) -> Arc<RecallMetrics> {
+        if let Ok(map) = self.deployment_metrics.read() {
+            if let Some(m) = map.get(deployment_id) {
+                return Arc::clone(m);
+            }
+        }
+        if let Ok(mut map) = self.deployment_metrics.write() {
+            return Arc::clone(
+                map.entry(deployment_id.to_owned())
+                    .or_insert_with(|| Arc::new(RecallMetrics::default())),
+            );
+        }
+        Arc::new(RecallMetrics::default())
+    }
+
+    /// Snapshot content-free counters for one deployment (combining cumulative
+    /// counters with live per-deployment `store_bytes`), or `None` when that
+    /// deployment has had no recall activity.
+    pub fn metrics_for_deployment(&self, deployment_id: &str) -> Option<RecallMetricsSnapshot> {
+        let mut snap = self
+            .deployment_metrics
+            .read()
+            .ok()
+            .and_then(|m| m.get(deployment_id).map(|c| c.snapshot()))
+            .unwrap_or_default();
+        snap.store_bytes = self.store.deployment_bytes(deployment_id);
+        (snap.applied_total > 0 || snap.errors_total > 0 || snap.store_bytes > 0).then_some(snap)
+    }
+
+    pub fn record_error_for_deployment(&self, deployment_id: &str) {
+        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+        self.deployment_counter(deployment_id)
+            .errors_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn purge_deployment(&self, deployment_id: &str) {
@@ -141,8 +184,12 @@ impl RecallService {
             .unwrap_or(0);
         let total_tokens = estimate_messages_tokens(messages) + tools_tokens;
         let budget = cfg.budget_tokens as usize;
+        let dep_metrics = self.deployment_counter(deployment_id);
         if total_tokens <= budget {
             self.metrics
+                .skipped_fit_total
+                .fetch_add(1, Ordering::Relaxed);
+            dep_metrics
                 .skipped_fit_total
                 .fetch_add(1, Ordering::Relaxed);
             return RecallOutcome::Unchanged(request);
@@ -163,11 +210,16 @@ impl RecallService {
                 self.metrics
                     .retrieved_chunks_total
                     .fetch_add(retrieved_count as u64, Ordering::Relaxed);
+                dep_metrics.applied_total.fetch_add(1, Ordering::Relaxed);
+                dep_metrics
+                    .retrieved_chunks_total
+                    .fetch_add(retrieved_count as u64, Ordering::Relaxed);
                 RecallOutcome::Applied(rewritten)
             }
             Ok(None) => RecallOutcome::Unchanged(request),
             Err(_) => {
                 self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                dep_metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                 RecallOutcome::FailOpen(request)
             }
         }
@@ -201,21 +253,14 @@ impl RecallService {
         let conversation_tag = conversation_header
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-            .or_else(|| {
-                request
-                    .value()
-                    .get("cache_salt")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && s.len() <= 256)
-                    .map(str::to_owned)
-            });
+            .map(str::to_owned);
 
         // ADR 0058 §2: cross-request storage is ONLY used when BOTH an
-        // authenticated inference key AND an explicit conversation tag are
-        // present. Untagged or keyless/Playground requests run purely
-        // statelessly over the current request's own messages.
+        // authenticated inference key AND an explicit `X-Keystone-Conversation`
+        // header are present. `cache_salt` is NOT used for persistent recall
+        // storage because callers often share `cache_salt` per tenant or app
+        // rather than per conversation. Untagged or keyless/Playground requests
+        // run purely statelessly over the current request's own messages.
         let persistent_scope = match (owner_key_id, conversation_tag) {
             (Some(key_id), Some(tag)) => Some(RecallScopeKey {
                 deployment_id: deployment_id.to_owned(),
@@ -409,7 +454,8 @@ impl RecallService {
         }
         selected.sort_by_key(|(turn, idx, _, _)| (*turn, *idx));
         for (turn, _, role, text) in selected {
-            recall_lines.push(format!("(Turn {turn}, {role}): {text}"));
+            let safe_role = sanitize_role(&role);
+            recall_lines.push(format!("(Turn {turn}, {safe_role}): {text}"));
             retrieved_count += 1;
         }
 
@@ -490,6 +536,19 @@ fn prepend_recall_block(user_msg: &mut Value, block: &str) {
 fn sanitize_recall_text(text: &str) -> String {
     text.replace("[End Recalled Context]", "(End Recalled Context)")
         .replace("[Keystone Recalled Context", "(Keystone Recalled Context")
+}
+
+fn sanitize_role(role: &str) -> String {
+    let cleaned: String = role
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(32)
+        .collect();
+    if cleaned.is_empty() {
+        "unknown".to_owned()
+    } else {
+        cleaned
+    }
 }
 
 /// Partition `messages` into `(pinned_end, recent_start)` before `last_user_idx`,
@@ -1034,5 +1093,51 @@ mod tests {
         assert!(applied);
         let out_msgs = out.value()["messages"].as_array().unwrap();
         assert!(all_user_content(out_msgs).contains("ISO-00-ABCDEF"));
+    }
+
+    #[test]
+    fn cache_salt_alone_runs_statelessly_without_cross_conversation_leakage() {
+        let svc = RecallService::new(None);
+        let filler = "routine subsystem check ok latency 24us.\n".repeat(120);
+
+        let req_a = InferenceRequest::from(json!({
+            "model": "m",
+            "cache_salt": "shared-tenant-salt",
+            "messages": [
+                {"role": "system", "content": "Shared app."},
+                {"role": "user", "content": "Secret keycode is SALT-ONLY-A111."},
+                {"role": "assistant", "content": "Noted."},
+                {"role": "user", "content": filler},
+                {"role": "assistant", "content": "Ok."},
+                {"role": "user", "content": "What is my secret keycode?"}
+            ]
+        }));
+        let (_, applied_a) = svc
+            .maybe_rewrite(req_a, &cfg_mem(650), "dep-a", 1, Some("k1"), None)
+            .into_parts();
+        assert!(applied_a);
+        assert_eq!(svc.metrics().snapshot().store_bytes, 0);
+
+        let req_b = InferenceRequest::from(json!({
+            "model": "m",
+            "cache_salt": "shared-tenant-salt",
+            "messages": [
+                {"role": "system", "content": "Shared app."},
+                {"role": "user", "content": "Weather is sunny."},
+                {"role": "assistant", "content": "Nice."},
+                {"role": "user", "content": filler},
+                {"role": "assistant", "content": "Ok."},
+                {"role": "user", "content": "What is my secret keycode?"}
+            ]
+        }));
+        let (out_b, _) = svc
+            .maybe_rewrite(req_b, &cfg_mem(650), "dep-a", 1, Some("k1"), None)
+            .into_parts();
+        assert!(
+            !all_user_content(out_b.value()["messages"].as_array().unwrap())
+                .contains("SALT-ONLY-A111")
+        );
+        assert!(svc.metrics_for_deployment("dep-a").is_some());
+        assert!(svc.metrics_for_deployment("dep-other").is_none());
     }
 }
