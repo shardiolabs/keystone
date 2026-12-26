@@ -18,7 +18,9 @@ Follow-up hardening to PR #532:
   `cls(...)`, local rebinding, `replace(...)` pre-rebinding, alias/assignment
   shadowing, and legacy comment bypass across vLLM and SGLang.
 
-CPU and Fake-engine tests are not qualification.
+CPU and Fake-engine tests are not qualification; live GPU qualification of the
+December 2026 engine releases and real-wheel LMCache `0.6.0rc2` / TensorFold
+`1.4.10` checks remains needed.
 
 # Release note: Engines
 

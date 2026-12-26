@@ -1504,42 +1504,47 @@ fn shadows_symbol(text: &str, symbol: &str, allowed_import: &str) -> bool {
     false
 }
 
-/// Whether any statement line in `body` assigns directly to `target`
-/// (`target = ...`, `target: T = ...`, or tuple LHS containing `target`).
+/// Whether any top-level statement in `body` (starting at bracket depth 0)
+/// assigns directly to `target` (`target = ...`, `target: T = ...`, or tuple
+/// LHS containing `target`). Bracket depth is carried across lines so
+/// multi-line keyword arguments (`cache_salt=...`) inside calls are never
+/// misread as local rebindings.
 fn assigns_identifier(body: &str, target: &str) -> bool {
+    let mut depth = 0usize;
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let line_start_depth = depth;
         let bytes = trimmed.as_bytes();
-        let mut depth = 0usize;
-        let eq = trimmed.char_indices().find_map(|(idx, c)| match c {
-            '(' | '[' | '{' => {
-                depth += 1;
-                None
+        let mut eq = None;
+        for (idx, c) in trimmed.char_indices() {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                '=' if eq.is_none()
+                    && depth == 0
+                    && bytes.get(idx + 1) != Some(&b'=')
+                    && idx > 0
+                    && !matches!(bytes[idx - 1], b'=' | b'!' | b'<' | b'>' | b':') =>
+                {
+                    eq = Some(idx);
+                }
+                _ => {}
             }
-            ')' | ']' | '}' => {
-                depth = depth.saturating_sub(1);
-                None
+        }
+        if line_start_depth == 0 {
+            if let Some(eq) = eq {
+                let lhs = trimmed[..eq].trim();
+                let lhs = lhs.split(':').next().unwrap_or(lhs);
+                if lhs
+                    .split(|c: char| !is_identifier(c))
+                    .any(|tok| tok == target)
+                {
+                    return true;
+                }
             }
-            '=' if depth == 0
-                && bytes.get(idx + 1) != Some(&b'=')
-                && idx > 0
-                && !matches!(bytes[idx - 1], b'=' | b'!' | b'<' | b'>' | b':') =>
-            {
-                Some(idx)
-            }
-            _ => None,
-        });
-        let Some(eq) = eq else { continue };
-        let lhs = trimmed[..eq].trim();
-        let lhs = lhs.split(':').next().unwrap_or(lhs);
-        if lhs
-            .split(|c: char| !is_identifier(c))
-            .any(|tok| tok == target)
-        {
-            return true;
         }
     }
     false
