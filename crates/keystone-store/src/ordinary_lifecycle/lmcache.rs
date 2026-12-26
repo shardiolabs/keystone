@@ -612,7 +612,7 @@ fn plan_for(
         kv_transfer_config_set: keystone_config::engine_policy::kv_transfer_config_set(
             e.profile.engine,
             e.engine_config.extra_args(),
-        ),
+        ) || e.shardiokv.is_some(),
         radix_cache_disabled: keystone_config::engine_policy::radix_cache_disabled(
             e.profile.engine,
             &e.profile

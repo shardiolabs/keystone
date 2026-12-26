@@ -829,6 +829,20 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                         ("max_bytes", SCALAR),
                     ]),
                 ),
+                // ADR 0059 §1: opt-in external KV cache offload with Shardio KV (`off` by default).
+                (
+                    "shardiokv",
+                    FieldSpec::Struct(&[
+                        ("mode", SCALAR),
+                        ("codec", SCALAR),
+                        ("pool_mib", SCALAR),
+                        ("per_salt_mib", SCALAR),
+                        ("chunk_blocks", SCALAR),
+                        ("l2_disk", SCALAR),
+                        ("calib_path", SCALAR),
+                        ("daemon_bin", SCALAR),
+                    ]),
+                ),
                 // ADR 0013 §2: `host` is shorthand for `placement.hosts: [host]`.
                 ("host", SCALAR),
                 ("instances", SCALAR),

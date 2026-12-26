@@ -1,0 +1,87 @@
+# ADR 0059 — Opt-in external KV cache offload with Shardio KV
+
+**Status:** Proposed (2026-12-26).
+**Amends:** `docs/operations/data-retention.md` (adds opt-in Shardio KV external cache and its `retention: zero` refusal).
+**Related:** [ADR 0014](0014-deployment-engine-configuration.md), [ADR 0033](0033-lmcache.md), [ADR 0034](0034-lmcache-through-sleep.md), [ADR 0050](0050-named-inference-keys.md), [ADR 0058](0058-conversation-recall.md).
+
+## Context
+
+LMCache (ADR 0033, ADR 0034) gives vLLM and SGLang deployments a private external KV cache server, but it is distributed as a Python package compiled against a specific PyTorch and OpenTelemetry dependency window. Engine upgrades routinely break wheel compatibility or block paired releases (for example, LMCache 0.5.8 capping `opentelemetry-api` below vLLM 0.34.0's requirement), and uncompressed host-RAM KV storage caps how many contexts fit on a single prosumer machine.
+
+**Shardio KV (`shardiokv`)** is a standalone, engine-independent Rust daemon (`shardiokv-daemon`, Apache-2.0) paired with zero-ABI pure-Python connector shims (`shardiokv_vllm` for vLLM `KVConnectorBase_V1` and `shardiokv_sglang` for SGLang `HiCacheStorage`). It moves KV blocks over a private Unix domain socket and Linux `memfd` (`SCM_RIGHTS`) shared-memory slabs, applies native Rust compression (`TurboQuant35` data-oblivious 3.5-bit rotated quantization with per-head centering and K-side QJL, `KvtcPerLayer` calibrated PCA + entropy coding with optional runtime-loaded cuBLAS GPU acceleration, or lossless `Passthrough`), keeps attention sinks (`chunk 0`) and recurrent SSM/GDN states lossless, enforces mandatory `cache_salt` isolation with hard per-salt quotas, and optionally spills compressed chunks to `0600` NVMe L2 storage.
+
+## Decision
+
+### 1. Opt-in deployment configuration (`shardiokv`)
+
+A closed `shardiokv` mapping is added to deployment documents, **off by default**:
+
+```yaml
+shardiokv:
+  mode: off | on                           # default: off
+  codec: turboquant35 | kvtc | passthrough # default: turboquant35
+  pool_mib: 1024                           # L1 host RAM budget in MiB (default: 1024, 64..=1048576)
+  per_salt_mib: 512                        # optional hard per-salt quota in MiB (1..=pool_mib)
+  chunk_blocks: 4                          # vLLM blocks per chunk (default: 4, 1..=64)
+  l2_disk: false                           # opt-in 0600 NVMe L2 spill inside launch dir (default: false)
+  calib_path: /abs/path/model.skvcalib     # required iff codec: kvtc; refused otherwise
+  daemon_bin: /abs/path/shardiokv-daemon   # optional explicit daemon binary path (must be absolute)
+```
+
+Validation rules:
+- Unknown keys inside `shardiokv` are refused (closed schema).
+- When `shardiokv` is omitted or `mode: off`, serialized `EffectiveDeployment` omits `shardiokv` entirely (`skip_serializing_if = "Option::is_none"`) so existing frozen snapshots and digests remain byte-identical.
+- `shardiokv.mode: on` is accepted only for `vllm` and `sglang` profiles (`shardiokv_unsupported_engine`).
+- `shardiokv.mode: on` is accepted only for generative APIs (`chat`, `decisions`, `extractions`) and refused for `embeddings` and `videos` (`shardiokv_unsupported_api`).
+- `shardiokv.mode: on` is refused when the deployment or host sets `retention: zero` (`retention_zero:shardiokv`), matching ADR 0033 and ADR 0058. `mode: off` remains allowed under `retention: zero`.
+- Mutual exclusion with LMCache and custom connectors:
+  - `shardiokv.mode: on` with `lmcache: required` is refused (`shardiokv_lmcache_conflict`).
+  - `shardiokv.mode: on` with `lmcache: auto` suppresses LMCache on that deployment so Shardio KV owns the external KV connector slot.
+  - `shardiokv.mode: on` on vLLM is refused if the deployment or profile already passes `--kv-transfer-config` (`shardiokv_kv_transfer_conflict`).
+- `pool_mib` must be in `64..=1_048_576`; `per_salt_mib`, if set, must be in `1..=pool_mib`; `chunk_blocks` must be in `1..=64`.
+- `calib_path` is required and must be an absolute path when `codec: kvtc`, and is refused for `turboquant35` and `passthrough`.
+- `daemon_bin`, if set, must be an absolute path.
+
+### 2. Daemon supervision and security boundary
+
+Each launch using `shardiokv.mode: on` supervises a private `shardiokv-daemon` process under a launch-scoped directory:
+
+1. **Private launch directory (`0700`):** created with `0700` permissions and verified to be a non-symlink directory owned by the current effective UID before placing any socket or token inside it.
+2. **Authentication:** Keystone generates a 256-bit random launch token and writes it to `launch.token` (`0600`) inside the launch directory. The token is **never** passed on argv and is redacted from all `Debug` output and logs. `shardiokv-daemon` enforces both `SO_PEERCRED` same-UID verification and constant-time token comparison on `HELLO`.
+3. **Socket and L2 spill:** `shardiokv-daemon` binds `shardiokv.sock` (`0600`) inside the launch directory. When `l2_disk: true`, Keystone creates an `l2` (`0700`) subdirectory inside the launch directory and passes `--l2-dir`; chunk files are written `0600` with `POSIX_FADV_DONTNEED`.
+4. **Readiness probe:** Before handing connector configuration to the engine, the supervisor connects to `shardiokv.sock` and completes an authenticated wire-v1 `HELLO` followed by `METRICS` within a bounded timeout. If the daemon exits or fails readiness, the launch fails cleanly and removes its runtime files.
+5. **Bounded teardown:** Stopping the daemon validates PID ownership (`pid > 1`), sends `SIGTERM`, waits up to 5 seconds, escalates to `SIGKILL` if still alive, reaps the child, and removes `shardiokv.sock` and `launch.token`.
+
+### 3. Engine connector rendering
+
+Keystone renders the connector configuration directly from the supervised daemon's socket path, token file path, and resolved `EffectiveShardioKv` settings:
+
+- **vLLM (`--kv-transfer-config`):**
+  ```json
+  {
+    "kv_connector": "ShardioKVConnector",
+    "kv_connector_module_path": "shardiokv_vllm.connector",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {
+      "socket_path": "<launch_dir>/shardiokv.sock",
+      "token_file": "<launch_dir>/launch.token",
+      "codec": "TurboQuant35 | KvtcPerLayer | Passthrough",
+      "chunk_blocks": 4
+    }
+  }
+  ```
+- **SGLang 1.0.1 (`--hicache-storage-backend dynamic --hicache-storage-backend-extra-config`):**
+  ```json
+  {
+    "backend_name": "shardiokv",
+    "module_path": "shardiokv_sglang.hicache",
+    "class_name": "ShardioHiCacheStorage",
+    "socket_path": "<launch_dir>/shardiokv.sock",
+    "token_file": "<launch_dir>/launch.token",
+    "codec": "TurboQuant35 | KvtcPerLayer | Passthrough"
+  }
+  ```
+
+### 4. Qualification status
+
+CPU unit tests, snapshot round-trip tests, and Rust-to-Rust daemon supervision tests verify configuration validation, security invariants, wire readiness, and connector rendering, **not** native engine qualification. Live GPU qualification requires executing real vLLM and SGLang workloads through the Keystone-rendered connector configuration on idle GPU hardware (such as the maintainer's discrete-GPU laptop and the lab hosts) with verified recall, latency, and `cache_salt` isolation receipts.
