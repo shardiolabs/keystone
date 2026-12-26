@@ -17,7 +17,7 @@ serde = { workspace = true }
 keystone-config = { path = "../keystone-config" }
 futures = { workspace = true }
 tokio = { workspace = true }
-nix = { version = "0.29", features = ["fs", "socket", "user"] }
+nix = { version = "0.29", features = ["fs", "signal", "socket", "user"] }
 
 [dev-dependencies]
 keystone-testkit = { workspace = true }

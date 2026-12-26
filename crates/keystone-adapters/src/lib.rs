@@ -46,6 +46,8 @@ pub mod resolve;
 // SPEC §10 (issue #220): an inference request as the caller sent it.
 pub mod request;
 pub mod sglang;
+// ADR 0059: supervised Shardio KV daemon and engine connector rendering.
+pub mod shardiokv;
 // SPEC §13.2 / T20: the once-only guard of a launch's residency steps.
 pub(crate) mod step_fence;
 pub mod tensorfold;

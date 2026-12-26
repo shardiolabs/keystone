@@ -209,7 +209,7 @@ pub(super) fn lmcache_plan_in(
             kv_transfer_config_set: keystone_config::engine_policy::kv_transfer_config_set(
                 effective.profile.engine,
                 &args,
-            ),
+            ) || effective.shardiokv.is_some(),
             radix_cache_disabled: keystone_config::engine_policy::radix_cache_disabled(
                 effective.profile.engine,
                 &args,
