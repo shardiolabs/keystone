@@ -801,11 +801,13 @@ class MainTests(unittest.TestCase):
     # document is consumed rather than inherited by engine children.
     def test_plugins_are_pinned_off_and_approvals_are_consumed(self):
         os.environ["VLLM_PLUGINS"] = "evil"
+        os.environ["VLLM_USE_RUST_FRONTEND"] = "1"
         os.environ["KEYSTONE_EXTRA_APPROVALS"] = (
             '{"options": [], "paths": [], "trust_remote_code": false}')
         runtime = FakeRuntime()
         self.assertEqual(entry.main(argv(), runtime, io.StringIO()), 0)
         self.assertEqual(os.environ["VLLM_PLUGINS"], "")
+        self.assertEqual(os.environ["VLLM_USE_RUST_FRONTEND"], "0")
         self.assertNotIn("KEYSTONE_EXTRA_APPROVALS", os.environ)
         os.environ["KEYSTONE_EXTRA_APPROVALS"] = "{not json"
         error = io.StringIO()

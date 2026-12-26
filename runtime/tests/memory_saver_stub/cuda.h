@@ -6,10 +6,12 @@ using CUresult = int;
 using CUdeviceptr = uintptr_t;
 using CUmemGenericAllocationHandle = uint64_t;
 constexpr int CUDA_SUCCESS = 0;
+constexpr int CUDA_ERROR_OUT_OF_MEMORY = 2;
 constexpr int CU_MEM_ALLOCATION_TYPE_PINNED = 1;
 constexpr int CU_MEM_LOCATION_TYPE_DEVICE = 1;
 constexpr int CU_MEM_ACCESS_FLAGS_PROT_READWRITE = 3;
 constexpr int CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED = 1;
+constexpr int CU_MEM_ALLOC_GRANULARITY_MINIMUM = 0;
 struct CUmemLocation { int type; int id; };
 struct CUmemAllocationProp {
     int type;
@@ -18,6 +20,7 @@ struct CUmemAllocationProp {
 };
 struct CUmemAccessDesc { CUmemLocation location; unsigned long long flags; };
 CUresult cuDeviceGetAttribute(int*, int, CUdevice);
+CUresult cuMemGetAllocationGranularity(size_t*, const CUmemAllocationProp*, int);
 CUresult cuMemCreate(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
 CUresult cuMemAddressReserve(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
 CUresult cuMemMap(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);

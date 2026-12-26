@@ -272,6 +272,47 @@ fn release_137_ordinary_options_resolve_without_certification() {
             .iter()
             .any(|note| note.contains("1.3.7")));
     }
+    // ADR 0039 amendment A6 (1.4.10): live Myelin archive install and
+    // closed-loop auto-serve tuner stay reserved.
+    for args in [
+        &["--allow-myelin-install"][..],
+        &["--auto-serve-tuner", "canary"],
+    ] {
+        let (mut deployment, host) = native();
+        with_extra(&mut deployment, args);
+        let error = resolve_effective(&deployment, &host).unwrap_err();
+        assert!(
+            error.detail.contains("reserved"),
+            "{args:?} should be reserved: {error}"
+        );
+    }
+    // ADR 0039 amendment A6 (owner decision 2026-12-25): `--dsv41-assets` and
+    // `--dsv41-engram-dir` load external directories on CUDA and require both
+    // `security.approved_options` and `security.approved_paths`.
+    for flag in ["--dsv41-assets", "--dsv41-engram-dir"] {
+        let (mut deployment, host) = native();
+        with_extra(&mut deployment, &[flag, "/srv/dsv41"]);
+        let error = resolve_effective(&deployment, &host).unwrap_err();
+        assert!(
+            error.detail.contains("approved_options"),
+            "{flag} without option approval should fail: {error}"
+        );
+        let (mut deployment, mut host) = native();
+        host["runtime_profiles"]["local"]["security"]["approved_options"] = json!([flag]);
+        host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/allowed"]);
+        with_extra(&mut deployment, &[flag, "/srv/outside"]);
+        let error = resolve_effective(&deployment, &host).unwrap_err();
+        assert!(
+            error.detail.contains("approved_paths"),
+            "{flag} outside approved_paths should fail: {error}"
+        );
+        let (mut deployment, mut host) = native();
+        host["runtime_profiles"]["local"]["security"]["approved_options"] = json!([flag]);
+        host["runtime_profiles"]["local"]["security"]["approved_paths"] = json!(["/srv/allowed"]);
+        with_extra(&mut deployment, &[flag, "/srv/allowed/pack"]);
+        resolve_effective(&deployment, &host)
+            .unwrap_or_else(|error| panic!("{flag} inside approved_paths should pass: {error}"));
+    }
 }
 
 // T41 T21 T37: no named or wildcard approval can restore these content
@@ -316,6 +357,16 @@ fn release_137_environment_escapes_are_refused_even_when_approved() {
         "TF_TP_MASTER",
         "TF_TP_PORT",
         "TF_TP_ROCE_HCA",
+        // ADR 0039 amendment A6 (1.4.10)
+        "TF_LING_RANK",
+        "TF_LING_WORLD",
+        "TF_ACTIVE_KV_SSD_SPILL",
+        "TF_DSV41_SSD_EXPERTS_DIR",
+        "TF_DSV41_SSD_EXPERTS_GIB",
+        "TF_FLASHNEXT_PLE_NF4",
+        "TF_QWEN_IMAGE_LORA",
+        "TF_MUSE_GLIMMER_CVEC",
+        "TF_ANE_CACHE",
     ] {
         let (mut deployment, mut host) = native();
         host["runtime_profiles"]["local"]["security"]["approved_env"] = json!([

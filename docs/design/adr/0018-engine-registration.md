@@ -733,3 +733,52 @@ Live check owed: run a live vLLM 0.35/0.36 deployment using
 `num_speculative_tokens_per_batch_size` and `method: "suffix"` with
 `suffix_decoding_*` keys through Keystone's protected entry. CPU and
 Fake-engine tests are not qualification.
+
+## Amendment A11: vLLM 0.36.0 and SGLang 1.0.1 source audits (2026-12-25)
+
+These are source audits, not engine qualification (§1, SPEC §8.2, T21). Neither
+`vLLM 0.36.0` nor `SGLang 1.0.1` enters `VERIFIED`; both remain `CUSTOM yes`
+until live qualification rows clear. Source was read as data without
+installing, importing, or executing either engine. CPU and Fake-engine tests
+are not qualification.
+
+### vLLM 0.36.0 (`v0.36.0`, commit `770a0d5eab90`, compared against `v0.35.0`)
+
+| Option or variable | Policy | Reason |
+|---|---|---|
+| `--model-share-config` | reserved | New `ModelShareConfig` (`vllm/config/model_share.py`) opens a TCP weight-sharing listener (`port=29700`), dials peer `host:base_port` addresses, and reads `token_file`. Reserved in `VLLM_RESERVED_FLAGS` and `vllm_entry.py` (`RESERVED_IF_PRESENT`). |
+| `VLLM_USE_RUST_FRONTEND`, `VLLM_RUST_FRONTEND_PATH` | owned environment variables; pinned off | Both variables already existed in vLLM 0.35.0 `envs.py` (gap carried from A6); 0.36.0 adds `auto` and `select_frontend(args, headless=...)` in `vllm/entrypoints/cli/serve.py`. Although `VLLM_USE_RUST_FRONTEND` defaults to `False`, selecting the Rust frontend bypasses Python ASGI `--middleware keystone_vllm_guard.RequireEngineKey`. Both variables are added to `engine_env::OWNED_NAMES`, and `runtime/vllm_entry.py` pins `VLLM_USE_RUST_FRONTEND=0` in `main()` before `InstalledVllm` imports vLLM. Note: forcing `0` also means vLLM will refuse Rust-frontend-only models and `--grpc-port` (which stays reserved). |
+| `--enable-prompt-token-ids`, `--endpoint-plugin-stop-timeout`, `--release-weight-page-cache`, `--enable-prefill-hold`, `--prefill-hold-max-wait`, `--prefill-hold-ttft-weight`, `--all2all-timeout-seconds`, `--mm-encoder-fp8-scale-save-every-wrap` | ordinary | Scheduling, page-cache release, timeout, or modifier flags (`--mm-encoder-fp8-scale-save-every-wrap` only modifies `--mm-encoder-fp8-scale-save-path`, which is already path-gated by `_path`). |
+
+`SpeculativeConfig` adds `draft_temperature_scale` and
+`prefill_skip_draft_verification`; Keystone's closed `SPECULATIVE_CONFIG_KEYS`
+allowlist remains unchanged until explicitly reviewed. `authenticate.py`, all
+deep-park dev routes, `vllm_preserves_lmcache` (all 24 static checks in
+`lmcache_install.rs`), load gauges, tracing imports, and telemetry opt-outs are
+intact. Upstream requirements move to `transformers>=5.18.0,<5.28.0`,
+`huggingface_hub>=2.6.0`, `meteorjson>=3.13.0,<4` (replacing `orjson`), and
+`PyNvVideoCodec>=3.0.0`.
+
+### SGLang 1.0.1 (`v1.0.1`, commit `48602b700b00`, compared against `v1.0.0`)
+
+| Option or variable | Policy | Reason |
+|---|---|---|
+| `--dense-dwdp-size`, `--shared-experts-dwdp-size`, `--lm-head-vp-size` | reserved; pinned off/1 | Replace removed `kda_dwdp_size` in `fields/parallel.py`. Reserved in `SGLANG_RESERVED_FIELDS`, pinned (`None`, `None`, `1`) in `sglang_server_args.py` (`_RESERVED_VERSIONED`), and enforced in saver observation topology (`sglang_saver_residency.py`, `sglang_scheduler_observer.py`). (`kda_dwdp_size` stays in `_RESERVED_VERSIONED` for 1.0.0 compatibility.) |
+| `--allow-private-media-hosts` / `--no-allow-private-media-hosts`, `--allowed-local-media-paths` | reserved; pinned off/`None` | New media-fetch and local-path options in `fields/mm.py`; private-network SSRF opt-in and local media path lists stay disabled alongside `allow_local_media_files=False`. |
+| `--weight-cache-transport` | reserved; pinned `"auto"` | Companion to reserved `weight_cache_mode`/`weight_cache_socket` (`fields/model.py`). |
+| `--checkpoint-prepare-on-startup` | reserved; pinned `False` | Pauses startup for external `/checkpoint/prepare` and `/checkpoint/restore` (`fields/serving.py`, `auth_levels.json`), conflicting with Keystone lifecycle ownership. |
+| `--cuda-graph-persistence`, `--cuda-graph-persistence-config` | reserved; pinned `None` | Writes or loads Foundry CUDA-graph archives on disk (`./foundry_archive` by default, `fields/exec_.py`). |
+| `--watermark-algorithm` | reserved (dump/marking) | Companion to reserved `--watermark-config` (`fields/exec_.py`); added to `SGLANG_DUMP_RESERVED` and `sglang_server_args._RESERVED_DUMP`. |
+| `--hi-engram-config` | sensitive (`Config`) | Added to `SGLANG_SHAPED` so abbreviations fail closed without explicit host approval. |
+| `SGLANG_HICACHE_NIXL_BACKEND_PLUGIN`, `SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF`, `SGLANG_EXPERT_PACK_PATH` | owned environment variables | External plugin, encoder handoff, and expert-pack loader variables in `environ.py`; added to `engine_env::OWNED_NAMES`. |
+| `SGLANG_RUST_REQUEST_LOG_FULL_BUFFER` | reserved dump variable | Rust request-log buffer policy (`environ.py`); added to `engine_env::DUMP_RESERVED_NAMES`. |
+| `SGLANG_ENABLE_REQUEST_TRACE_LEVEL` | reserved tracing variable | Request-level tracing toggle (`environ.py`); added to `engine_env::TRACING_RESERVED_NAMES` (ADR 0037 §7). |
+| `TMS_DISK_BACKUP_DIR`, `TMS_DISK_BACKUP_CHUNK_MB` | reserved dump variables | `torch-memory-saver` 0.0.10 on-disk GPU weight/KV backup settings; added to `engine_env::DUMP_RESERVED_NAMES` so host approvals cannot write GPU memory to disk. |
+
+`http_server.py` retains `launch_server(..., run_scheduler_process_func=...)`
+and all four deep-park routes; `torch_memory_saver_adapter.py` retains the
+real/noop classes; `lmcache_unified_radix_cache.py` retains non-clearing
+`reset()` and `build_cache_salt(req.cache_salt, ...)`; and `plugins/__init__.py`
+is unchanged. `python/pyproject.toml` bumps `torch==2.15.0` (cu134),
+`flashinfer_python[cu13]==0.7.7`, `sglang-kernel==0.4.12`,
+`sgl-deep-gemm==0.3.0`, and replaces `orjson` with `meteorjson>=3.13.0,<4`.

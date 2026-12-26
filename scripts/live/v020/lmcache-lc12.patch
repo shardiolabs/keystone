@@ -1,6 +1,6 @@
 --- a/crates/keystone-config/src/lmcache.rs
 +++ b/crates/keystone-config/src/lmcache.rs
-@@ -516,1 +516,7 @@
+@@ -547,1 +547,7 @@
 -pub const QUALIFIED_PARKING: &[QualifiedParking] = &[];
 +pub const QUALIFIED_PARKING: &[QualifiedParking] = &[
 +    QualifiedParking { engine: "vllm", engine_version: "0.32.0", model_type: "qwen3", gpu: "NVIDIA GB10", residency: "deep" },
@@ -9,13 +9,13 @@
 +    QualifiedParking { engine: "sglang", engine_version: "0.5.22", model_type: "qwen3", gpu: "NVIDIA GB10", residency: "deep" },
 +    QualifiedParking { engine: "sglang", engine_version: "0.5.23", model_type: "qwen3", gpu: "NVIDIA GB10", residency: "deep" },
 +];
-@@ -602,3 +608,3 @@
+@@ -645,3 +651,3 @@
  pub fn transfer_mode(residency: Residency) -> TransferMode {
 -    transfer_mode_with(residency, ENGINE_DRIVEN_ROWS)
 +    let _ = residency; TransferMode::LmcacheDriven
  }
 --- a/crates/keystone-agent/src/lmcache_install.rs
 +++ b/crates/keystone-agent/src/lmcache_install.rs
-@@ -221,1 +221,1 @@
+@@ -241,1 +241,1 @@
 -    let preserves_sleep = !residency.parks()
 +    let preserves_sleep = engine == Engine::Vllm || !residency.parks()

@@ -66,8 +66,14 @@ pub fn plan_from_effective(
         .collect();
     let options = parse_options(&settings.extra_args)
         .map_err(|error| TensorfoldPlanError::Unresolved(error.to_string()))?;
+    let native = profile.line.is_native();
     for option in options {
-        if let Some(Sensitivity::Path { .. }) = sensitivity(Engine::Tensorfold, &option.name) {
+        let is_path_option = matches!(
+            sensitivity(Engine::Tensorfold, &option.name),
+            Some(Sensitivity::Path { .. })
+        ) || (native
+            && keystone_config::tensorfold_native::is_path_approved_option(&option.name));
+        if is_path_option {
             let value = option.value.unwrap_or_default();
             let inside = std::fs::canonicalize(&value)
                 .is_ok_and(|real| approved.iter().any(|root| real.starts_with(root)));
@@ -81,7 +87,6 @@ pub fn plan_from_effective(
     // `--drafter none`; resolution refused arguments naming another drafter
     // or `--no-drafts`. Keystone chose the directory, so it needs no approval.
     let mut engine_args = profile.args.clone();
-    let native = profile.line.is_native();
     if let Some(draft) = &effective.model.draft {
         if native
             && !keystone_config::tensorfold_native::supports_drafter(

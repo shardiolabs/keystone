@@ -84,7 +84,7 @@ impl Env {
         match engine {
             Engine::Vllm => copy_tree(
                 &Path::new(FIXTURES).join(match version {
-                    "0.6.0rc1" => "vllm-0.35.0",
+                    "0.6.0rc1" | "0.6.0rc2" => "vllm-0.35.0",
                     "0.5.8" => "vllm-0.34.0",
                     _ => "vllm-0.34.0rc1",
                 }),
@@ -1425,6 +1425,138 @@ fn lmcache_060rc1_passes_with_vllm_0350_and_sglang_0523_and_refuses_dropped_salt
             LmcacheOffReason::CheckFailed,
             "salt drop should fail closed: {file}: {from}",
         );
+    }
+}
+
+// T45 (ADR 0034): LMCache 0.6.0rc2 relocates `ObjectKeyIdentity` into
+// `lmcache/v1/common/identity.py` and builds per-chunk identities via
+// `ObjectKeyIdentity.for_chunks(..., ipc_key.cache_salt, ...)`. Both modes
+// pass; dropping salt at any hop fails closed. CPU fixture only; not qualification.
+#[test]
+fn lmcache_060rc2_passes_with_relocated_identity_for_chunks_and_refuses_dropped_salt() {
+    for engine in [Engine::Vllm, Engine::Sglang] {
+        let env = Env::with_lmcache(engine, "0.6.0rc2");
+        let restart = env
+            .check_registered_as(TransferMode::LmcacheDriven)
+            .expect("0.6.0rc2 restart_only");
+        assert_eq!(restart.version, "0.6.0rc2");
+        assert!(!restart.vllm_preserves_lmcache);
+        let park = env
+            .check_registered_as(TransferMode::EngineDriven)
+            .expect("0.6.0rc2 parking");
+        assert_eq!(park.version, "0.6.0rc2");
+        assert_eq!(park.vllm_preserves_lmcache, engine == Engine::Vllm);
+        env.assert_nothing_ran();
+    }
+    for (file, from, to) in [
+        (
+            "lmcache/v1/common/identity.py",
+            "    cache_salt: str = \"\"",
+            "    other_tag: str = \"\"",
+        ),
+        (
+            "lmcache/v1/common/identity.py",
+            "                        cache_salt,\n                        {} if tags is None else tags,",
+            "                        \"\",\n                        {} if tags is None else tags,",
+        ),
+        // Docstring/comment fake `cls(...)` must not mask a code-level salt drop.
+        (
+            "lmcache/v1/common/identity.py",
+            "                        cache_salt,\n                        {} if tags is None else tags,",
+            "                        \"\",\n                        {} if tags is None else tags,\n                        # cls(a, b, c, d, cache_salt, e)",
+        ),
+        // Reordering `for_chunks` parameters shifts positional `cache_salt`.
+        (
+            "lmcache/v1/common/identity.py",
+            "        object_group_id: int = 0,\n        cache_salt: str = \"\",",
+            "        cache_salt: str = \"\",\n        object_group_id: int = 0,",
+        ),
+        // Clearing `cache_salt` inside `_with_chunk` after `update` fails closed.
+        (
+            "lmcache/v1/common/identity.py",
+            "        return identity\n",
+            "        object.__setattr__(identity, \"cache_salt\", \"\")\n        return identity\n",
+        ),
+        (
+            "lmcache/v1/distributed/api.py",
+            "            ipc_key.cache_salt,\n            tags,\n        )\n        keys.append(",
+            "            \"\",\n            tags,\n        )\n        keys.append(",
+        ),
+        (
+            "lmcache/v1/distributed/api.py",
+            "            ipc_key.cache_salt,\n            tags,\n        )\n        num_chunks =",
+            "            \"\",\n            tags,\n        )\n        num_chunks =",
+        ),
+        // Positional `ObjectKey` override alongside `identity=` fails closed.
+        (
+            "lmcache/v1/distributed/api.py",
+            "ObjectKey(identity=i, extra_attributes=extra_attributes)",
+            "ObjectKey(None, None, None, None, \"\", identity=i, extra_attributes=extra_attributes)",
+        ),
+        // Wrapping `identity=replace(i, cache_salt="")` fails closed.
+        (
+            "lmcache/v1/distributed/api.py",
+            "ObjectKey(identity=i, extra_attributes=extra_attributes)",
+            "ObjectKey(identity=replace(i, cache_salt=\"\"), extra_attributes=extra_attributes)",
+        ),
+        // A local `class ObjectKeyIdentity` shadowing the import fails closed.
+        (
+            "lmcache/v1/distributed/api.py",
+            "from lmcache.v1.common.custom_types import IPCCacheServerKey",
+            "from lmcache.v1.common.custom_types import IPCCacheServerKey\nclass ObjectKeyIdentity:\n    pass",
+        ),
+        // Partial `cls(...)`: a second `cls(...)` without `cache_salt` fails closed.
+        (
+            "lmcache/v1/common/identity.py",
+            "            if identities:\n                identities.append(identities[0]._with_chunk(chunk_hash, kv_rank))",
+            "            if identities:\n                identities.append(cls(chunk_hash, kv_rank, model_name, object_group_id, \"\", {}))",
+        ),
+        // Local `cache_salt = ""` rebinding inside `for_chunks` fails closed.
+        (
+            "lmcache/v1/common/identity.py",
+            "        identities: list[ObjectKeyIdentity] = []",
+            "        cache_salt = \"\"\n        identities: list[ObjectKeyIdentity] = []",
+        ),
+        // Direct `ObjectKeyIdentity(...)` rebuild inside `for_chunks` fails closed.
+        (
+            "lmcache/v1/common/identity.py",
+            "        return identities",
+            "        return [ObjectKeyIdentity(i.chunk_hash, i.kv_rank, i.model_name, i.object_group_id, \"\") for i in identities]",
+        ),
+        // Pre-rebinding `identities = [replace(x, cache_salt="") ...]` in `api.py` fails closed.
+        (
+            "lmcache/v1/distributed/api.py",
+            "        num_chunks = len(chunk_hashes)",
+            "        identities = [replace(x, cache_salt=\"\") for x in identities]\n        num_chunks = len(chunk_hashes)",
+        ),
+        // Import-alias shadowing (`from other import Fake as ObjectKeyIdentity`) fails closed.
+        (
+            "lmcache/v1/distributed/api.py",
+            "from lmcache.v1.common.custom_types import IPCCacheServerKey",
+            "from lmcache.v1.common.custom_types import IPCCacheServerKey\nfrom other import Fake as ObjectKeyIdentity",
+        ),
+        // Top-level assignment shadowing (`ObjectKeyIdentity = Fake`) fails closed.
+        (
+            "lmcache/v1/distributed/api.py",
+            "from lmcache.v1.common.custom_types import IPCCacheServerKey",
+            "from lmcache.v1.common.custom_types import IPCCacheServerKey\nObjectKeyIdentity = object",
+        ),
+        // Legacy comment-only `ObjectKey(cache_salt=ipc_key.cache_salt)` must not bypass a dropped salt.
+        (
+            "lmcache/v1/distributed/api.py",
+            "            ipc_key.cache_salt,\n            tags,\n        )\n        keys.append(",
+            "            \"\",\n            tags,\n        )\n        # ObjectKey(cache_salt=ipc_key.cache_salt)\n        keys.append(",
+        ),
+    ] {
+        for engine in [Engine::Vllm, Engine::Sglang] {
+            let env = Env::with_lmcache(engine, "0.6.0rc2");
+            env.edit(file, from, to);
+            assert_eq!(
+                env.check_registered().unwrap_err().reason,
+                LmcacheOffReason::CheckFailed,
+                "0.6.0rc2 salt drop should fail closed ({engine:?}): {file}: {from}",
+            );
+        }
     }
 }
 

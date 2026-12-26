@@ -142,6 +142,8 @@ fn newer_tag_fingerprints_normalize_without_qualification() {
         ("0.9.0", "cd959bae99ff4bed22bef2604f45241c09bbb8c8"),
         ("1.0.0", "b1b770d90d94cad9e9ea5b993bdbc383a522fb28"),
         ("1.1.0", "171527522610996f5f0acf12334e185156ca8f44"),
+        ("1.1.1", "1579b02545274244eb159d204218d8dfab37baf0"),
+        ("1.2.0", "7b923e60af99239b876f33c192b736623ab573cf"),
     ] {
         let table = [(Engine::Llamacpp, version)];
         for hash in [&commit[..7], &commit[..12], commit] {
@@ -203,6 +205,7 @@ const OPTION_FIXTURES: &[&str] = &[
     include_str!("fixtures/llama-server-0.9.0-options.txt"),
     include_str!("fixtures/llama-server-1.0.0-options.txt"),
     include_str!("fixtures/llama-server-1.1.0-options.txt"),
+    include_str!("fixtures/llama-server-1.2.0-options.txt"),
 ];
 
 fn option_rows(text: &'static str) -> Vec<Vec<&'static str>> {
@@ -224,7 +227,12 @@ fn options() -> Vec<Vec<&'static str>> {
 fn major_releases_parse_order_and_display_without_becoming_qualified() {
     use keystone_config::decisions::EngineVersion;
     let previous = EngineVersion::new(0, 9, 0);
-    for (release, commit) in [("1.0.0", "b1b770d9"), ("1.1.0", "17152752")] {
+    for (release, commit) in [
+        ("1.0.0", "b1b770d9"),
+        ("1.1.0", "17152752"),
+        ("1.1.1", "1579b025"),
+        ("1.2.0", "7b923e60"),
+    ] {
         for suffix in ["", "-dev"] {
             let fingerprint = format!("{release}{suffix}+{commit}");
             let version = EngineVersion::parse(&fingerprint).unwrap();
@@ -258,6 +266,25 @@ fn major_releases_parse_order_and_display_without_becoming_qualified() {
             assert!(!is_verified(Engine::Llamacpp, &fingerprint));
         }
     }
+    // ADR 0029 amendment A4 (v1.2.0): `--service-sock` opens a UNIX control
+    // socket and stays reserved; `--chat-input-special` / `--no-chat-input-special`
+    // are ordinary pass-through options.
+    let none = BTreeSet::new();
+    let ctx = ExtraArgsContext {
+        engine: Engine::Llamacpp,
+        api: keystone_config::effective::DeploymentApi::Chat,
+        line: keystone_config::tensorfold_native::TensorfoldLine::Python,
+        sleep_mode: false,
+        approved_options: &none,
+        approved_paths: &[],
+        checkpoint_root: None,
+        host_fixed: &none,
+    };
+    assert!(matches!(
+        validate_extra_args(&["--service-sock".into(), "/tmp/llama.sock".into()], &ctx,),
+        Err(ProfileArgError::Reserved(_))
+    ));
+    validate_extra_args(&["--no-chat-input-special".into()], &ctx).unwrap();
     assert!(!EngineVersion::new(0, 99, 99).at_least(&EngineVersion::new(1, 0, 0)));
     assert!(EngineVersion::new(1, 1, 0).at_least(&EngineVersion::new(1, 0, 0)));
     assert!(!EngineVersion::new(1, 0, 0).at_least(&EngineVersion::new(1, 1, 0)));

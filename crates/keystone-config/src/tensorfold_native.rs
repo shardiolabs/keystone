@@ -156,12 +156,16 @@ pub const RESERVED_FLAGS: &[&str] = &[
     "--prefill-from",
     "--mcdma-link",
     "--mcdma-produce",
-    // Live Metal 4 kernel synthesis exposes mutable `/v1/myelin/*` control
-    // routes and a kernel cache directory.
+    // Live Metal 4 / CUDA kernel synthesis exposes mutable `/v1/myelin/*`
+    // control routes, live archive installs, and a kernel cache directory.
     "--myelin",
     "--myelin-cache-dir",
     "--myelin-day0",
     "--myelin-no-cache",
+    "--allow-myelin-install",
+    // ADR 0039 amendment A6 (1.4.10): closed-loop serving tuner conflicts with
+    // Keystone's declared resource budgets and lifecycle ownership.
+    "--auto-serve-tuner",
 ];
 
 /// The protected entry's own family, refused as on every line.
@@ -179,6 +183,19 @@ pub const TYPED_OPTIONS: &[(&str, &str)] = &[
 /// approval and an approved path when passed in `extra_args`, or is rendered
 /// by Keystone from `model.draft`.
 pub const DRAFTER: &str = "--drafter";
+/// ADR 0039 amendment A6 (owner decision 2026-12-25): external asset/engram
+/// directory options added in 1.4.10 require `security.approved_options`,
+/// lexical `security.approved_paths`, and launch-time symlink containment.
+pub const DSV41_ASSETS: &str = "--dsv41-assets";
+pub const DSV41_ENGRAM_DIR: &str = "--dsv41-engram-dir";
+pub const PATH_APPROVED_OPTIONS: [&str; 3] = [DRAFTER, DSV41_ASSETS, DSV41_ENGRAM_DIR];
+
+/// Whether `name` is a native path-bearing option that requires explicit
+/// `security.approved_options` approval, `security.approved_paths` containment,
+/// and launch-time symlink verification.
+pub fn is_path_approved_option(name: &str) -> bool {
+    PATH_APPROVED_OPTIONS.contains(&name)
+}
 
 /// ADR 0039 amendment A5: why `model.draft` or `--drafter` is refused on a
 /// native build that does not advertise `--drafter` (such as 1.0.0).
@@ -730,6 +747,45 @@ pub const REFUSED_ENV: &[(&str, &str)] = &[
         "TF_TP_WORLD",
         "the native line serves one GPU and no peer group",
     ),
+    // ADR 0039 amendment A6 (2026-12-25): source/interface audit through 1.4.10
+    // (peer TP, SSD expert/KV spill, external weight/vector loaders, and
+    // out-of-band persistent caches).
+    (
+        "TF_LING_RANK",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_LING_WORLD",
+        "the native line serves one GPU and no peer group",
+    ),
+    (
+        "TF_ACTIVE_KV_SSD_SPILL",
+        "it spills active KV cache state to disk outside Keystone retention",
+    ),
+    (
+        "TF_DSV41_SSD_EXPERTS_DIR",
+        "it loads external SSD routed-expert packs outside the measured checkpoint",
+    ),
+    (
+        "TF_DSV41_SSD_EXPERTS_GIB",
+        "it configures external SSD routed-expert residency outside Keystone budgets",
+    ),
+    (
+        "TF_FLASHNEXT_PLE_NF4",
+        "it writes packed NF4 n-gram cache files beside the model directory",
+    ),
+    (
+        "TF_QWEN_IMAGE_LORA",
+        "it loads external LoRA weights outside the measured checkpoint",
+    ),
+    (
+        "TF_MUSE_GLIMMER_CVEC",
+        "it loads external steering vectors outside the measured checkpoint",
+    ),
+    (
+        "TF_ANE_CACHE",
+        "it toggles persistent ANE compile caching outside Keystone",
+    ),
 ];
 
 /// Why `name` is never carried into a native engine's environment, or `None`.
@@ -769,13 +825,13 @@ pub fn validate_args(
         if reserved(&name) {
             return Err(ProfileArgError::Reserved(name));
         }
-        if name == DRAFTER {
+        if is_path_approved_option(&name) {
             let value = option
                 .value
                 .as_deref()
                 .ok_or_else(|| ProfileArgError::MissingValue(name.clone()))?;
             if let Some(context) = context {
-                if !context.approved_options.contains(DRAFTER) {
+                if !context.approved_options.contains(name.as_str()) {
                     return Err(ProfileArgError::Sensitive(name));
                 }
                 if !context
