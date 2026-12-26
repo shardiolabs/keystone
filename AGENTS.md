@@ -309,17 +309,21 @@ branch and tag the tested commit on that branch. Never push directly to
     the laptop's serving node was stopped for one chat request; it was
     unavailable for up to 26 minutes and served again afterwards. This
     records history and authorizes nothing new;
-  - the maintainer's discrete-GPU laptop, approved 2026-12-25 for live GPU
-    qualification of the December 2026 engine releases (ADR 0018 A11, ADR 0029
-    A4, ADR 0034 A7, ADR 0039 A6), in the home directory only (no driver, CUDA,
-    or system-package changes): `~/sglang-1.0.1-venv` (PyPI `sglang[tracing]==1.0.1`
-    with `torch-memory-saver==0.0.10`), `~/vllm-0.36.0-venv` (PyPI `vllm==0.36.0`),
-    `~/vllm-0.36.0-lmcache060rc2-venv` (PyPI `vllm==0.36.0` + `lmcache==0.6.0rc2`
-    resolved cleanly together without overrides), `~/llamacpp-v1.2.0` (source build
-    of commit `7b923e60` against the installed CUDA toolkit), and
-    `~/tensorfold-1.4.10` (checksum-verified `x86_64` release archive). Each
-    retains its freeze/fingerprint and runs only while the laptop GPU is idle.
-    Install, import, and `engine add` checks are not live qualification;
+  - the maintainer's discrete-GPU laptop, approved and made 2026-12-25 for live
+    GPU qualification of the December 2026 engine releases (ADR 0018 A11, ADR
+    0029 A4, ADR 0034 A7, ADR 0039 A6), in the home directory only (no driver,
+    CUDA, or system-package changes): `~/sglang-1.0.1-venv` (Python 3.12.13,
+    PyPI `sglang[tracing]==1.0.1`, `torch==2.15.0`, `torch-memory-saver==0.0.10`,
+    `transformers==5.19.0`, `freeze.txt` retained), `~/vllm-0.36.0-venv`
+    (Python 3.12.13, PyPI `vllm==0.36.0`, `torch==2.14.0`, `transformers==5.27.1`,
+    `freeze.txt` retained), `~/vllm-0.36.0-lmcache060rc2-venv` (Python 3.12.13,
+    PyPI `vllm==0.36.0` + `lmcache==0.6.0rc2` resolved cleanly together without
+    overrides, `torch==2.14.0`, `freeze.txt` retained), `~/llamacpp-v1.2.0`
+    (source build of commit `7b923e60a`, CUDA 13.5 SM89, RPATH `$ORIGIN/../lib`,
+    `COMMIT` retained), and `~/tensorfold-1.4.10` (SHA-256-verified
+    `tensorfold-1.4.10-linux-x86_64.tar.gz` release archive). Each runs only
+    while the laptop GPU is idle; install, import, and `engine add` checks are
+    not live qualification;
   - the maintainer's discrete-GPU laptop, approved 2026-12-09 for qualifying
     SGLang 1.0.0 (ADR 0018 amendment A7), in the home directory:
     ~/sglang-1.0.0-venv (Python 3.12.13, checksum-verified PyPI SGLang 1.0.0
