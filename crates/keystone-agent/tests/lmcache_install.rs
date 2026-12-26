@@ -1447,6 +1447,23 @@ fn lmcache_060rc2_passes_with_relocated_identity_for_chunks_and_refuses_dropped_
         assert_eq!(park.version, "0.6.0rc2");
         assert_eq!(park.vllm_preserves_lmcache, engine == Engine::Vllm);
         env.assert_nothing_ran();
+
+        // Multi-line keyword form (`cache_salt=ipc_key.cache_salt,` inside
+        // `for_chunks(` and `cache_salt=cache_salt,` inside `cls(`) must also
+        // pass without being misread as a local rebinding.
+        let kw = Env::with_lmcache(engine, "0.6.0rc2");
+        kw.edit(
+            "lmcache/v1/distributed/api.py",
+            "            ipc_key.cache_salt,\n            tags,\n        )\n        keys.append(",
+            "            cache_salt=ipc_key.cache_salt,\n            tags=tags,\n        )\n        keys.append(",
+        );
+        kw.edit(
+            "lmcache/v1/common/identity.py",
+            "                        cache_salt,\n                        {} if tags is None else tags,",
+            "                        cache_salt=cache_salt,\n                        tags={} if tags is None else tags,",
+        );
+        kw.check_registered()
+            .expect("0.6.0rc2 multi-line keyword cache_salt should pass");
     }
     for (file, from, to) in [
         (

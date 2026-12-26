@@ -4,22 +4,28 @@ Rust controller for managing inference-engine deployments on hardware that canno
 keep all model weights resident. The primary audience is home users and prosumers
 running models on GPU machines they own.
 
-Current phase: 0.6.0 is being prepared on `main`: the start-admission query
-(ADR 0048), held starts and explicit resume (ADR 0047), kernel-build phase
-(ADR 0049), opt-in Landlock `files` engine isolation (ADR 0051), model bundles
-and local/Git directory-tree registries including Web UI (ADR 0045 S5–S7),
-priority scheduling and standalone Files/Batch API (ADR 0057),
-video role settings and multimodal Playground, non-destructive `keystone doctor
-host`, pre-launch draft tokenizer mismatch refusal, drafter comparison labels
-and engine speculation counters (ADR 0042 A1–A2), native TensorFold 1.4.7 audit
-and closed environment (ADR 0039 A4), expanded vLLM speculative allowlist and
-TensorFold native drafters, and the bounded TLA+ lifecycle model with the
-`reverify_*_dispatch` open-run guard (ADR 0009 A1). 0.5.7 was the previous
-release, cut from `release/0.5` (0.5.0 renamed the project to Shardio Keystone,
-ADR 0054; 0.5.1–0.5.7 shipped container GPU inventory scoping, launch-time
-`cache_salt` checking for native TensorFold, fail-closed llama.cpp CUDA init,
-cgroup v1/v2 CPU-quota thread bounding against host online CPUs, and
-host-staged PLE table accounting on discrete GPUs). 0.4.0 shipped asynchronous
+Current phase: 0.7.0 is being prepared on `main`: opt-in conversation recall
+(ADR 0058), December 2026 engine compatibility audits and hardening (LMCache
+0.5.9/0.6.0rc2 `ObjectKeyIdentity.for_chunks` salt verification,
+`torch-memory-saver` 0.0.10 observer patch, vLLM 0.36.0, SGLang 1.0.1,
+llama.cpp 1.1.1/1.2.0, and TensorFold 1.4.8–1.4.10 with path-approved
+`--dsv41-assets`/`--dsv41-engram-dir`). 0.6.0 was the previous release, cut
+from `release/0.6` (shipping the start-admission query ADR 0048, held starts
+and explicit resume ADR 0047, kernel-build phase ADR 0049, opt-in Landlock
+`files` engine isolation ADR 0051, model bundles and local/Git directory-tree
+registries including Web UI ADR 0045 S5–S7, priority scheduling and standalone
+Files/Batch API ADR 0057, video role settings and multimodal Playground,
+non-destructive `keystone doctor host`, pre-launch draft tokenizer mismatch
+refusal, drafter comparison labels and engine speculation counters ADR 0042
+A1–A2, native TensorFold 1.4.7 audit and closed environment ADR 0039 A4,
+expanded vLLM speculative allowlist and TensorFold native drafters, and the
+bounded TLA+ lifecycle model with the `reverify_*_dispatch` open-run guard
+ADR 0009 A1). 0.5.7 was the prior minor line, cut from `release/0.5` (0.5.0
+renamed the project to Shardio Keystone, ADR 0054; 0.5.1–0.5.7 shipped
+container GPU inventory scoping, launch-time `cache_salt` checking for native
+TensorFold, fail-closed llama.cpp CUDA init, cgroup v1/v2 CPU-quota thread
+bounding against host online CPUs, and host-staged PLE table accounting on
+discrete GPUs). 0.4.0 shipped asynchronous
 video generation for custom engines (`api: videos`, ADR 0053), `model.draft`,
 capability-probed `cache_salt` isolation, `ple_file` / lazy-mode disk tables /
 `--moe-cache-mib` sizing for llama.cpp, installation job settings in the role
@@ -303,6 +309,17 @@ branch and tag the tested commit on that branch. Never push directly to
     the laptop's serving node was stopped for one chat request; it was
     unavailable for up to 26 minutes and served again afterwards. This
     records history and authorizes nothing new;
+  - the maintainer's discrete-GPU laptop, approved 2026-12-25 for live GPU
+    qualification of the December 2026 engine releases (ADR 0018 A11, ADR 0029
+    A4, ADR 0034 A7, ADR 0039 A6), in the home directory only (no driver, CUDA,
+    or system-package changes): `~/sglang-1.0.1-venv` (PyPI `sglang[tracing]==1.0.1`
+    with `torch-memory-saver==0.0.10`), `~/vllm-0.36.0-venv` (PyPI `vllm==0.36.0`),
+    `~/vllm-0.36.0-lmcache060rc2-venv` (PyPI `vllm==0.36.0` + `lmcache==0.6.0rc2`
+    resolved cleanly together without overrides), `~/llamacpp-v1.2.0` (source build
+    of commit `7b923e60` against the installed CUDA toolkit), and
+    `~/tensorfold-1.4.10` (checksum-verified `x86_64` release archive). Each
+    retains its freeze/fingerprint and runs only while the laptop GPU is idle.
+    Install, import, and `engine add` checks are not live qualification;
   - the maintainer's discrete-GPU laptop, approved 2026-12-09 for qualifying
     SGLang 1.0.0 (ADR 0018 amendment A7), in the home directory:
     ~/sglang-1.0.0-venv (Python 3.12.13, checksum-verified PyPI SGLang 1.0.0

@@ -810,11 +810,12 @@ pub fn typed_field(name: &str) -> Option<&'static str> {
 
 /// ADR 0039 §4, §6: the checks of a native pass-through vector, every name
 /// compared exactly. Without `context` this is the check of host-fixed and
-/// rendered pass-through arguments (reserved names, `--drafter` value
-/// presence, duplicates); with it, the deploy-time check of a deployment's
-/// extra arguments adds `--drafter` option/path approval, the typed fields'
-/// spellings, and duplicates of host-fixed options. Anything else is
-/// ordinary: the binary refuses a flag it does not serve, at start.
+/// rendered pass-through arguments (reserved names, path-approved option value
+/// presence for `--drafter`, `--dsv41-assets`, and `--dsv41-engram-dir`, and
+/// duplicates); with it, the deploy-time check of a deployment's extra
+/// arguments adds option/path approval for those path-bearing options, the
+/// typed fields' spellings, and duplicates of host-fixed options. Anything else
+/// is ordinary: the binary refuses a flag it does not serve, at start.
 pub fn validate_args(
     args: &[String],
     context: Option<&ExtraArgsContext<'_>>,
