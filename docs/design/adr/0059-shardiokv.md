@@ -70,15 +70,15 @@ Keystone renders the connector configuration directly from the supervised daemon
     }
   }
   ```
-- **SGLang (`ShardioHiCacheStorage` extra config):**
+- **SGLang 1.0.1 (`--hicache-storage-backend dynamic --hicache-storage-backend-extra-config`):**
   ```json
   {
-    "storage_backend": "shardiokv_sglang.hicache.ShardioHiCacheStorage",
-    "extra_config": {
-      "socket_path": "<launch_dir>/shardiokv.sock",
-      "token_file": "<launch_dir>/launch.token",
-      "codec": "TurboQuant35 | KvtcPerLayer | Passthrough"
-    }
+    "backend_name": "shardiokv",
+    "module_path": "shardiokv_sglang.hicache",
+    "class_name": "ShardioHiCacheStorage",
+    "socket_path": "<launch_dir>/shardiokv.sock",
+    "token_file": "<launch_dir>/launch.token",
+    "codec": "TurboQuant35 | KvtcPerLayer | Passthrough"
   }
   ```
 

@@ -210,7 +210,8 @@ pub fn vllm_kv_transfer_config(
     .to_string()
 }
 
-/// ADR 0059 §3: render SGLang's `ShardioHiCacheStorage` JSON configuration.
+/// ADR 0059 §3: render SGLang 1.0.1 `--hicache-storage-backend-extra-config` JSON
+/// for `--hicache-storage-backend dynamic` loading `ShardioHiCacheStorage`.
 #[must_use]
 pub fn sglang_hicache_config(
     socket_path: &Path,
@@ -219,27 +220,32 @@ pub fn sglang_hicache_config(
     slot_bytes: Option<usize>,
     pool_slots: Option<usize>,
 ) -> String {
-    let mut extra = serde_json::Map::new();
-    extra.insert(
+    let mut cfg = serde_json::Map::new();
+    cfg.insert("backend_name".into(), Value::String("shardiokv".into()));
+    cfg.insert(
+        "module_path".into(),
+        Value::String("shardiokv_sglang.hicache".into()),
+    );
+    cfg.insert(
+        "class_name".into(),
+        Value::String("ShardioHiCacheStorage".into()),
+    );
+    cfg.insert(
         "socket_path".into(),
         Value::String(socket_path.to_string_lossy().into_owned()),
     );
-    extra.insert(
+    cfg.insert(
         "token_file".into(),
         Value::String(token_file.to_string_lossy().into_owned()),
     );
-    extra.insert("codec".into(), Value::String(codec.wire_name().into()));
+    cfg.insert("codec".into(), Value::String(codec.wire_name().into()));
     if let Some(sb) = slot_bytes {
-        extra.insert("slot_bytes".into(), Value::from(sb));
+        cfg.insert("slot_bytes".into(), Value::from(sb));
     }
     if let Some(ps) = pool_slots {
-        extra.insert("pool_slots".into(), Value::from(ps));
+        cfg.insert("pool_slots".into(), Value::from(ps));
     }
-    json!({
-        "storage_backend": "shardiokv_sglang.hicache.ShardioHiCacheStorage",
-        "extra_config": Value::Object(extra),
-    })
-    .to_string()
+    Value::Object(cfg).to_string()
 }
 
 /// Supervised lifecycle owner of a private `shardiokv-daemon` child process.
@@ -345,6 +351,24 @@ impl ShardioKvSupervisor {
         let _ = send_hello(&mut stream, &self.launch_token_hex, self.plan.codec)?;
         let metrics = send_metrics(&mut stream)?;
         Ok(metrics)
+    }
+
+    /// Synchronously purge all cached KV chunks belonging to a revoked `cache_salt` (ADR 0050).
+    pub fn purge_salt(&self, cache_salt: &[u8]) -> Result<u64, ShardioKvError> {
+        let mut stream = UnixStream::connect(self.socket_path())?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let _ = send_hello(&mut stream, &self.launch_token_hex, self.plan.codec)?;
+        send_purge(&mut stream, json!({ "salt": cache_salt }))
+    }
+
+    /// Synchronously purge all cached KV chunks from this deployment's daemon.
+    pub fn purge_all(&self) -> Result<u64, ShardioKvError> {
+        let mut stream = UnixStream::connect(self.socket_path())?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let _ = send_hello(&mut stream, &self.launch_token_hex, self.plan.codec)?;
+        send_purge(&mut stream, Value::String("all".into()))
     }
 
     /// Stop the daemon (`SIGTERM` -> grace -> `SIGKILL`), reap it, and remove
@@ -588,6 +612,18 @@ fn send_hello(
     ))
 }
 
+fn send_purge(stream: &mut UnixStream, scope: Value) -> Result<u64, ShardioKvError> {
+    let resp = send_frame(stream, &json!({ "op": "purge", "scope": scope }))?;
+    if resp.get("status").and_then(Value::as_str) != Some("purged") {
+        return Err(ShardioKvError::Protocol(format!(
+            "expected purged response, got {resp}"
+        )));
+    }
+    resp.get("chunks_removed")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| ShardioKvError::Protocol("missing purged.chunks_removed".into()))
+}
+
 fn send_metrics(stream: &mut UnixStream) -> Result<ShardioKvMetricsSnapshot, ShardioKvError> {
     let resp = send_frame(stream, &json!({ "op": "metrics" }))?;
     if resp.get("status").and_then(Value::as_str) != Some("metrics") {
@@ -655,13 +691,12 @@ mod tests {
             Some(64),
         );
         let parsed: Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(
-            parsed["storage_backend"],
-            "shardiokv_sglang.hicache.ShardioHiCacheStorage"
-        );
-        assert_eq!(parsed["extra_config"]["codec"], "KvtcPerLayer");
-        assert_eq!(parsed["extra_config"]["slot_bytes"], 65536);
-        assert_eq!(parsed["extra_config"]["pool_slots"], 64);
+        assert_eq!(parsed["backend_name"], "shardiokv");
+        assert_eq!(parsed["module_path"], "shardiokv_sglang.hicache");
+        assert_eq!(parsed["class_name"], "ShardioHiCacheStorage");
+        assert_eq!(parsed["codec"], "KvtcPerLayer");
+        assert_eq!(parsed["slot_bytes"], 65536);
+        assert_eq!(parsed["pool_slots"], 64);
     }
 
     #[test]
@@ -809,10 +844,15 @@ mod tests {
         assert_eq!(sup.report().l1_capacity_bytes, 128 * 1024 * 1024);
         assert!(sup.report().l2_enabled);
 
-        // Verify live metrics probe succeeds.
+        // Verify live metrics probe and authenticated purge RPCs succeed.
         let metrics = sup.probe_metrics().expect("probe_metrics failed");
         assert_eq!(metrics.l1_capacity_bytes, 128 * 1024 * 1024);
         assert_eq!(metrics.l1_used_bytes, 0);
+        assert_eq!(
+            sup.purge_salt(b"revoked-key-1").expect("purge_salt failed"),
+            0
+        );
+        assert_eq!(sup.purge_all().expect("purge_all failed"), 0);
 
         // Verify wrong launch token is rejected by the live daemon.
         let mut bad_stream = UnixStream::connect(sup.socket_path()).unwrap();
@@ -836,7 +876,7 @@ mod tests {
         let sglang_cfg: Value =
             serde_json::from_str(&sup.plan().sglang_hicache_config(None, None)).unwrap();
         assert_eq!(
-            sglang_cfg["extra_config"]["socket_path"],
+            sglang_cfg["socket_path"],
             sup.socket_path().to_string_lossy().as_ref()
         );
 

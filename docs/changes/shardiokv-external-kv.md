@@ -18,21 +18,25 @@ vLLM (`ShardioKVConnector`) and SGLang (`ShardioHiCacheStorage`).
 - **Supervision & connector rendering (`keystone-adapters`):** adds
   `ShardioKvPlan`, `ShardioKvSupervisor` (`0700` owner-only non-symlink launch
   directory, `0600` 256-bit `launch.token` never passed on argv, redacted
-  `Debug`, authenticated UDS `HELLO` + `METRICS` readiness probe, bounded
-  `SIGTERM`→`SIGKILL` teardown), `vllm_kv_transfer_config`, and
+  `Debug`, authenticated UDS `HELLO` + `METRICS` readiness probe, synchronous
+  `purge_salt` / `purge_all` revocation helpers, bounded `SIGTERM`→`SIGKILL`
+  teardown), `vllm_kv_transfer_config`, and SGLang 1.0.1 dynamic
   `sglang_hicache_config`.
 - **Verification:** CPU unit tests, snapshot round-trip tests, and Rust-to-Rust
   daemon supervision tests cover schema validation, permission enforcement,
-  token rejection, and clean teardown. **CPU and Fake-engine tests are not
-  qualification.** A live single-GPU check on the maintainer's discrete-GPU
-  laptop (RTX 4090 Laptop GPU, vLLM 0.36.0, `Qwen/Qwen3-1.7B`, `TurboQuant35`,
-  `enable_prefix_caching=False`, Keystone-rendered `--kv-transfer-config` and
-  daemon arguments with dynamic `slot_bytes`/layout negotiation) passed cold,
-  warm, and cross-salt requests: exact `SHARDIO-849201` recall on all three,
-  364/364 warm external hits, 0 cross-salt hits (`raw_bytes_stored` doubled
-  from 95.42 MB to 190.84 MB across two salts, 58.04 MB stored = 3.29x overall
-  including verbatim chunk-0 sinks), and clean teardown. Multi-host and
-  lab-host qualification remains queued separately.
+  token rejection, live `purge_salt`/`purge_all`, and clean teardown. **CPU and
+  Fake-engine tests are not qualification.** Live single-GPU qualification on
+  the maintainer's discrete-GPU laptop (RTX 4090 Laptop GPU) passed across:
+  (1) vLLM 0.36.0 `Qwen/Qwen3-1.7B` BF16 `TurboQuant35` (364/364 hits, 3.29x
+  incl. verbatim sink, 0 cross-salt leaks) and `kv_cache_dtype=fp8` (224/224
+  bit-exact hits, 112 MB, 0 cross-salt leaks); (2) vLLM 0.36.0 `KvtcPerLayer`
+  + `0600` NVMe L2 spill (`--l1-mib 8`, 196/196 hits, 19.35x on non-sink
+  chunks / 5.34x overall, 148 `0600` L2 files, 0 leaks); (3) vLLM 0.36.0
+  `cumem` deep-park (`sleep` freed 8.12 GiB → `wake_up` 0.33s → 196/196 warm
+  hits + exact recall → `purge_salt` removed 196 chunks, 0 post-purge hits);
+  (4) stock SGLang 1.0.1 `HiCacheStorage` dynamic backend on `Qwen/Qwen3-1.7B`
+  BF16 (`4.33x`, 21/21 L3 hits after `/flush_cache`) and `fp8_e4m3` (35/35
+  bit-exact hits, 126 MB). Multi-host qualification remains queued separately.
 
 # Release note: Memory
 
