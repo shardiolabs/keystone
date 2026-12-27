@@ -200,6 +200,26 @@ impl SglangLaunch {
         Ok(self)
     }
 
+    /// ADR 0059: the launch's Shardio KV HiCache dynamic backend configuration
+    /// JSON (`shardiokv_hicache_config`), validated and pinned by the protected
+    /// entry as `enable_hierarchical_cache=True`, `hicache_storage_backend="dynamic"`,
+    /// and `hicache_storage_backend_extra_config=<json>`. Never combined with a
+    /// multi-node group or LMCache.
+    pub fn with_shardiokv_hicache_config(
+        mut self,
+        config_json: &str,
+    ) -> Result<Self, RuntimeError> {
+        if config_json.is_empty()
+            || config_json.len() > 4096
+            || self.public["settings"].get("group").is_some()
+            || self.public["settings"].get("lmcache_config_file").is_some()
+        {
+            return Err(RuntimeError::Unsupported);
+        }
+        self.public["settings"]["shardiokv_hicache_config"] = json!(config_json);
+        Ok(self)
+    }
+
     /// ADR 0036 §2: an embeddings deployment's launch, a public setting
     /// (`is_embedding`, always `true`) the entry validates and renders as the
     /// reserved `is_embedding=True`, pinned after SGLang resolved its

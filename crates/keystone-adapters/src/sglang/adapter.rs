@@ -222,6 +222,8 @@ pub struct SglangAdapter {
     /// ADR 0033: the launch's LMCache server and report, shared with the
     /// caller; `None` for a launch that never uses LMCache.
     lmcache: Option<Arc<crate::lmcache::LmcacheState>>,
+    /// ADR 0059: opt-in Shardio KV sidecar plan.
+    shardiokv: Option<crate::shardiokv::ShardioKvPlan>,
     /// ADR 0037 §7: the collector endpoint of a launch with engine tracing,
     /// decided when it launched; `None` renders nothing.
     trace_endpoint: Option<String>,
@@ -279,6 +281,7 @@ impl SglangAdapter {
             ranks: metadata.tensor_parallel(),
             api: keystone_config::effective::DeploymentApi::Chat,
             lmcache: None,
+            shardiokv: None,
             trace_endpoint: None,
         })
     }
@@ -456,6 +459,16 @@ impl SglangAdapter {
 
     pub(super) fn lmcache(&self) -> Option<&Arc<crate::lmcache::LmcacheState>> {
         self.lmcache.as_ref()
+    }
+
+    /// ADR 0059: attach the launch's Shardio KV sidecar plan.
+    pub fn with_shardiokv(mut self, plan: crate::shardiokv::ShardioKvPlan) -> Self {
+        self.shardiokv = Some(plan);
+        self
+    }
+
+    pub(super) fn shardiokv(&self) -> Option<&crate::shardiokv::ShardioKvPlan> {
+        self.shardiokv.as_ref()
     }
 
     /// ADR 0037 §7: the launch traces to `endpoint` (its decision was on).

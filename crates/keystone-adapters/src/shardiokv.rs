@@ -1,6 +1,7 @@
 //! ADR 0059: supervised `shardiokv-daemon` launcher, authenticated UDS readiness
 //! probe, bounded teardown, and engine connector rendering for vLLM and SGLang.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
@@ -8,16 +9,20 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use keystone_config::shardiokv::{EffectiveShardioKv, ShardioKvCodec};
+use keystone_domain::completion::{Presence, ProcessIdentity};
 use nix::fcntl::OFlag;
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::{geteuid, Pid};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
+
+use crate::traits::{OwnedProcessLaunch, RenderedCommand, RuntimeError};
 
 /// Default daemon executable name searched on `PATH` when `daemon_bin` is omitted.
 pub const DEFAULT_DAEMON_BIN: &str = "shardiokv-daemon";
@@ -63,6 +68,26 @@ pub struct ShardioKvPlan {
     pub chunk_blocks: u32,
     pub l2_disk: bool,
     pub calib_path: Option<PathBuf>,
+    /// Private daemon log file beside the engine log (`<stem>.shardiokv.log`).
+    pub log: Option<PathBuf>,
+    /// Optional `CUDA_VISIBLE_DEVICES` matching the deployment's selected GPU(s).
+    pub cuda_visible_devices: Option<String>,
+    /// Optional `CUDA_DEVICE_ORDER` (`PCI_BUS_ID`) matching the engine's view.
+    pub cuda_device_order: Option<String>,
+    /// Device mode passed to `--kvtc-device` (`cpu` by default under Keystone so
+    /// the daemon never pins a CUDA context on GPU 0 during engine deep-park).
+    pub kvtc_device: Option<String>,
+}
+
+/// Companion log path beside `engine_log`: `<stem>.shardiokv.log`.
+#[must_use]
+pub fn daemon_log_path(engine_log: &Path) -> PathBuf {
+    let stem = engine_log
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.strip_suffix(".log").unwrap_or(name))
+        .unwrap_or("engine");
+    engine_log.with_file_name(format!("{stem}.shardiokv.log"))
 }
 
 impl ShardioKvPlan {
@@ -83,6 +108,10 @@ impl ShardioKvPlan {
             chunk_blocks: effective.chunk_blocks,
             l2_disk: effective.l2_disk,
             calib_path: effective.calib_path.as_deref().map(PathBuf::from),
+            log: None,
+            cuda_visible_devices: None,
+            cuda_device_order: None,
+            kvtc_device: Some("cpu".into()),
         }
     }
 
@@ -131,7 +160,37 @@ impl ShardioKvPlan {
             args.push("--kvtc-calib".into());
             args.push(calib.to_string_lossy().into_owned());
         }
+        if let Some(dev) = &self.kvtc_device {
+            if self.codec == ShardioKvCodec::Kvtc {
+                args.push("--kvtc-device".into());
+                args.push(dev.clone());
+            }
+        }
         args
+    }
+
+    /// Render the full [`RenderedCommand`] suitable for `OwnedProcessLaunch::spawn_lmcache`.
+    #[must_use]
+    pub fn render_daemon_command(&self) -> RenderedCommand {
+        let mut argv = vec![self.daemon_bin.to_string_lossy().into_owned()];
+        argv.extend(self.render_daemon_args());
+        let mut env = BTreeMap::new();
+        if let Ok(path) = std::env::var("PATH") {
+            env.insert("PATH".into(), path);
+        }
+        if let Some(devices) = &self.cuda_visible_devices {
+            env.insert("CUDA_VISIBLE_DEVICES".into(), devices.clone());
+        }
+        if let Some(order) = &self.cuda_device_order {
+            env.insert("CUDA_DEVICE_ORDER".into(), order.clone());
+        }
+        if let Some(log) = &self.log {
+            env.insert(
+                "KEYSTONE_ENGINE_LOG".into(),
+                log.to_string_lossy().into_owned(),
+            );
+        }
+        RenderedCommand { argv, env }
     }
 
     /// Render the vLLM `--kv-transfer-config` JSON for this plan.
@@ -288,16 +347,38 @@ impl ShardioKvSupervisor {
         remove_stale_file(&socket_path);
 
         let args = plan.render_daemon_args();
-        let mut child = Command::new(&plan.daemon_bin)
-            .args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                remove_stale_file(&token_path);
-                ShardioKvError::SpawnFailed(format!("{}: {e}", plan.daemon_bin.display()))
-            })?;
+        let mut cmd = Command::new(&plan.daemon_bin);
+        cmd.args(&args).stdin(Stdio::null());
+        if let Some(devices) = &plan.cuda_visible_devices {
+            cmd.env("CUDA_VISIBLE_DEVICES", devices);
+        }
+        if let Some(order) = &plan.cuda_device_order {
+            cmd.env("CUDA_DEVICE_ORDER", order);
+        }
+        if let Some(log_path) = &plan.log {
+            if let Ok(log_file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(log_path)
+            {
+                let err_file = log_file.try_clone().ok();
+                cmd.stdout(Stdio::from(log_file));
+                if let Some(ef) = err_file {
+                    cmd.stderr(Stdio::from(ef));
+                } else {
+                    cmd.stderr(Stdio::null());
+                }
+            } else {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
+        } else {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+        let mut child = cmd.spawn().map_err(|e| {
+            remove_stale_file(&token_path);
+            ShardioKvError::SpawnFailed(format!("{}: {e}", plan.daemon_bin.display()))
+        })?;
 
         let report = match wait_for_ready(&mut child, &socket_path, &launch_token_hex, plan.codec) {
             Ok(report) => report,
@@ -386,6 +467,114 @@ impl Drop for ShardioKvSupervisor {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// ADR 0059: start `shardiokv-daemon` as a journaled owned process group via
+/// [`OwnedProcessLaunch::spawn_lmcache`], prove UDS readiness (`HELLO` + `METRICS`),
+/// and tear down cleanly if readiness fails.
+pub async fn start_owned(
+    tools: Arc<dyn OwnedProcessLaunch>,
+    incarnation: &str,
+    plan: &ShardioKvPlan,
+) -> Result<(Vec<ProcessIdentity>, ShardioKvReadyReport), RuntimeError> {
+    let setup_plan = plan.clone();
+    let launch_token_hex =
+        tokio::task::spawn_blocking(move || -> Result<String, ShardioKvError> {
+            ensure_owner_only_dir(&setup_plan.launch_dir)?;
+            if let Some(l2_dir) = setup_plan.l2_dir() {
+                ensure_owner_only_dir(&l2_dir)?;
+            }
+            let token = generate_launch_token_hex()?;
+            write_owner_only_token(&setup_plan.token_path(), &token)?;
+            remove_stale_file(&setup_plan.socket_path());
+            Ok(token)
+        })
+        .await
+        .map_err(|_| RuntimeError::Uncertain("shardiokv setup task failed".into()))?
+        .map_err(|e| RuntimeError::LaunchFailed(format!("shardiokv setup: {e}")))?;
+
+    let cmd = plan.render_daemon_command();
+    let spawn_tools = tools.clone();
+    let inc = incarnation.to_owned();
+    let leader = tokio::task::spawn_blocking(move || spawn_tools.spawn_lmcache(&inc, &cmd))
+        .await
+        .map_err(|_| RuntimeError::Uncertain("shardiokv spawn task failed".into()))??;
+
+    let socket_path = plan.socket_path();
+    let codec = plan.codec;
+    let deadline = Instant::now() + READINESS_TIMEOUT;
+    let ready_res: Result<ShardioKvReadyReport, String> = loop {
+        let check_tools = tools.clone();
+        let check_leader = leader.clone();
+        let presence = tokio::task::spawn_blocking(move || check_tools.present(&check_leader))
+            .await
+            .unwrap_or(Presence::Unknown);
+        if presence != Presence::Alive {
+            break Err("shardiokv-daemon exited before becoming ready".into());
+        }
+        let sock = socket_path.clone();
+        let tok = launch_token_hex.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            let mut stream = UnixStream::connect(&sock)?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+            let (protocol_version, active_codec, l1_capacity_bytes, l2_enabled) =
+                send_hello(&mut stream, &tok, codec)?;
+            let metrics = send_metrics(&mut stream)?;
+            Ok::<_, ShardioKvError>(ShardioKvReadyReport {
+                protocol_version,
+                active_codec,
+                l1_capacity_bytes,
+                l2_enabled,
+                l1_used_bytes: metrics.l1_used_bytes,
+            })
+        })
+        .await;
+        if let Ok(Ok(report)) = probe {
+            break Ok(report);
+        }
+        if Instant::now() >= deadline {
+            break Err(format!(
+                "shardiokv-daemon did not answer HELLO+METRICS within {}s",
+                READINESS_TIMEOUT.as_secs()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    match ready_res {
+        Ok(report) => Ok((vec![leader], report)),
+        Err(msg) => {
+            let stop_tools = tools.clone();
+            let stop_leader = leader.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = stop_tools.stop_group(&[stop_leader], STOP_GRACE);
+            })
+            .await;
+            remove_stale_file(&plan.socket_path());
+            remove_stale_file(&plan.token_path());
+            Err(RuntimeError::LaunchFailed(format!(
+                "shardiokv_unavailable: {msg}"
+            )))
+        }
+    }
+}
+
+/// Synchronously purge a revoked `cache_salt` against a running `shardiokv-daemon`
+/// identified by its private launch directory (ADR 0050 / ADR 0059).
+pub fn purge_salt_on_launch_dir(
+    launch_dir: &Path,
+    codec: ShardioKvCodec,
+    cache_salt: &[u8],
+) -> Result<u64, ShardioKvError> {
+    let token_hex = fs::read_to_string(launch_dir.join(TOKEN_FILE))?
+        .trim()
+        .to_owned();
+    let mut stream = UnixStream::connect(launch_dir.join(SOCKET_FILE))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let _ = send_hello(&mut stream, &token_hex, codec)?;
+    send_purge(&mut stream, json!({ "salt": cache_salt }))
 }
 
 fn ensure_owner_only_dir(dir: &Path) -> Result<(), ShardioKvError> {
@@ -810,6 +999,10 @@ mod tests {
             chunk_blocks: 4,
             l2_disk: true,
             calib_path: None,
+            log: Some(tmp.path().join("daemon.shardiokv.log")),
+            cuda_visible_devices: None,
+            cuda_device_order: None,
+            kvtc_device: Some("cpu".into()),
         };
 
         let mut sup = ShardioKvSupervisor::start(plan).expect("supervisor start failed");

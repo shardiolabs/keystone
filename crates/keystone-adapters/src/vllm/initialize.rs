@@ -247,6 +247,15 @@ async fn launch(
             explicit_kv,
         )
     });
+    // ADR 0059: opt-in Shardio KV sidecar (mutually exclusive with LMCache).
+    if plan.kv_transfer_config.is_none() {
+        if let Some(skv_plan) = &plan.shardiokv {
+            let (_members, _report) =
+                crate::shardiokv::start_owned(tools.clone(), &context.incarnation, skv_plan)
+                    .await?;
+            plan.kv_transfer_config = Some(skv_plan.vllm_kv_transfer_config());
+        }
+    }
 
     // Spec §3: the key rides the environment, never argv.
     plan.api_key = None;

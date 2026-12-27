@@ -8,7 +8,7 @@
 
 LMCache (ADR 0033, ADR 0034) gives vLLM and SGLang deployments a private external KV cache server, but it is distributed as a Python package compiled against a specific PyTorch and OpenTelemetry dependency window. Engine upgrades routinely break wheel compatibility or block paired releases (for example, LMCache 0.5.8 capping `opentelemetry-api` below vLLM 0.34.0's requirement), and uncompressed host-RAM KV storage caps how many contexts fit on a single prosumer machine.
 
-**Shardio KV (`shardiokv`)** is a standalone, engine-independent Rust daemon (`shardiokv-daemon`, Apache-2.0) paired with zero-ABI pure-Python connector shims (`shardiokv_vllm` for vLLM `KVConnectorBase_V1` and `shardiokv_sglang` for SGLang `HiCacheStorage`). It moves KV blocks over a private Unix domain socket and Linux `memfd` (`SCM_RIGHTS`) shared-memory slabs, applies native Rust compression (`TurboQuant35` data-oblivious 3.5-bit rotated quantization with per-head centering and K-side QJL, `KvtcPerLayer` calibrated PCA + entropy coding with optional runtime-loaded cuBLAS GPU acceleration, or lossless `Passthrough`), keeps attention sinks (`chunk 0`) and recurrent SSM/GDN states lossless, enforces mandatory `cache_salt` isolation with hard per-salt quotas, and optionally spills compressed chunks to `0600` NVMe L2 storage.
+**Shardio KV (`shardiokv`)** is a standalone, engine-independent Rust daemon (`shardiokv-daemon`, Apache-2.0) paired with zero-ABI pure-Python connector shims (`shardiokv_vllm` for vLLM `KVConnectorBase_V1` and `shardiokv_sglang` for SGLang `HiCacheStorage`). It moves KV blocks over a private Unix domain socket and Linux `memfd` (`SCM_RIGHTS`) shared-memory slabs, applies native Rust compression (`TurboQuant35` data-oblivious 3.5-bit rotated quantization with per-head centering and K-side QJL, `KvtcPerLayer` calibrated PCA + entropy coding with CPU default or optional runtime-loaded cuBLAS GPU acceleration, or lossless `Passthrough`), keeps attention sinks (`chunk 0`) and recurrent SSM/GDN states lossless, scopes keys by model, layout, channel, codec, tokens, and `cache_salt` (SHA-256 in the zero-ABI Python shims; BLAKE3 in the Rust core/C-ABI; note that SGLang 1.0.1 currently provides deployment-scoped caching with `cache_salt_supported: false` until SGLang exposes per-request salts), enforces hard per-salt quotas, and optionally spills compressed chunks to `0600` NVMe L2 storage.
 
 ## Decision
 
@@ -38,13 +38,15 @@ Validation rules:
   - `shardiokv.mode: on` with `lmcache: required` is refused (`shardiokv_lmcache_conflict`).
   - `shardiokv.mode: on` with `lmcache: auto` suppresses LMCache on that deployment so Shardio KV owns the external KV connector slot.
   - `shardiokv.mode: on` on vLLM is refused if the deployment or profile already passes `--kv-transfer-config` (`shardiokv_kv_transfer_conflict`).
-- `pool_mib` must be in `64..=1_048_576`; `per_salt_mib`, if set, must be in `1..=pool_mib`; `chunk_blocks` must be in `1..=64`.
+- `pool_mib` must be in `64..=1_048_576`; `per_salt_mib`, if set, must be in `1..=pool_mib`; `chunk_blocks` must be in `1..=64`. When `mode: on`, `pool_mib` plus 64 MiB daemon base RSS is charged to the host system domain (`host_kv_bytes` and `bytes`) during effective deployment resolution so placement and host admission account for it.
+- `shardiokv.mode: on` is refused under `engine_isolation: files` (ADR 0051, `ENGINE_ISOLATION_SIDECAR_UNSUPPORTED`) because the sibling UDS daemon runs outside the engine's Landlock root.
+- Under Keystone supervision, `codec: kvtc` defaults to `--kvtc-device cpu` so the daemon never pins a CUDA context on GPU 0 during engine deep-park.
 - `calib_path` is required and must be an absolute path when `codec: kvtc`, and is refused for `turboquant35` and `passthrough`.
 - `daemon_bin`, if set, must be an absolute path.
 
 ### 2. Daemon supervision and security boundary
 
-Each launch using `shardiokv.mode: on` supervises a private `shardiokv-daemon` process under a launch-scoped directory:
+Each launch using `shardiokv.mode: on` supervises a private `shardiokv-daemon` process under a launch-scoped directory (`<log_dir>/shardiokv/<incarnation>`) spawned through Keystone's `OwnedProcessLaunch` journal (`spawn_lmcache`, with its output written to `<incarnation>.shardiokv.log`):
 
 1. **Private launch directory (`0700`):** created with `0700` permissions and verified to be a non-symlink directory owned by the current effective UID before placing any socket or token inside it.
 2. **Authentication:** Keystone generates a 256-bit random launch token and writes it to `launch.token` (`0600`) inside the launch directory. The token is **never** passed on argv and is redacted from all `Debug` output and logs. `shardiokv-daemon` enforces both `SO_PEERCRED` same-UID verification and constant-time token comparison on `HELLO`.

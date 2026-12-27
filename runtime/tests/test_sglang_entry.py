@@ -421,6 +421,50 @@ class LaunchTests(LaunchFixture, unittest.TestCase):
         with self.assertRaises(entry.LaunchError):
             self.build_member(public)
 
+    # ADR 0059: optional Shardio KV dynamic HiCache backend config JSON; never on
+    # a group member or combined with lmcache_config_file, and requires absolute paths.
+    def test_shardiokv_hicache_config_validates_strictly(self):
+        valid = json.dumps({
+            "backend_name": "shardiokv",
+            "module_path": "shardiokv_sglang.hicache",
+            "class_name": "ShardioHiCacheStorage",
+            "socket_path": "/var/lib/keystone/shardiokv/i/shardiokv.sock",
+            "token_file": "/var/lib/keystone/shardiokv/i/launch.token",
+            "codec": "TurboQuant35",
+        })
+        public = copy.deepcopy(self.public)
+        public["settings"]["shardiokv_hicache_config"] = valid
+        self.build(self.argv(public), self.payloads(public))
+        bad_cases = (
+            None,
+            "",
+            "not-json",
+            json.dumps({"backend_name": "other", "module_path": "shardiokv_sglang.hicache",
+                        "class_name": "ShardioHiCacheStorage",
+                        "socket_path": "/a/s", "token_file": "/a/t"}),
+            json.dumps({"backend_name": "shardiokv", "module_path": "shardiokv_sglang.hicache",
+                        "class_name": "ShardioHiCacheStorage",
+                        "socket_path": "relative/s", "token_file": "/a/t"}),
+            json.dumps({"backend_name": "shardiokv", "module_path": "shardiokv_sglang.hicache",
+                        "class_name": "ShardioHiCacheStorage",
+                        "socket_path": "/a/../s", "token_file": "/a/t"}),
+        )
+        for value in bad_cases:
+            with self.subTest(value=value):
+                public = copy.deepcopy(self.public)
+                public["settings"]["shardiokv_hicache_config"] = value
+                self.rejects(self.argv(public), self.payloads(public))
+        # Mutually exclusive with lmcache_config_file
+        both = copy.deepcopy(self.public)
+        both["settings"]["lmcache_config_file"] = "/var/lib/keystone/lmcache/i/config.yaml"
+        both["settings"]["shardiokv_hicache_config"] = valid
+        self.rejects(self.argv(both), self.payloads(both))
+        # Refused on multi-node group member
+        grp = group_public(0)
+        grp["settings"]["shardiokv_hicache_config"] = valid
+        with self.assertRaises(entry.LaunchError):
+            self.build_member(grp)
+
     # T48 (ADR 0037 §7): present only on a traced single launch: the host's
     # http(s) OTLP endpoint, never on a group member.
     def test_a_trace_endpoint_is_an_optional_http_url(self):

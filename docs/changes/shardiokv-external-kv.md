@@ -15,13 +15,19 @@ vLLM (`ShardioKVConnector`) and SGLang (`ShardioHiCacheStorage`).
   `extractions`), `lmcache: required` and `--kv-transfer-config` conflict
   refusal, and LMCache suppression under `lmcache: auto` when `shardiokv.mode`
   is `on`. Updates [data retention](../operations/data-retention.md).
-- **Supervision & connector rendering (`keystone-adapters`):** adds
-  `ShardioKvPlan`, `ShardioKvSupervisor` (`0700` owner-only non-symlink launch
+- **Supervision, runtime wiring & connector rendering (`keystone-adapters`, `keystone-agent`, `runtime/`):** adds
+  `ShardioKvPlan`, journaled `OwnedProcessLaunch` daemon startup (`start_owned`),
+  standalone `ShardioKvSupervisor` (`0700` owner-only non-symlink launch
   directory, `0600` 256-bit `launch.token` never passed on argv, redacted
-  `Debug`, authenticated UDS `HELLO` + `METRICS` readiness probe, synchronous
+  `Debug`, `<incarnation>.shardiokv.log`, `--kvtc-device cpu` default,
+  authenticated UDS `HELLO` + `METRICS` readiness probe, synchronous
   `purge_salt` / `purge_all` revocation helpers, bounded `SIGTERM`→`SIGKILL`
-  teardown), `vllm_kv_transfer_config`, and SGLang 1.0.1 dynamic
-  `sglang_hicache_config`.
+  teardown), host RAM admission charging (`pool_mib` + 64 MiB daemon overhead),
+  Landlock `engine_isolation: files` refusal, end-to-end wiring into
+  `keystone-agent` (`NativeHostExecution`), vLLM `initialize.rs`
+  (`--kv-transfer-config`), and SGLang `initialize.rs` + protected
+  `runtime/sglang_entry.py` / `runtime/sglang_server_args.py` dynamic HiCache
+  pinning.
 - **Verification:** CPU unit tests, snapshot round-trip tests, and Rust-to-Rust
   daemon supervision tests cover schema validation, permission enforcement,
   token rejection, live `purge_salt`/`purge_all`, and clean teardown. **CPU and

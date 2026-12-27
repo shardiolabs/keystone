@@ -97,6 +97,21 @@ pub struct EffectiveShardioKv {
     pub daemon_bin: Option<String>,
 }
 
+impl EffectiveShardioKv {
+    /// ADR 0059: host-RAM reservation (`pool_mib` L1 pool + 64 MiB daemon base RSS)
+    /// applied by `keystone-store` placement and `keystone-agent` launch admission.
+    #[must_use]
+    pub fn host_charge(&self) -> crate::lmcache::LmcacheCharge {
+        crate::lmcache::LmcacheCharge {
+            pool_bytes: i64::try_from(self.pool_mib.saturating_mul(1024 * 1024))
+                .unwrap_or(i64::MAX),
+            overhead_bytes: 64 * 1024 * 1024,
+            device_bytes: 0,
+            held_kv_bytes: 0,
+        }
+    }
+}
+
 fn invalid(path: &str, detail: impl Into<String>) -> ConfigError {
     ConfigError::new(ConfigErrorCode::InvalidValue, path, detail)
 }
@@ -537,7 +552,10 @@ mod tests {
         });
         let resolved =
             crate::effective::resolve_effective(&all["deployment"], &all["host"]).unwrap();
-        assert!(resolved.shardiokv.is_some());
+        let skv = resolved.shardiokv.as_ref().unwrap();
+        let charge = skv.host_charge();
+        assert_eq!(charge.pool_bytes, 2048 * 1024 * 1024);
+        assert_eq!(charge.overhead_bytes, 64 * 1024 * 1024);
         let json = serde_json::to_string(&resolved).unwrap();
         let decoded = crate::effective::decode_effective_snapshot(&json).unwrap();
         assert_eq!(decoded, resolved);

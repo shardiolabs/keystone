@@ -351,6 +351,45 @@ impl NativeHostExecution {
         Ok(Some(state))
     }
 
+    /// ADR 0059: build a launch's private `ShardioKvPlan` when `effective.shardiokv`
+    /// is enabled (`mode: on`). Runs `shardiokv-daemon` inside `<log_dir>/shardiokv/<incarnation>`
+    /// (`0700` dir, `0600` socket + token, `<incarnation>.shardiokv.log`), pinned to
+    /// the launch's GPU namespace with `--kvtc-device cpu` by default so GPU 0 is never
+    /// pinned during engine deep-park.
+    pub(super) fn shardiokv_plan(
+        &self,
+        effective: &EffectiveDeployment,
+        plan: &SingleLaunchPlan,
+    ) -> Option<keystone_adapters::shardiokv::ShardioKvPlan> {
+        let skv = effective.shardiokv.as_ref()?;
+        if plan.incarnation.is_empty()
+            || plan.incarnation.contains('/')
+            || plan.incarnation.contains("..")
+        {
+            return None;
+        }
+        let launch_dir = self.log_dir.join("shardiokv").join(&plan.incarnation);
+        let mut skv_plan =
+            keystone_adapters::shardiokv::ShardioKvPlan::from_effective(skv, launch_dir);
+        let gpu_env = effective
+            .cuda_namespace()
+            .ok()
+            .flatten()
+            .map(|namespace| namespace.environment())
+            .unwrap_or_default();
+        let find = |wanted: &str| {
+            gpu_env
+                .iter()
+                .find_map(|(name, value)| (*name == wanted).then(|| value.clone()))
+        };
+        skv_plan.cuda_visible_devices = find("CUDA_VISIBLE_DEVICES");
+        skv_plan.cuda_device_order = find("CUDA_DEVICE_ORDER");
+        skv_plan.log = Some(keystone_adapters::shardiokv::daemon_log_path(
+            &self.engine_log_path(&plan.incarnation),
+        ));
+        Some(skv_plan)
+    }
+
     /// ADR 0033 §3: the server `plan`'s grant names, in the registered
     /// environment (`<environment>/bin/lmcache`, beside its interpreter),
     /// with the environment ADR 0033 §3 allows, its log beside the engine's

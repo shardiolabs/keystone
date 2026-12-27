@@ -178,6 +178,13 @@ async fn launch(
         .map_err(|_| RuntimeError::Uncertain("LMCache configuration task failed".into()))?
         .map_err(|e| RuntimeError::Uncertain(format!("LMCache configuration: {e}")))?;
         launch.rendered = launch.rendered.with_lmcache_config_file(&file)?;
+    } else if let Some(skv_plan) = adapter.shardiokv() {
+        // ADR 0059: start shardiokv-daemon first via OwnedProcessLaunch and pass
+        // its dynamic HiCache backend config into the protected SGLang descriptor.
+        let (_members, _report) =
+            crate::shardiokv::start_owned(tools.clone(), &context.incarnation, skv_plan).await?;
+        let cfg = skv_plan.sglang_hicache_config(None, None);
+        launch.rendered = launch.rendered.with_shardiokv_hicache_config(&cfg)?;
     }
     // ADR 0037 §7: a launch decided traced names its collector in the
     // public descriptor; the entry renders and pins the owned options.

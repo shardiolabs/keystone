@@ -559,6 +559,28 @@ class MappingTests(LaunchFixture, unittest.TestCase):
         self.assertIs(kwargs["enable_lmcache"], False)
         self.assertIsNone(kwargs["lmcache_config_file"])
 
+    # ADR 0059: a launch with Shardio KV enables dynamic HiCache storage through
+    # the reserved subset and pins all three fields after resolution.
+    def test_shardiokv_hicache_config_turns_on_dynamic_hicache_as_reserved(self):
+        import json
+
+        cfg = json.dumps({
+            "backend_name": "shardiokv",
+            "module_path": "shardiokv_sglang.hicache",
+            "class_name": "ShardioHiCacheStorage",
+            "socket_path": "/var/lib/keystone/shardiokv/i/shardiokv.sock",
+            "token_file": "/var/lib/keystone/shardiokv/i/launch.token",
+            "codec": "TurboQuant35",
+        })
+        kwargs = self.seen(self.spec_with(shardiokv_hicache_config=cfg))
+        self.assertIs(kwargs["enable_hierarchical_cache"], True)
+        self.assertEqual(kwargs["hicache_storage_backend"], "dynamic")
+        self.assertEqual(kwargs["hicache_storage_backend_extra_config"], cfg)
+        kwargs = self.seen(self.build_without("shardiokv_hicache_config"))
+        self.assertIs(kwargs["enable_hierarchical_cache"], False)
+        self.assertIsNone(kwargs["hicache_storage_backend"])
+        self.assertIsNone(kwargs["hicache_storage_backend_extra_config"])
+
     # T45 T22 (ADR 0033 §4): the rendered connector is pinned after SGLang's
     # own resolution: turned off, turned on, or another file is a closed
     # mismatch.
