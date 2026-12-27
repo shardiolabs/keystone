@@ -40,6 +40,48 @@ pub const READINESS_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
 /// Maximum length-prefixed UDS response accepted from `shardiokv-daemon` (1 MiB).
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// Linux `sockaddr_un.sun_path` is capped at 108 bytes (including NUL).
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+
+/// Compute the UDS socket path for `launch_dir`, falling back to a short
+/// owner-only runtime directory when `launch_dir/shardiokv.sock` would exceed
+/// Linux's 108-byte `sun_path` limit.
+#[must_use]
+pub fn socket_path_for_launch_dir(launch_dir: &Path) -> PathBuf {
+    let direct = launch_dir.join(SOCKET_FILE);
+    if direct.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+        return direct;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(&Sha256::digest(launch_dir.to_string_lossy().as_bytes())[..8]);
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(format!("/tmp/kskv-{}", geteuid().as_raw())));
+    let candidate = base.join("kskv").join(&digest).join("s.sock");
+    if candidate.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+        candidate
+    } else {
+        PathBuf::from(format!("/tmp/kskv-{}", geteuid().as_raw()))
+            .join(digest)
+            .join("s.sock")
+    }
+}
+
+/// Remove a retired Shardio KV launch directory and any short runtime socket
+/// directory created for it under `$XDG_RUNTIME_DIR/kskv` or `/tmp/kskv-<uid>`.
+pub fn cleanup_launch_dir(launch_dir: &Path) {
+    let sock = socket_path_for_launch_dir(launch_dir);
+    remove_stale_file(&sock);
+    if let Some(sock_dir) = sock.parent() {
+        if sock_dir != launch_dir && sock_dir.exists() {
+            let _ = fs::remove_dir_all(sock_dir);
+        }
+    }
+    if launch_dir.exists() {
+        let _ = fs::remove_dir_all(launch_dir);
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ShardioKvError {
@@ -117,7 +159,7 @@ impl ShardioKvPlan {
 
     #[must_use]
     pub fn socket_path(&self) -> PathBuf {
-        self.launch_dir.join(SOCKET_FILE)
+        socket_path_for_launch_dir(&self.launch_dir)
     }
 
     #[must_use]
@@ -344,6 +386,9 @@ impl ShardioKvSupervisor {
         write_owner_only_token(&token_path, &launch_token_hex)?;
 
         let socket_path = plan.socket_path();
+        if let Some(sock_dir) = socket_path.parent() {
+            ensure_owner_only_dir(sock_dir)?;
+        }
         remove_stale_file(&socket_path);
 
         let args = plan.render_daemon_args();
@@ -486,7 +531,11 @@ pub async fn start_owned(
             }
             let token = generate_launch_token_hex()?;
             write_owner_only_token(&setup_plan.token_path(), &token)?;
-            remove_stale_file(&setup_plan.socket_path());
+            let sock_path = setup_plan.socket_path();
+            if let Some(sock_dir) = sock_path.parent() {
+                ensure_owner_only_dir(sock_dir)?;
+            }
+            remove_stale_file(&sock_path);
             Ok(token)
         })
         .await
@@ -510,7 +559,17 @@ pub async fn start_owned(
             .await
             .unwrap_or(Presence::Unknown);
         if presence != Presence::Alive {
-            break Err("shardiokv-daemon exited before becoming ready".into());
+            let tail = plan
+                .log
+                .as_deref()
+                .and_then(|p| p.to_str())
+                .map(|p| crate::launch_failure::log_tail(Some(p)))
+                .unwrap_or_default();
+            break Err(if tail.is_empty() {
+                "shardiokv-daemon exited before becoming ready".into()
+            } else {
+                format!("shardiokv-daemon exited before becoming ready; log tail:\n{tail}")
+            });
         }
         let sock = socket_path.clone();
         let tok = launch_token_hex.clone();
@@ -548,7 +607,10 @@ pub async fn start_owned(
             let stop_tools = tools.clone();
             let stop_leader = leader.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = stop_tools.stop_group(&[stop_leader], STOP_GRACE);
+                let stopped = stop_tools.stop_group(std::slice::from_ref(&stop_leader), STOP_GRACE);
+                if stopped.is_ok() {
+                    let _ = stop_tools.depart_lmcache(std::slice::from_ref(&stop_leader));
+                }
             })
             .await;
             remove_stale_file(&plan.socket_path());
@@ -558,6 +620,18 @@ pub async fn start_owned(
             )))
         }
     }
+}
+
+/// Returns `true` when the supervised `shardiokv-daemon` leader has exited.
+pub async fn daemon_gone(tools: &Arc<dyn OwnedProcessLaunch>, members: &[ProcessIdentity]) -> bool {
+    let Some(leader) = members.first().cloned() else {
+        return false;
+    };
+    let check_tools = tools.clone();
+    tokio::task::spawn_blocking(move || check_tools.present(&leader))
+        .await
+        .unwrap_or(Presence::Unknown)
+        == Presence::Gone
 }
 
 /// Synchronously purge a revoked `cache_salt` against a running `shardiokv-daemon`
@@ -570,7 +644,7 @@ pub fn purge_salt_on_launch_dir(
     let token_hex = fs::read_to_string(launch_dir.join(TOKEN_FILE))?
         .trim()
         .to_owned();
-    let mut stream = UnixStream::connect(launch_dir.join(SOCKET_FILE))?;
+    let mut stream = UnixStream::connect(socket_path_for_launch_dir(launch_dir))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let _ = send_hello(&mut stream, &token_hex, codec)?;
@@ -916,6 +990,21 @@ mod tests {
             .any(|w| w == ["--kvtc-calib", "/var/lib/keystone/qwen3.skvcalib"]));
         assert!(args.windows(2).any(|w| w == ["--retention", "standard"]));
         assert!(!args.iter().any(|a| a.contains("launch_token_hex")));
+    }
+
+    #[test]
+    fn deep_launch_dir_uses_short_socket_path_under_sun_path_limit() {
+        let deep = PathBuf::from(
+            "/home/operator/.local/state/keystone/server/logs/shardiokv/01MATG813NA0YY1CWZ0MC5SSYJ/extra-nested-dir",
+        );
+        let sock = socket_path_for_launch_dir(&deep);
+        assert!(
+            sock.as_os_str().len() <= MAX_UNIX_SOCKET_PATH_BYTES,
+            "socket path too long ({} bytes): {}",
+            sock.as_os_str().len(),
+            sock.display()
+        );
+        assert_eq!(sock, socket_path_for_launch_dir(&deep));
     }
 
     #[test]

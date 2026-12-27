@@ -3363,8 +3363,8 @@ impl NativeHostExecution {
                         && !scope.incarnation.contains('/')
                         && !scope.incarnation.contains("..")
                     {
-                        let _ = std::fs::remove_dir_all(
-                            self.log_dir.join("shardiokv").join(&scope.incarnation),
+                        keystone_adapters::shardiokv::cleanup_launch_dir(
+                            &self.log_dir.join("shardiokv").join(&scope.incarnation),
                         );
                     }
                     // ADR 0051 §2: remove the launch's private isolation home/tmp

@@ -248,11 +248,13 @@ async fn launch(
         )
     });
     // ADR 0059: opt-in Shardio KV sidecar (mutually exclusive with LMCache).
+    let mut shardiokv_members: Vec<keystone_domain::completion::ProcessIdentity> = Vec::new();
     if plan.kv_transfer_config.is_none() {
         if let Some(skv_plan) = &plan.shardiokv {
-            let (_members, _report) =
+            let (members, _report) =
                 crate::shardiokv::start_owned(tools.clone(), &context.incarnation, skv_plan)
                     .await?;
+            shardiokv_members = members;
             plan.kv_transfer_config = Some(skv_plan.vllm_kv_transfer_config());
         }
     }
@@ -402,6 +404,14 @@ async fn launch(
                 return Err(failed(connector.server_exited(plan.engine_log.as_deref())));
             }
         }
+        if !shardiokv_members.is_empty()
+            && crate::shardiokv::daemon_gone(&tools, &shardiokv_members).await
+        {
+            let tail = crate::launch_failure::log_tail(plan.engine_log.as_deref());
+            return Err(RuntimeError::LaunchFailed(format!(
+                "shardiokv-daemon exited while the engine was starting; log tail:\n{tail}"
+            )));
+        }
         if let Some(err) = builds.check_budget_or_deadline(
             stop_at,
             now_ms()?,
@@ -504,11 +514,14 @@ async fn launch(
             roles(&identities)
         )));
     }
-    // ADR 0033 §3: the launch owns both groups; LMCache is on.
-    let identities = match &connector {
+    // ADR 0033 §3 / ADR 0059: the launch owns both the engine group and any
+    // sidecar cache group (LMCache or Shardio KV).
+    let mut identities = match &connector {
         Some(connector) => connector.ready(identities),
         None => identities,
     };
+    let shardiokv_on = !shardiokv_members.is_empty();
+    identities.extend(shardiokv_members);
 
     Ok(EffectObservation {
         token: context.token.clone(),
@@ -523,6 +536,8 @@ async fn launch(
             adapter.endpoint(),
             if connector.is_some() {
                 "; LMCache on"
+            } else if shardiokv_on {
+                "; Shardio KV on"
             } else {
                 ""
             }
