@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -160,11 +160,20 @@ pub fn socket_path_for_launch_dir(launch_dir: &Path) -> PathBuf {
     }
 }
 
-/// Remove a retired Shardio KV launch directory, any recorded incarnation-scoped
-/// ephemeral external L2 child directory, and any short runtime socket directory
-/// created for it under `$XDG_RUNTIME_DIR/kskv` or `/tmp/kskv-<uid>`.
+/// Remove a retired Shardio KV launch directory and any short runtime socket
+/// directory created for it under `$XDG_RUNTIME_DIR/kskv` or `/tmp/kskv-<uid>`.
 pub fn cleanup_launch_dir(launch_dir: &Path) {
-    cleanup_ephemeral_external_l2(launch_dir);
+    cleanup_launch_dir_with_ephemeral_l2(launch_dir, None);
+}
+
+/// Remove a retired Shardio KV launch directory together with any incarnation-scoped
+/// ephemeral external L2 child directory under an independently trusted `l2_dir`
+/// base (persisted in the deployment's `EffectiveDeployment` snapshot so cleanup
+/// survives controller or agent restarts without trusting paths on disk).
+pub fn cleanup_launch_dir_with_ephemeral_l2(launch_dir: &Path, trusted_l2_base: Option<&Path>) {
+    if let Some(base) = trusted_l2_base {
+        cleanup_ephemeral_external_l2_for_launch_dir(base, launch_dir);
+    }
     let sock = socket_path_for_launch_dir(launch_dir);
     remove_stale_file(&sock);
     if let Some(sock_dir) = sock.parent() {
@@ -177,24 +186,11 @@ pub fn cleanup_launch_dir(launch_dir: &Path) {
     }
 }
 
-#[derive(Debug, Clone)]
-struct TrustedEphemeralL2Record {
-    trusted_base: PathBuf,
-    expected_name: String,
-    dev: u64,
-    ino: u64,
-}
-
-/// Process-trusted registry mapping canonical `launch_dir` to the exact ephemeral
-/// external L2 child directory exclusively created by `prepare_launch_filesystem`.
-/// Cleanup never trusts a deletion target path read from disk.
-fn ephemeral_l2_registry() -> &'static Mutex<BTreeMap<PathBuf, TrustedEphemeralL2Record>> {
-    static REGISTRY: OnceLock<Mutex<BTreeMap<PathBuf, TrustedEphemeralL2Record>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
-}
-
-fn registry_key_for_launch_dir(launch_dir: &Path) -> PathBuf {
-    fs::canonicalize(launch_dir).unwrap_or_else(|_| launch_dir.to_path_buf())
+/// Remove the incarnation-scoped ephemeral external L2 child directory under an
+/// independently trusted `trusted_l2_base` directory.
+pub fn cleanup_ephemeral_external_l2_under(trusted_l2_base: &Path, incarnation: &str) {
+    let expected_name = format!("ephemeral-{}", sanitize_dir_component(incarnation, "inc"));
+    remove_trusted_ephemeral_l2_child(trusted_l2_base, &expected_name);
 }
 
 fn expected_ephemeral_l2_dir_name(launch_dir: &Path) -> String {
@@ -206,47 +202,42 @@ fn expected_ephemeral_l2_dir_name(launch_dir: &Path) -> String {
     format!("ephemeral-{slug}")
 }
 
-fn cleanup_ephemeral_external_l2(launch_dir: &Path) {
-    let record = {
-        let mut guard = ephemeral_l2_registry()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard
-            .remove(&registry_key_for_launch_dir(launch_dir))
-            .or_else(|| guard.remove(launch_dir))
-    };
-    let Some(record) = record else {
-        return;
-    };
+fn cleanup_ephemeral_external_l2_for_launch_dir(trusted_l2_base: &Path, launch_dir: &Path) {
     let expected_name = expected_ephemeral_l2_dir_name(launch_dir);
-    if record.expected_name != expected_name {
+    remove_trusted_ephemeral_l2_child(trusted_l2_base, &expected_name);
+}
+
+fn remove_trusted_ephemeral_l2_child(trusted_l2_base: &Path, expected_name: &str) {
+    if !trusted_l2_base.is_absolute() {
         return;
     }
-    let child = record.trusted_base.join(&expected_name);
-    if !child.is_absolute()
-        || child.parent() != Some(record.trusted_base.as_path())
-        || child.file_name().and_then(|n| n.to_str()) != Some(expected_name.as_str())
+    let Ok(base_meta) = fs::symlink_metadata(trusted_l2_base) else {
+        return;
+    };
+    if base_meta.file_type().is_symlink()
+        || !base_meta.is_dir()
+        || base_meta.uid() != geteuid().as_raw()
+        || (base_meta.permissions().mode() & 0o7777) != 0o700
     {
         return;
     }
-    if let Ok(base_meta) = fs::symlink_metadata(&record.trusted_base) {
-        if base_meta.file_type().is_symlink()
-            || !base_meta.is_dir()
-            || base_meta.uid() != geteuid().as_raw()
-        {
-            return;
-        }
-    } else {
+    let child = trusted_l2_base.join(expected_name);
+    if child.parent() != Some(trusted_l2_base)
+        || child.file_name().and_then(|n| n.to_str()) != Some(expected_name)
+    {
         return;
     }
     if let Ok(meta) = fs::symlink_metadata(&child) {
-        if !meta.file_type().is_symlink()
-            && meta.is_dir()
-            && meta.uid() == geteuid().as_raw()
-            && meta.dev() == record.dev
-            && meta.ino() == record.ino
-        {
+        if !meta.file_type().is_symlink() && meta.is_dir() && meta.uid() == geteuid().as_raw() {
             let _ = fs::remove_dir_all(&child);
+        }
+    }
+}
+
+fn cleanup_plan_ephemeral_l2(plan: &ShardioKvPlan) {
+    if plan.has_ephemeral_external_l2() {
+        if let Some(base) = plan.l2_dir_override.as_deref() {
+            cleanup_ephemeral_external_l2_for_launch_dir(base, &plan.launch_dir);
         }
     }
 }
@@ -654,7 +645,7 @@ impl ShardioKvSupervisor {
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
         }
         let mut child = cmd.spawn().map_err(|e| {
-            cleanup_ephemeral_external_l2(&plan.launch_dir);
+            cleanup_plan_ephemeral_l2(&plan);
             remove_stale_file(&socket_path);
             remove_stale_file(&token_path);
             ShardioKvError::SpawnFailed(format!("{}: {e}", plan.daemon_bin.display()))
@@ -664,7 +655,7 @@ impl ShardioKvSupervisor {
             Ok(report) => report,
             Err(err) => {
                 terminate_child(&mut child, plan.stop_grace());
-                cleanup_ephemeral_external_l2(&plan.launch_dir);
+                cleanup_plan_ephemeral_l2(&plan);
                 remove_stale_file(&socket_path);
                 remove_stale_file(&token_path);
                 return Err(err);
@@ -743,7 +734,7 @@ impl ShardioKvSupervisor {
         if let Some(mut child) = self.child.take() {
             terminate_child(&mut child, self.plan.stop_grace());
         }
-        cleanup_ephemeral_external_l2(&self.plan.launch_dir);
+        cleanup_plan_ephemeral_l2(&self.plan);
         remove_stale_file(&self.plan.socket_path());
         remove_stale_file(&self.plan.token_path());
     }
@@ -785,7 +776,7 @@ pub async fn start_owned(
             Ok(Ok(leader)) => leader,
             Ok(Err(err)) => {
                 if matches!(err, RuntimeError::LaunchFailed(_)) {
-                    cleanup_ephemeral_external_l2(&plan.launch_dir);
+                    cleanup_plan_ephemeral_l2(plan);
                     remove_stale_file(&plan.socket_path());
                     remove_stale_file(&plan.token_path());
                 }
@@ -870,7 +861,7 @@ pub async fn start_owned(
             // Preserve the launch marker and external ephemeral L2 directory if
             // termination was not verified so a still-running daemon's state is never unlinked.
             if stopped_ok {
-                cleanup_ephemeral_external_l2(&plan.launch_dir);
+                cleanup_plan_ephemeral_l2(plan);
                 remove_stale_file(&plan.socket_path());
                 remove_stale_file(&plan.token_path());
             }
@@ -927,9 +918,9 @@ fn prepare_launch_filesystem(plan: &ShardioKvPlan) -> Result<(), ShardioKvError>
             validate_no_path_overlap(&plan.launch_dir, &socket_path, base_override)?;
             if !plan.l2_durable {
                 // Require exclusive creation (never accept a pre-existing directory)
-                // and record `(trusted_base, expected_name, dev, ino)` in memory so
-                // cleanup can only ever delete the exact child created under the
-                // validated base for this incarnation (never trusting a disk path).
+                // inside the validated explicit base. Cleanup derives this exact child
+                // path from the persisted `EffectiveDeployment` base without trusting
+                // any path stored on disk or relying on process-local memory.
                 DirBuilder::new().mode(0o700).create(&l2_dir).map_err(|e| {
                     ShardioKvError::InvalidLaunchDir(format!(
                         "ephemeral l2 child directory {} could not be created exclusively: {e}",
@@ -950,17 +941,6 @@ fn prepare_launch_filesystem(plan: &ShardioKvPlan) -> Result<(), ShardioKvError>
                     fs::set_permissions(&l2_dir, fs::Permissions::from_mode(0o700))?;
                 }
                 validate_no_path_overlap(&plan.launch_dir, &socket_path, &l2_dir)?;
-                let canon_base = fs::canonicalize(base_override)?;
-                let record = TrustedEphemeralL2Record {
-                    trusted_base: canon_base,
-                    expected_name: expected_ephemeral_l2_dir_name(&plan.launch_dir),
-                    dev: child_meta.dev(),
-                    ino: child_meta.ino(),
-                };
-                ephemeral_l2_registry()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(registry_key_for_launch_dir(&plan.launch_dir), record);
             }
         } else {
             ensure_owner_only_dir(&l2_dir)?;
@@ -1327,7 +1307,7 @@ fn parse_purge_response(resp: &Value, propagate: bool) -> Result<u64, ShardioKvE
     }
     if propagate {
         match resp.get("failed_peers") {
-            None | Some(Value::Null) => {}
+            None => {}
             Some(Value::Array(arr)) => {
                 if !arr.is_empty() {
                     let peers: Vec<String> = arr
@@ -1606,7 +1586,10 @@ mod tests {
         )
         .unwrap();
 
-        cleanup_launch_dir(&launch_dir);
+        // Cleanup from persisted trusted l2_dir base (simulating controller or
+        // agent restart with zero in-memory state) removes ONLY the incarnation
+        // child under ext_l2, preserves ext_l2, and never touches the decoy.
+        cleanup_launch_dir_with_ephemeral_l2(&launch_dir, Some(&ext_l2));
         assert!(!launch_dir.exists());
         assert!(!child_l2.exists(), "ephemeral child L2 dir must be removed");
         assert!(ext_l2.is_dir(), "parent explicit l2_dir must be preserved");
@@ -1614,6 +1597,23 @@ mod tests {
             decoy.is_dir(),
             "unrelated directory with matching basename must never be deleted"
         );
+
+        // Also test the incarnation-based helper used by standalone/adopted cleanup.
+        let adopted_launch = tmp.path().join("inc-01ADOPT");
+        let adopted_plan = ShardioKvPlan {
+            launch_dir: adopted_launch.clone(),
+            ..plan.clone()
+        };
+        let adopted_child = adopted_plan.l2_dir().unwrap();
+        prepare_launch_filesystem(&adopted_plan).unwrap();
+        fs::write(adopted_child.join("chunk.skv"), b"adopted").unwrap();
+        cleanup_ephemeral_external_l2_under(&ext_l2, "inc-01ADOPT");
+        cleanup_launch_dir(&adopted_launch);
+        assert!(
+            !adopted_child.exists(),
+            "adopted restart cleanup must delete ephemeral external L2 child"
+        );
+        assert!(ext_l2.is_dir());
 
         // Failed spawn must clean up the freshly created ephemeral child so retry succeeds.
         let retry_launch = tmp.path().join("inc-01RETRY");
@@ -1633,7 +1633,7 @@ mod tests {
         );
         // Retrying preparation on the same incarnation now succeeds instead of failing EEXIST.
         prepare_launch_filesystem(&bad_bin_plan).unwrap();
-        cleanup_launch_dir(&retry_launch);
+        cleanup_launch_dir_with_ephemeral_l2(&retry_launch, Some(&ext_l2));
         assert!(!retry_child.exists());
     }
 
@@ -1660,8 +1660,13 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("10.0.0.2:19850"));
 
-        // Non-array malformed failed_peers fails closed (never treated as success).
-        for bad in [json!("10.0.0.2:19850"), json!(1), json!({"peer": true})] {
+        // Non-array malformed failed_peers (including explicit null) fails closed.
+        for bad in [
+            json!(null),
+            json!("10.0.0.2:19850"),
+            json!(1),
+            json!({"peer": true}),
+        ] {
             let err = parse_purge_response(
                 &json!({"status": "purged", "chunks_removed": 0, "failed_peers": bad}),
                 true,

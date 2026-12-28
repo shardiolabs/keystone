@@ -23,15 +23,16 @@ multi-host peer KV pooling, and the unified `shardiokv` binary.
   non-symlink) before spawn, refuses explicit `l2_dir` overlap (including
   symlink aliases) and unsafe permissions without modifying existing directory
   modes, exclusively creates an incarnation-scoped child directory for
-  non-durable explicit `l2_dir` spills and verifies its `(expected_name, dev,
-  ino)` identity before removal only after verified process termination, places
-  unspecified durable L2 directories under
-  `<log_dir>/shardiokv-durable/<safe_binding_id>`, computes the durable
-  `SIGTERM` grace (up to 23 seconds, reserving 7 seconds for post-kill proof
-  and commit margin inside the operation's remaining timeout budget) at
-  execution time across standalone controller, adopted controller, and remote
-  host agent termination, and propagates `PURGE` across peers while failing
-  closed on non-empty or malformed `failed_peers`.
+  non-durable explicit `l2_dir` spills and removes it from the persisted
+  `EffectiveDeployment` trusted base (surviving controller and agent restarts)
+  only after verified process termination, places unspecified durable L2
+  directories under `<log_dir>/shardiokv-durable/<safe_binding_id>`, computes
+  the durable `SIGTERM` grace (up to 23 seconds, reserving 7 seconds for
+  post-kill proof and commit margin inside the operation's remaining timeout
+  budget and failing uncertain before dispatch if insufficient) at execution
+  time across standalone controller, adopted controller, and remote host agent
+  termination, and propagates `PURGE` across peers while failing closed on
+  non-empty, explicit `null`, or malformed `failed_peers`.
 - **Verification:** CPU unit tests, legacy snapshot compatibility tests, and
   live Rust-to-Rust `shardiokv v0.6.0` supervision tests cover `fp8`, durable
   NVMe L2 persistence across daemon stop/restart + incarnation cleanup, and

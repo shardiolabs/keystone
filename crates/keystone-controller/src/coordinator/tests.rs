@@ -2479,6 +2479,7 @@ mod cleanup_evidence {
             Duration::from_millis(1),
             Duration::from_secs(30),
             false,
+            None,
             recording.clone(),
             None,
         );
@@ -2579,6 +2580,7 @@ mod native {
                 options.terminate_grace,
                 options.protocol_timeout,
                 false,
+                None,
                 Arc::new(super::cleanup_evidence::Recording::default()),
                 None,
             ),

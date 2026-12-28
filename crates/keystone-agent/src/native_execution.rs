@@ -3358,13 +3358,31 @@ impl NativeHostExecution {
                     if let Some(dirs) = &self.lmcache_dirs {
                         dirs.retire(&scope.incarnation);
                     }
-                    // ADR 0059: and its private Shardio KV launch directory.
+                    // ADR 0059: and its private Shardio KV launch directory (plus any
+                    // incarnation-scoped ephemeral external L2 child from the persisted
+                    // EffectiveDeployment so cleanup survives agent restarts).
                     if !scope.incarnation.is_empty()
                         && !scope.incarnation.contains('/')
                         && !scope.incarnation.contains("..")
                     {
-                        keystone_adapters::shardiokv::cleanup_launch_dir(
+                        let ephemeral_l2_base = self
+                            .journal
+                            .retained_command(owned_handle)
+                            .ok()
+                            .and_then(|owned| owned.action.launch_plan().cloned())
+                            .and_then(|plan| {
+                                keystone_config::effective::decode_effective_snapshot(
+                                    &plan.deployment_config,
+                                )
+                                .ok()
+                            })
+                            .and_then(|eff| eff.shardiokv)
+                            .filter(|s| s.l2_disk && !s.l2_durable)
+                            .and_then(|s| s.l2_dir)
+                            .map(PathBuf::from);
+                        keystone_adapters::shardiokv::cleanup_launch_dir_with_ephemeral_l2(
                             &self.log_dir.join("shardiokv").join(&scope.incarnation),
+                            ephemeral_l2_base.as_deref(),
                         );
                     }
                     // ADR 0051 §2: remove the launch's private isolation home/tmp

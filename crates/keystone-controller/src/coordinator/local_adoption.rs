@@ -230,6 +230,13 @@ pub(super) fn factory(
             .shardiokv
             .as_ref()
             .is_some_and(|s| s.l2_durable);
+        let ephemeral_shardiokv_l2_base = work
+            .effective()
+            .shardiokv
+            .as_ref()
+            .filter(|s| s.l2_disk && !s.l2_durable)
+            .and_then(|s| s.l2_dir.as_deref())
+            .map(std::path::PathBuf::from);
         Ok(Arc::new(Driver {
             engine,
             cleanup: terminate_then_prove_gone(
@@ -238,6 +245,7 @@ pub(super) fn factory(
                 grace,
                 protocol_timeout,
                 durable_shardiokv,
+                ephemeral_shardiokv_l2_base,
                 bindings.clone(),
                 Some(
                     owner

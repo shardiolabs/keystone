@@ -1715,12 +1715,14 @@ fn terminate_then_prove_gone(
     grace: Duration,
     protocol_timeout: Duration,
     durable_shardiokv: bool,
+    ephemeral_shardiokv_l2_base: Option<std::path::PathBuf>,
     bindings: Arc<dyn EngineBindings>,
     isolation_root: Option<std::path::PathBuf>,
 ) -> Arc<dyn Fn(CleanupExecutionContext) -> CleanupFuture + Send + Sync> {
     Arc::new(move |context| {
         let tools = tools.clone();
         let clock = clock.clone();
+        let ephemeral_shardiokv_l2_base = ephemeral_shardiokv_l2_base.clone();
         let bindings = bindings.clone();
         let isolation_root = isolation_root.clone();
         Box::pin(async move {
@@ -1750,6 +1752,12 @@ fn terminate_then_prove_gone(
             let evidence = observed_gone(&context, &clock)?;
             // SPEC §8.2 / T21: only after every recorded process is proved
             // gone is the launch's per-launch host state removed.
+            if let Some(base) = ephemeral_shardiokv_l2_base {
+                keystone_adapters::shardiokv::cleanup_ephemeral_external_l2_under(
+                    &base,
+                    &context.incarnation,
+                );
+            }
             bindings.launch_gone(&context.incarnation);
             // ADR 0051 §2: remove the launch's private isolation home/tmp tree
             // only after every recorded process is proved gone.
@@ -2167,6 +2175,13 @@ impl OwnedCoordinator {
                     .shardiokv
                     .as_ref()
                     .is_some_and(|s| s.l2_durable);
+                let ephemeral_shardiokv_l2_base = work
+                    .effective()
+                    .shardiokv
+                    .as_ref()
+                    .filter(|s| s.l2_disk && !s.l2_durable)
+                    .and_then(|s| s.l2_dir.as_deref())
+                    .map(std::path::PathBuf::from);
                 Ok(Arc::new(Driver {
                     engine,
                     cleanup: terminate_then_prove_gone(
@@ -2175,6 +2190,7 @@ impl OwnedCoordinator {
                         grace,
                         protocol_timeout,
                         durable_shardiokv,
+                        ephemeral_shardiokv_l2_base,
                         bindings.clone(),
                         Some(isolation_root),
                     ),
