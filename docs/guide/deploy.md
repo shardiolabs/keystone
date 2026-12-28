@@ -895,12 +895,15 @@ curl -fsSL https://raw.githubusercontent.com/shardiolabs/recipes/main/llamacpp/n
   | keystone deploy model --file - --activate --wait
 ```
 
-`--url` accepts HTTPS only, screens resolved addresses against loopback,
-private and link-local ranges, and refuses HTTP redirects so you always fetch
-the final URL directly. Without `--sha256`, it prints the fetched digest,
-deployment name, engine, model source and `extra_args` and asks for terminal
-confirmation (or `--yes` for non-interactive scripts) before contacting the
-model hub or submitting the deployment.
+`--url` accepts HTTPS only, bypasses ambient HTTP proxies, screens resolved
+addresses against loopback, private and link-local ranges, pins resolved
+addresses, and refuses HTTP redirects so you always fetch the final URL
+directly. Without `--sha256`, it prints the fetched digest, parsed summary and
+YAML preview and asks for terminal confirmation (or `--yes` for non-interactive
+scripts) before contacting the model hub or submitting the deployment. When
+retrying a `--url` command with `--request-id`, pass `--sha256` as well so a
+remote change between attempts fails cleanly rather than conflicting on the
+reused request ID.
 
 ## Model bundles and registries
 

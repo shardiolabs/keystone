@@ -696,7 +696,12 @@ impl StructuredError {
             | "confirmation_required"
             | "deployment_sha256_mismatch"
             | "deployment_url_redirect_refused"
-            | "remote_origin_disallowed" => ExitCode::INVALID_CONFIG,
+            | "disallowed_remote_origin"
+            | "bundle_outside_keystone"
+            | "variant_not_found"
+            | "bundle_content_mismatch"
+            | "invalid_content_manifest"
+            | "invalid_bundle" => ExitCode::INVALID_CONFIG,
             "inference_key_name_invalid"
             | "inference_key_name_in_use"
             | "inference_key_not_found"

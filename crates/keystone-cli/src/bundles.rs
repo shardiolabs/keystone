@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use keystone_agent::bundles::{
-    pack_local_bundle, read_local_bundle, read_local_bundle_at_subpath, scan_local_registry,
-    scan_local_registry_at, summarize_scanned_bundle, StagedBundle,
+    pack_local_bundle, read_local_bundle, read_local_bundle_at_subpath, scan_local_registry_at,
+    summarize_scanned_bundle, StagedBundle,
 };
 use keystone_config::bundle::{
     parse_bundle_selector, validate_bundle_id, validate_git_ref, validate_git_url,
@@ -35,6 +35,8 @@ const MAX_LOCAL_REGISTRIES_BYTES: usize = 256 * 1024;
 struct LocalRegistryRoots {
     schema_version: u32,
     roots: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    subpaths: BTreeMap<String, String>,
 }
 
 fn read_local_registry_roots(state_dir: &Path) -> Result<LocalRegistryRoots, StructuredError> {
@@ -49,6 +51,7 @@ fn read_local_registry_roots(state_dir: &Path) -> Result<LocalRegistryRoots, Str
             return Ok(LocalRegistryRoots {
                 schema_version: 1,
                 roots: BTreeMap::new(),
+                subpaths: BTreeMap::new(),
             });
         }
         Err(e) => {
@@ -165,31 +168,62 @@ pub fn save_local_registry_root(
     name: &str,
     canonical_dir: &Path,
 ) -> Result<(), StructuredError> {
+    save_local_registry_root_with_subpath(state_dir, name, canonical_dir, None)
+}
+
+/// Record a client-local directory root and optional scoped subpath.
+pub fn save_local_registry_root_with_subpath(
+    state_dir: &Path,
+    name: &str,
+    canonical_dir: &Path,
+    subpath: Option<&str>,
+) -> Result<(), StructuredError> {
     let mut table = read_local_registry_roots(state_dir)?;
     table.roots.insert(
         name.to_owned(),
         canonical_dir.to_string_lossy().into_owned(),
     );
+    match subpath.filter(|s| !s.is_empty() && *s != ".") {
+        Some(sub) => {
+            table.subpaths.insert(name.to_owned(), sub.to_owned());
+        }
+        None => {
+            table.subpaths.remove(name);
+        }
+    }
     write_local_registry_roots(state_dir, &table)
 }
 
 /// Look up a previously recorded client-local directory root for `name`.
 pub fn load_local_registry_root(state_dir: &Path, name: &str) -> Result<PathBuf, StructuredError> {
+    let (root, _) = load_local_registry_entry(state_dir, name)?;
+    Ok(root)
+}
+
+/// Look up both the recorded local root and optional scoped subpath for `name`.
+pub fn load_local_registry_entry(
+    state_dir: &Path,
+    name: &str,
+) -> Result<(PathBuf, Option<String>), StructuredError> {
     let table = read_local_registry_roots(state_dir)?;
-    table.roots.get(name).map(PathBuf::from).ok_or_else(|| {
+    let root = table.roots.get(name).map(PathBuf::from).ok_or_else(|| {
         err(
             "local_source_not_configured",
             format!(
                 "Local registry {name} has no local directory configured on this client; never trusting server-supplied paths. Re-add it from this machine with `keystone registry add <DIR> --name {name}`."
             ),
         )
-    })
+    })?;
+    let subpath = table.subpaths.get(name).cloned();
+    Ok((root, subpath))
 }
 
 /// Remove a client-local directory root when its registry is removed.
 pub fn remove_local_registry_root(state_dir: &Path, name: &str) {
     if let Ok(mut table) = read_local_registry_roots(state_dir) {
-        if table.roots.remove(name).is_some() {
+        let removed_root = table.roots.remove(name).is_some();
+        let removed_sub = table.subpaths.remove(name).is_some();
+        if removed_root || removed_sub {
             let _ = write_local_registry_roots(state_dir, &table);
         }
     }
@@ -496,18 +530,18 @@ pub async fn execute(
                 if let Some(r) = reference {
                     validate_git_ref(r).map_err(from_bundle_err)?;
                 }
-                api.request(
-                    Method::POST,
-                    "/registries",
-                    Some(json!({
-                        "name": name,
-                        "kind": "git",
-                        "source": source,
-                        "ref": reference,
-                        "path": subpath,
-                    })),
-                )
-                .await
+                let mut body = json!({
+                    "name": name,
+                    "kind": "git",
+                    "source": source,
+                    "ref": reference,
+                });
+                // Omit `path` when unset for wire compatibility with older
+                // `deny_unknown_fields` management servers.
+                if let Some(ref sub) = subpath {
+                    body["path"] = json!(sub);
+                }
+                api.request(Method::POST, "/registries", Some(body)).await
             } else {
                 if reference.is_some() {
                     return Err(err(
@@ -521,10 +555,6 @@ pub async fn execute(
                 let scanned = scan_local_registry_at(&canonical, subpath.as_deref())
                     .map_err(from_bundle_err)?;
                 let snapshot = scanned_to_snapshot(&scanned, subpath.clone());
-                let effective_root = match subpath.as_deref() {
-                    Some(sub) => canonical.join(sub),
-                    None => canonical.clone(),
-                };
                 let result = api
                     .request(
                         Method::POST,
@@ -532,14 +562,19 @@ pub async fn execute(
                         Some(json!({
                             "name": name,
                             "kind": "local",
-                            "source": effective_root.to_string_lossy(),
+                            "source": canonical.to_string_lossy(),
                             "staged_snapshot": snapshot,
                             "observed_head": scanned.observed_git_head,
                             "observed_dirty": scanned.observed_git_dirty,
                         })),
                     )
                     .await?;
-                save_local_registry_root(state_dir, name, &effective_root)?;
+                save_local_registry_root_with_subpath(
+                    state_dir,
+                    name,
+                    &canonical,
+                    subpath.as_deref(),
+                )?;
                 Ok(result)
             }
         }
@@ -554,10 +589,10 @@ pub async fn execute(
             };
             let seg = encode_segment(name);
             if reg["kind"] == "local" {
-                let local_root = load_local_registry_root(state_dir, name)?;
-                let scanned = scan_local_registry(&local_root).map_err(from_bundle_err)?;
-                let subpath = reg["path"].as_str().map(ToOwned::to_owned);
-                let snapshot = scanned_to_snapshot(&scanned, subpath);
+                let (local_root, client_subpath) = load_local_registry_entry(state_dir, name)?;
+                let scanned = scan_local_registry_at(&local_root, client_subpath.as_deref())
+                    .map_err(from_bundle_err)?;
+                let snapshot = scanned_to_snapshot(&scanned, client_subpath);
                 api.request(
                     Method::POST,
                     &format!("/registries/{seg}/refresh"),

@@ -1381,7 +1381,7 @@ pub async fn execute_with_start_options(
             // SPEC §14: an explicit, revision-aware update of the deployment
             // the file or URL names. The server refuses a stale revision
             // (`revision_conflict`) and replays an exact retry by request id.
-            let mut config = read_deployment_source(
+            let (mut config, _) = read_deployment_source(
                 file.as_deref(),
                 url.as_deref(),
                 sha256.as_deref(),
@@ -1442,7 +1442,7 @@ pub async fn execute_with_start_options(
             hf_endpoint,
             engine_env,
         } if file.is_some() || url.is_some() => {
-            let mut config = read_deployment_source(
+            let (mut config, fetched_sha256) = read_deployment_source(
                 file.as_deref(),
                 url.as_deref(),
                 sha256.as_deref(),
@@ -1503,7 +1503,14 @@ pub async fn execute_with_start_options(
                     }
                     (_, Some(u)) => {
                         let escaped = u.replace('\'', "'\\''");
-                        format!("`keystone deploy model --revision {revision} --url '{escaped}'`")
+                        match fetched_sha256.as_deref() {
+                            Some(digest) => format!(
+                                "`keystone deploy model --revision {revision} --url '{escaped}' --sha256 {digest}`"
+                            ),
+                            None => format!(
+                                "`keystone deploy model --revision {revision} --url '{escaped}'`"
+                            ),
+                        }
                     }
                     _ => format!("`keystone deploy model --revision {revision} --file <deployment.yaml>`"),
                 };
@@ -2134,21 +2141,22 @@ async fn read_deployment_source(
     hf_endpoint: Option<&str>,
     state_dir: &Path,
     config: Option<&Path>,
-) -> Result<Value, StructuredError> {
+) -> Result<(Value, Option<String>), StructuredError> {
     // Owner rule 2026-09-25: `--hf-endpoint` > `KEYSTONE_HF_ENDPOINT` >
     // `HF_ENDPOINT` > the role document's `model_sources.huggingface_endpoint`
     // > Hugging Face.
     let endpoint = crate::deployment_file::pin_endpoint(hf_endpoint, state_dir, config)?;
     let host = crate::deployment_file::preparation_host(state_dir, config);
     match (file, url) {
-        (Some(file), None) => {
+        (Some(file), None) => Ok((
             crate::deployment_file::prepare(
                 &crate::deployment_file::read_text(file)?,
                 &endpoint,
                 host.as_ref(),
             )
-            .await
-        }
+            .await?,
+            None,
+        )),
         (None, Some(url)) => {
             let (text, actual_sha256) = crate::deployment_file::fetch_url(url).await?;
             // Verify --sha256 or confirm the parsed document BEFORE contacting
@@ -2159,10 +2167,12 @@ async fn read_deployment_source(
                 url,
                 &actual_sha256,
                 sha256,
+                &text,
                 &raw_doc,
                 yes,
             )?;
-            crate::deployment_file::prepare(&text, &endpoint, host.as_ref()).await
+            let prepared = crate::deployment_file::prepare(&text, &endpoint, host.as_ref()).await?;
+            Ok((prepared, Some(actual_sha256)))
         }
         _ => Err(error(
             "invalid_config",

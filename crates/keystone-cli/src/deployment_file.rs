@@ -20,14 +20,14 @@
 //!   pin it.
 
 use std::io::{BufRead, IsTerminal, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use keystone_config::bundle::sha256_prefixed;
 use keystone_config::deployment_defaults::expand_home;
 use keystone_config::deployment_pin::{self, hub_endpoint, Hub, CLI_TOKEN_HINT};
-use keystone_config::engine_install::normalize_confirmation_digest;
+use keystone_config::engine_install::{normalize_confirmation_digest, public_origin_address};
 use keystone_config::model_source::DEFAULT_HUGGINGFACE_ENDPOINT;
 use serde_json::Value;
 
@@ -39,6 +39,7 @@ pub const HF_ENDPOINT_ENV: &str = keystone_config::model_settings::HF_TOOLS_ENDP
 const MAX_BYTES: usize = 1024 * 1024;
 const MAX_URL_LEN: usize = 2048;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const FULL_YAML_PREVIEW_MAX_LINES: usize = 120;
 
 fn invalid(message: impl Into<String>) -> StructuredError {
     StructuredError {
@@ -68,7 +69,7 @@ pub fn read_bounded(reader: impl Read, label: &str) -> Result<String, Structured
         .read_to_string(&mut contents)
         .map_err(|_| invalid(format!("Cannot read {label}")))?;
     if contents.len() > MAX_BYTES {
-        return Err(invalid("Deployment file is too large"));
+        return Err(invalid(format!("{label} is too large (exceeds 1 MiB)")));
     }
     Ok(contents)
 }
@@ -117,93 +118,87 @@ pub fn validate_deployment_url(
     }
 }
 
+fn bare_host(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
 fn is_loopback_host(host: &str) -> bool {
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let bare = bare_host(host);
     bare.eq_ignore_ascii_case("localhost")
         || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-fn is_disallowed_remote_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_disallowed_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_disallowed_v4(mapped);
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
-        }
+/// Screen a resolved IP address against Keystone's shared public-origin policy.
+pub(crate) fn is_allowed_remote_ip(ip: IpAddr, allow_loopback_only: bool) -> bool {
+    if public_origin_address(ip) {
+        return true;
     }
-}
-
-fn is_disallowed_v4(v4: Ipv4Addr) -> bool {
-    let o = v4.octets();
-    v4.is_loopback()
-        || v4.is_private()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || v4.is_documentation()
-        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+    allow_loopback_only && ip.is_loopback()
 }
 
 /// Fetch a bounded remote deployment YAML over HTTPS, screening resolved IPs
-/// and refusing redirects so the requested origin is fetched directly.
+/// against non-public ranges, bypassing ambient proxies, pinning resolved
+/// addresses, and refusing redirects so the requested origin is fetched directly.
 pub async fn fetch_url(raw_url: &str) -> Result<(String, String), StructuredError> {
     fetch_url_with_policy(raw_url, false).await
 }
 
-/// [`fetch_url`], optionally permitting loopback `http://` for local tests.
-pub async fn fetch_url_with_policy(
+/// Internal fetch helper; `allow_loopback_http` is test-only and permits only
+/// loopback addresses (still refusing private non-loopback addresses).
+#[cfg_attr(not(test), allow(dead_code))]
+async fn fetch_url_with_policy(
     raw_url: &str,
     allow_loopback_http: bool,
 ) -> Result<(String, String), StructuredError> {
     let url = validate_deployment_url(raw_url, allow_loopback_http)?;
-    let host = url
+    let raw_host = url
         .host_str()
-        .ok_or_else(|| invalid("Deployment URL must include a host"))?
-        .to_owned();
+        .ok_or_else(|| invalid("Deployment URL must include a host"))?;
+    let host = bare_host(raw_host).to_owned();
     let port = url
         .port_or_known_default()
         .ok_or_else(|| invalid("Deployment URL has no known port"))?;
 
-    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|e| {
-            err(
-                "remote_origin_unresolved",
-                format!("Cannot resolve {host}: {e}"),
-            )
-        })?
-        .collect();
+    let is_ip_literal = host.parse::<IpAddr>().is_ok();
+    let resolved: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        tokio::net::lookup_host((host.as_str(), port))
+            .await
+            .map_err(|e| {
+                err(
+                    "remote_origin_unresolved",
+                    format!("Cannot resolve {host}: {e}"),
+                )
+            })?
+            .collect()
+    };
     if resolved.is_empty() {
         return Err(err(
             "remote_origin_unresolved",
             format!("No addresses resolved for {host}"),
         ));
     }
-    if !allow_loopback_http {
-        for addr in &resolved {
-            if is_disallowed_remote_ip(addr.ip()) {
-                return Err(err(
-                    "remote_origin_disallowed",
-                    format!(
-                        "Refusing deployment URL {host}: resolved to non-public address {}",
-                        addr.ip()
-                    ),
-                ));
-            }
+    for addr in &resolved {
+        if !is_allowed_remote_ip(addr.ip(), allow_loopback_http) {
+            return Err(err(
+                "disallowed_remote_origin",
+                format!(
+                    "Refusing deployment URL {host}: resolved to non-public address {}",
+                    addr.ip()
+                ),
+            ));
         }
     }
 
-    let client = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(FETCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(&host, &resolved)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    if !is_ip_literal {
+        builder = builder.resolve_to_addrs(&host, &resolved);
+    }
+    let client = builder
         .build()
         .map_err(|e| err("internal", format!("Cannot build HTTP client: {e}")))?;
 
@@ -218,7 +213,7 @@ pub async fn fetch_url_with_policy(
         .map_err(|e| {
             err(
                 "deployment_fetch_failed",
-                format!("Failed to fetch deployment URL: {e}"),
+                format!("Failed to fetch deployment URL: {}", e.without_url()),
             )
         })?;
 
@@ -251,7 +246,7 @@ pub async fn fetch_url_with_policy(
     while let Some(chunk) = response.chunk().await.map_err(|e| {
         err(
             "deployment_fetch_failed",
-            format!("Failed reading deployment URL: {e}"),
+            format!("Failed reading deployment URL: {}", e.without_url()),
         )
     })? {
         if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
@@ -266,24 +261,27 @@ pub async fn fetch_url_with_policy(
     Ok((text, digest))
 }
 
-/// Verify an optional `--sha256` pin or display a concise summary and require
-/// interactive confirmation (unless `--yes` is supplied) before deploying YAML
-/// fetched from a remote URL.
+/// Verify an optional `--sha256` pin or display the fetched deployment document
+/// and require interactive confirmation (unless `--yes` is supplied) before
+/// deploying YAML fetched from a remote URL.
 pub fn confirm_remote_deployment(
     url: &str,
     actual_sha256: &str,
     expected_sha256: Option<&str>,
+    raw_text: &str,
     document: &Value,
     yes: bool,
 ) -> Result<(), StructuredError> {
     let stdin = std::io::stdin();
-    let is_tty = stdin.is_terminal();
+    let stderr = std::io::stderr();
+    let is_tty = stdin.is_terminal() && stderr.is_terminal();
     let mut input = stdin.lock();
-    let mut output = std::io::stderr();
+    let mut output = stderr;
     confirm_remote_deployment_io(
         url,
         actual_sha256,
         expected_sha256,
+        raw_text,
         document,
         yes,
         is_tty,
@@ -297,6 +295,7 @@ pub fn confirm_remote_deployment_io(
     url: &str,
     actual_sha256: &str,
     expected_sha256: Option<&str>,
+    raw_text: &str,
     document: &Value,
     yes: bool,
     is_tty: bool,
@@ -318,6 +317,11 @@ pub fn confirm_remote_deployment_io(
                 ),
             ));
         }
+        let _ = writeln!(
+            output,
+            "Verified remote deployment {} ({actual_sha256})",
+            terminal_text(url)
+        );
         return Ok(());
     }
 
@@ -351,16 +355,32 @@ pub fn confirm_remote_deployment_io(
                 .map(ToOwned::to_owned)
         })
         .unwrap_or_else(|| "<declared>".to_owned());
+    let draft = document
+        .pointer("/model/draft")
+        .filter(|v| !v.is_null())
+        .map(|v| v.to_string());
+    let top_keys = document
+        .as_object()
+        .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+        .unwrap_or_default();
+    let ec_keys = document
+        .pointer("/engine_config")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect::<Vec<_>>().join(", "))
+        .filter(|s| !s.is_empty());
     let extra_args = document
         .pointer("/engine_config/extra_args")
         .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
         .map(|a| {
             a.iter()
-                .filter_map(Value::as_str)
+                .map(|v| match v.as_str() {
+                    Some(s) => s.to_owned(),
+                    None => v.to_string(),
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
-        })
-        .filter(|s| !s.is_empty());
+        });
 
     let _ = writeln!(output, "Fetched unsigned deployment from remote URL:");
     let _ = writeln!(output, "  URL      {}", terminal_text(url));
@@ -368,8 +388,31 @@ pub fn confirm_remote_deployment_io(
     let _ = writeln!(output, "  Name     {}", terminal_text(name));
     let _ = writeln!(output, "  Engine   {}", terminal_text(engine));
     let _ = writeln!(output, "  Model    {}", terminal_text(&model));
+    if let Some(d) = draft {
+        let _ = writeln!(output, "  Draft    {}", terminal_text(&d));
+    }
+    if !top_keys.is_empty() {
+        let _ = writeln!(output, "  Fields   {}", terminal_text(&top_keys));
+    }
+    if let Some(ec) = ec_keys {
+        let _ = writeln!(output, "  Config   {}", terminal_text(&ec));
+    }
     if let Some(args) = extra_args {
         let _ = writeln!(output, "  Args     {}", terminal_text(&args));
+    }
+    let lines: Vec<&str> = raw_text.lines().collect();
+    if !lines.is_empty() && lines.len() <= FULL_YAML_PREVIEW_MAX_LINES {
+        let _ = writeln!(output, "--- fetched YAML ---");
+        for line in &lines {
+            let _ = writeln!(output, "{}", terminal_text(*line));
+        }
+        let _ = writeln!(output, "--- end YAML ---");
+    } else if !lines.is_empty() {
+        let _ = writeln!(
+            output,
+            "  (Fetched YAML has {} lines; review locally and pass --sha256 {actual_sha256})",
+            lines.len()
+        );
     }
 
     if yes {
@@ -386,14 +429,17 @@ pub fn confirm_remote_deployment_io(
     let _ = write!(output, "Deploy this remote configuration? [y/N]: ");
     let _ = output.flush();
     let mut line = String::new();
-    input
+    let n = input
         .read_line(&mut line)
-        .map_err(|_| err("confirmation_required", "Could not read confirmation"))?;
+        .map_err(|_| err("declined", "Could not read confirmation"))?;
+    if n == 0 {
+        return Err(err("declined", "Remote deployment cancelled"));
+    }
     let answer = line.trim().to_ascii_lowercase();
     if answer == "y" || answer == "yes" {
         Ok(())
     } else {
-        Err(err("confirmation_required", "Remote deployment cancelled"))
+        Err(err("declined", "Remote deployment cancelled"))
     }
 }
 
@@ -942,22 +988,76 @@ mod tests {
     }
 
     #[test]
+    fn ip_screening_rejects_private_special_nat64_and_6to4_and_allows_public() {
+        for blocked in [
+            "0.0.0.0",
+            "0.1.2.3",
+            "10.0.0.1",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "2002:7f00:1::1",
+            "2001:db8::1",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(!is_allowed_remote_ip(ip, false), "should refuse {blocked}");
+        }
+        // Loopback-only test flag allows loopback, still refuses private non-loopback.
+        assert!(is_allowed_remote_ip("127.0.0.1".parse().unwrap(), true));
+        assert!(is_allowed_remote_ip("::1".parse().unwrap(), true));
+        assert!(!is_allowed_remote_ip("10.0.0.1".parse().unwrap(), true));
+        assert!(!is_allowed_remote_ip(
+            "169.254.169.254".parse().unwrap(),
+            true
+        ));
+        // Public addresses are allowed.
+        assert!(is_allowed_remote_ip(
+            "185.199.108.133".parse().unwrap(),
+            false
+        ));
+        assert!(is_allowed_remote_ip(
+            "2606:4700:4700::1111".parse().unwrap(),
+            false
+        ));
+    }
+
+    #[test]
     fn confirm_remote_deployment_enforces_pin_tty_or_yes() {
+        let raw_yaml = "name: cascade3\nengine: llamacpp\nmodel:\n  hf: org/m\n  draft: {hf: org/d}\nengine_config:\n  extra_args: [--jinja, 42]\n";
         let doc = serde_json::json!({
             "name": "cascade3",
             "engine": "llamacpp",
-            "model": {"source": {"type": "huggingface", "repo": "org/m", "revision": "a".repeat(40)}},
-            "engine_config": {"extra_args": ["--jinja"]}
+            "model": {
+                "source": {"type": "huggingface", "repo": "org/m", "revision": "a".repeat(40)},
+                "draft": {"hf": "org/d"}
+            },
+            "engine_config": {"extra_args": ["--jinja", 42], "env": {"FOO": "bar"}}
         });
         let sha = format!("sha256:{}", "b".repeat(64));
         let wrong = format!("sha256:{}", "c".repeat(64));
         let mut out = Vec::new();
 
-        // Matching --sha256 (with or without prefix) succeeds without TTY.
+        // Matching --sha256 (with or without prefix) succeeds without TTY and logs verification.
         confirm_remote_deployment_io(
             "https://example.org/d.yaml",
             &sha,
             Some(&"b".repeat(64)),
+            raw_yaml,
             &doc,
             false,
             false,
@@ -965,12 +1065,14 @@ mod tests {
             &mut out,
         )
         .unwrap();
+        assert!(String::from_utf8(out.clone()).unwrap().contains(&sha));
 
         // Mismatched --sha256 fails closed.
         let err = confirm_remote_deployment_io(
             "https://example.org/d.yaml",
             &sha,
             Some(&wrong),
+            raw_yaml,
             &doc,
             false,
             false,
@@ -985,6 +1087,7 @@ mod tests {
             "https://example.org/d.yaml",
             &sha,
             None,
+            raw_yaml,
             &doc,
             false,
             false,
@@ -995,12 +1098,13 @@ mod tests {
         assert_eq!(err.code, "confirmation_required");
         assert!(err.message.contains(&sha));
 
-        // --yes succeeds without TTY and prints the summary.
+        // --yes succeeds without TTY and prints full summary + YAML including draft & non-string args.
         out.clear();
         confirm_remote_deployment_io(
             "https://example.org/d.yaml",
             &sha,
             None,
+            raw_yaml,
             &doc,
             true,
             false,
@@ -1011,12 +1115,16 @@ mod tests {
         let printed = String::from_utf8(out.clone()).unwrap();
         assert!(printed.contains(&sha));
         assert!(printed.contains("cascade3"));
+        assert!(printed.contains("Draft"));
+        assert!(printed.contains("42"));
+        assert!(printed.contains("--- fetched YAML ---"));
 
-        // TTY "y" succeeds; TTY "n" cancels.
+        // TTY "y" succeeds; TTY "n" and EOF both return `declined`.
         confirm_remote_deployment_io(
             "https://example.org/d.yaml",
             &sha,
             None,
+            raw_yaml,
             &doc,
             false,
             true,
@@ -1028,6 +1136,7 @@ mod tests {
             "https://example.org/d.yaml",
             &sha,
             None,
+            raw_yaml,
             &doc,
             false,
             true,
@@ -1035,6 +1144,19 @@ mod tests {
             &mut out,
         )
         .unwrap_err();
-        assert_eq!(cancelled.code, "confirmation_required");
+        assert_eq!(cancelled.code, "declined");
+        let eof_cancelled = confirm_remote_deployment_io(
+            "https://example.org/d.yaml",
+            &sha,
+            None,
+            raw_yaml,
+            &doc,
+            false,
+            true,
+            &mut &b""[..],
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(eof_cancelled.code, "declined");
     }
 }

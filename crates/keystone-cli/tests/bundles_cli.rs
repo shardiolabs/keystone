@@ -325,6 +325,14 @@ fn client_local_registry_root_store_roundtrip_and_symlink_refusal() {
         root
     );
 
+    // Scoped local subpath is persisted beside the root and cleared on removal.
+    bundles::save_local_registry_root_with_subpath(dir.path(), "my-reg", &root, Some("llamacpp"))
+        .unwrap();
+    assert_eq!(
+        bundles::load_local_registry_entry(dir.path(), "my-reg").unwrap(),
+        (root.clone(), Some("llamacpp".into()))
+    );
+
     bundles::remove_local_registry_root(dir.path(), "my-reg");
     assert_eq!(
         bundles::load_local_registry_root(dir.path(), "my-reg")

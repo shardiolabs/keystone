@@ -415,15 +415,19 @@ export async function addGitRegistry(input: {
   ref?: string;
   path?: string;
 }): Promise<RegistryView> {
+  const body: Record<string, unknown> = {
+    name: input.name,
+    kind: 'git',
+    source: input.source,
+    ref: input.ref && input.ref.trim() !== '' ? input.ref.trim() : null,
+  };
+  // Omit `path` when unset so older management servers that deny unknown fields stay compatible.
+  if (input.path && input.path.trim() !== '') {
+    body.path = input.path.trim();
+  }
   const res = await request<{ registry: RegistryView }>(REGISTRIES.add, {
     method: 'POST',
-    body: {
-      name: input.name,
-      kind: 'git',
-      source: input.source,
-      ref: input.ref && input.ref.trim() !== '' ? input.ref.trim() : null,
-      path: input.path && input.path.trim() !== '' ? input.path.trim() : null,
-    },
+    body,
   });
   return res.registry;
 }

@@ -1145,4 +1145,76 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
     expect(document.body.textContent).toContain('dep-stopped-409');
     expect(document.body.textContent).toContain('Deployment is stopped.');
   });
+
+  it('omits path when empty and sends + renders subdirectory path when set on Add Git registry', async () => {
+    const sentBodies: Record<string, unknown>[] = [];
+    const currentRegs: Record<string, unknown>[] = [];
+
+    role({
+      snapshots: [snapshotWith([])],
+      route(call) {
+        if (call.url === '/management/v1/hosts') return json({ hosts: [sampleHost()] });
+        if (call.url === '/management/v1/engines') return json({ engines: [sampleEngine()] });
+        if (call.url === '/management/v1/registries' && call.method === 'GET') {
+          return json({ registries: currentRegs });
+        }
+        if (call.url === '/management/v1/registries' && call.method === 'POST') {
+          const body = JSON.parse(String(call.body ?? '{}')) as Record<string, unknown>;
+          sentBodies.push(body);
+          const created: Record<string, unknown> = {
+            name: String(body.name),
+            kind: 'git',
+            source: String(body.source),
+            ...(body.path ? { path: String(body.path) } : {}),
+            unsigned: true,
+            requested_ref: (body.ref as string | null) ?? null,
+            pinned_commit: '1cfa9a7208912126459214e8b04321603b3df60c',
+            observed_head: null,
+            observed_dirty: null,
+            bundle_count: 1,
+            refreshed_at_ms: Date.now(),
+            created_at_ms: Date.now(),
+            age_ms: 0,
+            stale: false,
+            bundles: [],
+          };
+          currentRegs.push(created);
+          return json({ registry: created });
+        }
+        if (call.url.startsWith('/management/v1/bundles')) {
+          return json({ imported: [], discovered: [], collisions: [] });
+        }
+      },
+    });
+
+    await open('/bundles');
+    await tick();
+
+    const inputs = Array.from(document.querySelectorAll<HTMLInputElement>('form.inline-form input'));
+    // First 4 inputs are Name, Git URL, Ref, Subdirectory.
+    const setVal = (el: HTMLInputElement, val: string) => {
+      el.value = val;
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+
+    // 1. Add without subdirectory -> `path` key must be omitted from JSON body.
+    setVal(inputs[0], 'root-reg');
+    setVal(inputs[1], 'https://example.org/root.git');
+    await tick();
+    button('Add Git registry').click();
+    await tick();
+    expect(sentBodies.length).toBe(1);
+    expect('path' in sentBodies[0]).toBe(false);
+
+    // 2. Add with subdirectory -> `path` key is sent and displayed in the list.
+    setVal(inputs[0], 'scoped-reg');
+    setVal(inputs[1], 'https://example.org/recipes.git');
+    setVal(inputs[3], 'llamacpp');
+    await tick();
+    button('Add Git registry').click();
+    await tick();
+    expect(sentBodies.length).toBe(2);
+    expect(sentBodies[1].path).toBe('llamacpp');
+    expect(document.body.textContent).toContain('(path llamacpp)');
+  });
 });

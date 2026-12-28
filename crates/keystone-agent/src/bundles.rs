@@ -377,7 +377,11 @@ fn walk_local_payload(
         } else {
             format!("{prefix}/{name}")
         };
-        if prefix.is_empty() && (name == "bundle.yaml" || name == "content.json") {
+        if prefix.is_empty()
+            && (name == "bundle.yaml"
+                || name == "content.json"
+                || name.starts_with(".content.json.tmp."))
+        {
             continue;
         }
         validate_payload_path(&rel)?;
@@ -536,42 +540,105 @@ pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, 
             }
         })?;
 
-    let dest = root.join("content.json");
-    if let Ok(meta) = fs::symlink_metadata(&dest) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
+    // Write content.json strictly through the opened root_dir descriptor
+    // (no path re-resolution, no symlink overwrite, preserve existing file mode).
+    let dest_cstr = CString::new("content.json").expect("valid C string");
+    let mut existing_st: libc::stat = unsafe { std::mem::zeroed() };
+    let preserved_mode: Option<u32> = if unsafe {
+        libc::fstatat(
+            root_dir.as_raw_fd(),
+            dest_cstr.as_ptr(),
+            &mut existing_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        if (existing_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(BundleError::new(
                 "bundle_symlink_refused",
                 "refusing to overwrite non-regular or symlinked content.json",
             ));
         }
-    }
+        Some(existing_st.st_mode & 0o777)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(BundleError::new(
+                "snapshot_io_error",
+                format!("cannot stat content.json: {err}"),
+            ));
+        }
+        None
+    };
+
     let tmp_name = format!(".content.json.tmp.{}", ulid::Ulid::new());
-    let tmp = root.join(&tmp_name);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&tmp)
-        .map_err(|e| BundleError::new("snapshot_io_error", format!("stage content.json: {e}")))?;
+    let tmp_cstr = CString::new(tmp_name.as_str()).expect("valid C string");
+    let create_mode = preserved_mode.unwrap_or(0o644);
+    // SAFETY: `root_dir` is an open directory fd, `tmp_cstr` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            root_dir.as_raw_fd(),
+            tmp_cstr.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            create_mode,
+        )
+    };
+    if fd < 0 {
+        return Err(BundleError::new(
+            "snapshot_io_error",
+            format!("stage content.json: {}", io::Error::last_os_error()),
+        ));
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned by this function.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    if let Some(mode) = preserved_mode {
+        // Restore exact existing mode bypassing process umask.
+        if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+            let err_io = io::Error::last_os_error();
+            drop(file);
+            unsafe {
+                libc::unlinkat(root_dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Err(BundleError::new(
+                "snapshot_io_error",
+                format!("preserve content.json mode: {err_io}"),
+            ));
+        }
+    }
     if let Err(e) = file
         .write_all(generated_bytes)
         .and_then(|()| file.sync_all())
     {
-        let _ = fs::remove_file(&tmp);
+        drop(file);
+        unsafe {
+            libc::unlinkat(root_dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+        }
         return Err(BundleError::new(
             "snapshot_io_error",
             format!("write content.json: {e}"),
         ));
     }
     drop(file);
-    if let Err(e) = fs::rename(&tmp, &dest) {
-        let _ = fs::remove_file(&tmp);
+    // SAFETY: both descriptors are the open `root_dir` fd; both names are NUL-terminated.
+    if unsafe {
+        libc::renameat(
+            root_dir.as_raw_fd(),
+            tmp_cstr.as_ptr(),
+            root_dir.as_raw_fd(),
+            dest_cstr.as_ptr(),
+        )
+    } != 0
+    {
+        let err_io = io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(root_dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+        }
         return Err(BundleError::new(
             "snapshot_io_error",
-            format!("save content.json: {e}"),
+            format!("save content.json: {err_io}"),
         ));
     }
+    let _ = root_dir.sync_all();
 
     Ok(PackedBundle {
         file_count: payload_files.len(),
@@ -675,17 +742,19 @@ pub fn scan_local_registry_at(
 ) -> Result<ScannedRegistry, BundleError> {
     let root_dir = open_root_dir(root)?;
     let observed_git_head = observe_local_git_head(&root_dir);
-    let scan_dir = match subpath.filter(|s| !s.is_empty() && *s != ".") {
-        Some(sub) => {
-            validate_payload_path(sub)?;
-            let mut cur = root_dir;
-            for part in sub.split('/') {
-                cur = openat_dir(&cur, part)?;
+    let (scan_dir, initial_prefix, initial_depth) =
+        match subpath.filter(|s| !s.is_empty() && *s != ".") {
+            Some(sub) => {
+                validate_payload_path(sub)?;
+                let mut cur = root_dir;
+                for part in sub.split('/') {
+                    cur = openat_dir(&cur, part)?;
+                }
+                let sub_depth = sub.split('/').count();
+                (cur, sub.trim_matches('/').to_owned(), sub_depth)
             }
-            cur
-        }
-        None => root_dir,
-    };
+            None => (root_dir, String::new(), 0),
+        };
     let mut bundles = Vec::new();
     let mut seen_ids: BTreeMap<String, String> = BTreeMap::new();
 
@@ -798,8 +867,8 @@ pub fn scan_local_registry_at(
 
     walk_registry(
         &scan_dir,
-        "",
-        0,
+        &initial_prefix,
+        initial_depth,
         &observed_git_head,
         &mut bundles,
         &mut seen_ids,
@@ -1283,11 +1352,15 @@ fn fetch_commit_objects(
             Some(&repo.path),
             64,
         )
-        .map_err(|_| {
-            BundleError::new(
-                "bundle_not_found",
-                format!("subpath {sub} not found in Git commit {commit}"),
-            )
+        .map_err(|e| {
+            if matches!(e.code, "git_timeout" | "git_unavailable") {
+                e
+            } else {
+                BundleError::new(
+                    "bundle_not_found",
+                    format!("subpath {sub} not found in Git commit {commit}"),
+                )
+            }
         })?;
         if std::str::from_utf8(&tree_type).map(str::trim) != Ok("tree") {
             return Err(BundleError::new(
@@ -1616,20 +1689,26 @@ fn scan_git_objects(
             ));
         }
         if rel == "bundle.yaml" {
-            bundle_dirs.push(prefix.trim_end_matches('/').to_owned());
-        } else if let Some(dir) = rel.strip_suffix("/bundle.yaml") {
-            let dir_depth = dir.split('/').count();
-            if dir_depth > MAX_TRAVERSAL_DEPTH {
+            let full_dir = prefix.trim_end_matches('/').to_owned();
+            if !full_dir.is_empty() && full_dir.split('/').count() > MAX_TRAVERSAL_DEPTH {
                 return Err(BundleError::new(
                     "registry_depth_exceeded",
-                    format!("bundle directory exceeds depth {MAX_TRAVERSAL_DEPTH}: {dir}"),
+                    format!("bundle directory exceeds depth {MAX_TRAVERSAL_DEPTH}: {full_dir}"),
                 ));
             }
+            bundle_dirs.push(full_dir);
+        } else if let Some(dir) = rel.strip_suffix("/bundle.yaml") {
             let full_dir = if prefix.is_empty() {
                 dir.to_owned()
             } else {
                 format!("{prefix}{dir}")
             };
+            if full_dir.split('/').count() > MAX_TRAVERSAL_DEPTH {
+                return Err(BundleError::new(
+                    "registry_depth_exceeded",
+                    format!("bundle directory exceeds depth {MAX_TRAVERSAL_DEPTH}: {full_dir}"),
+                ));
+            }
             bundle_dirs.push(full_dir);
         }
     }

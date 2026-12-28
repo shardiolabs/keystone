@@ -1453,6 +1453,7 @@ fn job_value(
             value["registration_command"] = json!(format!(
                 "keystone engine add {quoted} --name {registration_name}"
             ));
+            value["registration_path"] = json!(path);
             value["registration_name"] = json!(registration_name);
             value["registration_command_scope"] = json!("installation_host");
             value["registration_instructions"] = json!("Run on the installation host with the installation role's UID and matching HOME, XDG_DATA_HOME, state directory and role configuration; do not switch to an administrator's identity or environment with bare sudo. engine add has no remote --host option. Registration and approval require separate confirmation; this suggested name is not reserved.");

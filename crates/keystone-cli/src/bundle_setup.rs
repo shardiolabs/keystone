@@ -5,12 +5,14 @@
 //! `POST /bundles/{id}/install`, `GET /operations/{id}`, `engine add`, and
 //! `POST /bundles/{id}/deploy`) in one terminal session while strictly
 //! preserving the three separate confirmation gates:
-//! 1. Engine installation (plain-English standard-mode risk disclosure + typed
-//!    `<engine>:<bundle_id>` phrase bound to the server preview digest).
+//! 1. Engine installation (full install plan display + plain-English
+//!    standard-mode risk disclosure + typed `<engine>:<bundle_id>` phrase bound
+//!    to the server preview digest).
 //! 2. Engine registration and explicit approval of any derived options, paths,
 //!    environment variables, or remote code.
 //! 3. Managed deployment creation bound to a fresh `deploy_digest`.
 
+use std::fmt::Write as _;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -25,7 +27,10 @@ use crate::client::RoleClient;
 use crate::grammar::{Command, DriftChoice};
 use crate::output::{terminal_text, StructuredError};
 
-const INSTALL_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const DEFAULT_INSTALL_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_TRANSIENT_POLL_ERRORS: u32 = 5;
+const DEFAULT_POLL_DEADLINE_SECS: u64 = 2 * 3600;
+const POLL_DEADLINE_MARGIN_SECS: u64 = 600;
 
 pub struct SetupOptions<'a> {
     pub selector: &'a str,
@@ -48,15 +53,23 @@ fn err(code: &'static str, message: impl Into<String>) -> StructuredError {
     }
 }
 
+/// POSIX single-quote shell escaping for copy-paste commands.
+fn shell_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
 pub async fn execute(
     opts: &SetupOptions<'_>,
     config: Option<&Path>,
     state_dir: &Path,
 ) -> Result<Value, StructuredError> {
     let stdin = std::io::stdin();
-    let is_tty = stdin.is_terminal();
+    let stderr = std::io::stderr();
+    // Match `engine install` confirmation gate: both stdin and stderr must be terminals
+    // so disclosures and prompts are never hidden behind a redirected stderr.
+    let is_tty = stdin.is_terminal() && stderr.is_terminal();
     let mut input = stdin.lock();
-    let mut output = std::io::stderr();
+    let mut output = stderr;
     execute_with_io(opts, config, state_dir, is_tty, &mut input, &mut output).await
 }
 
@@ -71,15 +84,36 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
     if !is_tty {
         return Err(err(
             "interactive_terminal_required",
-            "keystone bundle setup requires an interactive terminal. For non-interactive scripts, run `keystone bundle add`, `keystone bundle plan`, `keystone engine install --bundle ... --confirm <DIGEST>`, `keystone engine add`, and `keystone bundle deploy --confirm <DIGEST>`.",
+            "keystone bundle setup requires an interactive terminal (stdin and stderr). For non-interactive scripts, run `keystone bundle add`, `keystone bundle plan`, `keystone engine install --bundle ... --confirm <DIGEST>`, `keystone engine add`, and `keystone bundle deploy --confirm <DIGEST>`.",
         ));
     }
 
     let api = RoleClient::with_timeout(state_dir, config, Duration::from_secs(120))?;
+    execute_with_client_and_io(
+        &api,
+        opts,
+        config,
+        state_dir,
+        DEFAULT_INSTALL_POLL_INTERVAL,
+        input,
+        output,
+    )
+    .await
+}
+
+async fn execute_with_client_and_io<R: BufRead, W: Write>(
+    api: &RoleClient,
+    opts: &SetupOptions<'_>,
+    config: Option<&Path>,
+    state_dir: &Path,
+    poll_interval: Duration,
+    input: &mut R,
+    output: &mut W,
+) -> Result<Value, StructuredError> {
     let host_name = opts.host.unwrap_or("standalone");
 
     // Step 0: Import the bundle or resolve an already-imported bundle ID.
-    let bundle_id = resolve_or_import_bundle(&api, state_dir, opts, input, output).await?;
+    let bundle_id = resolve_or_import_bundle(api, state_dir, opts, input, output).await?;
 
     // Inspect the imported bundle to enumerate variants and approvals.
     let seg = encode_segment(&bundle_id);
@@ -125,7 +159,7 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
     let mut active_engine: Option<String> = opts.engine.map(ToOwned::to_owned);
     let mut activate = opts.activate;
     let mut plan_resp = request_plan(
-        &api,
+        api,
         &seg,
         host_name,
         &variant_id,
@@ -149,15 +183,33 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
                 .map(ToOwned::to_owned)
                 .or_else(|| active_engine.clone())
                 .ok_or_else(|| err("internal", "Plan matched an engine without a profile name"))?;
-            if match_status == "manual_binding" {
-                if let Some(warn) = plan_resp
-                    .pointer("/plan/engine_match/warning")
-                    .and_then(Value::as_str)
-                {
-                    let _ = writeln!(output, "Note: {}", terminal_text(warn));
-                }
-            }
             active_engine = Some(profile);
+        }
+        "not_applicable" => {
+            let choice = prompt_line(
+                input,
+                output,
+                &format!(
+                    "This variant declares no bundle engine spec. Bind an existing profile on {} [e], or cancel [c]? [e/c]: ",
+                    terminal_text(host_name)
+                ),
+            )?;
+            if !choice.eq_ignore_ascii_case("e") {
+                return Err(err("declined", "Bundle setup cancelled"));
+            }
+            let chosen = prompt_existing_profile(
+                api,
+                &seg,
+                host_name,
+                &variant_id,
+                opts.name,
+                activate,
+                input,
+                output,
+                &mut plan_resp,
+            )
+            .await?;
+            active_engine = Some(chosen);
         }
         _ => {
             let choice = prompt_line(
@@ -170,60 +222,58 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
             )?;
             match choice.to_ascii_lowercase().as_str() {
                 "e" => {
-                    let chosen = prompt_line(
-                        input,
-                        output,
-                        &format!(
-                            "Existing engine profile name on {}: ",
-                            terminal_text(host_name)
-                        ),
-                    )?;
-                    if chosen.is_empty() {
-                        return Err(err("confirmation_required", "Bundle setup cancelled"));
-                    }
-                    active_engine = Some(chosen);
-                    plan_resp = request_plan(
-                        &api,
+                    let chosen = prompt_existing_profile(
+                        api,
                         &seg,
                         host_name,
                         &variant_id,
-                        active_engine.as_deref(),
                         opts.name,
                         activate,
+                        input,
+                        output,
+                        &mut plan_resp,
                     )
                     .await?;
-                    print_plan_summary(&plan_resp["plan"], output);
-                    let new_status = plan_resp
-                        .pointer("/plan/engine_match/status")
-                        .and_then(Value::as_str)
-                        .unwrap_or("missing");
-                    if new_status == "missing" {
-                        return Err(err(
-                            "profile_not_published",
-                            format!(
-                                "Engine profile {} was not found on host {host_name}",
-                                active_engine.as_deref().unwrap_or("<unknown>")
-                            ),
-                        ));
-                    }
+                    active_engine = Some(chosen);
                 }
                 "i" => {
-                    // Gate 1 (ADR 0044 §3): preview + plain-English disclosure + typed `<engine>:<bundle_id>`.
-                    let (installed_path, suggested_name, engine_family) =
-                        run_engine_install_gate(&api, &seg, host_name, &variant_id, input, output)
-                            .await?;
+                    // Gate 1 (ADR 0044 §3): full preview + plain-English disclosure + typed `<engine>:<bundle_id>`.
+                    let (installed_path, suggested_name, engine_family) = run_engine_install_gate(
+                        api,
+                        &seg,
+                        host_name,
+                        &variant_id,
+                        poll_interval,
+                        input,
+                        output,
+                    )
+                    .await?;
 
                     // Gate 2 (ADR 0018 / ADR 0045 §4): separate registration & approvals.
                     let derived = extract_derived_approvals(&detail, &variant_id);
                     if !is_local_standalone(state_dir, config, host_name) {
                         let cmd =
                             format_engine_add_command(&installed_path, &suggested_name, &derived);
+                        let deploy_hint = format!(
+                            "keystone bundle plan {} --host {} --variant {} --engine {}{}",
+                            shell_quote(&bundle_id),
+                            shell_quote(host_name),
+                            shell_quote(&variant_id),
+                            shell_quote(&suggested_name),
+                            if activate { " --activate" } else { "" }
+                        );
                         let _ = writeln!(
                             output,
-                            "\nEngine installed on remote host {}. Register and approve it directly on that host, then deploy:",
+                            "\nEngine installed on remote host {}. Deployment and activation have NOT been started.",
                             terminal_text(host_name)
                         );
-                        let _ = writeln!(output, "  {cmd}");
+                        let _ = writeln!(
+                            output,
+                            "Register and approve the engine on that host first:"
+                        );
+                        let _ = writeln!(output, "  {}", terminal_text(&cmd));
+                        let _ = writeln!(output, "Then plan and deploy from here:");
+                        let _ = writeln!(output, "  {}", terminal_text(&deploy_hint));
                         return Ok(json!({
                             "status": "awaiting_host_registration",
                             "bundle_id": bundle_id,
@@ -231,6 +281,9 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
                             "host": host_name,
                             "installed_path": installed_path,
                             "registration_command": cmd,
+                            "next_plan_command": deploy_hint,
+                            "deployed": false,
+                            "activated": false,
                         }));
                     }
 
@@ -250,7 +303,7 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
                     // Re-plan against the newly registered profile so deploy_digest
                     // binds its measured fingerprint and policy revision.
                     plan_resp = request_plan(
-                        &api,
+                        api,
                         &seg,
                         host_name,
                         &variant_id,
@@ -262,7 +315,7 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
                     print_plan_summary(&plan_resp["plan"], output);
                 }
                 _ => {
-                    return Err(err("confirmation_required", "Bundle setup cancelled"));
+                    return Err(err("declined", "Bundle setup cancelled"));
                 }
             }
         }
@@ -275,18 +328,18 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
         )
     })?;
 
-    // Step 3 (Gate 3 — ADR 0045 §4): confirm activation preference and deploy.
+    // Step 3 (Gate 3 — ADR 0045 §4): confirm activation preference (default No) and deploy.
     if !activate {
         let act_answer = prompt_line(
             input,
             output,
-            "Activate deployment immediately after creating? [Y/n]: ",
+            "Activate deployment immediately after creating (starts engine on GPU)? [y/N]: ",
         )?;
         let low = act_answer.to_ascii_lowercase();
-        if low.is_empty() || low == "y" || low == "yes" {
+        if low == "y" || low == "yes" {
             activate = true;
             plan_resp = request_plan(
-                &api,
+                api,
                 &seg,
                 host_name,
                 &variant_id,
@@ -298,15 +351,13 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
         }
     }
 
-    let deploy_digest_raw = plan_resp
-        .pointer("/plan/deploy_digest")
-        .and_then(Value::as_str)
-        .ok_or_else(|| {
-            err(
-                "confirmation_required",
-                "Plan did not produce a deploy_digest; verify the engine profile is registered and healthy",
-            )
-        })?;
+    let plan = &plan_resp["plan"];
+    let deploy_digest_raw = plan["deploy_digest"].as_str().ok_or_else(|| {
+        err(
+            "confirmation_required",
+            "Plan did not produce a deploy_digest; verify the engine profile is registered and healthy",
+        )
+    })?;
     let deploy_digest = normalize_confirmation_digest(deploy_digest_raw).ok_or_else(|| {
         err(
             "internal",
@@ -314,22 +365,22 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
         )
     })?;
 
-    let _ = writeln!(output, "\nDeployment confirmation (Step 3 of 3):");
-    let _ = writeln!(output, "  Bundle         {}", terminal_text(&bundle_id));
-    let _ = writeln!(output, "  Variant        {}", terminal_text(&variant_id));
-    let _ = writeln!(output, "  Host           {}", terminal_text(host_name));
-    let _ = writeln!(output, "  Engine         {}", terminal_text(&engine_name));
-    let _ = writeln!(
+    print_deploy_confirmation_summary(
+        plan,
+        &bundle_id,
+        &variant_id,
+        host_name,
+        &engine_name,
+        opts.name,
+        activate,
+        deploy_digest.as_ref(),
         output,
-        "  Activate       {}",
-        if activate { "yes" } else { "no (stopped)" }
     );
-    let _ = writeln!(output, "  Deploy digest  {}", deploy_digest.as_ref());
 
     let confirm_deploy = prompt_line(input, output, "Create this deployment? [y/N]: ")?;
     let low = confirm_deploy.to_ascii_lowercase();
     if low != "y" && low != "yes" {
-        return Err(err("confirmation_required", "Bundle deployment cancelled"));
+        return Err(err("declined", "Bundle deployment cancelled"));
     }
 
     let mut result = api
@@ -374,13 +425,67 @@ pub async fn execute_with_io<R: BufRead, W: Write>(
             let _ = writeln!(output, "Waiting for deployment {dep_id} to become ready...");
             let waited =
                 crate::client::wait_for_activation(state_dir, config, &dep_id, &op_id, deadline_ms)
-                    .await?;
+                    .await
+                    .map_err(|mut failure| {
+                        let _ = write!(
+                            &mut failure.message,
+                            "; deployment {dep_id} was created and still exists; activation did not complete. Inspect it with `keystone status deployment {dep_id}`; retry with `keystone start deployment {dep_id} --wait`; or remove it with `keystone delete deployment {dep_id} --stop`. Accepted work is not cancelled, and deletion still requires verified cleanup"
+                        );
+                        failure
+                    })?;
             result["activation"]["state"] = json!("succeeded");
             result["deployment"] = waited["deployment"].clone();
         }
     }
 
     Ok(result)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prompt_existing_profile<R: BufRead, W: Write>(
+    api: &RoleClient,
+    encoded_bundle_id: &str,
+    host_name: &str,
+    variant_id: &str,
+    deployment_name: Option<&str>,
+    activate: bool,
+    input: &mut R,
+    output: &mut W,
+    plan_resp: &mut Value,
+) -> Result<String, StructuredError> {
+    let chosen = prompt_line(
+        input,
+        output,
+        &format!(
+            "Existing engine profile name on {}: ",
+            terminal_text(host_name)
+        ),
+    )?;
+    if chosen.is_empty() {
+        return Err(err("declined", "Bundle setup cancelled"));
+    }
+    *plan_resp = request_plan(
+        api,
+        encoded_bundle_id,
+        host_name,
+        variant_id,
+        Some(&chosen),
+        deployment_name,
+        activate,
+    )
+    .await?;
+    print_plan_summary(&plan_resp["plan"], output);
+    let new_status = plan_resp
+        .pointer("/plan/engine_match/status")
+        .and_then(Value::as_str)
+        .unwrap_or("missing");
+    if new_status == "missing" {
+        return Err(err(
+            "profile_not_published",
+            format!("Engine profile {chosen} was not found on host {host_name}"),
+        ));
+    }
+    Ok(chosen)
 }
 
 async fn resolve_or_import_bundle<R: BufRead, W: Write>(
@@ -411,17 +516,22 @@ async fn resolve_or_import_bundle<R: BufRead, W: Write>(
                 Ok(id)
             }
             Err(e) if e.code == "bundle_already_imported" && !opts.replace => {
-                let existing_id = guess_imported_id(api, &parsed).await?;
+                let (existing_id, existing_digest, existing_source) =
+                    find_existing_imported(api, &parsed).await?;
+                let _ = writeln!(
+                    output,
+                    "Bundle {} is already imported (digest {}, source {}).",
+                    terminal_text(&existing_id),
+                    terminal_text(&existing_digest),
+                    terminal_text(&existing_source)
+                );
                 let answer = prompt_line(
-                        input,
-                        output,
-                        &format!(
-                            "Bundle {} is already imported. Use existing snapshot [u], replace from source [r], or cancel [c]? [u/r/c]: ",
-                            terminal_text(&existing_id)
-                        ),
-                    )?;
+                    input,
+                    output,
+                    "Use existing snapshot [u], replace from source [r], or cancel [c]? [u/r/c]: ",
+                )?;
                 match answer.to_ascii_lowercase().as_str() {
-                    "u" | "" => Ok(existing_id),
+                    "u" => Ok(existing_id),
                     "r" => {
                         let resp = import_bundle_selector(api, state_dir, &parsed, true).await?;
                         let id = resp
@@ -429,55 +539,81 @@ async fn resolve_or_import_bundle<R: BufRead, W: Write>(
                             .and_then(Value::as_str)
                             .unwrap_or(&existing_id)
                             .to_owned();
+                        let new_digest = resp
+                            .pointer("/bundle/bundle_digest")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
                         let _ = writeln!(
                             output,
-                            "Replaced imported snapshot for {}",
-                            terminal_text(&id)
+                            "Replaced imported snapshot for {} ({})",
+                            terminal_text(&id),
+                            terminal_text(new_digest)
                         );
                         Ok(id)
                     }
-                    _ => Err(err("confirmation_required", "Bundle setup cancelled")),
+                    _ => Err(err("declined", "Bundle setup cancelled")),
+                }
+            }
+            // A `publisher/slug` imported bundle ID parses as `Registry { registry: publisher, bundle_id: slug }`.
+            // Fall back to checking whether it names an already-imported bundle before failing.
+            Err(e)
+                if matches!(e.code, "not_found" | "bundle_not_found")
+                    && matches!(parsed, BundleSelector::Registry { .. })
+                    && opts.reference.is_none()
+                    && opts.path.is_none()
+                    && validate_bundle_id(opts.selector).is_ok() =>
+            {
+                if let Ok(id) = lookup_imported_bundle_id(api, opts.selector).await {
+                    Ok(id)
+                } else {
+                    Err(e)
                 }
             }
             Err(e) => Err(e),
         },
         Err(_) if opts.reference.is_none() && opts.path.is_none() => {
             validate_bundle_id(opts.selector).map_err(|e| err(e.code, e.message))?;
-            let seg = encode_segment(opts.selector);
-            let show = api
-                .request(Method::GET, &format!("/bundles/{seg}"), None)
-                .await?;
-            if show["imported"].as_bool() != Some(true) {
-                return Err(err(
-                    "bundle_not_found",
-                    format!(
-                        "Bundle {} is not imported; pass REGISTRY/ID, a Git URL, or ./path to import it",
-                        opts.selector
-                    ),
-                ));
-            }
-            Ok(opts.selector.to_owned())
+            lookup_imported_bundle_id(api, opts.selector).await
         }
         Err(e) => Err(err(e.code, e.message)),
     }
 }
 
-async fn guess_imported_id(
+async fn lookup_imported_bundle_id(
+    api: &RoleClient,
+    bundle_id: &str,
+) -> Result<String, StructuredError> {
+    let seg = encode_segment(bundle_id);
+    let show = api
+        .request(Method::GET, &format!("/bundles/{seg}"), None)
+        .await?;
+    if show["imported"].as_bool() != Some(true) {
+        return Err(err(
+            "bundle_not_found",
+            format!(
+                "Bundle {bundle_id} is not imported; pass REGISTRY/ID, a Git URL, or ./path to import it"
+            ),
+        ));
+    }
+    Ok(bundle_id.to_owned())
+}
+
+async fn find_existing_imported(
     api: &RoleClient,
     selector: &BundleSelector,
-) -> Result<String, StructuredError> {
-    match selector {
-        BundleSelector::Registry { bundle_id, .. } => Ok(bundle_id.clone()),
+) -> Result<(String, String, String), StructuredError> {
+    let list = api.request(Method::GET, "/bundles", None).await?;
+    let imported = list["imported"].as_array();
+    let candidate_id = match selector {
+        BundleSelector::Registry { bundle_id, .. } => Some(bundle_id.clone()),
         BundleSelector::LocalPath(dir) => {
             let (_, verified) = keystone_agent::bundles::read_local_bundle(dir)
                 .map_err(|e| err(e.code, e.message))?;
-            Ok(verified.manifest.id)
+            Some(verified.manifest.id)
         }
         BundleSelector::Git { url, path, .. } => {
-            let list = api.request(Method::GET, "/bundles", None).await?;
             let target_path = path.as_deref().unwrap_or("");
-            if let Some(found) = list["imported"]
-                .as_array()
+            imported
                 .into_iter()
                 .flatten()
                 .find(|b| {
@@ -486,15 +622,38 @@ async fn guess_imported_id(
                         && src["path"].as_str().unwrap_or("") == target_path
                 })
                 .and_then(|b| b["id"].as_str())
-            {
-                return Ok(found.to_owned());
-            }
-            Err(err(
-                "bundle_already_imported",
-                "Bundle is already imported; re-run with --replace or pass its imported bundle ID directly",
-            ))
+                .map(ToOwned::to_owned)
         }
-    }
+    };
+    let Some(id) = candidate_id else {
+        return Err(err(
+            "bundle_already_imported",
+            "Bundle is already imported; re-run with --replace or pass its imported bundle ID directly",
+        ));
+    };
+    let found = imported
+        .into_iter()
+        .flatten()
+        .find(|b| b["id"].as_str() == Some(id.as_str()));
+    let digest = found
+        .and_then(|b| b["bundle_digest"].as_str())
+        .unwrap_or("unknown")
+        .to_owned();
+    let source = found
+        .and_then(|b| b["source"].as_object())
+        .map(|src| {
+            if let Some(repo) = src.get("repository").and_then(Value::as_str) {
+                let commit = src.get("commit").and_then(Value::as_str).unwrap_or("-");
+                format!("git {repo}@{commit}")
+            } else {
+                src.get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("local")
+                    .to_owned()
+            }
+        })
+        .unwrap_or_else(|| "imported".to_owned());
+    Ok((id, digest, source))
 }
 
 fn choose_variant<R: BufRead, W: Write>(
@@ -585,6 +744,18 @@ fn print_plan_summary<W: Write>(plan: &Value, output: &mut W) {
         terminal_text(plan["bundle_id"].as_str().unwrap_or("-")),
         terminal_text(plan["publisher_claim"].as_str().unwrap_or("-"))
     );
+    if let Some(lic_b) = plan.pointer("/license/bundle").and_then(Value::as_str) {
+        let lic_m = plan
+            .pointer("/license/model")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let _ = writeln!(
+            output,
+            "  License      bundle={}, model={}",
+            terminal_text(lic_b),
+            terminal_text(lic_m)
+        );
+    }
     let _ = writeln!(
         output,
         "  Host         {}",
@@ -599,6 +770,18 @@ fn print_plan_summary<W: Write>(plan: &Value, output: &mut W) {
                 .unwrap_or("-")
         )
     );
+    if let Some(model) = plan
+        .pointer("/variant/normalized_model_source")
+        .and_then(Value::as_str)
+    {
+        let _ = writeln!(output, "  Model        {}", terminal_text(model));
+    }
+    if let Some(draft) = plan
+        .pointer("/variant/normalized_draft_source")
+        .and_then(Value::as_str)
+    {
+        let _ = writeln!(output, "  Draft        {}", terminal_text(draft));
+    }
     let _ = writeln!(
         output,
         "  Engine       {} (provenance: {})",
@@ -613,6 +796,12 @@ fn print_plan_summary<W: Write>(plan: &Value, output: &mut W) {
                 .unwrap_or("-")
         )
     );
+    if let Some(warn) = plan
+        .pointer("/engine_match/warning")
+        .and_then(Value::as_str)
+    {
+        let _ = writeln!(output, "  Warning      {}", terminal_text(warn));
+    }
     let fit = plan
         .pointer("/fit/verdict")
         .and_then(Value::as_str)
@@ -628,6 +817,174 @@ fn print_plan_summary<W: Write>(plan: &Value, output: &mut W) {
         terminal_text(fit),
         fit_reason
     );
+    print_approval_warnings(plan, output);
+}
+
+fn print_approval_warnings<W: Write>(plan: &Value, output: &mut W) {
+    if let Some(missing) = plan.pointer("/approvals/missing_on_selected_profile") {
+        let missing_summary = format_approval_object(missing);
+        if let Some(s) = missing_summary {
+            let _ = writeln!(
+                output,
+                "  Warning      Missing approvals on selected engine profile: {}",
+                terminal_text(&s)
+            );
+        }
+    }
+    if let Some(mismatches) = plan.pointer("/approvals/declaration_mismatches") {
+        let mismatch_summary = format_mismatch_object(mismatches);
+        if let Some(s) = mismatch_summary {
+            let _ = writeln!(
+                output,
+                "  Warning      Bundle declaration mismatches (undeclared in bundle.yaml): {}",
+                terminal_text(&s)
+            );
+        }
+    }
+}
+
+fn format_approval_object(obj: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    for (key, label) in [("options", "options"), ("paths", "paths"), ("env", "env")] {
+        let vals: Vec<&str> = obj[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !vals.is_empty() {
+            parts.push(format!("{label}=[{}]", vals.join(", ")));
+        }
+    }
+    if obj["remote_code"].as_bool() == Some(true) {
+        parts.push("remote_code=true".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+fn format_mismatch_object(obj: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    for (key, label) in [
+        ("undeclared_options", "options"),
+        ("undeclared_paths", "paths"),
+        ("undeclared_env", "env"),
+    ] {
+        let vals: Vec<&str> = obj[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        if !vals.is_empty() {
+            parts.push(format!("{label}=[{}]", vals.join(", ")));
+        }
+    }
+    if obj["undeclared_remote_code"].as_bool() == Some(true) {
+        parts.push("remote_code=true".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_deploy_confirmation_summary<W: Write>(
+    plan: &Value,
+    bundle_id: &str,
+    variant_id: &str,
+    host_name: &str,
+    engine_name: &str,
+    deployment_name: Option<&str>,
+    activate: bool,
+    deploy_digest: &str,
+    output: &mut W,
+) {
+    let _ = writeln!(output, "\nDeployment confirmation (Step 3 of 3):");
+    let _ = writeln!(output, "  Bundle         {}", terminal_text(bundle_id));
+    let _ = writeln!(output, "  Variant        {}", terminal_text(variant_id));
+    let _ = writeln!(output, "  Host           {}", terminal_text(host_name));
+    let _ = writeln!(output, "  Engine         {}", terminal_text(engine_name));
+    if let Some(name) = deployment_name {
+        let _ = writeln!(output, "  Deployment     {}", terminal_text(name));
+    }
+    if let Some(model) = plan
+        .pointer("/variant/normalized_model_source")
+        .and_then(Value::as_str)
+    {
+        let _ = writeln!(output, "  Model          {}", terminal_text(model));
+    }
+    if let Some(lic_b) = plan.pointer("/license/bundle").and_then(Value::as_str) {
+        let lic_m = plan
+            .pointer("/license/model")
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        let _ = writeln!(
+            output,
+            "  License        bundle={}, model={}",
+            terminal_text(lic_b),
+            terminal_text(lic_m)
+        );
+    }
+    let fit = plan
+        .pointer("/fit/verdict")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let fit_reason = plan
+        .pointer("/fit/reason")
+        .and_then(Value::as_str)
+        .map(|r| format!(" ({})", terminal_text(r)))
+        .unwrap_or_default();
+    let _ = writeln!(
+        output,
+        "  Fit            {}{}",
+        terminal_text(fit),
+        fit_reason
+    );
+    if fit == "does_not_fit" {
+        let _ = writeln!(
+            output,
+            "  WARNING        Fit verdict is does_not_fit; activation may be refused for insufficient resources."
+        );
+    }
+    if let Some(warn) = plan
+        .pointer("/engine_match/warning")
+        .and_then(Value::as_str)
+    {
+        let _ = writeln!(output, "  WARNING        {}", terminal_text(warn));
+    }
+    print_approval_warnings(plan, output);
+    let _ = writeln!(
+        output,
+        "  Activate       {}",
+        if activate { "yes" } else { "no (stopped)" }
+    );
+    let _ = writeln!(output, "  Deploy digest  {}", terminal_text(deploy_digest));
+}
+
+fn render_full_install_plan<W: Write>(preview: &Value, output: &mut W) {
+    let _ = writeln!(output, "\nEngine installation preview (Step 1 of 3):");
+    if let Some(src) = preview["source_summary"].as_str() {
+        let _ = writeln!(output, "  Source         {}", terminal_text(src));
+    }
+    if let Some(pub_claim) = preview["publisher_claim"].as_str() {
+        let _ = writeln!(
+            output,
+            "  Publisher      {} (unsigned)",
+            terminal_text(pub_claim)
+        );
+    }
+    if let Some(digest) = preview["digest"].as_str() {
+        let _ = writeln!(output, "  Plan digest    {}", terminal_text(digest));
+    }
+    let plan = &preview["plan"];
+    if let Some(fields) = plan.as_object() {
+        for (key, val) in fields {
+            let _ = writeln!(
+                output,
+                "  {:<14} {}",
+                terminal_text(key),
+                terminal_text(val.to_string())
+            );
+        }
+    }
 }
 
 async fn run_engine_install_gate<R: BufRead, W: Write>(
@@ -635,6 +992,7 @@ async fn run_engine_install_gate<R: BufRead, W: Write>(
     encoded_bundle_id: &str,
     host: &str,
     variant: &str,
+    poll_interval: Duration,
     input: &mut R,
     output: &mut W,
 ) -> Result<(PathBuf, String, String), StructuredError> {
@@ -659,28 +1017,10 @@ async fn run_engine_install_gate<R: BufRead, W: Write>(
         .as_str()
         .ok_or_else(|| err("internal", "Install preview missing confirm_phrase"))?;
     let engine_family = preview["engine"].as_str().unwrap_or("engine").to_owned();
-    let backend = preview
-        .pointer("/plan/spec/build/backend")
-        .and_then(Value::as_str)
-        .unwrap_or("cmake")
-        .to_owned();
 
-    let _ = writeln!(output, "\nEngine installation preview (Step 1 of 3):");
-    let _ = writeln!(output, "  Engine       {}", terminal_text(&engine_family));
-    let _ = writeln!(
-        output,
-        "  Mode         {}",
-        terminal_text(
-            preview
-                .pointer("/plan/mode")
-                .and_then(Value::as_str)
-                .unwrap_or("standard")
-        )
-    );
-    if let Some(dest) = preview.pointer("/plan/destination").and_then(Value::as_str) {
-        let _ = writeln!(output, "  Destination  {}", terminal_text(dest));
-    }
-    let _ = writeln!(output, "  Plan digest  {}", terminal_text(&digest));
+    // Render every install plan field (downloads, invocations, patches, limits,
+    // warnings, network_during_build, memory_enforcement) BEFORE asking for consent.
+    render_full_install_plan(&preview, output);
 
     // Preserves ADR 0044 §3: requires exact typed `<engine>:<bundle_id>` phrase.
     crate::engine::confirm_bundle_install_io(
@@ -720,17 +1060,62 @@ async fn run_engine_install_gate<R: BufRead, W: Write>(
         terminal_text(&op_id)
     );
 
+    let limit_secs = preview
+        .pointer("/plan/limits/timeout")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_POLL_DEADLINE_SECS);
+    let deadline = tokio::time::Instant::now()
+        + Duration::from_secs(limit_secs.saturating_add(POLL_DEADLINE_MARGIN_SECS));
+
     let encoded_op = encode_segment(&op_id);
     let encoded_host = encode_segment(host);
     let mut last_state = String::new();
+    let mut consecutive_poll_errors: u32 = 0;
+
     let terminal = loop {
-        let status = api
+        if tokio::time::Instant::now() >= deadline {
+            return Err(err(
+                "engine_install_failed",
+                format!(
+                    "Timed out waiting for installation operation {op_id}; it may still be running on host {host}. Inspect with `keystone engine install status {op_id} --host {host}` (do not start a second build)."
+                ),
+            ));
+        }
+        let status = match api
             .request(
                 Method::GET,
                 &format!("/operations/{encoded_op}?host={encoded_host}"),
                 None,
             )
-            .await?;
+            .await
+        {
+            Ok(s) => {
+                consecutive_poll_errors = 0;
+                s
+            }
+            Err(e) if consecutive_poll_errors < MAX_TRANSIENT_POLL_ERRORS => {
+                consecutive_poll_errors += 1;
+                let _ = writeln!(
+                    output,
+                    "  transient status poll error ({consecutive_poll_errors}/{MAX_TRANSIENT_POLL_ERRORS}): {} (retrying; operation {} continues on host {})",
+                    terminal_text(&e.message),
+                    terminal_text(&op_id),
+                    terminal_text(host)
+                );
+                tokio::time::sleep(poll_interval).await;
+                continue;
+            }
+            Err(e) => {
+                return Err(err(
+                    "engine_install_failed",
+                    format!(
+                        "Lost contact while polling installation operation {op_id} ({}): {}. The install may still be running; inspect with `keystone engine install status {op_id} --host {host}` rather than starting a second build.",
+                        e.code, e.message
+                    ),
+                ));
+            }
+        };
+
         let state = status["state"].as_str().unwrap_or("unknown").to_owned();
         if state != last_state {
             let _ = writeln!(output, "  install state: {}", terminal_text(&state));
@@ -750,21 +1135,40 @@ async fn run_engine_install_gate<R: BufRead, W: Write>(
                     ),
                 ));
             }
-            _ => {
-                tokio::time::sleep(INSTALL_POLL_INTERVAL).await;
+            "planned" | "downloading" | "building" | "pending" | "running" => {
+                tokio::time::sleep(poll_interval).await;
+            }
+            other => {
+                return Err(err(
+                    "engine_install_failed",
+                    format!(
+                        "Unrecognized installation state `{other}` for operation {op_id}. Inspect with `keystone engine install status {op_id} --host {host}`."
+                    ),
+                ));
             }
         }
     };
 
-    let dir = terminal["directory"]
-        .as_str()
-        .ok_or_else(|| err("internal", "Completed install status missing directory"))?;
-    let leaf = if backend == "python_wheel" {
-        "venv"
-    } else {
-        "prefix"
-    };
-    let installed_path = PathBuf::from(dir).join(leaf);
+    if terminal["registration_available"].as_bool() != Some(true) {
+        let reason = terminal["registration_unavailable_reason"]
+            .as_str()
+            .unwrap_or("completion_record_unavailable");
+        return Err(err(
+            "completion_record_unavailable",
+            format!(
+                "Installation {op_id} completed without verified registration evidence ({reason}). Inspect with `keystone engine install status {op_id} --host {host}`."
+            ),
+        ));
+    }
+    let reg_path = terminal["registration_path"].as_str().ok_or_else(|| {
+        err(
+            "completion_record_unavailable",
+            format!(
+                "Completed installation {op_id} did not provide a verified registration_path. Inspect with `keystone engine install status {op_id} --host {host}`."
+            ),
+        )
+    })?;
+    let installed_path = PathBuf::from(reg_path);
     let suggested_name = terminal["registration_name"]
         .as_str()
         .unwrap_or(&engine_family)
@@ -812,26 +1216,25 @@ fn extract_derived_approvals(detail: &Value, variant_id: &str) -> BundleApproval
 }
 
 fn format_engine_add_command(path: &Path, name: &str, approvals: &BundleApprovals) -> String {
-    let quoted_path = format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"));
     let mut parts = vec![
         "keystone".to_owned(),
         "engine".to_owned(),
         "add".to_owned(),
-        quoted_path,
+        shell_quote(&path.to_string_lossy()),
         "--name".to_owned(),
-        name.to_owned(),
+        shell_quote(name),
     ];
     for opt in &approvals.options {
         parts.push("--approve-option".to_owned());
-        parts.push(opt.clone());
+        parts.push(shell_quote(opt));
     }
     for p in &approvals.paths {
         parts.push("--approve-path".to_owned());
-        parts.push(p.to_string_lossy().into_owned());
+        parts.push(shell_quote(&p.to_string_lossy()));
     }
     for e in &approvals.env {
         parts.push("--approve-env".to_owned());
-        parts.push(e.clone());
+        parts.push(shell_quote(e));
     }
     if approvals.remote_code {
         parts.push("--allow-remote-code".to_owned());
@@ -856,29 +1259,39 @@ async fn run_local_registration_gate<R: BufRead, W: Write>(
         "  Installed path  {}",
         terminal_text(installed_path.to_string_lossy())
     );
+    let opts_text = if approvals.options.is_empty() {
+        "none".to_owned()
+    } else {
+        approvals
+            .options
+            .iter()
+            .map(|o| terminal_text(o.as_str()).into_owned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let paths_text = if approvals.paths.is_empty() {
+        "none".to_owned()
+    } else {
+        approvals
+            .paths
+            .iter()
+            .map(|p| terminal_text(p.to_string_lossy()).into_owned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let env_text = if approvals.env.is_empty() {
+        "none".to_owned()
+    } else {
+        approvals
+            .env
+            .iter()
+            .map(|e| terminal_text(e.as_str()).into_owned())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let _ = writeln!(
         output,
-        "  Approvals       options={}, paths={}, env={}, remote_code={}",
-        if approvals.options.is_empty() {
-            "none".to_owned()
-        } else {
-            approvals.options.join(", ")
-        },
-        if approvals.paths.is_empty() {
-            "none".to_owned()
-        } else {
-            approvals
-                .paths
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(", ")
-        },
-        if approvals.env.is_empty() {
-            "none".to_owned()
-        } else {
-            approvals.env.join(", ")
-        },
+        "  Approvals       options={opts_text}, paths={paths_text}, env={env_text}, remote_code={}",
         if approvals.remote_code { "yes" } else { "no" }
     );
     let default_name = if suggested_name.is_empty() {
@@ -907,7 +1320,7 @@ async fn run_local_registration_gate<R: BufRead, W: Write>(
     let low = consent.to_ascii_lowercase();
     if low != "y" && low != "yes" {
         return Err(err(
-            "confirmation_required",
+            "declined",
             "Engine registration cancelled; the installation remains on disk and can be registered later with `keystone engine add`",
         ));
     }
@@ -948,16 +1361,24 @@ fn prompt_line<R: BufRead, W: Write>(
     let _ = write!(output, "{prompt}");
     let _ = output.flush();
     let mut line = String::new();
-    input
+    let n = input
         .read_line(&mut line)
-        .map_err(|_| err("confirmation_required", "Could not read interactive input"))?;
+        .map_err(|_| err("declined", "Could not read interactive input"))?;
+    if n == 0 {
+        return Err(err("declined", "Input closed; bundle setup cancelled"));
+    }
     Ok(line.trim().to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
 
+    // T82: non-interactive execution is refused with guidance to explicit commands.
     #[tokio::test]
     async fn setup_refuses_non_interactive_terminal() {
         let dir = tempfile::tempdir().unwrap();
@@ -983,6 +1404,13 @@ mod tests {
     }
 
     #[test]
+    fn prompt_line_treats_eof_as_declined() {
+        let mut out = Vec::new();
+        let err = prompt_line(&mut &b""[..], &mut out, "Proceed? [y/N]: ").unwrap_err();
+        assert_eq!(err.code, "declined");
+    }
+
+    #[test]
     fn choose_variant_auto_selects_single_and_prompts_for_multiple() {
         let single = vec![json!({"id": "linux-x86_64", "management": "managed"})];
         let mut out = Vec::new();
@@ -997,24 +1425,326 @@ mod tests {
         assert_eq!(picked["id"], "v2");
     }
 
+    // T82: every argument in the remote registration handoff command is POSIX-quoted
+    // and hostile control escapes are sanitized when printed.
     #[test]
-    fn format_engine_add_command_includes_derived_approvals() {
+    fn format_engine_add_command_quotes_all_arguments_and_sanitizes() {
         let approvals = BundleApprovals {
-            options: vec!["--custom-opt".into()],
-            paths: vec![PathBuf::from("templates/chat.jinja")],
-            env: vec!["FOO".into()],
+            options: vec!["--opt;id".into()],
+            paths: vec![PathBuf::from("$(whoami)/chat's.jinja")],
+            env: vec!["FOO\u{1b}[31mBAR".into()],
             remote_code: true,
         };
         let cmd = format_engine_add_command(
             Path::new("/home/me/.local/share/keystone/engine-installs/01X/prefix"),
-            "llamacpp",
+            "engine;rm",
             &approvals,
         );
-        assert!(cmd.contains("keystone engine add"));
-        assert!(cmd.contains("--name llamacpp"));
-        assert!(cmd.contains("--approve-option --custom-opt"));
-        assert!(cmd.contains("--approve-path templates/chat.jinja"));
-        assert!(cmd.contains("--approve-env FOO"));
-        assert!(cmd.contains("--allow-remote-code"));
+        assert!(cmd.contains("--name 'engine;rm'"), "{cmd}");
+        assert!(cmd.contains("--approve-option '--opt;id'"), "{cmd}");
+        assert!(
+            cmd.contains("--approve-path '$(whoami)/chat'\\''s.jinja'"),
+            "{cmd}"
+        );
+        assert!(cmd.contains("--allow-remote-code"), "{cmd}");
+        let safe = terminal_text(&cmd);
+        assert!(!safe.contains('\u{1b}'));
+    }
+
+    // T82: end-to-end mock-server test of `bundle setup`:
+    // - resolves already-imported `publisher/slug` ID cleanly (M1)
+    // - renders full Gate 1 install plan + disclosure before typed `<engine>:<bundle_id>` (H2)
+    // - polls `planned -> building -> installed` and reads `registration_path` (H1, M6)
+    // - hands off remote host registration with quoted command and `deployed: false` (H3, L8)
+    #[tokio::test]
+    async fn setup_end_to_end_imported_publisher_slug_install_poll_and_remote_handoff() {
+        let poll_count = Arc::new(AtomicUsize::new(0));
+        let poll_counter = poll_count.clone();
+        let install_digest = format!("sha256:{}", "a".repeat(64));
+        let install_digest_resp = install_digest.clone();
+        let app = axum::Router::new()
+            .route(
+                "/management/v1/registries",
+                axum::routing::get(|| async { axum::Json(json!({"registries": []})) }),
+            )
+            .route(
+                "/management/v1/bundles/{id}",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "imported": true,
+                        "bundle": {
+                            "id": "shardio/demo",
+                            "manifest": {
+                                "variants": [{
+                                    "id": "linux-x86_64",
+                                    "management": "managed",
+                                    "hardware": {"os": "linux", "arch": "x86_64"}
+                                }]
+                            },
+                            "lock": {
+                                "variants": [{
+                                    "id": "linux-x86_64",
+                                    "derived_approvals": {
+                                        "options": ["--custom-opt"],
+                                        "paths": [],
+                                        "env": ["MY_ENV"],
+                                        "remote_code": false
+                                    }
+                                }]
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/management/v1/bundles/{id}/plan",
+                axum::routing::post(|| async {
+                    axum::Json(json!({
+                        "plan": {
+                            "bundle_id": "shardio/demo",
+                            "publisher_claim": "shardiolabs",
+                            "host": "gpu-box",
+                            "license": {"bundle": "Apache-2.0", "model": "MIT"},
+                            "variant": {
+                                "id": "linux-x86_64",
+                                "normalized_model_source": "org/model@0123"
+                            },
+                            "engine_match": {"status": "missing", "provenance": "none"},
+                            "fit": {"verdict": "unknown", "reason": "engine_not_installed"}
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/management/v1/bundles/{id}/install/preview",
+                axum::routing::post(move || {
+                    let digest = install_digest_resp.clone();
+                    async move {
+                        axum::Json(json!({
+                            "digest": digest,
+                            "engine": "llamacpp",
+                            "publisher_claim": "shardiolabs",
+                            "source_summary": "git https://github.com/shardiolabs/recipes@abc",
+                            "disclosure": "Standard mode runs build code as host user.",
+                            "confirm_phrase": "llamacpp:shardio/demo",
+                            "plan": {
+                                "mode": "standard",
+                                "destination": "/home/me/.local/share/keystone/engine-installs/01OP",
+                                "downloads": [{"origin": "https://github.com/ggml-org/llama.cpp.git"}],
+                                "invocations": [{"argv": ["cmake", "-S", "source"]}],
+                                "limits": {"timeout": 60},
+                                "network_during_build": true,
+                                "warnings": ["No enforced memory ceiling"]
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/management/v1/bundles/{id}/install",
+                axum::routing::post(|| async {
+                    axum::Json(json!({"operation_id": "01OP"}))
+                }),
+            )
+            .route(
+                "/management/v1/operations/01OP",
+                axum::routing::get(move || {
+                    let c = poll_counter.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        match c {
+                            0 => axum::Json(json!({"state": "planned"})),
+                            1 => axum::Json(json!({"state": "building"})),
+                            _ => axum::Json(json!({
+                                "state": "installed",
+                                "registration_available": true,
+                                "registration_path": "/home/me/.local/share/keystone/engine-installs/01OP/prefix",
+                                "registration_name": "engine-01op"
+                            })),
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api =
+            RoleClient::at(format!("http://{addr}/management/v1"), "test-token".into()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = SetupOptions {
+            selector: "shardio/demo",
+            reference: None,
+            path: None,
+            host: Some("gpu-box"),
+            variant: None,
+            engine: None,
+            name: None,
+            replace: false,
+            activate: false,
+            wait: false,
+        };
+        // Interactive answers: `i` (install), then exact typed phrase `llamacpp:shardio/demo`.
+        let mut input = std::io::Cursor::new(b"i\nllamacpp:shardio/demo\n");
+        let mut out = Vec::new();
+        let result = execute_with_client_and_io(
+            &api,
+            &opts,
+            None,
+            tmp.path(),
+            Duration::from_millis(1),
+            &mut input,
+            &mut out,
+        )
+        .await
+        .unwrap();
+
+        let rendered = String::from_utf8(out).unwrap();
+        // Gate 1 showed full plan details (downloads, invocations, warnings, disclosure) BEFORE prompt.
+        assert!(rendered.contains("downloads"), "{rendered}");
+        assert!(rendered.contains("invocations"), "{rendered}");
+        assert!(
+            rendered.contains("No enforced memory ceiling"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("install state: planned"), "{rendered}");
+        assert!(rendered.contains("install state: building"), "{rendered}");
+        assert!(rendered.contains("install state: installed"), "{rendered}");
+        // Remote handoff returned verified registration_path and quoted command.
+        assert_eq!(result["status"], "awaiting_host_registration");
+        assert_eq!(
+            result["installed_path"],
+            "/home/me/.local/share/keystone/engine-installs/01OP/prefix"
+        );
+        assert_eq!(result["deployed"], false);
+        assert!(result["registration_command"]
+            .as_str()
+            .unwrap()
+            .contains("--approve-option '--custom-opt'"));
+
+        server.abort();
+    }
+
+    // T82: end-to-end Gate 3 deploy test with matched profile + full decision summary (M4).
+    #[tokio::test]
+    async fn setup_end_to_end_matched_profile_displays_full_summary_and_deploys() {
+        let deploy_digest = format!("sha256:{}", "d".repeat(64));
+        let deploy_digest_plan = deploy_digest.clone();
+        let app = axum::Router::new()
+            .route(
+                "/management/v1/registries",
+                axum::routing::get(|| async { axum::Json(json!({"registries": []})) }),
+            )
+            .route(
+                "/management/v1/bundles/{id}",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "imported": true,
+                        "bundle": {
+                            "id": "shardio/demo",
+                            "manifest": {
+                                "variants": [{
+                                    "id": "linux-x86_64",
+                                    "management": "managed",
+                                    "hardware": {"os": "linux", "arch": "x86_64"}
+                                }]
+                            },
+                            "lock": {"variants": []}
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/management/v1/bundles/{id}/plan",
+                axum::routing::post(move || {
+                    let dd = deploy_digest_plan.clone();
+                    async move {
+                        axum::Json(json!({
+                            "plan": {
+                                "bundle_id": "shardio/demo",
+                                "publisher_claim": "shardiolabs",
+                                "host": "standalone",
+                                "license": {"bundle": "Apache-2.0", "model": "OpenMDW-1.1"},
+                                "variant": {
+                                    "id": "linux-x86_64",
+                                    "normalized_model_source": "0xref/model@abcd"
+                                },
+                                "engine_match": {
+                                    "status": "manual_binding",
+                                    "provenance": "unknown",
+                                    "profile": "llamacpp",
+                                    "warning": "Selected profile has no matching bundle install receipt; provenance is unknown."
+                                },
+                                "fit": {"verdict": "does_not_fit", "reason": "insufficient_device_memory"},
+                                "approvals": {
+                                    "missing_on_selected_profile": {"options": ["--foo"], "paths": [], "env": [], "remote_code": false},
+                                    "declaration_mismatches": {"undeclared_options": [], "undeclared_paths": [], "undeclared_env": ["X"], "undeclared_remote_code": false}
+                                },
+                                "deploy_digest": dd
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/management/v1/bundles/{id}/deploy",
+                axum::routing::post(|| async {
+                    axum::Json(json!({
+                        "bundle_id": "shardio/demo",
+                        "variant": "linux-x86_64",
+                        "host": "standalone",
+                        "engine": "llamacpp",
+                        "deployment_id": "01DEP",
+                        "revision": 1,
+                        "activated": false
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let api =
+            RoleClient::at(format!("http://{addr}/management/v1"), "test-token".into()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let opts = SetupOptions {
+            selector: "shardio/demo",
+            reference: None,
+            path: None,
+            host: None,
+            variant: None,
+            engine: Some("llamacpp"),
+            name: Some("my-dep"),
+            replace: false,
+            activate: false,
+            wait: false,
+        };
+        // Bare Enter on activate prompt defaults to NO (safe default); `y` confirms deploy.
+        let mut input = std::io::Cursor::new(b"\ny\n");
+        let mut out = Vec::new();
+        let result = execute_with_client_and_io(
+            &api,
+            &opts,
+            None,
+            tmp.path(),
+            Duration::from_millis(1),
+            &mut input,
+            &mut out,
+        )
+        .await
+        .unwrap();
+
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Apache-2.0"), "{rendered}");
+        assert!(rendered.contains("OpenMDW-1.1"), "{rendered}");
+        assert!(rendered.contains("0xref/model@abcd"), "{rendered}");
+        assert!(rendered.contains("does_not_fit"), "{rendered}");
+        assert!(rendered.contains("--foo"), "{rendered}");
+        assert!(rendered.contains("provenance is unknown"), "{rendered}");
+        assert_eq!(result["deployment_id"], "01DEP");
+        assert_eq!(result["activated"], false);
+
+        server.abort();
     }
 }
