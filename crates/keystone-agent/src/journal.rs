@@ -1236,8 +1236,13 @@ impl HostJournal {
                 // tools. A spawn therefore either finished (and journaled its
                 // identity) before this reads the owner, or observes the released
                 // claim afterwards and refuses to start anything.
-                let identities = match self.terminate_target(&command, owned_handle)? {
-                    TerminateTarget::Owned(identities) => identities,
+                let (identities, durable_shardiokv) = match self
+                    .terminate_target(&command, owned_handle)?
+                {
+                    TerminateTarget::Owned {
+                        identities,
+                        durable_shardiokv,
+                    } => (identities, durable_shardiokv),
                     TerminateTarget::Unknown => {
                         // SPEC §13.1 / T34: this host never accepted the launch.
                         // That is authenticated evidence nothing of it runs here,
@@ -1260,13 +1265,23 @@ impl HostJournal {
                 };
                 before_deadline(clock.as_ref(), command.identity.deadline_ms)?;
                 self.check_session(ticket.session)?;
-                // ADR 0028 §11: SIGTERM, a bounded wait, then SIGKILL; whether
-                // SIGKILL was needed is journaled with this Terminate.
+                // ADR 0028 §11 / ADR 0059 A1: SIGTERM, a bounded wait, then SIGKILL;
+                // durable Shardio KV launches expand up to 25 s within the command's
+                // remaining deadline so L1→L2 flush completes cleanly.
                 let escalated = if identities.is_empty() {
                     false
                 } else {
+                    let remaining = Duration::from_millis(
+                        u64::try_from(command.identity.deadline_ms.saturating_sub(clock.now_ms()?))
+                            .unwrap_or(0),
+                    );
+                    let grace = keystone_adapters::shardiokv::stop_grace_for_timeout(
+                        durable_shardiokv,
+                        Duration::from_secs(2),
+                        remaining,
+                    );
                     tools
-                        .terminate_escalating(&identities, Duration::from_secs(2))
+                        .terminate_escalating(&identities, grace)
                         .map_err(|_| JournalError::Uncertain)?
                 };
                 let mut db = self.db.lock().map_err(|_| JournalError::Storage)?;
@@ -1317,7 +1332,7 @@ impl HostJournal {
                 |r| r.get(0),
             )
             .optional()?;
-        let owner_record = match body {
+        let (owner_record, durable_shardiokv) = match body {
             None => return Ok(TerminateTarget::Unknown),
             // Compaction keeps identities and releases nothing; a compacted
             // command never retained a claim. SPEC §13.1 / T34: its owner is
@@ -1338,7 +1353,7 @@ impl HostJournal {
                 if owner_record.claim_retained {
                     return Err(JournalError::Storage);
                 }
-                owner_record
+                (owner_record, false)
             }
             Some(Some(body)) => {
                 let owner = decode(&body)?;
@@ -1350,7 +1365,18 @@ impl HostJournal {
                 {
                     return Err(JournalError::Unauthorized);
                 }
-                record(&db, owned_handle)?
+                let durable_shardiokv = owner
+                    .action
+                    .launch_plan()
+                    .and_then(|plan| {
+                        keystone_config::effective::decode_effective_snapshot(
+                            &plan.deployment_config,
+                        )
+                        .ok()
+                    })
+                    .and_then(|eff| eff.shardiokv)
+                    .is_some_and(|s| s.l2_durable);
+                (record(&db, owned_handle)?, durable_shardiokv)
             }
         };
         // SPEC §13.2: a durable launch releases its gated child only after the
@@ -1368,7 +1394,10 @@ impl HostJournal {
         {
             return Err(JournalError::Uncertain);
         }
-        Ok(TerminateTarget::Owned(owner_record.processes))
+        Ok(TerminateTarget::Owned {
+            identities: owner_record.processes,
+            durable_shardiokv,
+        })
     }
     fn begin_attempt(
         &self,
@@ -3124,8 +3153,12 @@ fn sorted(mut identities: Vec<ProcessIdentity>) -> Vec<ProcessIdentity> {
 }
 
 enum TerminateTarget {
-    /// The journaled identities of the owned launch, possibly none.
-    Owned(Vec<ProcessIdentity>),
+    /// The journaled identities of the owned launch, possibly none, plus whether
+    /// it owns a durable Shardio KV L2 daemon requiring extended `SIGTERM` grace.
+    Owned {
+        identities: Vec<ProcessIdentity>,
+        durable_shardiokv: bool,
+    },
     /// The handle names no command this host ever accepted.
     Unknown,
 }

@@ -4828,6 +4828,7 @@ async fn an_adopted_vllm_launch_uses_only_the_keys_it_launched_with() {
         keystone_testkit::fake_tools_factory(),
         Arc::new(|| Ok(1900)),
         Duration::from_secs(1),
+        Duration::from_secs(30),
     );
 
     // A launch recorded before the admin role existed: one key, the single-key

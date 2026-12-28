@@ -2043,6 +2043,7 @@ async fn adopted_restart_parked_wake(discrete: bool) {
         Arc::new(move |_, _| tools.clone()),
         Arc::new(|| Ok(keystone_protocol::now_unix_ms())),
         Duration::from_secs(1),
+        Duration::from_secs(30),
     );
     let driver = factory(&work)
         .expect("reconstruct retained launch without comparing its historical digest");

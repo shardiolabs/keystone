@@ -16,15 +16,19 @@ multi-host peer KV pooling, and the unified `shardiokv` binary.
   whenever `peer_listen` or `peers` is configured. Updates
   [data retention](../operations/data-retention.md).
 - **Supervision & runtime wiring (`keystone-adapters`, `keystone-controller`, `keystone-agent`):**
-  prefers `shardiokv` on `PATH` with fallback to legacy `shardiokv-daemon`,
-  renders `--l2-max-mib`, `--l2-durable`, `--peer-listen`, `--peer`,
-  `--peer-token-file`, `--peer-timeout-ms`, and `--no-peer-promote`, validates
-  `peer_token_file` permissions (`0600`, owner-only, non-symlink) before spawn,
-  places unspecified durable L2 directories under
-  `<log_dir>/shardiokv-durable/<safe_binding_id>` so `launch_gone` cleans
-  only the ephemeral incarnation directory, extends durable `SIGTERM` grace to
-  25 seconds for L1→L2 flush, and propagates `PURGE` across peers while
-  failing closed if `failed_peers` is non-empty.
+  prefers executable `shardiokv` on `PATH` with fallback to executable legacy
+  `shardiokv-daemon`, renders `--l2-max-mib`, `--l2-durable`, `--peer-listen`,
+  `--peer`, `--peer-token-file`, `--peer-timeout-ms`, and `--no-peer-promote`,
+  validates `peer_token_file` permissions (exact `0600`, owner-only,
+  non-symlink) before spawn, refuses explicit `l2_dir` overlap (including
+  symlink aliases) and unsafe permissions without modifying existing directory
+  modes, isolates non-durable explicit `l2_dir` spills in an incarnation-scoped
+  child directory removed on verified termination, places unspecified durable
+  L2 directories under `<log_dir>/shardiokv-durable/<safe_binding_id>`, carries
+  the 25-second durable `SIGTERM` grace (clamped inside remaining timeout
+  budget) through standalone controller, adopted controller, and remote host
+  agent termination, and propagates `PURGE` across peers while failing closed
+  on non-empty or malformed `failed_peers`.
 - **Verification:** CPU unit tests, legacy snapshot compatibility tests, and
   live Rust-to-Rust `shardiokv v0.6.0` supervision tests cover `fp8`, durable
   NVMe L2 persistence across daemon stop/restart + incarnation cleanup, and

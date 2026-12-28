@@ -64,6 +64,7 @@ pub(super) fn factory(
     tools_factory: ToolsFactory,
     clock: ServiceClock,
     grace: Duration,
+    protocol_timeout: Duration,
 ) -> DriverFactory {
     Arc::new(move |work: &InitializeWork| {
         let declared = work.effective().profile.engine;
@@ -224,12 +225,20 @@ pub(super) fn factory(
         // SPEC §§6.2, 9.1: an adopted launch (one started before the rule
         // reached this host) is refused its Park and Restore as a fresh one is.
         let engine = crate::capability_gate::CapabilityGate::wrap(engine, work.effective());
+        let launch_grace = keystone_adapters::shardiokv::stop_grace_for_timeout(
+            work.effective()
+                .shardiokv
+                .as_ref()
+                .is_some_and(|s| s.l2_durable),
+            grace,
+            protocol_timeout,
+        );
         Ok(Arc::new(Driver {
             engine,
             cleanup: terminate_then_prove_gone(
                 tools.clone(),
                 clock.clone(),
-                grace,
+                launch_grace,
                 bindings.clone(),
                 Some(
                     owner

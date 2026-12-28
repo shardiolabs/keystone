@@ -1811,6 +1811,7 @@ impl OwnedCoordinator {
     ) -> Result<Self, CoordinatorError> {
         let cleanup_clock = clock.clone();
         let grace = options.terminate_grace;
+        let protocol_timeout = options.protocol_timeout;
         let factory_owner = owner.clone();
         let isolation_specs: Arc<
             Mutex<BTreeMap<String, Arc<keystone_launchers::IsolationLaunchSpec>>>,
@@ -1822,6 +1823,7 @@ impl OwnedCoordinator {
             tools_factory.clone(),
             clock.clone(),
             grace,
+            protocol_timeout,
         );
         Self::spawn_with(
             owner,
@@ -2140,12 +2142,20 @@ impl OwnedCoordinator {
                     ) as Arc<dyn EngineAdapter>,
                     None => engine,
                 };
+                let launch_grace = keystone_adapters::shardiokv::stop_grace_for_timeout(
+                    work.effective()
+                        .shardiokv
+                        .as_ref()
+                        .is_some_and(|s| s.l2_durable),
+                    grace,
+                    protocol_timeout,
+                );
                 Ok(Arc::new(Driver {
                     engine,
                     cleanup: terminate_then_prove_gone(
                         tools.clone(),
                         cleanup_clock.clone(),
-                        grace,
+                        launch_grace,
                         bindings.clone(),
                         Some(isolation_root),
                     ),
