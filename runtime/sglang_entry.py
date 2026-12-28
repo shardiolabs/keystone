@@ -123,7 +123,8 @@ _PARSER_SETTINGS = ("tool_call_parser", "reasoning_parser")
 # present only on a traced single launch; it turns on the reserved
 # `enable_trace`, `otlp_traces_endpoint` and `otlp_service_name`.
 _OPTIONAL_SETTINGS = _PARSER_SETTINGS + ("max_mamba_cache_size", "group", "draft_model_path",
-                                         "lmcache_config_file", "is_embedding", "trace_endpoint",
+                                         "lmcache_config_file", "shardiokv_hicache_config",
+                                         "is_embedding", "trace_endpoint",
                                          "priority_scheduling")
 # ADR 0028 §10: a member's group object (crates/keystone-adapters/src/sglang/
 # args.rs `public_group`); `gloo_socket_ifname` only when the host resolved one.
@@ -264,6 +265,19 @@ def _validate_settings(settings):
         if (not config.startswith("/") or "group" in settings
                 or any(part in (".", "..") for part in config.split("/"))):
             _reject()
+    if "shardiokv_hicache_config" in settings:
+        raw_skv = _text(settings["shardiokv_hicache_config"], 4096)
+        if "group" in settings or "lmcache_config_file" in settings:
+            _reject()
+        parsed_skv = _strict_json(raw_skv)
+        if (parsed_skv.get("backend_name") != "shardiokv"
+                or parsed_skv.get("module_path") != "shardiokv_sglang.hicache"
+                or parsed_skv.get("class_name") != "ShardioHiCacheStorage"):
+            _reject()
+        for path_key in ("socket_path", "token_file"):
+            p = _text(parsed_skv.get(path_key), 4096)
+            if not p.startswith("/") or any(part in (".", "..") for part in p.split("/")):
+                _reject()
     if "trace_endpoint" in settings:
         endpoint = _text(settings["trace_endpoint"], 4096)
         # ADR 0037 §7: an http(s) URL without whitespace; never a group

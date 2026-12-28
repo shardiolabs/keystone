@@ -287,6 +287,7 @@ pub fn plan_from_effective(
         // the launch builder attaches the state (`AdapterSpec::Vllm.lmcache`).
         kv_transfer_config: None,
         lmcache: None,
+        shardiokv: None,
         // ADR 0036 §2: an embeddings deployment renders the pooling runner.
         api: effective.api,
         // ADR 0037 §7: set by the launch builder from the launch's decision.

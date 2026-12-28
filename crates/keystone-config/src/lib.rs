@@ -50,6 +50,8 @@ pub mod local_source;
 pub mod lmcache;
 // ADR 0058: opt-in router-level conversation recall for long chat histories.
 pub mod recall;
+// ADR 0059: opt-in external KV cache offload with Shardio KV.
+pub mod shardiokv;
 // ADR 0019, design §9: the one-time move of the old loopback inference bind.
 // ADR 0008: declared model sources and the host's model-source policy.
 pub mod model_source;

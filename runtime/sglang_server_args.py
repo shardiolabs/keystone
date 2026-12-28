@@ -627,6 +627,15 @@ def construct_server_args(spec, placement, guarded_constructor, available_bytes=
     if "lmcache_config_file" in settings:
         reserved.update(enable_lmcache=True,
                         lmcache_config_file=settings["lmcache_config_file"])
+    # ADR 0059: a launch with Shardio KV enables SGLang's dynamic HiCache
+    # storage backend pointing at `shardiokv_sglang.hicache:ShardioHiCacheStorage`,
+    # pinned in `expected` after ServerArgs resolution.
+    if "shardiokv_hicache_config" in settings:
+        reserved.update(
+            enable_hierarchical_cache=True,
+            hicache_storage_backend="dynamic",
+            hicache_storage_backend_extra_config=settings["shardiokv_hicache_config"],
+        )
     # ADR 0036 §2: pin embedding mode only for embeddings deployments.
     # Otherwise SGLang selects the checkpoint's native mode, including the
     # prefill-only mode needed by Clef decision heads (ADR 0030 §6).

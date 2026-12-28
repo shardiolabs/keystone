@@ -105,6 +105,8 @@ pub enum AdapterSpec {
         /// ADR 0033: the launch's LMCache server and report, shared with the
         /// caller; `None` for a launch that never uses LMCache.
         lmcache: Option<Arc<crate::lmcache::LmcacheState>>,
+        /// ADR 0059: optional Shardio KV sidecar plan for standalone/embedded SGLang launches.
+        shardiokv: Option<crate::shardiokv::ShardioKvPlan>,
         /// ADR 0037 §7: the launch's engine tracing, decided when it was
         /// launched; on, Initialize names the collector in the descriptor.
         engine_tracing: crate::engine_tracing::EngineTracing,
@@ -253,6 +255,7 @@ pub fn resolve(
             rendezvous,
             api,
             lmcache,
+            shardiokv,
             engine_tracing,
         } => {
             let mut adapter = SglangAdapter::from_frozen(&frozen, observer)
@@ -281,6 +284,9 @@ pub fn resolve(
             }
             if let Some(state) = lmcache {
                 adapter = adapter.with_lmcache(state);
+            }
+            if let Some(skv_plan) = shardiokv {
+                adapter = adapter.with_shardiokv(skv_plan);
             }
             if let Some(endpoint) = engine_tracing.endpoint() {
                 adapter = adapter.with_trace_endpoint(endpoint);

@@ -163,6 +163,7 @@ async fn launch(
         &context.binding_id,
     )
     .await?;
+    let mut shardiokv_members: Vec<keystone_domain::completion::ProcessIdentity> = Vec::new();
     if let Some(connector) = &connector {
         // ADR 0033 §4: the owner-only connector file, named by the public
         // settings; the entry renders `enable_lmcache` and the file and pins
@@ -178,6 +179,14 @@ async fn launch(
         .map_err(|_| RuntimeError::Uncertain("LMCache configuration task failed".into()))?
         .map_err(|e| RuntimeError::Uncertain(format!("LMCache configuration: {e}")))?;
         launch.rendered = launch.rendered.with_lmcache_config_file(&file)?;
+    } else if let Some(skv_plan) = adapter.shardiokv() {
+        // ADR 0059: start shardiokv-daemon first via OwnedProcessLaunch and pass
+        // its dynamic HiCache backend config into the protected SGLang descriptor.
+        let (members, _report) =
+            crate::shardiokv::start_owned(tools.clone(), &context.incarnation, skv_plan).await?;
+        shardiokv_members = members;
+        let cfg = skv_plan.sglang_hicache_config(None, None);
+        launch.rendered = launch.rendered.with_shardiokv_hicache_config(&cfg)?;
     }
     // ADR 0037 §7: a launch decided traced names its collector in the
     // public descriptor; the entry renders and pins the owned options.
@@ -484,6 +493,14 @@ async fn launch(
                 return Err(failed(connector.server_exited(adapter.engine_log())));
             }
         }
+        if !shardiokv_members.is_empty()
+            && crate::shardiokv::daemon_gone(&tools, &shardiokv_members).await
+        {
+            let tail = log_tail(adapter.engine_log(), LOG_TAIL_LINES);
+            return Err(RuntimeError::LaunchFailed(format!(
+                "shardiokv-daemon exited while the engine was starting; log tail:\n{tail}"
+            )));
+        }
         if let Some(err) = builds.check_budget_or_deadline(
             stop_at,
             now_ms()?,
@@ -590,11 +607,14 @@ async fn launch(
             roles(&identities)
         )));
     }
-    // ADR 0033 §3: the launch owns both groups; LMCache is on.
-    let identities = match &connector {
+    // ADR 0033 §3 / ADR 0059: the launch owns both the engine group and any
+    // sidecar cache group (LMCache or Shardio KV).
+    let mut identities = match &connector {
         Some(connector) => connector.ready(identities),
         None => identities,
     };
+    let shardiokv_on = !shardiokv_members.is_empty();
+    identities.extend(shardiokv_members);
 
     Ok(EffectObservation {
         token: context.token.clone(),
@@ -609,6 +629,8 @@ async fn launch(
             adapter.endpoint()?,
             if connector.is_some() {
                 "; LMCache on"
+            } else if shardiokv_on {
+                "; Shardio KV on"
             } else {
                 ""
             }

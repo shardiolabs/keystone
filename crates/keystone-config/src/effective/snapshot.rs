@@ -195,6 +195,11 @@ pub(super) fn snapshot_inputs(
         }
         deployment["recall"] = Value::Object(raw);
     }
+    // ADR 0059 §1: restore opt-in Shardio KV block from its frozen normalized
+    // representation so exact-equality snapshot verification passes.
+    if let Some(shardiokv) = value.get("shardiokv") {
+        deployment["shardiokv"] = shardiokv.clone();
+    }
     // ADR 0028 §2.1: the deployment's engine environment is stored with its
     // values in `engine_env`; its deployment entries are restated as declared,
     // and the exact-equality check below proves the claim.

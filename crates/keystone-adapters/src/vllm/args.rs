@@ -132,6 +132,10 @@ pub struct PlanInputVllm {
     /// ADR 0033: the launch's LMCache server and its report; `None` for a
     /// launch that never uses LMCache.
     pub lmcache: Option<std::sync::Arc<crate::lmcache::LmcacheState>>,
+    /// ADR 0059: opt-in Shardio KV (`shardiokv-daemon`) sidecar plan. When set,
+    /// Initialize starts the daemon first via `OwnedProcessLaunch` and renders
+    /// `--kv-transfer-config` pointing `ShardioKVConnector` at its private UDS.
+    pub shardiokv: Option<crate::shardiokv::ShardioKvPlan>,
     /// ADR 0036 §2: the API the deployment serves. An embeddings deployment
     /// renders `--runner pooling` in the reserved block; every other renders
     /// nothing, and vLLM's own `auto` applies.
@@ -184,6 +188,7 @@ impl std::fmt::Debug for PlanInputVllm {
             .field("group", &self.group)
             .field("kv_transfer_config", &self.kv_transfer_config)
             .field("lmcache", &self.lmcache)
+            .field("shardiokv", &self.shardiokv)
             .field("api", &self.api)
             .field("engine_tracing", &self.engine_tracing)
             .finish()

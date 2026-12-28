@@ -253,6 +253,45 @@ impl ProfileBindings {
         }))))
     }
 
+    /// ADR 0059: build a standalone/embedded launch's private `ShardioKvPlan`
+    /// when `effective.shardiokv` is enabled (`mode: on`).
+    fn shardiokv_plan(
+        &self,
+        work: &InitializeWork,
+        effective: &keystone_config::effective::EffectiveDeployment,
+    ) -> Result<Option<keystone_adapters::shardiokv::ShardioKvPlan>, CoordinatorError> {
+        let Some(skv) = &effective.shardiokv else {
+            return Ok(None);
+        };
+        let launch_dir = self.log_dir.join("shardiokv").join(work.incarnation());
+        let mut plan = keystone_adapters::shardiokv::ShardioKvPlan::from_effective(skv, launch_dir);
+        let (cuda_visible_devices, cuda_device_order) = match effective.cuda_namespace() {
+            Ok(Some(namespace)) => {
+                let env = namespace.environment();
+                let find = |wanted: &str| {
+                    env.iter()
+                        .find_map(|(name, value)| (*name == wanted).then(|| value.clone()))
+                };
+                (find("CUDA_VISIBLE_DEVICES"), find("CUDA_DEVICE_ORDER"))
+            }
+            Ok(None) => (std::env::var("CUDA_VISIBLE_DEVICES").ok(), None),
+            Err(error) => {
+                return Err(CoordinatorError::Service(format!(
+                    "cannot build Shardio KV launch plan: {error}"
+                )));
+            }
+        };
+        plan.cuda_visible_devices = cuda_visible_devices;
+        plan.cuda_device_order = cuda_device_order;
+        let engine_log = crate::engine_logs::standalone_log_path(
+            &self.log_dir,
+            &work.fence().deployment_id,
+            work.incarnation(),
+        );
+        plan.log = Some(keystone_adapters::shardiokv::daemon_log_path(&engine_log));
+        Ok(Some(plan))
+    }
+
     /// SPEC §9.2 (W5): memory-saver SGLang launches enroll their saver
     /// observation in this private directory (0700, this service user), and
     /// their park and restore are observed through it, as on a remote host.
@@ -532,6 +571,9 @@ impl EngineBindings for ProfileBindings {
         if let Some(root) = &self.lmcache {
             root.retire(incarnation);
         }
+        // ADR 0059: remove the launch's private Shardio KV directory and any short socket dir.
+        let skv_dir = self.log_dir.join("shardiokv").join(incarnation);
+        keystone_adapters::shardiokv::cleanup_launch_dir(&skv_dir);
     }
 
     fn checkpoint_verifier(
@@ -608,6 +650,7 @@ impl ProfileBindings {
                 let engine_tracing = embedded_engine_tracing(effective);
                 // Discrete GPU design §6: sized against the card's total.
                 let mut launch = self.vllm_plan(work, &self.sized(work)?)?;
+                launch.shardiokv = self.shardiokv_plan(work, effective)?;
                 launch.engine_tracing = keystone_adapters::engine_tracing::VllmTrace::for_launch(
                     &engine_tracing,
                     &effective.name,
@@ -749,6 +792,8 @@ impl ProfileBindings {
                     api: effective.api,
                     // ADR 0033 §§3, 6: the store's grant (or its reason off).
                     lmcache: self.lmcache(work, effective)?,
+                    // ADR 0059: opt-in Shardio KV sidecar plan.
+                    shardiokv: self.shardiokv_plan(work, effective)?,
                 })
             }
             Engine::Tensorfold => {

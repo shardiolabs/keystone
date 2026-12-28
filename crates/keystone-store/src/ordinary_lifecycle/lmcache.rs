@@ -612,7 +612,7 @@ fn plan_for(
         kv_transfer_config_set: keystone_config::engine_policy::kv_transfer_config_set(
             e.profile.engine,
             e.engine_config.extra_args(),
-        ),
+        ) || e.shardiokv.is_some(),
         radix_cache_disabled: keystone_config::engine_policy::radix_cache_disabled(
             e.profile.engine,
             &e.profile
@@ -814,6 +814,9 @@ pub(super) fn prospective_charge(
     host: &str,
     e: &EffectiveDeployment,
 ) -> Result<Option<LmcacheCharge>, LifecycleError> {
+    if let Some(skv) = &e.shardiokv {
+        return Ok(Some(skv.host_charge()));
+    }
     let sized = sized_plan(tx, deployment_id, revision, instance, host, e)?;
     Ok(plan_charge(tx, &sized.plan, deployment_id, revision, host, e)?.map(|(charge, _)| charge))
 }

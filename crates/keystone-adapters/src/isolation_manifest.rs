@@ -657,6 +657,14 @@ pub fn build_isolation_policy(
             "the LMCache helper cannot run through the isolation shim; disable lmcache (`lmcache: off`) or use `engine_isolation: off`".into(),
         ));
     }
+    // ADR 0059 / ADR 0051: Shardio KV runs a sibling UDS daemon outside the
+    // engine's Landlock root; refuse `engine_isolation: files` cleanly.
+    if eff.shardiokv.is_some() {
+        return Err((
+            ENGINE_ISOLATION_SIDECAR_UNSUPPORTED,
+            "the Shardio KV helper cannot run through the isolation shim; disable shardiokv (`shardiokv.mode: off`) or use `engine_isolation: off`".into(),
+        ));
+    }
 
     if overlaps_forbidden(inputs.private_root, inputs.forbidden_role_roots) {
         return Err((
@@ -1214,6 +1222,34 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.0, ENGINE_ISOLATION_SIDECAR_UNSUPPORTED);
+
+        // ADR 0059: `shardiokv.mode: on` under `engine_isolation: files` is refused.
+        let mut eff_skv = eff.clone();
+        eff_skv.shardiokv = Some(keystone_config::shardiokv::EffectiveShardioKv {
+            mode: keystone_config::shardiokv::ShardioKvMode::On,
+            codec: keystone_config::shardiokv::ShardioKvCodec::Turboquant35,
+            pool_mib: 512,
+            per_salt_mib: None,
+            chunk_blocks: 4,
+            l2_disk: false,
+            calib_path: None,
+            daemon_bin: None,
+        });
+        let err_skv = build_isolation_policy(&IsolationManifestInputs {
+            effective: &eff_skv,
+            target_program: Path::new("/bin/true"),
+            runtime_dir: None,
+            private_root: &priv_dir,
+            forbidden_role_roots: std::slice::from_ref(&state_dir),
+            log_path: None,
+            cache_roots: std::slice::from_ref(&cache_dir),
+            shared_cache_env: &cache_env,
+            require_gpu_devices: false,
+            lmcache_active: false,
+            dry_run: false,
+        })
+        .unwrap_err();
+        assert_eq!(err_skv.0, ENGINE_ISOLATION_SIDECAR_UNSUPPORTED);
 
         // Cache overrides containing `..` components are refused fail-closed.
         let mut eff_parent = eff.clone();

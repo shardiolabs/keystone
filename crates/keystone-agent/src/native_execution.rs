@@ -1142,6 +1142,24 @@ impl NativeHostExecution {
                 return Err(JournalError::Unauthorized);
             }
         }
+        // ADR 0059: lay the Shardio KV host-RAM charge over the launch phases
+        // so host admission and co-residence reserve the daemon's L1 pool.
+        if let Some(skv) = &effective.shardiokv {
+            if let Some(domains) = keystone_config::lmcache::charge_domains(
+                &effective.host,
+                &effective.selected_devices,
+            ) {
+                let restart_park =
+                    effective.residency == keystone_config::effective::Residency::RestartOnly;
+                let charge = skv.host_charge();
+                keystone_config::lmcache::apply_charge(
+                    &mut effective.resources,
+                    &charge,
+                    restart_park,
+                    &domains,
+                );
+            }
+        }
         // ADR 0028 §4, §8: a group member runs on exactly the plan's devices,
         // `local_ranks` of them; a single launch on exactly one. ADR 0035 §4,
         // §11: a single launch on several GPUs of this host runs on exactly
@@ -2058,6 +2076,9 @@ impl NativeHostExecution {
                 if let Some(state) = lmcache {
                     adapter = adapter.with_lmcache(state);
                 }
+                if let Some(skv_plan) = self.shardiokv_plan(effective, plan) {
+                    adapter = adapter.with_shardiokv(skv_plan);
+                }
                 if let Some(endpoint) = tracing.endpoint() {
                     adapter = adapter.with_trace_endpoint(endpoint);
                 }
@@ -2072,6 +2093,7 @@ impl NativeHostExecution {
             }
             PreparedLaunch::Vllm(mut launch) => {
                 launch.lmcache = lmcache;
+                launch.shardiokv = self.shardiokv_plan(effective, plan);
                 launch.engine_tracing = keystone_adapters::engine_tracing::VllmTrace::for_launch(
                     tracing,
                     &effective.name,
@@ -3335,6 +3357,15 @@ impl NativeHostExecution {
                     // ADR 0033 §4: and its LMCache directory.
                     if let Some(dirs) = &self.lmcache_dirs {
                         dirs.retire(&scope.incarnation);
+                    }
+                    // ADR 0059: and its private Shardio KV launch directory.
+                    if !scope.incarnation.is_empty()
+                        && !scope.incarnation.contains('/')
+                        && !scope.incarnation.contains("..")
+                    {
+                        keystone_adapters::shardiokv::cleanup_launch_dir(
+                            &self.log_dir.join("shardiokv").join(&scope.incarnation),
+                        );
                     }
                     // ADR 0051 §2: remove the launch's private isolation home/tmp
                     // directory only after every recorded process is proved gone.

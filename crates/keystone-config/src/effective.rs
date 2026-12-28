@@ -236,6 +236,10 @@ pub struct EffectiveDeployment {
     /// so every revision without recall keeps byte-identical encoding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recall: Option<crate::recall::EffectiveRecall>,
+    /// ADR 0059 §1: opt-in external KV cache offload with Shardio KV, omitted
+    /// when `off` so every revision without it keeps byte-identical encoding.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shardiokv: Option<crate::shardiokv::EffectiveShardioKv>,
     pub model: ModelIdentity,
     pub routes: Vec<String>,
     pub recipe: String,
@@ -1177,6 +1181,9 @@ struct DeploymentInput {
     /// ADR 0058 §1: optional opt-in conversation recall (`off` by default).
     #[serde(default)]
     recall: Option<crate::recall::RawRecallConfig>,
+    /// ADR 0059 §1: optional opt-in Shardio KV external cache (`off` by default).
+    #[serde(default)]
+    shardiokv: Option<crate::shardiokv::RawShardioKvConfig>,
     model: RawModel,
     routes: Vec<String>,
     runtime_profile: String,
@@ -2407,6 +2414,17 @@ fn resolve_with(
         }
         None => (None, None, device_sizing.is_some()),
     };
+    let raw_kv_transfer_config_set =
+        crate::engine_policy::kv_transfer_config_set(profile.engine, &engine_args);
+    let shardiokv = crate::shardiokv::resolve_shardiokv(
+        d.shardiokv,
+        profile.engine,
+        d.api,
+        d.retention,
+        host.retention,
+        d.lmcache,
+        raw_kv_transfer_config_set,
+    )?;
     // ADR 0033 §9, §14: `lmcache: required` is refused here when the
     // deployment and its profile alone keep LMCache off; what the host
     // decides (its settings, its capabilities, the GPU) is placement's.
@@ -2421,10 +2439,7 @@ fn resolve_with(
         // `required`, which is not refused for it.
         multi_gpu: ranks > 1,
         registration: profile.lmcache.as_ref(),
-        kv_transfer_config_set: crate::engine_policy::kv_transfer_config_set(
-            profile.engine,
-            &engine_args,
-        ),
+        kv_transfer_config_set: raw_kv_transfer_config_set || shardiokv.is_some(),
         radix_cache_disabled: crate::engine_policy::radix_cache_disabled(
             profile.engine,
             &engine_args,
@@ -2689,6 +2704,7 @@ fn resolve_with(
         engine_isolation,
         engine_isolation_source,
         recall,
+        shardiokv,
         model: recipe.model,
         routes: d.routes,
         recipe: recipe.recipe,
