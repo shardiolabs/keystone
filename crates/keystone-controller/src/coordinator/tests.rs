@@ -2477,6 +2477,8 @@ mod cleanup_evidence {
             keystone_testkit::ScriptedTool::proving(),
             clock(7),
             Duration::from_millis(1),
+            Duration::from_secs(30),
+            false,
             recording.clone(),
             None,
         );
@@ -2575,6 +2577,8 @@ mod native {
                 tools.clone(),
                 Arc::new(|| Ok(1900)),
                 options.terminate_grace,
+                options.protocol_timeout,
+                false,
                 Arc::new(super::cleanup_evidence::Recording::default()),
                 None,
             ),

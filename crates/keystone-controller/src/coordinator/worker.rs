@@ -1713,6 +1713,8 @@ fn terminate_then_prove_gone(
     tools: Arc<dyn OwnedProcessLaunch>,
     clock: ServiceClock,
     grace: Duration,
+    protocol_timeout: Duration,
+    durable_shardiokv: bool,
     bindings: Arc<dyn EngineBindings>,
     isolation_root: Option<std::path::PathBuf>,
 ) -> Arc<dyn Fn(CleanupExecutionContext) -> CleanupFuture + Send + Sync> {
@@ -1722,11 +1724,23 @@ fn terminate_then_prove_gone(
         let bindings = bindings.clone();
         let isolation_root = isolation_root.clone();
         Box::pin(async move {
+            let effective_grace = if durable_shardiokv {
+                let now = (clock)()?;
+                let remaining = Duration::from_millis(
+                    u64::try_from(context.deadline_ms.saturating_sub(now)).unwrap_or(0),
+                )
+                .min(protocol_timeout);
+                keystone_adapters::shardiokv::stop_grace_for_timeout(true, grace, remaining)
+            } else {
+                grace
+            };
             let identities = context.identities.clone();
-            tokio::task::spawn_blocking(move || tools.terminate_owned(&identities, grace))
-                .await
-                .map_err(|_| CoordinatorError::Service("terminate task failed".into()))?
-                .map_err(|error| CoordinatorError::Service(error.to_string()))?;
+            tokio::task::spawn_blocking(move || {
+                tools.terminate_owned(&identities, effective_grace)
+            })
+            .await
+            .map_err(|_| CoordinatorError::Service("terminate task failed".into()))?
+            .map_err(|error| CoordinatorError::Service(error.to_string()))?;
             let evidence = observed_gone(&context, &clock)?;
             // SPEC §8.2 / T21: only after every recorded process is proved
             // gone is the launch's per-launch host state removed.
@@ -2142,20 +2156,19 @@ impl OwnedCoordinator {
                     ) as Arc<dyn EngineAdapter>,
                     None => engine,
                 };
-                let launch_grace = keystone_adapters::shardiokv::stop_grace_for_timeout(
-                    work.effective()
-                        .shardiokv
-                        .as_ref()
-                        .is_some_and(|s| s.l2_durable),
-                    grace,
-                    protocol_timeout,
-                );
+                let durable_shardiokv = work
+                    .effective()
+                    .shardiokv
+                    .as_ref()
+                    .is_some_and(|s| s.l2_durable);
                 Ok(Arc::new(Driver {
                     engine,
                     cleanup: terminate_then_prove_gone(
                         tools.clone(),
                         cleanup_clock.clone(),
-                        launch_grace,
+                        grace,
+                        protocol_timeout,
+                        durable_shardiokv,
                         bindings.clone(),
                         Some(isolation_root),
                     ),
