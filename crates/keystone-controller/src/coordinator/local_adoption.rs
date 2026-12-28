@@ -225,7 +225,7 @@ pub(super) fn factory(
         // SPEC §§6.2, 9.1: an adopted launch (one started before the rule
         // reached this host) is refused its Park and Restore as a fresh one is.
         let engine = crate::capability_gate::CapabilityGate::wrap(engine, work.effective());
-        let shardiokv_cleanup = super::worker::ShardioKvCleanup::from_effective(work.effective());
+        let shardiokv_cleanup = super::ShardioKvCleanup::from_effective(work.effective());
         Ok(Arc::new(Driver {
             engine,
             cleanup: terminate_then_prove_gone(
@@ -233,7 +233,7 @@ pub(super) fn factory(
                 clock.clone(),
                 grace,
                 protocol_timeout,
-                shardiokv_cleanup,
+                shardiokv_cleanup.clone(),
                 bindings.clone(),
                 Some(
                     owner
@@ -249,6 +249,8 @@ pub(super) fn factory(
             // ADR 0037 §7: an adopted launch's decision was recorded when it
             // launched; adoption decides nothing again.
             engine_tracing: None,
+            shardiokv_cleanup,
+            bindings: Some(bindings.clone()),
         }))
     })
 }

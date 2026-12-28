@@ -1481,6 +1481,13 @@ struct Driver {
     /// the router's lane and status read it. `None` when nothing decides it
     /// (an adopted launch, a test driver): nothing is recorded.
     engine_tracing: Option<Arc<keystone_adapters::engine_tracing::TracingReport>>,
+    /// ADR 0059 A1: Shardio KV durable shutdown grace and ephemeral external L2
+    /// base derived from the persisted `EffectiveDeployment`, used by both
+    /// steady-state cleanup and failed-launch settlement (`native_failure`).
+    shardiokv_cleanup: ShardioKvCleanup,
+    /// Host-side per-launch state bindings retired on verified gone proof in
+    /// failed-launch settlement as well as steady-state cleanup.
+    bindings: Option<Arc<dyn EngineBindings>>,
 }
 
 /// Builds the process tools for one launch around the association that records its
@@ -1829,6 +1836,8 @@ impl OwnedCoordinator {
                     settle: binding.settle,
                     lmcache: binding.lmcache,
                     engine_tracing: binding.engine_tracing,
+                    shardiokv_cleanup: ShardioKvCleanup::default(),
+                    bindings: None,
                 }))
             }),
             true,
@@ -2199,7 +2208,7 @@ impl OwnedCoordinator {
                         cleanup_clock.clone(),
                         grace,
                         protocol_timeout,
-                        shardiokv_cleanup,
+                        shardiokv_cleanup.clone(),
                         bindings.clone(),
                         Some(isolation_root),
                     ),
@@ -2207,6 +2216,8 @@ impl OwnedCoordinator {
                     settle: None,
                     lmcache,
                     engine_tracing,
+                    shardiokv_cleanup,
+                    bindings: Some(bindings.clone()),
                 }))
             }),
             false,

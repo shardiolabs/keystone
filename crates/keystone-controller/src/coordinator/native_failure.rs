@@ -209,7 +209,28 @@ pub(super) async fn settle_failed_launch(
             )
         })?;
         let identities = recorded.clone();
-        let grace = shared.options.terminate_grace;
+        let grace = match keystone_adapters::shardiokv::stop_grace_for_timeout(
+            driver.shardiokv_cleanup.durable,
+            shared.options.terminate_grace,
+            shared.options.protocol_timeout,
+        ) {
+            Some(grace) => grace,
+            None => {
+                let lmcache = driver.lmcache.as_ref().and_then(|state| state.report());
+                return conclude(
+                    shared,
+                    launch,
+                    reason,
+                    report,
+                    Err(
+                        "insufficient timeout budget remaining for durable Shardio KV shutdown"
+                            .into(),
+                    ),
+                    lmcache,
+                )
+                .await;
+            }
+        };
         // Spec §5: the signal and its grace period are blocking work; keeping them
         // off the async threads is what lets a slow stop be interrupted.
         let terminated =
@@ -217,13 +238,27 @@ pub(super) async fn settle_failed_launch(
                 .await
                 .map_err(|_| CoordinatorError::Service("terminate task failed".into()))?;
         match terminated {
-            Ok(()) => Ok(CleanupEvidence {
-                binding_id: binding_id.clone(),
-                incarnation: incarnation.clone(),
-                identities: recorded,
-                observed_at_ms: (shared.clock)()?,
-                receipt: "every recorded process observed gone after termination".into(),
-            }),
+            Ok(()) => {
+                // SPEC §8.2 / T21 / ADR 0059 A1: only after every recorded process
+                // is proved gone is the launch's per-launch host state and any
+                // ephemeral external L2 child removed.
+                if let Some(base) = &driver.shardiokv_cleanup.ephemeral_l2_base {
+                    keystone_adapters::shardiokv::cleanup_ephemeral_external_l2_under(
+                        base,
+                        &incarnation,
+                    );
+                }
+                if let Some(bindings) = &driver.bindings {
+                    bindings.launch_gone(&incarnation);
+                }
+                Ok(CleanupEvidence {
+                    binding_id: binding_id.clone(),
+                    incarnation: incarnation.clone(),
+                    identities: recorded,
+                    observed_at_ms: (shared.clock)()?,
+                    receipt: "every recorded process observed gone after termination".into(),
+                })
+            }
             Err(error) => Err(error.to_string()),
         }
     };

@@ -498,6 +498,8 @@ fn dropped_host_worker(
                 settle: None,
                 lmcache: None,
                 engine_tracing: None,
+                shardiokv_cleanup: ShardioKvCleanup::default(),
+                bindings: None,
             }))
         }),
     )
@@ -632,6 +634,8 @@ async fn an_unproven_cleanup_is_retried_in_session_and_lifts_its_pause() {
                 settle: None,
                 lmcache: None,
                 engine_tracing: None,
+                shardiokv_cleanup: ShardioKvCleanup::default(),
+                bindings: None,
             }))
         }),
     )

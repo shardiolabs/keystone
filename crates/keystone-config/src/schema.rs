@@ -829,7 +829,7 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                         ("max_bytes", SCALAR),
                     ]),
                 ),
-                // ADR 0059 §1: opt-in external KV cache offload with Shardio KV (`off` by default).
+                // ADR 0059 §1 & A1: opt-in external KV cache offload with Shardio KV (`off` by default).
                 (
                     "shardiokv",
                     FieldSpec::Struct(&[
@@ -839,6 +839,14 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                         ("per_salt_mib", SCALAR),
                         ("chunk_blocks", SCALAR),
                         ("l2_disk", SCALAR),
+                        ("l2_max_mib", SCALAR),
+                        ("l2_durable", SCALAR),
+                        ("l2_dir", SCALAR),
+                        ("peer_listen", SCALAR),
+                        ("peers", FieldSpec::Seq(&SCALAR)),
+                        ("peer_token_file", SCALAR),
+                        ("peer_timeout_ms", SCALAR),
+                        ("peer_promote", SCALAR),
                         ("calib_path", SCALAR),
                         ("daemon_bin", SCALAR),
                     ]),

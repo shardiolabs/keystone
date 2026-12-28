@@ -2205,6 +2205,8 @@ async fn fixed_memory_share_peak_overrun_stops_owned_engine_before_ready() {
                     })),
                     lmcache: None,
                     engine_tracing: None,
+                    shardiokv_cleanup: ShardioKvCleanup::default(),
+                    bindings: None,
                 }))
             }),
         )

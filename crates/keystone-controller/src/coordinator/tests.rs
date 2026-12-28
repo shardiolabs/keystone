@@ -389,6 +389,8 @@ fn spawn_fake(
                 settle: None,
                 lmcache: None,
                 engine_tracing: None,
+                shardiokv_cleanup: ShardioKvCleanup::default(),
+                bindings: None,
             }))
         }),
     )
@@ -433,6 +435,8 @@ fn test_driver(gate: Arc<Gate>) -> Arc<Driver> {
         settle: None,
         lmcache: None,
         engine_tracing: None,
+        shardiokv_cleanup: ShardioKvCleanup::default(),
+        bindings: None,
     })
 }
 async fn stopped(worker: &OwnedCoordinator) -> WorkerStatus {
@@ -2586,6 +2590,8 @@ mod native {
             settle: None,
             lmcache: None,
             engine_tracing: None,
+            shardiokv_cleanup: ShardioKvCleanup::default(),
+            bindings: None,
         })
     }
 
@@ -4929,5 +4935,442 @@ async fn probed_cache_salt_clamps_to_eligible_engines_and_updates_store_roundtri
                 .unwrap()
                 .cache_salt_supported
         );
+    }
+}
+
+/// ADR 0059 A1: failed-launch settlement (fresh initialization failure) and
+/// adopted interrupted-initialization settlement must both apply the durable
+/// Shardio KV stop grace and clean up ephemeral external L2 directories ONLY
+/// after verified termination.
+#[tokio::test]
+async fn shardiokv_failed_launch_and_adopted_init_apply_durable_grace_and_ephemeral_l2_cleanup() {
+    use crate::ProfileBindings;
+    use keystone_adapters::resolve::AdapterSpec;
+    use keystone_adapters::shardiokv::DURABLE_STOP_GRACE;
+    use keystone_store::secrets::SecretRole;
+    use keystone_testkit::ScriptedTool;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn native_options() -> CoordinatorOptions {
+        CoordinatorOptions {
+            max_attempts: 1,
+            retry_cooldown: Duration::from_millis(20),
+            ..Default::default()
+        }
+    }
+
+    fn failing_gate(owner: Option<SharedCoordinatorState>, reason: &str) -> Arc<Gate> {
+        let gate = Gate::new(false);
+        *gate.association.lock().unwrap() = owner;
+        *gate.failure.lock().unwrap() = Some(reason.into());
+        gate.release.add_permits(16);
+        gate
+    }
+
+    struct RecordingGraceTool {
+        inner: Arc<ScriptedTool>,
+        graces: Mutex<Vec<Duration>>,
+    }
+    impl RecordingGraceTool {
+        fn new(inner: Arc<ScriptedTool>) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                graces: Mutex::new(Vec::new()),
+            })
+        }
+        fn graces(&self) -> Vec<Duration> {
+            self.graces.lock().unwrap().clone()
+        }
+    }
+    impl OwnedProcessLaunch for RecordingGraceTool {
+        fn spawn_durable(
+            &self,
+            incarnation: &str,
+            cmd: &keystone_adapters::traits::RenderedCommand,
+        ) -> Result<ProcessIdentity, keystone_adapters::traits::RuntimeError> {
+            self.inner.spawn_durable(incarnation, cmd)
+        }
+        fn present(&self, identity: &ProcessIdentity) -> keystone_domain::completion::Presence {
+            self.inner.present(identity)
+        }
+        fn observe_group(
+            &self,
+            api: &ProcessIdentity,
+        ) -> Result<Vec<ProcessIdentity>, keystone_adapters::traits::RuntimeError> {
+            self.inner.observe_group(api)
+        }
+        fn terminate_owned(
+            &self,
+            identities: &[ProcessIdentity],
+            grace: Duration,
+        ) -> Result<(), keystone_adapters::traits::RuntimeError> {
+            self.graces.lock().unwrap().push(grace);
+            self.inner.terminate_owned(identities, grace)
+        }
+    }
+
+    fn make_driver(
+        gate: Arc<Gate>,
+        tools: Arc<dyn OwnedProcessLaunch>,
+        options: &CoordinatorOptions,
+        shardiokv_cleanup: ShardioKvCleanup,
+    ) -> Arc<Driver> {
+        Arc::new(Driver {
+            engine: gate,
+            cleanup: terminate_then_prove_gone(
+                tools.clone(),
+                Arc::new(|| Ok(1900)),
+                options.terminate_grace,
+                options.protocol_timeout,
+                shardiokv_cleanup.clone(),
+                Arc::new(cleanup_evidence::Recording::default()),
+                None,
+            ),
+            tools: Some(tools),
+            settle: None,
+            lmcache: None,
+            engine_tracing: None,
+            shardiokv_cleanup,
+            bindings: None,
+        })
+    }
+
+    fn deploy_vllm_with_shardiokv(
+        owner: &SharedCoordinatorState,
+        name: &str,
+        shardiokv_cfg: serde_json::Value,
+    ) -> DeploymentFence {
+        let vllm: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../keystone-config/tests/fixtures/effective-vllm-golden.json"
+        ))
+        .unwrap();
+        let host = vllm["input"]["host"].clone();
+        let mut deployment = vllm["input"]["deployment"].clone();
+        deployment["name"] = serde_json::json!(name);
+        deployment["routes"] = serde_json::json!([name]);
+        deployment["shardiokv"] = shardiokv_cfg;
+        let o = owner.lock().unwrap();
+        let receipt = o
+            .store()
+            .create_stopped_managed_configuration(
+                o.session(),
+                "owner",
+                name,
+                &serde_json::json!({ "config": deployment }).to_string(),
+                &host,
+                1700,
+            )
+            .unwrap();
+        let digest = deployment["model"]["content_fingerprint"]
+            .as_str()
+            .filter(|s| s.starts_with("sha256:") && s.len() == 71)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("sha256:{}", "a".repeat(64)));
+        let _ = o.store().record_checkpoint_digest(
+            o.session(),
+            &receipt.deployment_id,
+            receipt.revision,
+            "lab",
+            &digest,
+            2_i64 << 30,
+            1700,
+        );
+        DeploymentFence {
+            deployment_id: receipt.deployment_id,
+            revision: receipt.revision,
+            generation: receipt.generation,
+        }
+    }
+
+    // 1. Fresh initialization failure with durable Shardio KV uses DURABLE_STOP_GRACE (23 s).
+    {
+        let (_dir, owner, fence, observations) = setup().await;
+        let gate = failing_gate(
+            Some(owner.clone()),
+            "engine init failed after sidecar start",
+        );
+        let tools = RecordingGraceTool::new(ScriptedTool::proving());
+        let (g, t, options) = (gate.clone(), tools.clone(), native_options());
+        let opts_clone = options.clone();
+        let w = OwnedCoordinator::spawn(
+            owner.clone(),
+            Arc::new(Observations(observations)),
+            Arc::new(|| Ok(1900)),
+            options,
+            Arc::new(move |_| {
+                Ok(make_driver(
+                    g.clone(),
+                    t.clone(),
+                    &opts_clone,
+                    ShardioKvCleanup {
+                        durable: true,
+                        ephemeral_l2_base: None,
+                    },
+                ))
+            }),
+        )
+        .unwrap();
+        let start = w.start(&fence, 60_000).unwrap();
+        assert_eq!(
+            start.wait(Duration::from_secs(60)).await.unwrap(),
+            InitializeStatus::Closed
+        );
+        assert_eq!(
+            tools.graces(),
+            vec![DURABLE_STOP_GRACE],
+            "fresh failed-launch settlement must use DURABLE_STOP_GRACE for durable Shardio KV"
+        );
+        w.shutdown().await.unwrap();
+    }
+
+    // 2. Fresh initialization failure with ephemeral external L2 preserves the child when
+    //    termination fails (Uncertain), and removes it when termination succeeds (Closed).
+    for (provable, expected_status, expect_child_removed) in [
+        (false, InitializeStatus::Uncertain, false),
+        (true, InitializeStatus::Closed, true),
+    ] {
+        let (dir, owner, fence, observations) = setup().await;
+        let ext_l2 = dir.path().join("nvme-ephemeral");
+        std::fs::create_dir(&ext_l2).unwrap();
+        std::fs::set_permissions(&ext_l2, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let gate = failing_gate(Some(owner.clone()), "engine crashed mid-load");
+        let inner = if provable {
+            ScriptedTool::proving()
+        } else {
+            ScriptedTool::unprovable()
+        };
+        let tools = RecordingGraceTool::new(inner);
+        let ext_clone = ext_l2.clone();
+        let (g, t, options) = (gate.clone(), tools.clone(), native_options());
+        let opts_clone = options.clone();
+        let created_child = Arc::new(Mutex::new(None::<std::path::PathBuf>));
+        let created_clone = created_child.clone();
+        let w = OwnedCoordinator::spawn(
+            owner.clone(),
+            Arc::new(Observations(observations)),
+            Arc::new(|| Ok(1900)),
+            options,
+            Arc::new(move |work| {
+                let child = ext_clone.join(format!("ephemeral-{}", work.incarnation()));
+                std::fs::create_dir_all(&child).unwrap();
+                std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+                std::fs::write(child.join("spill.skv"), b"kv").unwrap();
+                *created_clone.lock().unwrap() = Some(child);
+                Ok(make_driver(
+                    g.clone(),
+                    t.clone(),
+                    &opts_clone,
+                    ShardioKvCleanup {
+                        durable: false,
+                        ephemeral_l2_base: Some(ext_clone.clone()),
+                    },
+                ))
+            }),
+        )
+        .unwrap();
+        let start = w.start(&fence, 60_000).unwrap();
+        assert_eq!(
+            start.wait(Duration::from_secs(60)).await.unwrap(),
+            expected_status
+        );
+        let child_path = created_child.lock().unwrap().clone().unwrap();
+        assert_eq!(!child_path.exists(), expect_child_removed);
+        assert!(ext_l2.is_dir(), "parent explicit l2_dir must be preserved");
+        w.shutdown().await.unwrap();
+    }
+
+    // 3. Adopted interrupted initialization (`spawn_resolved` -> `local_adoption::adopt` ->
+    //    `settle_failed_launch`) carries durable grace (23 s) and removes ephemeral external L2
+    //    from the persisted SQLite `EffectiveDeployment` after restart.
+    for durable in [false, true] {
+        let (dir, owner, _base_fence, observations) = setup().await;
+        let ext_l2 = dir.path().join(if durable {
+            "adopted-durable"
+        } else {
+            "adopted-ephemeral"
+        });
+        std::fs::create_dir(&ext_l2).unwrap();
+        std::fs::set_permissions(&ext_l2, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let skv_fence = deploy_vllm_with_shardiokv(
+            &owner,
+            "skv-adopt-test",
+            serde_json::json!({
+                "mode": "on",
+                "codec": "fp8",
+                "pool_mib": 128,
+                "l2_disk": true,
+                "l2_max_mib": 256,
+                "l2_durable": durable,
+                "l2_dir": ext_l2.to_string_lossy(),
+            }),
+        );
+
+        let work = {
+            let o = owner.lock().unwrap();
+            o.store()
+                .accept_start(o.session(), &skv_fence, 1800, 10_000)
+                .unwrap();
+            let work = o
+                .store()
+                .next_initialize(o.session())
+                .unwrap()
+                .expect("planned initialize work");
+            let policy = o.store().resource_policy("lab").unwrap().unwrap();
+            let limits: Vec<_> = policy
+                .controls
+                .domains
+                .iter()
+                .map(|(domain, d)| MemoryLimit {
+                    domain: domain.clone(),
+                    managed_bytes: d.managed_limit,
+                    free_reserve_bytes: d.free_reserve,
+                    reserve_absorbs_unmanaged: d.memory
+                        == keystone_config::effective::DomainMemory::Device,
+                    host_kv_bytes: d.host_kv_limit,
+                    parked_bytes: d.parked_limit,
+                })
+                .collect();
+            let admission = keystone_scheduler::residency::AdmissionContext::new(
+                &observations,
+                &limits,
+                1900,
+                policy.controls.observation_ttl_ms,
+                policy.controls.max_parked as usize,
+            );
+            let (arm, _) = o
+                .store()
+                .arm_initialize_with_context(o.session(), work.step_id(), admission)
+                .unwrap();
+            assert!(permits_send(&arm), "expected arm permit, got {arm:?}");
+            o.store()
+                .record_launch_identity(
+                    o.session(),
+                    &skv_fence,
+                    work.binding_id(),
+                    &keystone_domain::completion::ProcessIdentity {
+                        role: "api".into(),
+                        pid: 4242,
+                        boot_id: "boot".into(),
+                        start_ticks: 7,
+                    },
+                )
+                .unwrap();
+            o.store()
+                .mark_initialize_uncertain(o.session(), work.step_id(), 1950)
+                .unwrap();
+            work
+        };
+
+        let child = ext_l2.join(format!("ephemeral-{}", work.incarnation()));
+        if !durable {
+            std::fs::create_dir(&child).unwrap();
+            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::write(child.join("spill.skv"), b"adopted-kv").unwrap();
+        }
+
+        struct AdoptedBindings {
+            profile: ProfileBindings,
+        }
+        impl EngineBindings for AdoptedBindings {
+            fn spec(&self, work: &InitializeWork) -> Result<AdapterSpec, CoordinatorError> {
+                self.profile.spec(work)
+            }
+            fn spec_retained(
+                &self,
+                work: &InitializeWork,
+            ) -> Result<AdapterSpec, CoordinatorError> {
+                self.profile.spec_retained(work)
+            }
+            fn adapter(
+                &self,
+                _declared: keystone_config::engine_policy::Engine,
+                _spec: AdapterSpec,
+                _tools: Arc<dyn OwnedProcessLaunch>,
+            ) -> Result<Arc<dyn EngineAdapter>, CoordinatorError> {
+                Ok(Arc::new(FakeEngine::with_lifecycle()))
+            }
+            fn launch_gone(&self, incarnation: &str) {
+                self.profile.launch_gone(incarnation);
+            }
+        }
+
+        // Simulate role restart: drop the previous coordinator's flock, re-open the
+        // same SQLite state under a fresh session, and spawn_resolved so
+        // `local_adoption::adopt` settles the interrupted launch.
+        drop(owner);
+        let restarted = Arc::new(Mutex::new(
+            crate::ownership::OwnedCoordinatorState::open(dir.path()).unwrap(),
+        ));
+        {
+            let r = restarted.lock().unwrap();
+            let retired = r.store().retired_local_launches(r.session()).unwrap();
+            assert_eq!(
+                retired.len(),
+                1,
+                "expected 1 retired local launch after restart; journals={:?}",
+                r.store().journal_evidence(work.operation_id()).unwrap()
+            );
+            r.store()
+                .store_engine_key(
+                    work.binding_id(),
+                    work.incarnation(),
+                    &[0x11; 32],
+                    SecretRole::Inference,
+                )
+                .unwrap();
+        }
+        let tools = RecordingGraceTool::new(ScriptedTool::proving());
+        let bindings = Arc::new(AdoptedBindings {
+            profile: ProfileBindings::new(dir.path().join("logs"), dir.path().join("runtime")),
+        });
+        let t_clone = tools.clone();
+        let w = OwnedCoordinator::spawn_resolved(
+            restarted.clone(),
+            Arc::new(Observations(observations)),
+            Arc::new(|| Ok(1900)),
+            native_options(),
+            bindings,
+            Arc::new(move |_, _| t_clone.clone()),
+        )
+        .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while tools.graces().is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let graces = tools.graces();
+        assert_eq!(
+            graces.len(),
+            1,
+            "expected adopted failed-launch termination; status={:?}, journals={:?}",
+            w.status(),
+            restarted
+                .lock()
+                .unwrap()
+                .store()
+                .journal_evidence(work.operation_id())
+                .unwrap()
+        );
+        if durable {
+            assert_eq!(
+                graces[0], DURABLE_STOP_GRACE,
+                "adopted interrupted durable init must use DURABLE_STOP_GRACE"
+            );
+        } else {
+            assert_eq!(graces[0], native_options().terminate_grace);
+            // Wait briefly for post-termination cleanup to finish committing.
+            let cleanup_deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while child.exists() && std::time::Instant::now() < cleanup_deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                !child.exists(),
+                "adopted interrupted-init settlement must remove ephemeral external L2 child"
+            );
+        }
+        assert!(ext_l2.is_dir(), "parent explicit l2_dir must be preserved");
+        w.shutdown().await.unwrap();
     }
 }
