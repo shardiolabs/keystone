@@ -371,6 +371,12 @@ impl NativeHostExecution {
         let launch_dir = self.log_dir.join("shardiokv").join(&plan.incarnation);
         let mut skv_plan =
             keystone_adapters::shardiokv::ShardioKvPlan::from_effective(skv, launch_dir);
+        if skv.l2_durable && skv_plan.l2_dir_override.is_none() {
+            skv_plan.l2_dir_override = Some(keystone_adapters::shardiokv::durable_l2_dir(
+                &self.log_dir,
+                &plan.binding_id,
+            ));
+        }
         let gpu_env = effective
             .cuda_namespace()
             .ok()

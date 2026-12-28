@@ -24,24 +24,71 @@ use thiserror::Error;
 
 use crate::traits::{OwnedProcessLaunch, RenderedCommand, RuntimeError};
 
-/// Default daemon executable name searched on `PATH` when `daemon_bin` is omitted.
-pub const DEFAULT_DAEMON_BIN: &str = "shardiokv-daemon";
+/// Canonical daemon executable name (`shardiokv` v0.3+) searched on `PATH` when
+/// `daemon_bin` is omitted.
+pub const DEFAULT_DAEMON_BIN: &str = "shardiokv";
+/// Legacy `v0.1`–`v0.2` daemon executable name checked as a `PATH` fallback when
+/// `shardiokv` is not found.
+pub const LEGACY_DAEMON_BIN: &str = "shardiokv-daemon";
 /// Unix domain socket file name inside the private `0700` launch directory.
 pub const SOCKET_FILE: &str = "shardiokv.sock";
 /// Per-launch `0600` authentication token file inside the private launch directory.
 pub const TOKEN_FILE: &str = "launch.token";
-/// Subdirectory inside the launch directory used when `l2_disk: true`.
+/// Subdirectory inside the launch directory used when `l2_disk: true` without an explicit `l2_dir`.
 pub const L2_DIR_NAME: &str = "l2";
+/// Parent subdirectory under `log_dir` for deployment-scoped durable L2 directories.
+pub const DURABLE_L2_PARENT: &str = "shardiokv-durable";
 /// Shardio KV wire protocol version negotiated during `HELLO`.
 pub const PROTOCOL_VERSION: u32 = 1;
-/// Maximum wait for `shardiokv-daemon` to bind its socket and pass `HELLO` + `METRICS`.
+/// Maximum wait for `shardiokv` to bind its socket and pass `HELLO` + `METRICS`.
 pub const READINESS_TIMEOUT: Duration = Duration::from_secs(10);
-/// Maximum wait after `SIGTERM` before escalating to `SIGKILL`.
+/// Maximum wait after `SIGTERM` before escalating to `SIGKILL` for ephemeral launches.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
-/// Maximum length-prefixed UDS response accepted from `shardiokv-daemon` (1 MiB).
+/// Maximum wait after `SIGTERM` for durable L2 launches (`shardiokv` flushes L1→L2
+/// WAL + binary manifest with a 20s internal deadline on `SIGTERM`).
+pub const DURABLE_STOP_GRACE: Duration = Duration::from_secs(25);
+/// Maximum length-prefixed UDS response accepted from `shardiokv` (1 MiB).
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Linux `sockaddr_un.sun_path` is capped at 108 bytes (including NUL).
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+
+/// Resolve the default Shardio KV binary when `daemon_bin` is omitted:
+/// prefers `shardiokv` (`v0.3+`) on `PATH`, falling back to legacy `shardiokv-daemon`.
+#[must_use]
+pub fn resolve_default_daemon_bin() -> PathBuf {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for name in [DEFAULT_DAEMON_BIN, LEGACY_DAEMON_BIN] {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return PathBuf::from(name);
+                }
+            }
+        }
+    }
+    PathBuf::from(DEFAULT_DAEMON_BIN)
+}
+
+/// Derive a safe deployment-scoped durable L2 directory under `<log_dir>/shardiokv-durable/`
+/// so durable `.skv` files and `manifest.v2.bin` survive per-incarnation cleanup.
+#[must_use]
+pub fn durable_l2_dir(log_dir: &Path, deployment_id: &str) -> PathBuf {
+    let safe_id = if !deployment_id.is_empty()
+        && deployment_id.len() <= 64
+        && deployment_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        deployment_id.to_owned()
+    } else {
+        use sha2::{Digest, Sha256};
+        format!(
+            "dep-{}",
+            hex::encode(&Sha256::digest(deployment_id.as_bytes())[..12])
+        )
+    };
+    log_dir.join(DURABLE_L2_PARENT).join(safe_id)
+}
 
 /// Compute the UDS socket path for `launch_dir`, falling back to a short
 /// owner-only runtime directory when `launch_dir/shardiokv.sock` would exceed
@@ -99,7 +146,7 @@ pub enum ShardioKvError {
     Protocol(String),
 }
 
-/// Launch plan for a private per-deployment `shardiokv-daemon` instance.
+/// Launch plan for a private per-deployment `shardiokv` daemon instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShardioKvPlan {
     pub daemon_bin: PathBuf,
@@ -109,6 +156,16 @@ pub struct ShardioKvPlan {
     pub per_salt_mib: Option<u64>,
     pub chunk_blocks: u32,
     pub l2_disk: bool,
+    pub l2_max_mib: Option<u64>,
+    pub l2_durable: bool,
+    /// Optional explicit or deployment-scoped L2 directory (outside `launch_dir` so
+    /// durable NVMe caches survive per-incarnation cleanup).
+    pub l2_dir_override: Option<PathBuf>,
+    pub peer_listen: Option<String>,
+    pub peers: Vec<String>,
+    pub peer_token_file: Option<PathBuf>,
+    pub peer_timeout_ms: Option<u64>,
+    pub peer_promote: bool,
     pub calib_path: Option<PathBuf>,
     /// Private daemon log file beside the engine log (`<stem>.shardiokv.log`).
     pub log: Option<PathBuf>,
@@ -140,7 +197,7 @@ impl ShardioKvPlan {
             .daemon_bin
             .as_deref()
             .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_DAEMON_BIN));
+            .unwrap_or_else(resolve_default_daemon_bin);
         Self {
             daemon_bin,
             launch_dir,
@@ -149,6 +206,14 @@ impl ShardioKvPlan {
             per_salt_mib: effective.per_salt_mib,
             chunk_blocks: effective.chunk_blocks,
             l2_disk: effective.l2_disk,
+            l2_max_mib: effective.l2_max_mib,
+            l2_durable: effective.l2_durable,
+            l2_dir_override: effective.l2_dir.as_deref().map(PathBuf::from),
+            peer_listen: effective.peer_listen.clone(),
+            peers: effective.peers.clone(),
+            peer_token_file: effective.peer_token_file.as_deref().map(PathBuf::from),
+            peer_timeout_ms: effective.peer_timeout_ms,
+            peer_promote: effective.peer_promote,
             calib_path: effective.calib_path.as_deref().map(PathBuf::from),
             log: None,
             cuda_visible_devices: None,
@@ -169,13 +234,29 @@ impl ShardioKvPlan {
 
     #[must_use]
     pub fn l2_dir(&self) -> Option<PathBuf> {
-        self.l2_disk.then(|| self.launch_dir.join(L2_DIR_NAME))
+        if !self.l2_disk {
+            return None;
+        }
+        Some(
+            self.l2_dir_override
+                .clone()
+                .unwrap_or_else(|| self.launch_dir.join(L2_DIR_NAME)),
+        )
     }
 
-    /// Render the `shardiokv-daemon` CLI arguments.
+    #[must_use]
+    pub fn stop_grace(&self) -> Duration {
+        if self.l2_durable {
+            DURABLE_STOP_GRACE
+        } else {
+            STOP_GRACE
+        }
+    }
+
+    /// Render the `shardiokv` daemon CLI arguments.
     ///
-    /// Security invariant (ADR 0059 §2): the launch token is always passed by
-    /// `--token-file` (`0600`), never as an argv value.
+    /// Security invariant (ADR 0059 §2): launch and peer tokens are always passed
+    /// by `--token-file` / `--peer-token-file` (`0600`), never as argv values.
     #[must_use]
     pub fn render_daemon_args(&self) -> Vec<String> {
         let mut args = vec![
@@ -197,6 +278,32 @@ impl ShardioKvPlan {
         if let Some(l2_dir) = self.l2_dir() {
             args.push("--l2-dir".into());
             args.push(l2_dir.to_string_lossy().into_owned());
+            if let Some(l2_max_mib) = self.l2_max_mib {
+                args.push("--l2-max-mib".into());
+                args.push(l2_max_mib.to_string());
+            }
+            if self.l2_durable {
+                args.push("--l2-durable".into());
+            }
+        }
+        if let Some(listen) = &self.peer_listen {
+            args.push("--peer-listen".into());
+            args.push(listen.clone());
+        }
+        for peer in &self.peers {
+            args.push("--peer".into());
+            args.push(peer.clone());
+        }
+        if let Some(peer_tok) = &self.peer_token_file {
+            args.push("--peer-token-file".into());
+            args.push(peer_tok.to_string_lossy().into_owned());
+        }
+        if let Some(timeout_ms) = self.peer_timeout_ms {
+            args.push("--peer-timeout-ms".into());
+            args.push(timeout_ms.to_string());
+        }
+        if !self.peer_promote && (self.peer_listen.is_some() || !self.peers.is_empty()) {
+            args.push("--no-peer-promote".into());
         }
         if let Some(calib) = &self.calib_path {
             args.push("--kvtc-calib".into());
@@ -380,6 +487,9 @@ impl ShardioKvSupervisor {
         if let Some(l2_dir) = plan.l2_dir() {
             ensure_owner_only_dir(&l2_dir)?;
         }
+        if let Some(peer_tok) = &plan.peer_token_file {
+            verify_owner_only_token_file(peer_tok)?;
+        }
 
         let launch_token_hex = generate_launch_token_hex()?;
         let token_path = plan.token_path();
@@ -428,7 +538,7 @@ impl ShardioKvSupervisor {
         let report = match wait_for_ready(&mut child, &socket_path, &launch_token_hex, plan.codec) {
             Ok(report) => report,
             Err(err) => {
-                terminate_child(&mut child);
+                terminate_child(&mut child, plan.stop_grace());
                 remove_stale_file(&socket_path);
                 remove_stale_file(&token_path);
                 return Err(err);
@@ -480,28 +590,32 @@ impl ShardioKvSupervisor {
     }
 
     /// Synchronously purge all cached KV chunks belonging to a revoked `cache_salt` (ADR 0050).
+    /// When peer pooling is enabled on this plan, propagates the purge synchronously to peers.
     pub fn purge_salt(&self, cache_salt: &[u8]) -> Result<u64, ShardioKvError> {
+        let propagate = !self.plan.peers.is_empty();
         let mut stream = UnixStream::connect(self.socket_path())?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         let _ = send_hello(&mut stream, &self.launch_token_hex, self.plan.codec)?;
-        send_purge(&mut stream, json!({ "salt": cache_salt }))
+        send_purge(&mut stream, json!({ "salt": cache_salt }), propagate)
     }
 
     /// Synchronously purge all cached KV chunks from this deployment's daemon.
+    /// When peer pooling is enabled on this plan, propagates the purge synchronously to peers.
     pub fn purge_all(&self) -> Result<u64, ShardioKvError> {
+        let propagate = !self.plan.peers.is_empty();
         let mut stream = UnixStream::connect(self.socket_path())?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         let _ = send_hello(&mut stream, &self.launch_token_hex, self.plan.codec)?;
-        send_purge(&mut stream, Value::String("all".into()))
+        send_purge(&mut stream, Value::String("all".into()), propagate)
     }
 
     /// Stop the daemon (`SIGTERM` -> grace -> `SIGKILL`), reap it, and remove
     /// the socket and launch token.
     pub fn stop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            terminate_child(&mut child);
+            terminate_child(&mut child, self.plan.stop_grace());
         }
         remove_stale_file(&self.plan.socket_path());
         remove_stale_file(&self.plan.token_path());
@@ -528,6 +642,9 @@ pub async fn start_owned(
             ensure_owner_only_dir(&setup_plan.launch_dir)?;
             if let Some(l2_dir) = setup_plan.l2_dir() {
                 ensure_owner_only_dir(&l2_dir)?;
+            }
+            if let Some(peer_tok) = &setup_plan.peer_token_file {
+                verify_owner_only_token_file(peer_tok)?;
             }
             let token = generate_launch_token_hex()?;
             write_owner_only_token(&setup_plan.token_path(), &token)?;
@@ -606,8 +723,9 @@ pub async fn start_owned(
         Err(msg) => {
             let stop_tools = tools.clone();
             let stop_leader = leader.clone();
+            let stop_grace = plan.stop_grace();
             let _ = tokio::task::spawn_blocking(move || {
-                let stopped = stop_tools.stop_group(std::slice::from_ref(&stop_leader), STOP_GRACE);
+                let stopped = stop_tools.stop_group(std::slice::from_ref(&stop_leader), stop_grace);
                 if stopped.is_ok() {
                     let _ = stop_tools.depart_lmcache(std::slice::from_ref(&stop_leader));
                 }
@@ -634,21 +752,62 @@ pub async fn daemon_gone(tools: &Arc<dyn OwnedProcessLaunch>, members: &[Process
         == Presence::Gone
 }
 
-/// Synchronously purge a revoked `cache_salt` against a running `shardiokv-daemon`
+/// Synchronously purge a revoked `cache_salt` against a running `shardiokv` daemon
 /// identified by its private launch directory (ADR 0050 / ADR 0059).
 pub fn purge_salt_on_launch_dir(
     launch_dir: &Path,
     codec: ShardioKvCodec,
     cache_salt: &[u8],
 ) -> Result<u64, ShardioKvError> {
+    purge_salt_on_launch_dir_with_propagate(launch_dir, codec, cache_salt, false)
+}
+
+/// Synchronously purge a revoked `cache_salt` against a running `shardiokv` daemon,
+/// optionally propagating synchronously across configured peer daemons.
+pub fn purge_salt_on_launch_dir_with_propagate(
+    launch_dir: &Path,
+    codec: ShardioKvCodec,
+    cache_salt: &[u8],
+    propagate: bool,
+) -> Result<u64, ShardioKvError> {
     let token_hex = fs::read_to_string(launch_dir.join(TOKEN_FILE))?
         .trim()
         .to_owned();
     let mut stream = UnixStream::connect(socket_path_for_launch_dir(launch_dir))?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let _ = send_hello(&mut stream, &token_hex, codec)?;
-    send_purge(&mut stream, json!({ "salt": cache_salt }))
+    send_purge(&mut stream, json!({ "salt": cache_salt }), propagate)
+}
+
+fn verify_owner_only_token_file(path: &Path) -> Result<(), ShardioKvError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        ShardioKvError::InvalidLaunchDir(format!(
+            "peer token file {} cannot be read: {e}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ShardioKvError::InvalidLaunchDir(format!(
+            "peer token file {} must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    if meta.uid() != geteuid().as_raw() {
+        return Err(ShardioKvError::InvalidLaunchDir(format!(
+            "peer token file {} must be owned by the current user",
+            path.display()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Err(ShardioKvError::InvalidLaunchDir(format!(
+            "peer token file {} must not be group- or world-accessible (mode {:04o}; expected 0600)",
+            path.display(),
+            mode
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_owner_only_dir(dir: &Path) -> Result<(), ShardioKvError> {
@@ -727,7 +886,7 @@ fn remove_stale_file(path: &Path) {
     }
 }
 
-fn terminate_child(child: &mut Child) {
+fn terminate_child(child: &mut Child, grace: Duration) {
     if let Ok(Some(_)) = child.try_wait() {
         return;
     }
@@ -737,7 +896,7 @@ fn terminate_child(child: &mut Child) {
             let _ = kill(Pid::from_raw(pid_i32), Signal::SIGTERM);
         }
     }
-    let deadline = Instant::now() + STOP_GRACE;
+    let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         if let Ok(Some(_)) = child.try_wait() {
             return;
@@ -875,12 +1034,32 @@ fn send_hello(
     ))
 }
 
-fn send_purge(stream: &mut UnixStream, scope: Value) -> Result<u64, ShardioKvError> {
-    let resp = send_frame(stream, &json!({ "op": "purge", "scope": scope }))?;
+fn send_purge(
+    stream: &mut UnixStream,
+    scope: Value,
+    propagate: bool,
+) -> Result<u64, ShardioKvError> {
+    let req = if propagate {
+        json!({ "op": "purge", "scope": scope, "propagate": true })
+    } else {
+        json!({ "op": "purge", "scope": scope })
+    };
+    let resp = send_frame(stream, &req)?;
     if resp.get("status").and_then(Value::as_str) != Some("purged") {
         return Err(ShardioKvError::Protocol(format!(
             "expected purged response, got {resp}"
         )));
+    }
+    if propagate {
+        if let Some(failed) = resp.get("failed_peers").and_then(Value::as_array) {
+            if !failed.is_empty() {
+                let peers: Vec<&str> = failed.iter().filter_map(Value::as_str).collect();
+                return Err(ShardioKvError::Protocol(format!(
+                    "purge propagation failed on peers: {}",
+                    peers.join(", ")
+                )));
+            }
+        }
     }
     resp.get("chunks_removed")
         .and_then(Value::as_u64)
@@ -971,10 +1150,19 @@ mod tests {
             per_salt_mib: Some(256),
             chunk_blocks: 4,
             l2_disk: true,
+            l2_max_mib: Some(2048),
+            l2_durable: true,
+            l2_dir: Some("/nvme/keystone-skv".into()),
+            peer_listen: Some("10.0.0.1:19850".into()),
+            peers: vec!["10.0.0.2:19850".into()],
+            peer_token_file: Some("/etc/keystone/peer.token".into()),
+            peer_timeout_ms: Some(1500),
+            peer_promote: false,
             calib_path: Some("/var/lib/keystone/qwen3.skvcalib".into()),
-            daemon_bin: Some("/usr/local/bin/shardiokv-daemon".into()),
+            daemon_bin: Some("/usr/local/bin/shardiokv".into()),
         };
         let plan = ShardioKvPlan::from_effective(&eff, PathBuf::from("/tmp/skv-test"));
+        assert_eq!(plan.stop_grace(), DURABLE_STOP_GRACE);
         let args = plan.render_daemon_args();
         assert!(args
             .windows(2)
@@ -983,13 +1171,52 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--per-salt-mib", "256"]));
         assert!(args
             .windows(2)
-            .any(|w| w == ["--l2-dir", "/tmp/skv-test/l2"]));
+            .any(|w| w == ["--l2-dir", "/nvme/keystone-skv"]));
+        assert!(args.windows(2).any(|w| w == ["--l2-max-mib", "2048"]));
+        assert!(args.iter().any(|a| a == "--l2-durable"));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--peer-listen", "10.0.0.1:19850"]));
+        assert!(args.windows(2).any(|w| w == ["--peer", "10.0.0.2:19850"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--peer-token-file", "/etc/keystone/peer.token"]));
+        assert!(args.windows(2).any(|w| w == ["--peer-timeout-ms", "1500"]));
+        assert!(args.iter().any(|a| a == "--no-peer-promote"));
         assert!(args.windows(2).any(|w| w == ["--codec", "kvtc"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["--kvtc-calib", "/var/lib/keystone/qwen3.skvcalib"]));
         assert!(args.windows(2).any(|w| w == ["--retention", "standard"]));
         assert!(!args.iter().any(|a| a.contains("launch_token_hex")));
+    }
+
+    #[test]
+    fn durable_l2_dir_sanitizes_deployment_id() {
+        let log_dir = Path::new("/var/log/keystone");
+        assert_eq!(
+            durable_l2_dir(log_dir, "dep-chat_01"),
+            PathBuf::from("/var/log/keystone/shardiokv-durable/dep-chat_01")
+        );
+        let escaped = durable_l2_dir(log_dir, "../escape/id");
+        assert!(escaped.starts_with(log_dir.join(DURABLE_L2_PARENT)));
+        assert_eq!(
+            escaped.parent(),
+            Some(log_dir.join(DURABLE_L2_PARENT).as_path())
+        );
+    }
+
+    #[test]
+    fn refuses_loose_peer_token_file_permissions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tok = tmp.path().join("peer.token");
+        fs::write(&tok, format!("{}\n", "a".repeat(64))).unwrap();
+        fs::set_permissions(&tok, fs::Permissions::from_mode(0o644)).unwrap();
+        let err = verify_owner_only_token_file(&tok).unwrap_err();
+        assert!(matches!(err, ShardioKvError::InvalidLaunchDir(_)));
+
+        fs::set_permissions(&tok, fs::Permissions::from_mode(0o600)).unwrap();
+        verify_owner_only_token_file(&tok).unwrap();
     }
 
     #[test]
@@ -1061,9 +1288,14 @@ mod tests {
             }
         }
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let sibling = manifest_dir.join("../../../shardiokv/target/release/shardiokv-daemon");
-        if sibling.is_file() {
-            return Some(sibling);
+        for rel in [
+            "../../../shardiokv/target/release/shardiokv",
+            "../../../shardiokv/target/release/shardiokv-daemon",
+        ] {
+            let sibling = manifest_dir.join(rel);
+            if sibling.is_file() {
+                return Some(sibling);
+            }
         }
         None
     }
@@ -1071,9 +1303,7 @@ mod tests {
     #[test]
     fn live_daemon_supervision_roundtrip() {
         let Some(daemon_bin) = locate_shardiokv_daemon_bin() else {
-            eprintln!(
-                "skipping live_daemon_supervision_roundtrip: shardiokv-daemon binary not found"
-            );
+            eprintln!("skipping live_daemon_supervision_roundtrip: shardiokv binary not found");
             return;
         };
 
@@ -1087,6 +1317,14 @@ mod tests {
             per_salt_mib: Some(64),
             chunk_blocks: 4,
             l2_disk: true,
+            l2_max_mib: Some(256),
+            l2_durable: false,
+            l2_dir_override: None,
+            peer_listen: None,
+            peers: Vec::new(),
+            peer_token_file: None,
+            peer_timeout_ms: None,
+            peer_promote: true,
             calib_path: None,
             log: Some(tmp.path().join("daemon.shardiokv.log")),
             cuda_visible_devices: None,
@@ -1169,5 +1407,109 @@ mod tests {
         assert!(sup.pid().is_none());
         assert!(!sock.exists());
         assert!(!tok.exists());
+    }
+
+    #[test]
+    fn live_v060_fp8_durable_l2_and_two_node_peer_pool_roundtrip() {
+        let Some(daemon_bin) = locate_shardiokv_daemon_bin() else {
+            eprintln!(
+                "skipping live_v060_fp8_durable_l2_and_two_node_peer_pool_roundtrip: shardiokv binary not found"
+            );
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let durable_dir = durable_l2_dir(tmp.path(), "dep-v060-test");
+        let peer_tok = tmp.path().join("cluster.token");
+        write_owner_only_token(&peer_tok, &"ab".repeat(32)).unwrap();
+
+        // Pick two ephemeral localhost ports for the peer TCP mesh.
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = l1.local_addr().unwrap().port();
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = l2.local_addr().unwrap().port();
+        drop(l1);
+        drop(l2);
+        let addr_a = format!("127.0.0.1:{port_a}");
+        let addr_b = format!("127.0.0.1:{port_b}");
+
+        let launch_a = tmp.path().join("launch-a");
+        let launch_b = tmp.path().join("launch-b");
+
+        let plan_a = ShardioKvPlan {
+            daemon_bin: daemon_bin.clone(),
+            launch_dir: launch_a.clone(),
+            codec: ShardioKvCodec::Fp8,
+            pool_mib: 64,
+            per_salt_mib: None,
+            chunk_blocks: 4,
+            l2_disk: true,
+            l2_max_mib: Some(128),
+            l2_durable: true,
+            l2_dir_override: Some(durable_dir.clone()),
+            peer_listen: Some(addr_a.clone()),
+            peers: vec![addr_b.clone()],
+            peer_token_file: Some(peer_tok.clone()),
+            peer_timeout_ms: Some(1500),
+            peer_promote: true,
+            calib_path: None,
+            log: Some(tmp.path().join("a.shardiokv.log")),
+            cuda_visible_devices: None,
+            cuda_device_order: None,
+            kvtc_device: Some("cpu".into()),
+        };
+        let plan_b = ShardioKvPlan {
+            daemon_bin: daemon_bin.clone(),
+            launch_dir: launch_b.clone(),
+            codec: ShardioKvCodec::Fp8,
+            pool_mib: 64,
+            per_salt_mib: None,
+            chunk_blocks: 4,
+            l2_disk: false,
+            l2_max_mib: None,
+            l2_durable: false,
+            l2_dir_override: None,
+            peer_listen: Some(addr_b),
+            peers: vec![addr_a.clone()],
+            peer_token_file: Some(peer_tok),
+            peer_timeout_ms: Some(1500),
+            peer_promote: false,
+            calib_path: None,
+            log: Some(tmp.path().join("b.shardiokv.log")),
+            cuda_visible_devices: None,
+            cuda_device_order: None,
+            kvtc_device: Some("cpu".into()),
+        };
+
+        let mut sup_a = ShardioKvSupervisor::start(plan_a.clone()).expect("start A failed");
+        let mut sup_b = ShardioKvSupervisor::start(plan_b).expect("start B failed");
+
+        assert_eq!(sup_a.report().active_codec, "Fp8E4m3");
+        assert!(sup_a.report().l2_enabled);
+        assert_eq!(sup_b.report().active_codec, "Fp8E4m3");
+
+        // Propagated purge across both live peer daemons succeeds with zero failed peers.
+        assert_eq!(
+            sup_a
+                .purge_salt(b"tenant-revoked")
+                .expect("propagated purge failed"),
+            0
+        );
+
+        // Stop A, clean its ephemeral incarnation dir, verify durable L2 dir survives, and restart A on a new incarnation.
+        sup_a.stop();
+        cleanup_launch_dir(&launch_a);
+        assert!(!launch_a.exists());
+        assert!(durable_dir.is_dir());
+
+        let mut plan_a2 = plan_a;
+        plan_a2.launch_dir = tmp.path().join("launch-a2");
+        let mut sup_a2 =
+            ShardioKvSupervisor::start(plan_a2).expect("restart A on durable L2 failed");
+        assert_eq!(sup_a2.report().active_codec, "Fp8E4m3");
+        assert!(sup_a2.report().l2_enabled);
+
+        sup_a2.stop();
+        sup_b.stop();
     }
 }

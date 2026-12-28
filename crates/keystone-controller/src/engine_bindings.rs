@@ -265,6 +265,12 @@ impl ProfileBindings {
         };
         let launch_dir = self.log_dir.join("shardiokv").join(work.incarnation());
         let mut plan = keystone_adapters::shardiokv::ShardioKvPlan::from_effective(skv, launch_dir);
+        if skv.l2_durable && plan.l2_dir_override.is_none() {
+            plan.l2_dir_override = Some(keystone_adapters::shardiokv::durable_l2_dir(
+                &self.log_dir,
+                work.binding_id(),
+            ));
+        }
         let (cuda_visible_devices, cuda_device_order) = match effective.cuda_namespace() {
             Ok(Some(namespace)) => {
                 let env = namespace.environment();

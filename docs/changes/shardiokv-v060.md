@@ -1,0 +1,44 @@
+# Status: Upgrade Keystone Shardio KV integration to v0.6.0 (ADR 0059 A1) — 2026-12-28 (branch `feat/shardiokv-v060`)
+
+Extends Keystone's opt-in Shardio KV external KV cache integration
+([ADR 0059 Amendment A1](../design/adr/0059-shardiokv.md)) to support
+Shardio KV `v0.6.0` codecs, bounded and durable NVMe L2 storage, opt-in
+multi-host peer KV pooling, and the unified `shardiokv` binary.
+
+- **Configuration (`keystone-config`):** adds `fp8` (`Fp8E4m3`) and
+  `turboquant25` (`TurboQuant25`) to `ShardioKvCodec`, plus optional closed
+  fields `l2_max_mib`, `l2_durable`, `l2_dir`, `peer_listen`, `peers`,
+  `peer_token_file`, `peer_timeout_ms`, and `peer_promote`. Every new field on
+  `EffectiveShardioKv` defaults cleanly and is omitted when unset/default so
+  existing snapshots deserialize and re-encode byte-identically. Enforces
+  `l2_disk: false` conflict checks, `..` path traversal refusal, duplicate and
+  malformed peer address refusal, and mandatory explicit `peer_token_file`
+  whenever `peer_listen` or `peers` is configured. Updates
+  [data retention](../operations/data-retention.md).
+- **Supervision & runtime wiring (`keystone-adapters`, `keystone-controller`, `keystone-agent`):**
+  prefers `shardiokv` on `PATH` with fallback to legacy `shardiokv-daemon`,
+  renders `--l2-max-mib`, `--l2-durable`, `--peer-listen`, `--peer`,
+  `--peer-token-file`, `--peer-timeout-ms`, and `--no-peer-promote`, validates
+  `peer_token_file` permissions (`0600`, owner-only, non-symlink) before spawn,
+  places unspecified durable L2 directories under
+  `<log_dir>/shardiokv-durable/<safe_binding_id>` so `launch_gone` cleans
+  only the ephemeral incarnation directory, extends durable `SIGTERM` grace to
+  25 seconds for L1→L2 flush, and propagates `PURGE` across peers while
+  failing closed if `failed_peers` is non-empty.
+- **Verification:** CPU unit tests, legacy snapshot compatibility tests, and
+  live Rust-to-Rust `shardiokv v0.6.0` supervision tests cover `fp8`, durable
+  NVMe L2 persistence across daemon stop/restart + incarnation cleanup, and
+  two-daemon peer TCP pool startup and propagated `PURGE`. **CPU and
+  Fake-engine tests are not qualification.** Live multi-host GPU engine
+  qualification through Keystone-managed `shardiokv v0.6.0` remains queued
+  separately.
+
+# Release note: Memory
+
+- **Shardio KV `v0.6.0` support (ADR 0059 A1).** Opt-in `shardiokv`
+  deployments now support `fp8` (`Fp8E4m3`) and `turboquant25` codecs,
+  bounded and durable NVMe L2 storage (`l2_max_mib`, `l2_durable`, `l2_dir`),
+  opt-in multi-host peer KV pooling (`peer_listen`, `peers`,
+  `peer_token_file`, `peer_timeout_ms`, `peer_promote`), and the unified
+  `shardiokv` binary. Off by default; existing deployments and snapshots are
+  unchanged.

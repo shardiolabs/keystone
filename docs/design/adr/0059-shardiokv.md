@@ -87,3 +87,35 @@ Keystone renders the connector configuration directly from the supervised daemon
 ### 4. Qualification status
 
 CPU unit tests, snapshot round-trip tests, and Rust-to-Rust daemon supervision tests verify configuration validation, security invariants, wire readiness, and connector rendering, **not** native engine qualification. Live GPU qualification requires executing real vLLM and SGLang workloads through the Keystone-rendered connector configuration on idle GPU hardware (such as the maintainer's discrete-GPU laptop and the lab hosts) with verified recall, latency, and `cache_salt` isolation receipts.
+
+---
+
+## Amendment A1 — Shardio KV `v0.6.0` (`fp8`, durable NVMe L2, peer KV pool, unified `shardiokv` binary) (2026-12-28)
+
+Extends the closed `shardiokv` deployment configuration and supervision contract for Shardio KV `v0.6.0` while keeping existing `EffectiveDeployment` snapshots backwards-compatible and byte-identical when the new fields are omitted:
+
+```yaml
+shardiokv:
+  mode: off | on
+  codec: turboquant35 | fp8 | turboquant25 | kvtc | passthrough
+  pool_mib: 1024
+  per_salt_mib: 512
+  chunk_blocks: 4
+  l2_disk: false
+  l2_max_mib: 4096                         # optional NVMe L2 cap in MiB (1..=16777216; requires L2 enabled)
+  l2_durable: false                        # optional durable L2 WAL + manifest.v2.bin across restarts
+  l2_dir: /abs/path/shardiokv-l2           # optional explicit 0700 L2 directory (implies l2_disk: true)
+  peer_listen: 10.0.0.1:19850              # optional TCP bind ip:port for multi-host peer KV pool
+  peers: ["10.0.0.2:19850"]                # optional repeatable host:port peer daemons (max 64, unique)
+  peer_token_file: /abs/path/cluster.token # required (0600, owner-only, non-symlink) iff peer_listen or peers is set
+  peer_timeout_ms: 2000                    # optional per-RPC peer timeout in ms (100..=60000)
+  peer_promote: true                       # optional; false passes --no-peer-promote
+  calib_path: /abs/path/model.skvcalib     # required iff codec: kvtc
+  daemon_bin: /abs/path/shardiokv          # optional explicit binary path (defaults to `shardiokv`, falling back to `shardiokv-daemon`)
+```
+
+Additional invariants:
+- **Unified binary resolution:** When `daemon_bin` is omitted, Keystone searches `PATH` for `shardiokv` (`v0.3+`) first and falls back to legacy `shardiokv-daemon`.
+- **Durable L2 lifecycle:** When `l2_durable: true` and `l2_dir` is omitted, Keystone places L2 in a binding-scoped `0700` directory (`<log_dir>/shardiokv-durable/<safe_binding_id>`) outside the per-incarnation launch directory so `launch_gone` removes only the retired socket and launch token without wiping persisted `.skv` chunks or `manifest.v2.bin` (and concurrent bindings on the same host never collide). Supervisor teardown extends `SIGTERM` grace from 5 s to 25 s for durable launches so `shardiokv` can complete its 20 s L1→L2 flush window cleanly.
+- **Peer TCP pool security:** Peer pooling requires an explicit `peer_token_file` verified before spawn as a regular, non-symlink file owned by the current UID with no group or world permission bits (`0600`); Keystone's per-launch random `launch.token` is never reused for cluster peer auth. Peer TCP is authenticated plaintext and must run only on loopback, private VLANs, or WireGuard/Tailscale/TLS tunnels. When `peers` is non-empty, supervisor `purge_salt` / `purge_all` sets `"propagate": true` and returns an error if `failed_peers` is non-empty.
+- **CUDA deep-park safety:** `use_cuda_ipc` remains intentionally disabled under Keystone supervision (alongside `--kvtc-device cpu`) so the sidecar daemon never pins a CUDA context that could interfere with engine `cumem` deep-park.
