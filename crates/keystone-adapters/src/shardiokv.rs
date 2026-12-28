@@ -9,7 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,8 +36,6 @@ pub const SOCKET_FILE: &str = "shardiokv.sock";
 pub const TOKEN_FILE: &str = "launch.token";
 /// Subdirectory inside the launch directory used when `l2_disk: true` without an explicit `l2_dir`.
 pub const L2_DIR_NAME: &str = "l2";
-/// Metadata file inside `launch_dir` recording an external incarnation-scoped ephemeral L2 child dir.
-const EPHEMERAL_L2_MARKER_FILE: &str = "ephemeral-l2.path";
 /// Parent subdirectory under `log_dir` for binding-scoped durable L2 directories.
 pub const DURABLE_L2_PARENT: &str = "shardiokv-durable";
 /// Shardio KV wire protocol version negotiated during `HELLO`.
@@ -55,6 +53,8 @@ pub const DURABLE_STOP_GRACE: Duration = Duration::from_secs(23);
 /// post-`SIGKILL` proof window (`keystone-launchers` `POST_KILL_PROOF`) plus 2 s
 /// for evidence commit and RPC completion.
 pub const POST_KILL_AND_COMMIT_MARGIN: Duration = Duration::from_secs(7);
+/// Minimum `SIGTERM` grace required for a durable L2 shutdown to attempt flush.
+const MIN_DURABLE_STOP_GRACE: Duration = Duration::from_secs(1);
 /// Maximum length-prefixed UDS response accepted from `shardiokv` (1 MiB).
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// Linux `sockaddr_un.sun_path` is capped at 108 bytes (including NUL).
@@ -66,18 +66,23 @@ const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
 /// Durable L2 launches expand up to [`DURABLE_STOP_GRACE`] (23 s, covering
 /// `shardiokv`'s 20 s L1→L2 flush deadline) while reserving
 /// [`POST_KILL_AND_COMMIT_MARGIN`] (7 s: 5 s post-kill proof + 2 s commit margin)
-/// inside `timeout_budget` so cleanup never overruns its deadline.
+/// inside `timeout_budget`. Returns `None` when a durable launch does not have
+/// enough remaining budget to fit at least 1 s of grace plus the 7 s proof and
+/// commit margin, so callers fail uncertain before dispatch rather than overrunning.
 #[must_use]
 pub fn stop_grace_for_timeout(
     l2_durable: bool,
     base_grace: Duration,
     timeout_budget: Duration,
-) -> Duration {
+) -> Option<Duration> {
     if !l2_durable {
-        return base_grace;
+        return Some(base_grace);
     }
-    let ceiling = timeout_budget.saturating_sub(POST_KILL_AND_COMMIT_MARGIN);
-    DURABLE_STOP_GRACE.min(ceiling).max(Duration::from_secs(1))
+    let ceiling = timeout_budget.checked_sub(POST_KILL_AND_COMMIT_MARGIN)?;
+    if ceiling < MIN_DURABLE_STOP_GRACE {
+        return None;
+    }
+    Some(DURABLE_STOP_GRACE.min(ceiling))
 }
 
 /// Resolve the default Shardio KV binary when `daemon_bin` is omitted:
@@ -172,12 +177,24 @@ pub fn cleanup_launch_dir(launch_dir: &Path) {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct EphemeralL2Marker {
-    path: String,
+#[derive(Debug, Clone)]
+struct TrustedEphemeralL2Record {
+    trusted_base: PathBuf,
     expected_name: String,
     dev: u64,
     ino: u64,
+}
+
+/// Process-trusted registry mapping canonical `launch_dir` to the exact ephemeral
+/// external L2 child directory exclusively created by `prepare_launch_filesystem`.
+/// Cleanup never trusts a deletion target path read from disk.
+fn ephemeral_l2_registry() -> &'static Mutex<BTreeMap<PathBuf, TrustedEphemeralL2Record>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<PathBuf, TrustedEphemeralL2Record>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn registry_key_for_launch_dir(launch_dir: &Path) -> PathBuf {
+    fs::canonicalize(launch_dir).unwrap_or_else(|_| launch_dir.to_path_buf())
 }
 
 fn expected_ephemeral_l2_dir_name(launch_dir: &Path) -> String {
@@ -190,39 +207,48 @@ fn expected_ephemeral_l2_dir_name(launch_dir: &Path) -> String {
 }
 
 fn cleanup_ephemeral_external_l2(launch_dir: &Path) {
-    let marker_path = launch_dir.join(EPHEMERAL_L2_MARKER_FILE);
-    // Marker itself must be an exact-0600, current-user-owned regular non-symlink file.
-    if verify_owner_only_token_file(&marker_path).is_err() {
-        return;
-    }
-    let Ok(raw) = fs::read_to_string(&marker_path) else {
-        return;
+    let record = {
+        let mut guard = ephemeral_l2_registry()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .remove(&registry_key_for_launch_dir(launch_dir))
+            .or_else(|| guard.remove(launch_dir))
     };
-    let Ok(marker) = serde_json::from_str::<EphemeralL2Marker>(raw.trim()) else {
-        remove_stale_file(&marker_path);
+    let Some(record) = record else {
         return;
     };
     let expected_name = expected_ephemeral_l2_dir_name(launch_dir);
-    if marker.expected_name != expected_name {
+    if record.expected_name != expected_name {
         return;
     }
-    let child = PathBuf::from(&marker.path);
+    let child = record.trusted_base.join(&expected_name);
     if !child.is_absolute()
+        || child.parent() != Some(record.trusted_base.as_path())
         || child.file_name().and_then(|n| n.to_str()) != Some(expected_name.as_str())
     {
+        return;
+    }
+    if let Ok(base_meta) = fs::symlink_metadata(&record.trusted_base) {
+        if base_meta.file_type().is_symlink()
+            || !base_meta.is_dir()
+            || base_meta.uid() != geteuid().as_raw()
+        {
+            return;
+        }
+    } else {
         return;
     }
     if let Ok(meta) = fs::symlink_metadata(&child) {
         if !meta.file_type().is_symlink()
             && meta.is_dir()
             && meta.uid() == geteuid().as_raw()
-            && meta.dev() == marker.dev
-            && meta.ino() == marker.ino
+            && meta.dev() == record.dev
+            && meta.ino() == record.ino
         {
             let _ = fs::remove_dir_all(&child);
         }
     }
-    remove_stale_file(&marker_path);
 }
 
 #[derive(Debug, Error)]
@@ -628,6 +654,8 @@ impl ShardioKvSupervisor {
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
         }
         let mut child = cmd.spawn().map_err(|e| {
+            cleanup_ephemeral_external_l2(&plan.launch_dir);
+            remove_stale_file(&socket_path);
             remove_stale_file(&token_path);
             ShardioKvError::SpawnFailed(format!("{}: {e}", plan.daemon_bin.display()))
         })?;
@@ -752,9 +780,23 @@ pub async fn start_owned(
     let cmd = plan.render_daemon_command();
     let spawn_tools = tools.clone();
     let inc = incarnation.to_owned();
-    let leader = tokio::task::spawn_blocking(move || spawn_tools.spawn_lmcache(&inc, &cmd))
-        .await
-        .map_err(|_| RuntimeError::Uncertain("shardiokv spawn task failed".into()))??;
+    let leader =
+        match tokio::task::spawn_blocking(move || spawn_tools.spawn_lmcache(&inc, &cmd)).await {
+            Ok(Ok(leader)) => leader,
+            Ok(Err(err)) => {
+                if matches!(err, RuntimeError::LaunchFailed(_)) {
+                    cleanup_ephemeral_external_l2(&plan.launch_dir);
+                    remove_stale_file(&plan.socket_path());
+                    remove_stale_file(&plan.token_path());
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                return Err(RuntimeError::Uncertain(
+                    "shardiokv spawn task failed".into(),
+                ))
+            }
+        };
 
     let socket_path = plan.socket_path();
     let codec = plan.codec;
@@ -885,8 +927,9 @@ fn prepare_launch_filesystem(plan: &ShardioKvPlan) -> Result<(), ShardioKvError>
             validate_no_path_overlap(&plan.launch_dir, &socket_path, base_override)?;
             if !plan.l2_durable {
                 // Require exclusive creation (never accept a pre-existing directory)
-                // and record `(path, expected_name, dev, ino)` so cleanup can only ever
-                // delete the exact directory created for this incarnation.
+                // and record `(trusted_base, expected_name, dev, ino)` in memory so
+                // cleanup can only ever delete the exact child created under the
+                // validated base for this incarnation (never trusting a disk path).
                 DirBuilder::new().mode(0o700).create(&l2_dir).map_err(|e| {
                     ShardioKvError::InvalidLaunchDir(format!(
                         "ephemeral l2 child directory {} could not be created exclusively: {e}",
@@ -907,19 +950,17 @@ fn prepare_launch_filesystem(plan: &ShardioKvPlan) -> Result<(), ShardioKvError>
                     fs::set_permissions(&l2_dir, fs::Permissions::from_mode(0o700))?;
                 }
                 validate_no_path_overlap(&plan.launch_dir, &socket_path, &l2_dir)?;
-                let marker = EphemeralL2Marker {
-                    path: l2_dir.to_string_lossy().into_owned(),
+                let canon_base = fs::canonicalize(base_override)?;
+                let record = TrustedEphemeralL2Record {
+                    trusted_base: canon_base,
                     expected_name: expected_ephemeral_l2_dir_name(&plan.launch_dir),
                     dev: child_meta.dev(),
                     ino: child_meta.ino(),
                 };
-                let marker_json = serde_json::to_string(&marker).map_err(|e| {
-                    ShardioKvError::InvalidLaunchDir(format!("serialize ephemeral l2 marker: {e}"))
-                })?;
-                write_owner_only_token(
-                    &plan.launch_dir.join(EPHEMERAL_L2_MARKER_FILE),
-                    &marker_json,
-                )?;
+                ephemeral_l2_registry()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(registry_key_for_launch_dir(&plan.launch_dir), record);
             }
         } else {
             ensure_owner_only_dir(&l2_dir)?;
@@ -1553,31 +1594,15 @@ mod tests {
         fs::write(child_l2.join("chunk.skv"), b"data").unwrap();
         assert!(child_l2.join("chunk.skv").is_file());
 
-        // Tampering with the marker to point at an unrelated directory must NOT delete it.
-        let unrelated = tmp.path().join("unrelated-data");
-        fs::create_dir(&unrelated).unwrap();
-        let unrelated_meta = fs::symlink_metadata(&unrelated).unwrap();
-        let forged = EphemeralL2Marker {
-            path: unrelated.to_string_lossy().into_owned(),
-            expected_name: "unrelated-data".into(),
-            dev: unrelated_meta.dev(),
-            ino: unrelated_meta.ino(),
-        };
-        let saved_marker = fs::read_to_string(launch_dir.join(EPHEMERAL_L2_MARKER_FILE)).unwrap();
+        // An unrelated directory elsewhere with the exact same expected basename
+        // (even if someone plants a forged marker file inside launch_dir) is never deleted.
+        let decoy_parent = tmp.path().join("decoy-root");
+        fs::create_dir(&decoy_parent).unwrap();
+        let decoy = decoy_parent.join(expected_ephemeral_l2_dir_name(&launch_dir));
+        fs::create_dir(&decoy).unwrap();
         write_owner_only_token(
-            &launch_dir.join(EPHEMERAL_L2_MARKER_FILE),
-            &serde_json::to_string(&forged).unwrap(),
-        )
-        .unwrap();
-        cleanup_ephemeral_external_l2(&launch_dir);
-        assert!(
-            unrelated.is_dir(),
-            "cleanup must refuse forged marker pointing at unrelated directory"
-        );
-        // Restore genuine marker and verify cleanup deletes only the incarnation child.
-        write_owner_only_token(
-            &launch_dir.join(EPHEMERAL_L2_MARKER_FILE),
-            saved_marker.trim(),
+            &launch_dir.join("ephemeral-l2.path"),
+            &decoy.to_string_lossy(),
         )
         .unwrap();
 
@@ -1585,6 +1610,31 @@ mod tests {
         assert!(!launch_dir.exists());
         assert!(!child_l2.exists(), "ephemeral child L2 dir must be removed");
         assert!(ext_l2.is_dir(), "parent explicit l2_dir must be preserved");
+        assert!(
+            decoy.is_dir(),
+            "unrelated directory with matching basename must never be deleted"
+        );
+
+        // Failed spawn must clean up the freshly created ephemeral child so retry succeeds.
+        let retry_launch = tmp.path().join("inc-01RETRY");
+        let bad_bin_plan = ShardioKvPlan {
+            daemon_bin: PathBuf::from("/nonexistent/shardiokv-missing-bin"),
+            launch_dir: retry_launch.clone(),
+            ..plan
+        };
+        let retry_child = bad_bin_plan.l2_dir().unwrap();
+        assert!(matches!(
+            ShardioKvSupervisor::start(bad_bin_plan.clone()),
+            Err(ShardioKvError::SpawnFailed(_))
+        ));
+        assert!(
+            !retry_child.exists(),
+            "failed spawn must remove freshly created ephemeral L2 child"
+        );
+        // Retrying preparation on the same incarnation now succeeds instead of failing EEXIST.
+        prepare_launch_filesystem(&bad_bin_plan).unwrap();
+        cleanup_launch_dir(&retry_launch);
+        assert!(!retry_child.exists());
     }
 
     #[test]
@@ -1625,26 +1675,34 @@ mod tests {
     fn stop_grace_for_timeout_respects_durability_and_deadline() {
         assert_eq!(
             stop_grace_for_timeout(false, Duration::from_secs(15), Duration::from_secs(30)),
-            Duration::from_secs(15)
+            Some(Duration::from_secs(15))
         );
         // Under default 30 s timeout: 30 - 7 (5 s post-kill proof + 2 s commit) = 23 s = DURABLE_STOP_GRACE.
         assert_eq!(
             stop_grace_for_timeout(true, Duration::from_secs(15), Duration::from_secs(30)),
-            DURABLE_STOP_GRACE
+            Some(DURABLE_STOP_GRACE)
         );
         assert_eq!(
             stop_grace_for_timeout(true, Duration::from_secs(2), Duration::from_secs(30)),
-            DURABLE_STOP_GRACE
+            Some(DURABLE_STOP_GRACE)
         );
         // Short remaining deadline reserves the full 7 s post-kill proof + commit margin.
         assert_eq!(
             stop_grace_for_timeout(true, Duration::from_secs(2), Duration::from_secs(15)),
-            Duration::from_secs(8)
+            Some(Duration::from_secs(8))
         );
-        // Very tight deadline floors at 1 s rather than exceeding remaining budget.
+        // Insufficient remaining budget (< 8 s: cannot fit >= 1 s grace + 7 s proof/commit) returns None.
         assert_eq!(
-            stop_grace_for_timeout(true, Duration::from_secs(15), Duration::from_secs(6)),
-            Duration::from_secs(1)
+            stop_grace_for_timeout(true, Duration::from_secs(15), Duration::from_secs(7)),
+            None
+        );
+        assert_eq!(
+            stop_grace_for_timeout(true, Duration::from_secs(2), Duration::from_secs(6)),
+            None
+        );
+        assert_eq!(
+            stop_grace_for_timeout(true, Duration::from_secs(2), Duration::from_secs(8)),
+            Some(Duration::from_secs(1))
         );
     }
 

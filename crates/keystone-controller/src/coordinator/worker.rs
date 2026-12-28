@@ -1731,6 +1731,12 @@ fn terminate_then_prove_gone(
                 )
                 .min(protocol_timeout);
                 keystone_adapters::shardiokv::stop_grace_for_timeout(true, grace, remaining)
+                    .ok_or_else(|| {
+                        CoordinatorError::Service(
+                            "insufficient cleanup deadline remaining for durable Shardio KV shutdown"
+                                .into(),
+                        )
+                    })?
             } else {
                 grace
             };

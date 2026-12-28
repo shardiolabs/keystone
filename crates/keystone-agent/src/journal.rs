@@ -1279,7 +1279,8 @@ impl HostJournal {
                         durable_shardiokv,
                         Duration::from_secs(2),
                         remaining,
-                    );
+                    )
+                    .ok_or(JournalError::Uncertain)?;
                     tools
                         .terminate_escalating(&identities, grace)
                         .map_err(|_| JournalError::Uncertain)?
