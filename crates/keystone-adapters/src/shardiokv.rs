@@ -730,10 +730,13 @@ impl ShardioKvSupervisor {
 
     /// Stop the daemon (`SIGTERM` -> grace -> `SIGKILL`), reap it, and remove
     /// the socket, launch token, and any ephemeral external L2 child directory.
+    /// Idempotent: a second call (such as `Drop` after an explicit `stop()`) is
+    /// a no-op so it never deletes a restarted daemon's active files.
     pub fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            terminate_child(&mut child, self.plan.stop_grace());
-        }
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        terminate_child(&mut child, self.plan.stop_grace());
         cleanup_plan_ephemeral_l2(&self.plan);
         remove_stale_file(&self.plan.socket_path());
         remove_stale_file(&self.plan.token_path());
@@ -1801,6 +1804,9 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let launch_dir = tmp.path().join("launch");
+        let ext_l2 = tmp.path().join("ext-ephemeral-l2");
+        fs::create_dir(&ext_l2).unwrap();
+        fs::set_permissions(&ext_l2, fs::Permissions::from_mode(0o700)).unwrap();
         let plan = ShardioKvPlan {
             daemon_bin,
             launch_dir: launch_dir.clone(),
@@ -1811,7 +1817,7 @@ mod tests {
             l2_disk: true,
             l2_max_mib: Some(256),
             l2_durable: false,
-            l2_dir_override: None,
+            l2_dir_override: Some(ext_l2),
             peer_listen: None,
             peers: Vec::new(),
             peer_token_file: None,
@@ -1892,13 +1898,36 @@ mod tests {
             sup.socket_path().to_string_lossy().as_ref()
         );
 
-        // Verify bounded stop removes socket and token cleanly.
+        // Verify bounded stop removes socket and token cleanly, and dropping
+        // the already-stopped supervisor after restarting with the same plan
+        // leaves the replacement daemon's active socket, token, and ephemeral L2 intact.
         let sock = sup.socket_path();
         let tok = sup.token_path();
+        let restart_plan = sup.plan().clone();
         sup.stop();
         assert!(sup.pid().is_none());
         assert!(!sock.exists());
         assert!(!tok.exists());
+
+        let mut replacement =
+            ShardioKvSupervisor::start(restart_plan).expect("restart supervisor failed");
+        drop(sup);
+        assert!(
+            replacement.socket_path().exists(),
+            "dropping already-stopped supervisor must not delete replacement socket"
+        );
+        assert!(
+            replacement.token_path().exists(),
+            "dropping already-stopped supervisor must not delete replacement token"
+        );
+        assert!(
+            replacement.plan().l2_dir().unwrap().is_dir(),
+            "dropping already-stopped supervisor must not delete replacement ephemeral L2 dir"
+        );
+        let _ = replacement
+            .probe_metrics()
+            .expect("replacement daemon must stay reachable after dropping stopped supervisor");
+        replacement.stop();
     }
 
     #[allow(unsafe_code)]
