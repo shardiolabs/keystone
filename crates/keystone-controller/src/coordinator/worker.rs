@@ -1709,24 +1709,45 @@ fn observed_gone(
 /// evidence, so the proof still runs, and it runs after the signal rather than
 /// instead of it. The blocking signal and wait go to a blocking thread, so a slow
 /// stop never holds an async worker for the length of a grace period.
+#[derive(Clone, Default)]
+pub(super) struct ShardioKvCleanup {
+    pub(super) durable: bool,
+    pub(super) ephemeral_l2_base: Option<std::path::PathBuf>,
+}
+
+impl ShardioKvCleanup {
+    pub(super) fn from_effective(
+        effective: &keystone_config::effective::EffectiveDeployment,
+    ) -> Self {
+        let Some(skv) = effective.shardiokv.as_ref() else {
+            return Self::default();
+        };
+        Self {
+            durable: skv.l2_durable,
+            ephemeral_l2_base: (skv.l2_disk && !skv.l2_durable)
+                .then(|| skv.l2_dir.as_deref().map(std::path::PathBuf::from))
+                .flatten(),
+        }
+    }
+}
+
 fn terminate_then_prove_gone(
     tools: Arc<dyn OwnedProcessLaunch>,
     clock: ServiceClock,
     grace: Duration,
     protocol_timeout: Duration,
-    durable_shardiokv: bool,
-    ephemeral_shardiokv_l2_base: Option<std::path::PathBuf>,
+    shardiokv: ShardioKvCleanup,
     bindings: Arc<dyn EngineBindings>,
     isolation_root: Option<std::path::PathBuf>,
 ) -> Arc<dyn Fn(CleanupExecutionContext) -> CleanupFuture + Send + Sync> {
     Arc::new(move |context| {
         let tools = tools.clone();
         let clock = clock.clone();
-        let ephemeral_shardiokv_l2_base = ephemeral_shardiokv_l2_base.clone();
+        let shardiokv = shardiokv.clone();
         let bindings = bindings.clone();
         let isolation_root = isolation_root.clone();
         Box::pin(async move {
-            let effective_grace = if durable_shardiokv {
+            let effective_grace = if shardiokv.durable {
                 let now = (clock)()?;
                 let remaining = Duration::from_millis(
                     u64::try_from(context.deadline_ms.saturating_sub(now)).unwrap_or(0),
@@ -1752,7 +1773,7 @@ fn terminate_then_prove_gone(
             let evidence = observed_gone(&context, &clock)?;
             // SPEC §8.2 / T21: only after every recorded process is proved
             // gone is the launch's per-launch host state removed.
-            if let Some(base) = ephemeral_shardiokv_l2_base {
+            if let Some(base) = shardiokv.ephemeral_l2_base {
                 keystone_adapters::shardiokv::cleanup_ephemeral_external_l2_under(
                     &base,
                     &context.incarnation,
@@ -2170,18 +2191,7 @@ impl OwnedCoordinator {
                     ) as Arc<dyn EngineAdapter>,
                     None => engine,
                 };
-                let durable_shardiokv = work
-                    .effective()
-                    .shardiokv
-                    .as_ref()
-                    .is_some_and(|s| s.l2_durable);
-                let ephemeral_shardiokv_l2_base = work
-                    .effective()
-                    .shardiokv
-                    .as_ref()
-                    .filter(|s| s.l2_disk && !s.l2_durable)
-                    .and_then(|s| s.l2_dir.as_deref())
-                    .map(std::path::PathBuf::from);
+                let shardiokv_cleanup = ShardioKvCleanup::from_effective(work.effective());
                 Ok(Arc::new(Driver {
                     engine,
                     cleanup: terminate_then_prove_gone(
@@ -2189,8 +2199,7 @@ impl OwnedCoordinator {
                         cleanup_clock.clone(),
                         grace,
                         protocol_timeout,
-                        durable_shardiokv,
-                        ephemeral_shardiokv_l2_base,
+                        shardiokv_cleanup,
                         bindings.clone(),
                         Some(isolation_root),
                     ),

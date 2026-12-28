@@ -225,18 +225,7 @@ pub(super) fn factory(
         // SPEC §§6.2, 9.1: an adopted launch (one started before the rule
         // reached this host) is refused its Park and Restore as a fresh one is.
         let engine = crate::capability_gate::CapabilityGate::wrap(engine, work.effective());
-        let durable_shardiokv = work
-            .effective()
-            .shardiokv
-            .as_ref()
-            .is_some_and(|s| s.l2_durable);
-        let ephemeral_shardiokv_l2_base = work
-            .effective()
-            .shardiokv
-            .as_ref()
-            .filter(|s| s.l2_disk && !s.l2_durable)
-            .and_then(|s| s.l2_dir.as_deref())
-            .map(std::path::PathBuf::from);
+        let shardiokv_cleanup = super::worker::ShardioKvCleanup::from_effective(work.effective());
         Ok(Arc::new(Driver {
             engine,
             cleanup: terminate_then_prove_gone(
@@ -244,8 +233,7 @@ pub(super) fn factory(
                 clock.clone(),
                 grace,
                 protocol_timeout,
-                durable_shardiokv,
-                ephemeral_shardiokv_l2_base,
+                shardiokv_cleanup,
                 bindings.clone(),
                 Some(
                     owner
