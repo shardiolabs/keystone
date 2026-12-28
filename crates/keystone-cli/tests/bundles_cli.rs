@@ -19,12 +19,15 @@ fn registry_bundle_and_engine_install_bundle_grammar() {
             "official",
             "--ref",
             "main",
+            "--path",
+            "llamacpp",
         ])
         .unwrap(),
         Command::RegistryAdd {
             source: "https://example.org/bundles.git".into(),
             name: "official".into(),
             reference: Some("main".into()),
+            path: Some("llamacpp".into()),
         }
     );
     assert_eq!(
@@ -337,4 +340,190 @@ fn client_local_registry_root_store_roundtrip_and_symlink_refusal() {
     std::os::unix::fs::symlink(&target, symlink_dir.path().join("local-registries.json")).unwrap();
     let err = bundles::save_local_registry_root(symlink_dir.path(), "evil", &root).unwrap_err();
     assert_eq!(err.code, "local_source_unreadable");
+}
+
+#[test]
+fn deploy_url_stdin_and_bundle_pack_setup_grammar() {
+    assert_eq!(
+        parse([
+            "keystone",
+            "deploy",
+            "model",
+            "--url",
+            "https://raw.githubusercontent.com/shardiolabs/recipes/main/llamacpp/example/deployment.yaml",
+            "--sha256",
+            &"a".repeat(64),
+            "--activate",
+            "--wait",
+        ])
+        .unwrap(),
+        Command::Deploy {
+            file: None,
+            url: Some("https://raw.githubusercontent.com/shardiolabs/recipes/main/llamacpp/example/deployment.yaml".into()),
+            sha256: Some("a".repeat(64)),
+            yes: false,
+            activate: true,
+            wait: true,
+            revision: None,
+            hf_endpoint: None,
+            engine_env: vec![],
+        }
+    );
+    assert_eq!(
+        parse(["keystone", "deploy", "model", "--file", "-"]).unwrap(),
+        Command::Deploy {
+            file: Some(std::path::PathBuf::from("-")),
+            url: None,
+            sha256: None,
+            yes: false,
+            activate: false,
+            wait: false,
+            revision: None,
+            hf_endpoint: None,
+            engine_env: vec![],
+        }
+    );
+    // --file and --url conflict; --sha256 and --yes require --url.
+    assert!(parse([
+        "keystone",
+        "deploy",
+        "model",
+        "--file",
+        "d.yaml",
+        "--url",
+        "https://example.org/d.yaml",
+    ])
+    .is_err());
+    assert!(parse(["keystone", "deploy", "model", "--file", "d.yaml", "--yes",]).is_err());
+    assert!(parse([
+        "keystone",
+        "deploy",
+        "model",
+        "--file",
+        "d.yaml",
+        "--sha256",
+        &"a".repeat(64),
+    ])
+    .is_err());
+
+    assert_eq!(
+        parse(["keystone", "bundle", "pack", "./my-recipe", "--check"]).unwrap(),
+        Command::BundlePack {
+            path: std::path::PathBuf::from("./my-recipe"),
+            check: true,
+        }
+    );
+    assert_eq!(
+        parse([
+            "keystone",
+            "bundle",
+            "setup",
+            "https://github.com/shardiolabs/recipes",
+            "--path",
+            "llamacpp/example",
+            "--activate",
+            "--wait",
+        ])
+        .unwrap(),
+        Command::BundleSetup {
+            selector: "https://github.com/shardiolabs/recipes".into(),
+            reference: None,
+            path: Some("llamacpp/example".into()),
+            host: None,
+            variant: None,
+            engine: None,
+            name: None,
+            replace: false,
+            activate: true,
+            wait: true,
+        }
+    );
+}
+
+#[tokio::test]
+async fn bundle_pack_generates_and_checks_content_manifest_locally() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("my-bundle");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("engine.yaml"),
+        "schema_version: 1\nkind: engine_install\nengine: llamacpp\n\
+         platform: {os: linux, arch: x86_64}\n\
+         source:\n  git: https://github.com/ggml-org/llama.cpp.git\n  commit: \"0123456789abcdef0123456789abcdef01234567\"\n\
+         build:\n  backend: cmake\n  limits: {memory: 12GiB, swap: 0GiB, cpus: 2, timeout: 60m, disk: 30GiB}\n\
+         \x20\x20tools: [{name: cmake, version: \"3.28.3\"}]\n  cmake: {build_type: Release, cuda: true}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("deployment.yaml"),
+        "schema_version: 1\nkind: deployment\nname: demo\nengine: llamacpp\n\
+         model:\n  source:\n    type: huggingface\n    repo: org/demo\n    revision: 0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("bundle.yaml"),
+        "schema_version: 1\nkind: bundle\nid: example/demo\npublisher: example\n\
+         description: Pack test\nlicense: {bundle: Apache-2.0, model: Apache-2.0, notices: []}\n\
+         content_manifest: content.json\nengine: {spec: engine.yaml}\n\
+         variants:\n  - id: linux-x86_64\n    hardware: {os: linux, arch: x86_64}\n\
+         \x20\x20\x20\x20deployment: deployment.yaml\n    management: managed\n",
+    )
+    .unwrap();
+
+    // --check fails when content.json is missing.
+    let err = bundles::execute(
+        &Command::BundlePack {
+            path: dir.clone(),
+            check: true,
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "invalid_content_manifest");
+
+    // Pack generates content.json and returns digest without needing a running role.
+    let packed = bundles::execute(
+        &Command::BundlePack {
+            path: dir.clone(),
+            check: false,
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(packed["bundle_id"], "example/demo");
+    assert_eq!(packed["written"], true);
+    assert_eq!(packed["files"], 2);
+    assert!(dir.join("content.json").is_file());
+
+    // --check now succeeds.
+    let checked = bundles::execute(
+        &Command::BundlePack {
+            path: dir.clone(),
+            check: true,
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(checked["bundle_digest"], packed["bundle_digest"]);
+    assert_eq!(checked["written"], false);
+
+    // Modifying a payload file causes --check to fail closed until repacked.
+    std::fs::write(dir.join("README.md"), "# added\n").unwrap();
+    let drift = bundles::execute(
+        &Command::BundlePack {
+            path: dir.clone(),
+            check: true,
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(drift.code, "bundle_content_mismatch");
 }

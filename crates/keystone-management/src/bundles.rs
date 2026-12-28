@@ -24,7 +24,7 @@ use axum::{
     Json, Router,
 };
 use keystone_agent::bundles::{
-    read_git_bundle, read_git_bundle_at_commit, remove_snapshot_dir, scan_git_registry,
+    read_git_bundle, read_git_bundle_at_commit, remove_snapshot_dir, scan_git_registry_at,
     summarize_scanned_bundle, verify_and_read_snapshot, write_immutable_snapshot, GitFetchPolicy,
     RetainedSnapshot, StagedBundle,
 };
@@ -266,6 +266,7 @@ fn registry_json(record: &RegistryRecord, now: i64) -> Value {
         "name": record.name,
         "kind": record.kind.as_str(),
         "source": record.source,
+        "path": record.snapshot.subpath,
         "unsigned": true,
         "requested_ref": record.requested_ref,
         "pinned_commit": record.pinned_commit,
@@ -286,6 +287,9 @@ fn validate_staged_discovery_snapshot(snap: &RegistryDiscoverySnapshot) -> Resul
             "invalid_request",
             "staged discovery snapshot requires schema_version 1",
         ));
+    }
+    if let Some(ref sub) = snap.subpath {
+        validate_payload_path(sub)?;
     }
     if snap.bundles.len() > MAX_REGISTRY_BUNDLES {
         return Err(BundleError::new(
@@ -354,6 +358,7 @@ fn validate_staged_discovery_snapshot(snap: &RegistryDiscoverySnapshot) -> Resul
 
 fn scanned_to_discovery_snapshot(
     scanned: &keystone_agent::bundles::ScannedRegistry,
+    subpath: Option<String>,
 ) -> RegistryDiscoverySnapshot {
     let bundles = scanned
         .bundles
@@ -388,6 +393,7 @@ fn scanned_to_discovery_snapshot(
         .collect();
     RegistryDiscoverySnapshot {
         schema_version: 1,
+        subpath,
         bundles,
     }
 }
@@ -425,6 +431,9 @@ struct AddRegistryBody {
     source: String,
     #[serde(rename = "ref")]
     reference: Option<String>,
+    /// Optional safe relative subdirectory within a Git repository to scan.
+    #[serde(default)]
+    path: Option<String>,
     /// Required for `kind: local`: CLI scans under the invoking user's
     /// permissions and stages the bounded discovery snapshot.
     staged_snapshot: Option<RegistryDiscoverySnapshot>,
@@ -466,11 +475,22 @@ async fn add_registry(State(state): State<Arc<BundleState>>, request: Request) -
                     return bundle_err_response(err);
                 }
             }
+            let subpath = body
+                .path
+                .as_deref()
+                .filter(|p| !p.is_empty() && *p != ".")
+                .map(ToOwned::to_owned);
+            if let Some(ref sub) = subpath {
+                if let Err(err) = validate_payload_path(sub) {
+                    return bundle_err_response(err);
+                }
+            }
             let url = body.source.clone();
             let reference = body.reference.clone();
+            let scan_subpath = subpath.clone();
             let policy = state.git_policy.clone();
             let scanned = match tokio::task::spawn_blocking(move || {
-                scan_git_registry(&url, reference.as_deref(), &policy)
+                scan_git_registry_at(&url, reference.as_deref(), scan_subpath.as_deref(), &policy)
             })
             .await
             {
@@ -492,7 +512,7 @@ async fn add_registry(State(state): State<Arc<BundleState>>, request: Request) -
                 pinned_commit: scanned.pinned_commit.clone(),
                 observed_head: None,
                 observed_dirty: None,
-                snapshot: scanned_to_discovery_snapshot(&scanned),
+                snapshot: scanned_to_discovery_snapshot(&scanned, subpath),
                 refreshed_at_ms: now,
                 created_at_ms: now,
             }
@@ -610,9 +630,11 @@ async fn refresh_registry(
         RegistryKind::Git => {
             let url = existing.source.clone();
             let reference = existing.requested_ref.clone();
+            let subpath = existing.snapshot.subpath.clone();
+            let scan_subpath = subpath.clone();
             let policy = state.git_policy.clone();
             let scanned = match tokio::task::spawn_blocking(move || {
-                scan_git_registry(&url, reference.as_deref(), &policy)
+                scan_git_registry_at(&url, reference.as_deref(), scan_subpath.as_deref(), &policy)
             })
             .await
             {
@@ -630,7 +652,7 @@ async fn refresh_registry(
                 scanned.pinned_commit.clone(),
                 None,
                 None,
-                scanned_to_discovery_snapshot(&scanned),
+                scanned_to_discovery_snapshot(&scanned, subpath),
             )
         }
         RegistryKind::Local => {

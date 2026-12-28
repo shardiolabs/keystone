@@ -683,10 +683,20 @@ impl StructuredError {
         }
         match code {
             "preflight_unavailable" => ExitCode::PREFLIGHT_UNAVAILABLE,
-            "internal" | "management_unavailable" | "operation_failed" => ExitCode::INTERNAL,
-            "invalid_config" | "command_rejected" | "not_found" | "deployment_already_running" => {
-                ExitCode::INVALID_CONFIG
-            }
+            "internal"
+            | "management_unavailable"
+            | "operation_failed"
+            | "deployment_fetch_failed"
+            | "remote_origin_unresolved"
+            | "engine_install_failed" => ExitCode::INTERNAL,
+            "invalid_config"
+            | "command_rejected"
+            | "not_found"
+            | "deployment_already_running"
+            | "confirmation_required"
+            | "deployment_sha256_mismatch"
+            | "deployment_url_redirect_refused"
+            | "remote_origin_disallowed" => ExitCode::INVALID_CONFIG,
             "inference_key_name_invalid"
             | "inference_key_name_in_use"
             | "inference_key_not_found"
@@ -739,7 +749,7 @@ impl StructuredError {
             "profile_in_use" => ExitCode::PROFILE_IN_USE,
             "publish_rejected" => ExitCode::PUBLISH_REJECTED,
             "agent_unreachable" => ExitCode::AGENT_UNREACHABLE,
-            "not_interactive" => ExitCode::NOT_INTERACTIVE,
+            "not_interactive" | "interactive_terminal_required" => ExitCode::NOT_INTERACTIVE,
             "profile_not_published" => ExitCode::PROFILE_NOT_PUBLISHED,
             "still_stopping" => ExitCode::STILL_STOPPING,
             "startup_held"

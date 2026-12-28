@@ -39,6 +39,7 @@
   let newRegName = $state('');
   let newRegUrl = $state('');
   let newRegRef = $state('');
+  let newRegPath = $state('');
 
   let gitUrl = $state('');
   let gitRef = $state('');
@@ -107,10 +108,12 @@
         name: newRegName.trim(),
         source: newRegUrl.trim(),
         ref: newRegRef.trim() || undefined,
+        path: newRegPath.trim() || undefined,
       });
       newRegName = '';
       newRegUrl = '';
       newRegRef = '';
+      newRegPath = '';
       statusMessage = 'Git registry added (unsigned) and pinned to its resolved commit.';
       const [regList, bundleList] = await Promise.all([
         listRegistries(),
@@ -284,6 +287,10 @@
           Ref (optional)
           <input bind:value={newRegRef} placeholder="main" autocomplete="off" />
         </label>
+        <label>
+          Subdirectory (optional)
+          <input bind:value={newRegPath} placeholder="e.g. llamacpp" autocomplete="off" />
+        </label>
         <button
           type="submit"
           class="primary"
@@ -305,7 +312,7 @@
                 <span class="badge warn">unsigned</span>
                 {#if reg.stale}<span class="badge warn">stale</span>{/if}
                 <div class="muted">
-                  Source: <code>{reg.source}</code> — {reg.bundle_count} bundles — refreshed {formatAge(reg.age_ms)}
+                  Source: <code>{reg.source}</code>{#if reg.path} (path <code>{reg.path}</code>){/if} — {reg.bundle_count} bundles — refreshed {formatAge(reg.age_ms)}
                   {#if reg.pinned_commit}
                     — pinned <code>{reg.pinned_commit.slice(0, 12)}</code>
                   {:else if reg.observed_head}

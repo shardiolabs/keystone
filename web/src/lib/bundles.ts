@@ -31,6 +31,7 @@ export interface RegistryView {
   name: string;
   kind: 'git' | 'local';
   source: string;
+  path?: string | null;
   unsigned: boolean;
   requested_ref: string | null;
   pinned_commit: string | null;
@@ -412,6 +413,7 @@ export async function addGitRegistry(input: {
   name: string;
   source: string;
   ref?: string;
+  path?: string;
 }): Promise<RegistryView> {
   const res = await request<{ registry: RegistryView }>(REGISTRIES.add, {
     method: 'POST',
@@ -420,6 +422,7 @@ export async function addGitRegistry(input: {
       kind: 'git',
       source: input.source,
       ref: input.ref && input.ref.trim() !== '' ? input.ref.trim() : null,
+      path: input.path && input.path.trim() !== '' ? input.path.trim() : null,
     },
   });
   return res.registry;

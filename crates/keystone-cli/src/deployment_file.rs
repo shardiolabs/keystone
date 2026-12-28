@@ -19,19 +19,26 @@
 //!   contacts the network, so it refuses an unpinned reference with the way to
 //!   pin it.
 
+use std::io::{BufRead, IsTerminal, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
+use keystone_config::bundle::sha256_prefixed;
 use keystone_config::deployment_defaults::expand_home;
 use keystone_config::deployment_pin::{self, hub_endpoint, Hub, CLI_TOKEN_HINT};
+use keystone_config::engine_install::normalize_confirmation_digest;
 use keystone_config::model_source::DEFAULT_HUGGINGFACE_ENDPOINT;
 use serde_json::Value;
 
-use crate::output::StructuredError;
+use crate::output::{terminal_text, StructuredError};
 
 /// The Hugging Face endpoint variable (the one the Hugging Face tools read).
 pub const HF_ENDPOINT_ENV: &str = keystone_config::model_settings::HF_TOOLS_ENDPOINT_ENV;
 /// Bound on a deployment file read.
 const MAX_BYTES: usize = 1024 * 1024;
+const MAX_URL_LEN: usize = 2048;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn invalid(message: impl Into<String>) -> StructuredError {
     StructuredError {
@@ -41,23 +48,353 @@ fn invalid(message: impl Into<String>) -> StructuredError {
     }
 }
 
+fn err(code: &'static str, message: impl Into<String>) -> StructuredError {
+    StructuredError {
+        code,
+        message: message.into(),
+        retry_after_ms: None,
+    }
+}
+
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Read a deployment file, bounded.
-pub fn read_text(file: &Path) -> Result<String, StructuredError> {
-    use std::io::Read;
-    let source = std::fs::File::open(file).map_err(|_| invalid("Cannot read deployment file"))?;
+/// Read bounded text from a reader, enforcing [`MAX_BYTES`].
+pub fn read_bounded(reader: impl Read, label: &str) -> Result<String, StructuredError> {
     let mut contents = String::new();
-    source
+    reader
         .take(MAX_BYTES as u64 + 1)
         .read_to_string(&mut contents)
-        .map_err(|_| invalid("Cannot read deployment file"))?;
+        .map_err(|_| invalid(format!("Cannot read {label}")))?;
     if contents.len() > MAX_BYTES {
         return Err(invalid("Deployment file is too large"));
     }
     Ok(contents)
+}
+
+/// Read a deployment file, bounded. Passing `-` reads from standard input.
+pub fn read_text(file: &Path) -> Result<String, StructuredError> {
+    if file == Path::new("-") {
+        return read_bounded(std::io::stdin().lock(), "deployment from standard input");
+    }
+    let source = std::fs::File::open(file).map_err(|_| invalid("Cannot read deployment file"))?;
+    read_bounded(source, "deployment file")
+}
+
+/// Parse and validate a remote deployment URL. Requires HTTPS without embedded
+/// credentials, fragments, control characters, or backslashes.
+pub fn validate_deployment_url(
+    raw: &str,
+    allow_loopback_http: bool,
+) -> Result<reqwest::Url, StructuredError> {
+    if raw.is_empty()
+        || raw.len() > MAX_URL_LEN
+        || raw.trim() != raw
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control())
+    {
+        return Err(invalid(
+            "Deployment URL must be a valid HTTPS URL without padding, backslashes, or control characters",
+        ));
+    }
+    let parsed =
+        reqwest::Url::parse(raw).map_err(|_| invalid("Deployment URL is not a valid URL"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return Err(invalid(
+            "Deployment URL must not contain embedded credentials or a fragment",
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(invalid("Deployment URL must include a host"));
+    };
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if allow_loopback_http && is_loopback_host(host) => Ok(parsed),
+        _ => Err(invalid(
+            "Deployment URL must use https:// (plain http:// is refused)",
+        )),
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_disallowed_remote_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_v4(mapped);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 ULA
+                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+        }
+    }
+}
+
+fn is_disallowed_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || v4.is_documentation()
+        || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+}
+
+/// Fetch a bounded remote deployment YAML over HTTPS, screening resolved IPs
+/// and refusing redirects so the requested origin is fetched directly.
+pub async fn fetch_url(raw_url: &str) -> Result<(String, String), StructuredError> {
+    fetch_url_with_policy(raw_url, false).await
+}
+
+/// [`fetch_url`], optionally permitting loopback `http://` for local tests.
+pub async fn fetch_url_with_policy(
+    raw_url: &str,
+    allow_loopback_http: bool,
+) -> Result<(String, String), StructuredError> {
+    let url = validate_deployment_url(raw_url, allow_loopback_http)?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| invalid("Deployment URL must include a host"))?
+        .to_owned();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| invalid("Deployment URL has no known port"))?;
+
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| {
+            err(
+                "remote_origin_unresolved",
+                format!("Cannot resolve {host}: {e}"),
+            )
+        })?
+        .collect();
+    if resolved.is_empty() {
+        return Err(err(
+            "remote_origin_unresolved",
+            format!("No addresses resolved for {host}"),
+        ));
+    }
+    if !allow_loopback_http {
+        for addr in &resolved {
+            if is_disallowed_remote_ip(addr.ip()) {
+                return Err(err(
+                    "remote_origin_disallowed",
+                    format!(
+                        "Refusing deployment URL {host}: resolved to non-public address {}",
+                        addr.ip()
+                    ),
+                ));
+            }
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(FETCH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(&host, &resolved)
+        .build()
+        .map_err(|e| err("internal", format!("Cannot build HTTP client: {e}")))?;
+
+    let mut response = client
+        .get(url.clone())
+        .header(
+            reqwest::header::USER_AGENT,
+            format!("keystone/{}", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await
+        .map_err(|e| {
+            err(
+                "deployment_fetch_failed",
+                format!("Failed to fetch deployment URL: {e}"),
+            )
+        })?;
+
+    if response.status().is_redirection() {
+        let location = response
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(|l| format!(" (redirected to {})", terminal_text(l)))
+            .unwrap_or_default();
+        return Err(err(
+            "deployment_url_redirect_refused",
+            format!(
+                "Deployment URL returned HTTP {}{location}; pass the final direct HTTPS URL (for example raw.githubusercontent.com)",
+                response.status().as_u16()
+            ),
+        ));
+    }
+    if !response.status().is_success() {
+        return Err(err(
+            "deployment_fetch_failed",
+            format!(
+                "Deployment URL returned HTTP {}",
+                response.status().as_u16()
+            ),
+        ));
+    }
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| {
+        err(
+            "deployment_fetch_failed",
+            format!("Failed reading deployment URL: {e}"),
+        )
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > MAX_BYTES {
+            return Err(invalid("Deployment file from URL exceeds 1 MiB limit"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    let digest = sha256_prefixed(&bytes);
+    let text = String::from_utf8(bytes)
+        .map_err(|_| invalid("Deployment fetched from URL is not valid UTF-8"))?;
+    Ok((text, digest))
+}
+
+/// Verify an optional `--sha256` pin or display a concise summary and require
+/// interactive confirmation (unless `--yes` is supplied) before deploying YAML
+/// fetched from a remote URL.
+pub fn confirm_remote_deployment(
+    url: &str,
+    actual_sha256: &str,
+    expected_sha256: Option<&str>,
+    document: &Value,
+    yes: bool,
+) -> Result<(), StructuredError> {
+    let stdin = std::io::stdin();
+    let is_tty = stdin.is_terminal();
+    let mut input = stdin.lock();
+    let mut output = std::io::stderr();
+    confirm_remote_deployment_io(
+        url,
+        actual_sha256,
+        expected_sha256,
+        document,
+        yes,
+        is_tty,
+        &mut input,
+        &mut output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_remote_deployment_io(
+    url: &str,
+    actual_sha256: &str,
+    expected_sha256: Option<&str>,
+    document: &Value,
+    yes: bool,
+    is_tty: bool,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<(), StructuredError> {
+    if let Some(expected_raw) = expected_sha256 {
+        let expected = normalize_confirmation_digest(expected_raw).ok_or_else(|| {
+            invalid(
+                "--sha256 must be a 64-character lowercase SHA-256 hex digest (or sha256:<hex>)",
+            )
+        })?;
+        if expected.as_ref() != actual_sha256 {
+            return Err(err(
+                "deployment_sha256_mismatch",
+                format!(
+                    "Deployment URL digest mismatch: expected {}, got {actual_sha256}",
+                    expected.as_ref()
+                ),
+            ));
+        }
+        return Ok(());
+    }
+
+    let name = document["name"].as_str().unwrap_or("<unnamed>");
+    let engine = document["engine"]
+        .as_str()
+        .or_else(|| document["runtime_profile"].as_str())
+        .unwrap_or("<unspecified>");
+    let model = document
+        .pointer("/model/source/repo")
+        .and_then(Value::as_str)
+        .map(|repo| {
+            match document
+                .pointer("/model/source/revision")
+                .and_then(Value::as_str)
+            {
+                Some(rev) => format!("{repo}@{rev}"),
+                None => repo.to_owned(),
+            }
+        })
+        .or_else(|| {
+            document
+                .pointer("/model/hf")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            document
+                .pointer("/model/path")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_else(|| "<declared>".to_owned());
+    let extra_args = document
+        .pointer("/engine_config/extra_args")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty());
+
+    let _ = writeln!(output, "Fetched unsigned deployment from remote URL:");
+    let _ = writeln!(output, "  URL      {}", terminal_text(url));
+    let _ = writeln!(output, "  SHA-256  {actual_sha256}");
+    let _ = writeln!(output, "  Name     {}", terminal_text(name));
+    let _ = writeln!(output, "  Engine   {}", terminal_text(engine));
+    let _ = writeln!(output, "  Model    {}", terminal_text(&model));
+    if let Some(args) = extra_args {
+        let _ = writeln!(output, "  Args     {}", terminal_text(&args));
+    }
+
+    if yes {
+        return Ok(());
+    }
+    if !is_tty {
+        return Err(err(
+            "confirmation_required",
+            format!(
+                "Remote --url deployment requires an interactive terminal, --yes, or --sha256 {actual_sha256}"
+            ),
+        ));
+    }
+    let _ = write!(output, "Deploy this remote configuration? [y/N]: ");
+    let _ = output.flush();
+    let mut line = String::new();
+    input
+        .read_line(&mut line)
+        .map_err(|_| err("confirmation_required", "Could not read confirmation"))?;
+    let answer = line.trim().to_ascii_lowercase();
+    if answer == "y" || answer == "yes" {
+        Ok(())
+    } else {
+        Err(err("confirmation_required", "Remote deployment cancelled"))
+    }
 }
 
 /// `text` with a `~/` model path expanded against this user's home, as JSON
@@ -511,5 +848,193 @@ mod tests {
         let error = pin_endpoint_with(Some("http://mirror.example"), &env(&[]), dir.path(), None)
             .unwrap_err();
         assert!(error.message.contains("--hf-endpoint"), "{}", error.message);
+    }
+
+    #[test]
+    fn read_bounded_reads_stdin_shape_and_enforces_size_limit() {
+        let small = b"name: ok\nengine: llamacpp\n";
+        assert_eq!(
+            read_bounded(&small[..], "stdin").unwrap(),
+            "name: ok\nengine: llamacpp\n"
+        );
+        let oversized = vec![b'a'; MAX_BYTES + 1];
+        let err = read_bounded(&oversized[..], "stdin").unwrap_err();
+        assert_eq!(err.code, "invalid_config");
+        assert!(err.message.contains("too large"));
+    }
+
+    #[test]
+    fn validate_deployment_url_requires_clean_https() {
+        assert!(validate_deployment_url(
+            "https://raw.githubusercontent.com/shardiolabs/recipes/main/llamacpp/a/deployment.yaml",
+            false
+        )
+        .is_ok());
+        for bad in [
+            "",
+            "http://example.com/d.yaml",
+            "https://user:pass@example.com/d.yaml",
+            "https://example.com/d.yaml#frag",
+            "https://example.com/d.yaml\n",
+            " https://example.com/d.yaml",
+            "https://example.com\\d.yaml",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_deployment_url(bad, false).is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_url_enforces_ssrf_redirects_size_and_digest() {
+        use axum::http::StatusCode;
+        use axum::response::Redirect;
+        let body = "name: remote-demo\nengine: llamacpp\nmodel: {hf: org/m}\n";
+        let expected_sha = sha256_prefixed(body.as_bytes());
+        let big = "x".repeat(MAX_BYTES + 16);
+        let app = axum::Router::new()
+            .route("/ok.yaml", axum::routing::get(move || async move { body }))
+            .route(
+                "/redir.yaml",
+                axum::routing::get(|| async { Redirect::temporary("/ok.yaml") }),
+            )
+            .route(
+                "/big.yaml",
+                axum::routing::get(move || async move { big.clone() }),
+            )
+            .route(
+                "/missing.yaml",
+                axum::routing::get(|| async { StatusCode::NOT_FOUND }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        // Loopback HTTP is refused under default public-HTTPS policy.
+        assert!(fetch_url(&format!("http://{addr}/ok.yaml")).await.is_err());
+
+        // Under test loopback policy, 200 OK returns text and exact SHA-256.
+        let (text, sha) = fetch_url_with_policy(&format!("http://{addr}/ok.yaml"), true)
+            .await
+            .unwrap();
+        assert_eq!(text, body);
+        assert_eq!(sha, expected_sha);
+
+        // Redirects are refused explicitly.
+        let redir_err = fetch_url_with_policy(&format!("http://{addr}/redir.yaml"), true)
+            .await
+            .unwrap_err();
+        assert_eq!(redir_err.code, "deployment_url_redirect_refused");
+
+        // Oversized responses and 404s are refused.
+        let big_err = fetch_url_with_policy(&format!("http://{addr}/big.yaml"), true)
+            .await
+            .unwrap_err();
+        assert_eq!(big_err.code, "invalid_config");
+        let missing_err = fetch_url_with_policy(&format!("http://{addr}/missing.yaml"), true)
+            .await
+            .unwrap_err();
+        assert_eq!(missing_err.code, "deployment_fetch_failed");
+
+        server.abort();
+    }
+
+    #[test]
+    fn confirm_remote_deployment_enforces_pin_tty_or_yes() {
+        let doc = serde_json::json!({
+            "name": "cascade3",
+            "engine": "llamacpp",
+            "model": {"source": {"type": "huggingface", "repo": "org/m", "revision": "a".repeat(40)}},
+            "engine_config": {"extra_args": ["--jinja"]}
+        });
+        let sha = format!("sha256:{}", "b".repeat(64));
+        let wrong = format!("sha256:{}", "c".repeat(64));
+        let mut out = Vec::new();
+
+        // Matching --sha256 (with or without prefix) succeeds without TTY.
+        confirm_remote_deployment_io(
+            "https://example.org/d.yaml",
+            &sha,
+            Some(&"b".repeat(64)),
+            &doc,
+            false,
+            false,
+            &mut &b""[..],
+            &mut out,
+        )
+        .unwrap();
+
+        // Mismatched --sha256 fails closed.
+        let err = confirm_remote_deployment_io(
+            "https://example.org/d.yaml",
+            &sha,
+            Some(&wrong),
+            &doc,
+            false,
+            false,
+            &mut &b""[..],
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "deployment_sha256_mismatch");
+
+        // Non-TTY without --yes or --sha256 is refused with the digest hint.
+        let err = confirm_remote_deployment_io(
+            "https://example.org/d.yaml",
+            &sha,
+            None,
+            &doc,
+            false,
+            false,
+            &mut &b""[..],
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "confirmation_required");
+        assert!(err.message.contains(&sha));
+
+        // --yes succeeds without TTY and prints the summary.
+        out.clear();
+        confirm_remote_deployment_io(
+            "https://example.org/d.yaml",
+            &sha,
+            None,
+            &doc,
+            true,
+            false,
+            &mut &b""[..],
+            &mut out,
+        )
+        .unwrap();
+        let printed = String::from_utf8(out.clone()).unwrap();
+        assert!(printed.contains(&sha));
+        assert!(printed.contains("cascade3"));
+
+        // TTY "y" succeeds; TTY "n" cancels.
+        confirm_remote_deployment_io(
+            "https://example.org/d.yaml",
+            &sha,
+            None,
+            &doc,
+            false,
+            true,
+            &mut &b"y\n"[..],
+            &mut out,
+        )
+        .unwrap();
+        let cancelled = confirm_remote_deployment_io(
+            "https://example.org/d.yaml",
+            &sha,
+            None,
+            &doc,
+            false,
+            true,
+            &mut &b"n\n"[..],
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(cancelled.code, "confirmation_required");
     }
 }

@@ -231,3 +231,28 @@ malformed document is. The block is published with the host document and no
 deployment is resolved against it. A local `--preview`, which has no role
 document, takes `--python-version` and `--python-executable` ahead of the two
 Python variables.
+
+## Follow-up design note (2026-12-28): minimum tool versions in standard mode
+
+Standard-mode `engine.yaml` documents currently require an exact version string
+for every entry in `build.tools` (for example `{name: cmake, version: "4.5.1"}`),
+and the host worker enforces an exact token match against `<tool> --version`
+(`prerequisite_version_mismatch`). That matches a single host image well, but
+makes portable source-build bundles brittle across Linux distributions that
+ship different CMake or compiler releases (for example CMake 3.22 on Ubuntu
+22.04, 3.28 on Ubuntu 24.04, and 4.x on rolling distributions).
+
+Proposed follow-up (not yet implemented; current schema and runtime behavior
+remain unchanged):
+
+- Permit an optional `min_version` floor (mutually exclusive with `version`) on
+  entries in `build.tools` and `prerequisites.compiler` when
+  `install.mode: standard`.
+- Keep `install.mode: strict` strictly exact-versioned and lock-bound (no
+  `min_version` in strict mode).
+- Continue to parse `<tool> --version` explicitly, refuse versions older than
+  `min_version`, and record the exact observed tool version string in the
+  durable installation receipt so provenance stays unambiguous.
+- Evaluate whether a similar minor-line floor for `python.version` in standard
+  mode is desirable or whether exact patch-level Python selection should remain
+  mandatory.

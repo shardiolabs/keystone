@@ -98,7 +98,9 @@ pub fn render(command: &Command, value: &Value, context: &Context) -> String {
         | Command::BundleAdd { .. }
         | Command::BundlePlan { .. }
         | Command::BundleDeploy { .. }
-        | Command::BundleRemove { .. } => crate::bundles::render(command, value),
+        | Command::BundleRemove { .. }
+        | Command::BundlePack { .. }
+        | Command::BundleSetup { .. } => crate::bundles::render(command, value),
         Command::Drain { host, .. } => drain(host.as_deref(), value),
         Command::Revoke { host } => revoke(host, value),
         Command::PruneSources { .. } => prune(value),
@@ -1158,6 +1160,9 @@ mod tests {
     fn deploy(wait: bool) -> Command {
         Command::Deploy {
             file: Some(PathBuf::from("my-model.yaml")),
+            url: None,
+            sha256: None,
+            yes: false,
             activate: true,
             wait,
             revision: None,

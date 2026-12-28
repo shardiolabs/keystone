@@ -86,6 +86,13 @@ fn other_structured_codes_are_documented_with_their_exit_code() {
         "publish_rejected",
         "agent_unreachable",
         "not_interactive",
+        "interactive_terminal_required",
+        "deployment_sha256_mismatch",
+        "deployment_url_redirect_refused",
+        "remote_origin_disallowed",
+        "deployment_fetch_failed",
+        "remote_origin_unresolved",
+        "engine_install_failed",
         "profile_not_published",
     ] {
         let exit = StructuredError {

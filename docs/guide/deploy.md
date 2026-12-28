@@ -873,4 +873,75 @@ NAME       STATE   READY   REVISION   HOSTS
 my-model   ready   1/1     2          gpu-box
 ```
 
+## Deploy from an HTTPS URL or standard input
+
+Instead of saving a deployment file to disk first, `keystone deploy model` also
+accepts a direct HTTPS URL (`--url`) or standard input (`--file -`), both
+bounded to 1 MiB:
+
+```bash
+# Direct HTTPS URL (displays SHA-256 and summary, then prompts on a terminal)
+keystone deploy model \
+  --url https://raw.githubusercontent.com/shardiolabs/recipes/main/llamacpp/nemotron-cascade-3-30b-a3b-mxfp4-8gib/deployment.yaml \
+  --activate --wait
+
+# Non-interactive with an explicit content pin (no prompt needed)
+keystone deploy model \
+  --url https://raw.githubusercontent.com/shardiolabs/recipes/main/llamacpp/nemotron-cascade-3-30b-a3b-mxfp4-8gib/deployment.yaml \
+  --sha256 <64-hex-sha256> --activate --wait
+
+# Or pipe from standard input
+curl -fsSL https://raw.githubusercontent.com/shardiolabs/recipes/main/llamacpp/nemotron-cascade-3-30b-a3b-mxfp4-8gib/deployment.yaml \
+  | keystone deploy model --file - --activate --wait
+```
+
+`--url` accepts HTTPS only, screens resolved addresses against loopback,
+private and link-local ranges, and refuses HTTP redirects so you always fetch
+the final URL directly. Without `--sha256`, it prints the fetched digest,
+deployment name, engine, model source and `extra_args` and asks for terminal
+confirmation (or `--yes` for non-interactive scripts) before contacting the
+model hub or submitting the deployment.
+
+## Model bundles and registries
+
+A model bundle pairs a portable `deployment.yaml` with metadata, licence terms,
+an optional `engine.yaml` build specification and a hash-verified `content.json`
+manifest. Registries are local directories or Git repositories that you add
+explicitly; all registries are unsigned and read as data only (no repository
+scripts run).
+
+```bash
+# Add a Git or local registry (use --path to scope discovery to a subdirectory)
+keystone registry add https://github.com/shardiolabs/recipes --name shardio --path llamacpp
+keystone bundle list
+
+# Import a bundle into an immutable local snapshot (from a registry, Git URL, or ./dir)
+keystone bundle add shardio/shardio/nemotron-cascade-3-30b-a3b-mxfp4-8gib
+
+# Plan against a host (read-only fit verdict, engine match, and confirmation digests)
+keystone bundle plan shardio/nemotron-cascade-3-30b-a3b-mxfp4-8gib --activate
+
+# Deploy with the confirmation digest from `bundle plan`
+keystone bundle deploy shardio/nemotron-cascade-3-30b-a3b-mxfp4-8gib \
+  --variant linux-x86_64-8gib --engine llamacpp --confirm <DEPLOY_DIGEST> \
+  --activate --wait
+```
+
+To walk through import, planning, optional engine installation, separate
+registration/approval and deployment in one terminal session (keeping all three
+confirmation prompts distinct):
+
+```bash
+keystone bundle setup https://github.com/shardiolabs/recipes \
+  --path llamacpp/nemotron-cascade-3-30b-a3b-mxfp4-8gib --activate --wait
+```
+
+When authoring or maintaining a local bundle directory, generate or verify its
+`content.json` manifest offline without a running Keystone role:
+
+```bash
+keystone bundle pack ./my-recipe         # validates files and writes content.json
+keystone bundle pack ./my-recipe --check # checks content.json is up to date (for CI)
+```
+
 Next: [Make a request](requests.md).

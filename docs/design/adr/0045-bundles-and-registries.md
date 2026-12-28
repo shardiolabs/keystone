@@ -65,7 +65,7 @@ A registry is an owner-added local directory or Git repository discovered by `bu
 
 ### 5. Shared management API and CLI
 
-Management routes under `/management/v1/registries` and `/management/v1/bundles` serve both standalone and server roles under the existing authenticated admin/browser session boundary (and remain default-denied to desktop grants under ADR 0046). CLI commands (`registry add|refresh|list|remove`, `bundle list|show|add|plan|deploy|remove`, and `engine install --bundle ...`) call the same management API with text by default and JSON on request (ADR 0021).
+Management routes under `/management/v1/registries` and `/management/v1/bundles` serve both standalone and server roles under the existing authenticated admin/browser session boundary (and remain default-denied to desktop grants under ADR 0046). CLI commands (`registry add [--ref] [--path]|refresh|list|remove`, `bundle list|show|add|plan|deploy|remove|pack [--check]|setup`, and `engine install --bundle ...`) call the same management API (except `bundle pack`, which is a pure local data-only authoring tool) with text by default and JSON on request (ADR 0021). `bundle setup` is an interactive terminal wrapper that orchestrates the existing routes while preserving all three separate confirmations.
 
 ## Delivery and evidence
 

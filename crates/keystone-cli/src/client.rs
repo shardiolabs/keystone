@@ -1369,17 +1369,28 @@ pub async fn execute_with_start_options(
             Ok(value)
         }
         Command::Deploy {
-            file: Some(file),
+            file,
+            url,
+            sha256,
+            yes,
             revision: Some(expected),
             hf_endpoint,
             engine_env,
             ..
-        } => {
+        } if file.is_some() || url.is_some() => {
             // SPEC §14: an explicit, revision-aware update of the deployment
-            // the file names. The server refuses a stale revision
+            // the file or URL names. The server refuses a stale revision
             // (`revision_conflict`) and replays an exact retry by request id.
-            let mut config =
-                read_deployment_file(file, hf_endpoint.as_deref(), state_dir, config).await?;
+            let mut config = read_deployment_source(
+                file.as_deref(),
+                url.as_deref(),
+                sha256.as_deref(),
+                *yes,
+                hf_endpoint.as_deref(),
+                state_dir,
+                config,
+            )
+            .await?;
             apply_engine_env(&mut config, engine_env)?;
             let name = config["name"]
                 .as_str()
@@ -1421,15 +1432,26 @@ pub async fn execute_with_start_options(
             Ok(value)
         }
         Command::Deploy {
-            file: Some(file),
+            file,
+            url,
+            sha256,
+            yes,
             activate,
             wait,
             revision: None,
             hf_endpoint,
             engine_env,
-        } => {
-            let mut config =
-                read_deployment_file(file, hf_endpoint.as_deref(), state_dir, config).await?;
+        } if file.is_some() || url.is_some() => {
+            let mut config = read_deployment_source(
+                file.as_deref(),
+                url.as_deref(),
+                sha256.as_deref(),
+                *yes,
+                hf_endpoint.as_deref(),
+                state_dir,
+                config,
+            )
+            .await?;
             apply_engine_env(&mut config, engine_env)?;
             api.begin_request(
                 &journal_root,
@@ -1474,10 +1496,20 @@ pub async fn execute_with_start_options(
             activation.map_err(|mut failure: StructuredError| {
                 let name = config["name"].as_str().unwrap_or(id);
                 let revision = receipt["revision"].as_str().unwrap_or("1");
-                let file = file.to_string_lossy().replace('\'', "'\\''");
+                let replace_hint = match (file.as_deref(), url.as_deref()) {
+                    (Some(f), _) if f != std::path::Path::new("-") => {
+                        let escaped = f.to_string_lossy().replace('\'', "'\\''");
+                        format!("`keystone deploy model --revision {revision} --file '{escaped}'`")
+                    }
+                    (_, Some(u)) => {
+                        let escaped = u.replace('\'', "'\\''");
+                        format!("`keystone deploy model --revision {revision} --url '{escaped}'`")
+                    }
+                    _ => format!("`keystone deploy model --revision {revision} --file <deployment.yaml>`"),
+                };
                 write!(
                     &mut failure.message,
-                    "; deployment {name} ({id}) was created and still exists; activation did not complete. Inspect it with `keystone status deployment {id}`; retry with `keystone start deployment {id} --wait`; replace its configuration with `keystone deploy model --revision {revision} --file '{file}'`; or remove it with `keystone delete deployment {id} --stop`. Accepted work is not cancelled, and deletion still requires verified cleanup"
+                    "; deployment {name} ({id}) was created and still exists; activation did not complete. Inspect it with `keystone status deployment {id}`; retry with `keystone start deployment {id} --wait`; replace its configuration with {replace_hint}; or remove it with `keystone delete deployment {id} --stop`. Accepted work is not cancelled, and deletion still requires verified cleanup"
                 )
                 .expect("writing to a string cannot fail");
                 failure
@@ -1485,7 +1517,7 @@ pub async fn execute_with_start_options(
         }
         Command::Deploy { .. } => Err(error(
             "invalid_config",
-            "Use deploy model --file <deployment.yaml>",
+            "Use deploy model --file <deployment.yaml> (or --file - for stdin, or --url <https://...>)",
         )),
         Command::Lifecycle {
             action,
@@ -2091,11 +2123,14 @@ fn apply_engine_env(config: &mut Value, flags: &[(String, String)]) -> Result<()
         .map_err(|refusal| error("invalid_config", refusal.code()))
 }
 
-/// A deployment document from `--file`, bounded and strictly parsed, with
-/// the defaults a minimal file leaves out (owner decision 2026-09-25,
-/// `crate::deployment_file`).
-async fn read_deployment_file(
-    file: &std::path::Path,
+/// A deployment document from `--file` (including `-` for stdin) or `--url`,
+/// bounded and strictly parsed, with defaults completed and remote URLs
+/// confirmed or verified by `--sha256`.
+async fn read_deployment_source(
+    file: Option<&std::path::Path>,
+    url: Option<&str>,
+    sha256: Option<&str>,
+    yes: bool,
     hf_endpoint: Option<&str>,
     state_dir: &Path,
     config: Option<&Path>,
@@ -2105,12 +2140,35 @@ async fn read_deployment_file(
     // > Hugging Face.
     let endpoint = crate::deployment_file::pin_endpoint(hf_endpoint, state_dir, config)?;
     let host = crate::deployment_file::preparation_host(state_dir, config);
-    crate::deployment_file::prepare(
-        &crate::deployment_file::read_text(file)?,
-        &endpoint,
-        host.as_ref(),
-    )
-    .await
+    match (file, url) {
+        (Some(file), None) => {
+            crate::deployment_file::prepare(
+                &crate::deployment_file::read_text(file)?,
+                &endpoint,
+                host.as_ref(),
+            )
+            .await
+        }
+        (None, Some(url)) => {
+            let (text, actual_sha256) = crate::deployment_file::fetch_url(url).await?;
+            // Verify --sha256 or confirm the parsed document BEFORE contacting
+            // the model hub to pin any `hf:` shorthand.
+            let raw_doc = keystone_config::parse_document(&text)
+                .map_err(|e| error("invalid_config", e.to_string()))?;
+            crate::deployment_file::confirm_remote_deployment(
+                url,
+                &actual_sha256,
+                sha256,
+                &raw_doc,
+                yes,
+            )?;
+            crate::deployment_file::prepare(&text, &endpoint, host.as_ref()).await
+        }
+        _ => Err(error(
+            "invalid_config",
+            "Use deploy model --file <deployment.yaml> (or --file - for stdin, or --url <https://...>)",
+        )),
+    }
 }
 
 /// SPEC §17 (M80): the latency view query for a resolved deployment view, by
@@ -2996,6 +3054,9 @@ mod tests {
         let deploy = crate::views::render(
             &crate::grammar::Command::Deploy {
                 file: Some(std::path::PathBuf::from("chat.yaml")),
+                url: None,
+                sha256: None,
+                yes: false,
                 activate: true,
                 wait: true,
                 revision: None,

@@ -619,6 +619,9 @@ fn deployment_name(command: &Command) -> Option<String> {
     else {
         return None;
     };
+    if file == std::path::Path::new("-") {
+        return None;
+    }
     let text = std::fs::read_to_string(file).ok()?;
     keystone_config::parse_document(&text).ok()?["name"]
         .as_str()

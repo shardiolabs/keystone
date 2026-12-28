@@ -3,6 +3,7 @@ pub mod admission_view;
 // The version and build commit `keystone version` prints.
 pub mod build_info;
 // ADR 0045: local/Git registries and distributable model bundles.
+pub mod bundle_setup;
 pub mod bundles;
 pub mod client;
 // Owner decision 2026-09-25: the minimal deployment file as the CLI reads it.

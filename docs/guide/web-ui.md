@@ -80,6 +80,11 @@ allows.
   using each; detect and add engines, remove one from its menu, and add a
   [custom engine](engines.md#custom-engines) in a dialog, which you confirm by
   typing its name.
+- **Bundles** (`/ui/bundles`): add unsigned Git registries (with optional branch/ref
+  and subdirectory path), refresh pinned commits without mutating imported
+  snapshots, import bundles from a registry or Git URL, inspect read-only plans
+  and fit verdicts, and run engine installation, registration/approval, and
+  deployment as three separately confirmed steps.
 - **Playground**: try any deployed model from one grouped selector (**Chat**,
   **Create**, **Analyze**): chat with a model (with collapsible live thinking
   blocks, safe Markdown rendering including code copy buttons and tables, and a

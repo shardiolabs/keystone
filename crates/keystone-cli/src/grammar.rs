@@ -158,6 +158,9 @@ pub enum Command {
     CheckDeployments,
     Deploy {
         file: Option<PathBuf>,
+        url: Option<String>,
+        sha256: Option<String>,
+        yes: bool,
         activate: bool,
         wait: bool,
         /// SPEC §14: an update of an existing deployment names the revision it
@@ -345,6 +348,7 @@ pub enum Command {
         source: String,
         name: String,
         reference: Option<String>,
+        path: Option<String>,
     },
     RegistryRefresh {
         name: String,
@@ -385,6 +389,22 @@ pub enum Command {
     },
     BundleRemove {
         bundle_id: String,
+    },
+    BundlePack {
+        path: PathBuf,
+        check: bool,
+    },
+    BundleSetup {
+        selector: String,
+        reference: Option<String>,
+        path: Option<String>,
+        host: Option<String>,
+        variant: Option<String>,
+        engine: Option<String>,
+        name: Option<String>,
+        replace: bool,
+        activate: bool,
+        wait: bool,
     },
     /// This build's version and the commit it was built from
     /// (`build_info`); `--version` prints the version line only.
@@ -516,6 +536,8 @@ impl Command {
             Command::BundlePlan { bundle_id, .. } => format!("bundle plan {bundle_id}"),
             Command::BundleDeploy { bundle_id, .. } => format!("bundle deploy {bundle_id}"),
             Command::BundleRemove { bundle_id } => format!("bundle remove {bundle_id}"),
+            Command::BundlePack { path, .. } => format!("bundle pack {}", path.display()),
+            Command::BundleSetup { selector, .. } => format!("bundle setup {selector}"),
             Command::Version => "version".into(),
         }
     }
@@ -869,6 +891,9 @@ enum RegistryArgs {
         /// Branch, tag, or commit to pin when adding a Git registry.
         #[arg(long = "ref", value_name = "REF")]
         reference: Option<String>,
+        /// Subdirectory inside the local directory or Git repository to scan for bundles.
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
     },
     /// Explicitly refresh a registry pin or local directory listing.
     Refresh {
@@ -961,6 +986,48 @@ enum BundleArgs {
     Remove {
         /// Imported bundle ID to remove.
         bundle_id: String,
+    },
+    /// Generate or verify `content.json` and validate a local bundle directory.
+    Pack {
+        /// Local bundle directory containing `bundle.yaml` (defaults to `.`).
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Verify `content.json` and bundle contents without writing any files.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Interactively guide bundle import, planning, optional engine setup, and deployment.
+    Setup {
+        /// `REGISTRY/BUNDLE_ID`, an HTTPS/SSH Git URL, an explicit `./` or `/` local path,
+        /// or an already-imported `BUNDLE_ID`.
+        selector: String,
+        /// Git branch, tag, or commit (for Git URL selectors).
+        #[arg(long = "ref", value_name = "REF")]
+        reference: Option<String>,
+        /// Subdirectory inside the Git repository (for Git URL selectors).
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
+        /// Target host name or ID (defaults to standalone).
+        #[arg(long)]
+        host: Option<String>,
+        /// Variant ID (prompted interactively when the bundle defines more than one).
+        #[arg(long)]
+        variant: Option<String>,
+        /// Registered engine profile name on the target host.
+        #[arg(long)]
+        engine: Option<String>,
+        /// Optional deployment name override.
+        #[arg(long)]
+        name: Option<String>,
+        /// Replace an already-imported bundle snapshot with the same ID.
+        #[arg(long)]
+        replace: bool,
+        /// Start the deployment after creating it.
+        #[arg(long)]
+        activate: bool,
+        /// Wait for activation to settle (requires `--activate`).
+        #[arg(long, requires = "activate")]
+        wait: bool,
     },
 }
 
@@ -1639,11 +1706,22 @@ enum InspectArgs {
 
 #[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
 enum DeployArgs {
-    /// Deploy a model from a deployment file.
+    /// Deploy a model from a deployment file or HTTPS URL.
     Model {
-        /// The deployment file (YAML).
-        #[arg(long, value_name = "FILE")]
+        /// The deployment file (YAML). Pass `-` to read from standard input.
+        #[arg(long, value_name = "FILE", conflicts_with = "url")]
         file: Option<PathBuf>,
+        /// Fetch a deployment YAML directly over HTTPS. Prints its SHA-256 and
+        /// summary and prompts on a terminal unless `--yes` or `--sha256` is given.
+        #[arg(long, value_name = "URL", conflicts_with = "file")]
+        url: Option<String>,
+        /// Expected SHA-256 hex digest (or `sha256:<hex>`) of the document
+        /// fetched by `--url`; verifies the bytes without a prompt.
+        #[arg(long, value_name = "DIGEST", requires = "url")]
+        sha256: Option<String>,
+        /// Confirm a `--url` deployment without a terminal prompt.
+        #[arg(long, requires = "url")]
+        yes: bool,
         /// Start it as soon as it is accepted.
         #[arg(long)]
         activate: bool,
@@ -1919,6 +1997,9 @@ impl From<CliCommand> for Command {
             CliCommand::Deploy { resource } => match resource {
                 DeployArgs::Model {
                     file,
+                    url,
+                    sha256,
+                    yes,
                     activate,
                     wait,
                     revision,
@@ -1927,6 +2008,9 @@ impl From<CliCommand> for Command {
                     ..
                 } => Command::Deploy {
                     file,
+                    url,
+                    sha256,
+                    yes,
                     activate,
                     wait,
                     revision,
@@ -2135,10 +2219,12 @@ impl From<CliCommand> for Command {
                     source,
                     name,
                     reference,
+                    path,
                 } => Command::RegistryAdd {
                     source,
                     name,
                     reference,
+                    path,
                 },
                 RegistryArgs::Refresh { name } => Command::RegistryRefresh { name },
                 RegistryArgs::List => Command::RegistryList,
@@ -2193,6 +2279,30 @@ impl From<CliCommand> for Command {
                     wait,
                 },
                 BundleArgs::Remove { bundle_id } => Command::BundleRemove { bundle_id },
+                BundleArgs::Pack { path, check } => Command::BundlePack { path, check },
+                BundleArgs::Setup {
+                    selector,
+                    reference,
+                    path,
+                    host,
+                    variant,
+                    engine,
+                    name,
+                    replace,
+                    activate,
+                    wait,
+                } => Command::BundleSetup {
+                    selector,
+                    reference,
+                    path,
+                    host,
+                    variant,
+                    engine,
+                    name,
+                    replace,
+                    activate,
+                    wait,
+                },
             },
             CliCommand::Version => Command::Version,
         }
@@ -2491,6 +2601,36 @@ where
     // `--activate` a deploy's only operation is its durable acceptance, which
     // the command already returns after, so there is nothing to wait for and
     // the flag would be silently ignored. Refuse it instead.
+    if matches!(
+        &cli.command,
+        CliCommand::Deploy {
+            resource: DeployArgs::Model {
+                url: None,
+                yes: true,
+                ..
+            }
+        }
+    ) {
+        return Err(CliError::Clap(clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "deploy model --yes requires --url\n",
+        )));
+    }
+    if matches!(
+        &cli.command,
+        CliCommand::Deploy {
+            resource: DeployArgs::Model {
+                url: None,
+                sha256: Some(_),
+                ..
+            }
+        }
+    ) {
+        return Err(CliError::Clap(clap::Error::raw(
+            clap::error::ErrorKind::ArgumentConflict,
+            "deploy model --sha256 requires --url\n",
+        )));
+    }
     if matches!(
         &cli.command,
         CliCommand::Deploy {
