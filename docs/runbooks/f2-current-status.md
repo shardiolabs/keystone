@@ -1,5 +1,460 @@
 # Current implementation and launch status
 
+## Add Shardio KV v0.7.0 peer TLS and mTLS support (ADR 0059 A2) — 2026-12-29 (branch `feat/shardiokv-peer-tls`)
+
+Extends Keystone's opt-in Shardio KV integration
+([ADR 0059 Amendment A2](../design/adr/0059-shardiokv.md)) with closed config,
+schema, pre-spawn filesystem validation, and daemon CLI rendering for Shardio
+KV `v0.7.0`'s built-in pure-Rust `rustls` peer TLS and mutual TLS:
+
+- **Configuration, fingerprints & capability gating (`keystone-config`, `keystone-protocol`, `keystone-store`, `keystone-management`):** adds optional closed fields
+  `peer_tls_cert`, `peer_tls_key`, `peer_tls_ca`, and `peer_tls_server_name`
+  to `RawShardioKvConfig`, `EffectiveShardioKv` (`deny_unknown_fields`, omitted
+  when unset so existing snapshots remain byte-identical), and `schema.rs`.
+  Refuses any `peer_tls_*` without `peer_listen`/`peers`, unpaired cert/key,
+  listener TLS without cert/key, outbound peer TLS without `peer_tls_ca`,
+  `peer_tls_server_name` without outbound `peers` + `peer_tls_ca`, malformed
+  server names, bracketed non-IPv6 peer hosts, and relative/`..` paths. Includes
+  enabled `shardiokv` in `deployment_command_fingerprint`, `recipe_fingerprint`,
+  and startup `evidence_key`, and gates remote placement on host capability
+  `shardiokv_v1` (`host_capability_missing:shardiokv_v1`). Updates
+  [configuration](../operations/configuration.md) and
+  [data retention](../operations/data-retention.md).
+- **Pre-spawn validation & CLI rendering (`keystone-adapters`):** renders
+  `--peer-tls-cert`, `--peer-tls-key`, `--peer-tls-ca`, and
+  `--peer-tls-server-name` into the `shardiokv` daemon arguments, and validates
+  all peer credential/PEM files via single-descriptor `O_NOFOLLOW | O_NONBLOCK`
+  `fstat` checks before spawn (non-empty exact `0600` owned by current UID for
+  `peer_token_file`; exact `0o7777`-masked `0600`/`0400` owned by current UID
+  for `peer_tls_key`; root- or current-UID-owned, non-group/world-writable
+  regular files for `peer_tls_cert` and `peer_tls_ca`).
+- **Verification:** unit tests covering config/schema validation, command/recipe
+  fingerprints, startup `evidence_key`, `shardiokv_v1` capability skew,
+  backwards-compatible snapshot serialization, CLI argument rendering, strict
+  key/PEM/token file checks, and a local two-daemon `shardiokv` mTLS + SNI
+  override + propagated purge round-trip; `scripts/assemble-changes.sh 0.7.0 --dry-run`
+  and `scripts/ci-local.sh --deep`. **CPU, daemon-only, and Fake-engine tests
+  are not qualification.** Live two-host GPU mTLS qualification remains queued
+  separately.
+
+## Accept `hf_quant_config.json` in portable bundle deployments — 2026-12-28 (branch `fix/bundle-hf-quant-config-false-positive`)
+
+Fixed a false-positive credential rejection in portable bundle deployment
+validation (`check_no_embedded_credentials` in
+`crates/keystone-config/src/bundle.rs`, [ADR 0045](../design/adr/0045-bundles-and-registries.md)):
+
+- Replaced the naive `s.starts_with("hf_") && s.len() >= 20` check with a
+  boundary-aware `contains_hf_token` scanner that rejects Hugging Face access
+  tokens (`hf_` followed by at least 17 ASCII alphanumeric characters) and
+  Hugging Face OAuth tokens (`hf_oauth_` followed by non-whitespace token text)
+  whether standalone, whitespace/punctuation-wrapped, or embedded inside
+  flags/URLs/headers, while allowing ModelOpt/NVFP4 checkpoint filenames such
+  as `hf_quant_config.json` and nested paths containing it.
+- Added unit tests (`credential_screen_tests`) covering standalone and nested
+  `hf_quant_config.json` through `inspect_portable_deployment`, the 16/17
+  character boundary, trailing newline/space/comma, leading space, embedded
+  CLI/URL/header tokens, `hf_oauth_` tokens, and literal credential keys
+  (failing before for `hf_quant_config.json`, passing after).
+- Verified with `scripts/assemble-changes.sh 0.7.0 --dry-run` and
+  `scripts/ci-local.sh --deep`. **CPU and Fake-engine tests are not
+  qualification.** No native engine launch behavior changed.
+
+## Upgrade Keystone Shardio KV integration to v0.6.0 (ADR 0059 A1) — 2026-12-28 (branch `feat/shardiokv-v060`)
+
+Extends Keystone's opt-in Shardio KV external KV cache integration
+([ADR 0059 Amendment A1](../design/adr/0059-shardiokv.md)) to support
+Shardio KV `v0.6.0` codecs, bounded and durable NVMe L2 storage, opt-in
+multi-host peer KV pooling, and the unified `shardiokv` binary.
+
+- **Configuration (`keystone-config`):** adds `fp8` (`Fp8E4m3`) and
+  `turboquant25` (`TurboQuant25`) to `ShardioKvCodec`, plus optional closed
+  fields `l2_max_mib`, `l2_durable`, `l2_dir`, `peer_listen`, `peers`,
+  `peer_token_file`, `peer_timeout_ms`, and `peer_promote`. Every new field on
+  `EffectiveShardioKv` defaults cleanly and is omitted when unset/default so
+  existing snapshots deserialize and re-encode byte-identically. Enforces
+  `l2_disk: false` conflict checks, `..` path traversal refusal, duplicate and
+  malformed peer address refusal, and mandatory explicit `peer_token_file`
+  whenever `peer_listen` or `peers` is configured. Updates
+  [data retention](../operations/data-retention.md).
+- **Supervision & runtime wiring (`keystone-adapters`, `keystone-controller`, `keystone-agent`):**
+  prefers executable `shardiokv` on `PATH` with fallback to executable legacy
+  `shardiokv-daemon`, renders `--l2-max-mib`, `--l2-durable`, `--peer-listen`,
+  `--peer`, `--peer-token-file`, `--peer-timeout-ms`, and `--no-peer-promote`,
+  validates `peer_token_file` permissions (exact `0600`, owner-only,
+  non-symlink) before spawn, refuses explicit `l2_dir` overlap (including
+  symlink aliases) and unsafe permissions without modifying existing directory
+  modes, exclusively creates an incarnation-scoped child directory for
+  non-durable explicit `l2_dir` spills and removes it from the persisted
+  `EffectiveDeployment` trusted base (surviving controller and agent restarts)
+  only after verified process termination, places unspecified durable L2
+  directories under `<log_dir>/shardiokv-durable/<safe_deployment_id>/i<instance_index>`
+  so persisted `.skv` chunks and `manifest.v2.bin` survive managed stop/start cycles
+  with distinct `binding_id`s, computes
+  the durable `SIGTERM` grace (up to 23 seconds, reserving 7 seconds for
+  post-kill proof and commit margin inside the operation's remaining timeout
+  budget and failing uncertain before dispatch if insufficient) at execution
+  time across standalone controller, adopted controller, and remote host agent
+  termination, and propagates `PURGE` across peers while failing closed on
+  non-empty, explicit `null`, or malformed `failed_peers`.
+- **Verification:** CPU unit tests, legacy snapshot compatibility tests, and
+  live Rust-to-Rust `shardiokv v0.6.0` supervision tests cover `fp8`, durable
+  NVMe L2 persistence across daemon stop/restart + incarnation cleanup, and
+  two-daemon peer TCP pool startup and propagated `PURGE`. **CPU and
+  Fake-engine tests are not qualification.** Live multi-host GPU engine
+  qualification through Keystone-managed `shardiokv v0.6.0` remains queued
+  separately.
+
+## Friendly recipe deployment and bundle CLI ergonomics — 2026-12-28 (branch `feat/friendly-recipe-install`)
+
+Added CLI, registry, Web UI, and operator-guide improvements while preserving
+the ADR 0044 and ADR 0045 confirmation and data-only safety boundaries:
+
+- `keystone deploy model` now accepts `--file -` to read a bounded (1 MiB)
+  deployment YAML from standard input and `--url <HTTPS_URL>` (mutually
+  exclusive with `--file`) with optional `--sha256 <DIGEST>` and `--yes`.
+  Remote fetches require clean HTTPS URLs, bypass ambient HTTP proxies, screen
+  resolved addresses with Keystone's shared public-origin policy (blocking
+  loopback, private, link-local, CGNAT, NAT64, 6to4, and reserved ranges), pin
+  resolved addresses, refuse redirects explicitly, enforce the 1 MiB streaming
+  cap, strip URLs from transport errors, and require either a matching
+  `--sha256` pin, an interactive stdin+stderr terminal confirmation after
+  displaying the fetched summary and YAML preview, or explicit `--yes` before
+  contacting the model hub or submitting a deployment.
+- `keystone registry add <source> --name <name> [--ref <REF>] [--path <PATH>]`
+  and `keystone-agent::bundles::{scan_git_registry_at, scan_local_registry_at}`
+  now scope Git and local directory-tree registry scans (and `bundle add
+  --path` Git tree inspection) to a validated relative subdirectory without
+  failing on unrelated symlinks or deep directories elsewhere in the repository,
+  while keeping combined bundle paths within the depth-8 bound. Both CLI and
+  Web UI omit `path` from the request body when unset for wire compatibility
+  with older management roles. Stored registries with `subpath` set use an
+  additive optional field inside `RegistryDiscoverySnapshot` (`deny_unknown_fields`
+  in older binaries means a store containing a subpath-scoped registry cannot be
+  downgraded to a pre-0.7.0 binary). Local scoped registries retain their root
+  directory and subpath separately so `registry refresh` preserves `observed_head`
+  and root-relative bundle paths.
+- `keystone bundle pack [DIR] [--check]` provides a pure local, data-only
+  authoring command that walks a bundle directory under ADR 0045 safety bounds,
+  validates `bundle.yaml`, embedded `engine.yaml`, `deployment.yaml`, derived
+  approvals, and optional evidence, and either writes strictly sorted
+  `content.json` atomically through the opened directory descriptor
+  (`openat`/`renameat`, preserving existing file mode) or (`--check`) verifies
+  `content.json` is up to date without writing.
+- `keystone bundle setup <SELECTOR>` provides an interactive terminal wizard
+  (requiring both stdin and stderr terminals and treating EOF as `declined`)
+  that guides import (or reuse/replace, including already-imported
+  `publisher/slug` IDs), variant selection, read-only planning, optional engine
+  installation (displaying the complete install plan and standard-mode
+  disclosure before typed `<engine>:<bundle_id>` confirmation, polling with
+  transient-error tolerance and a deadline, and reading `registration_path`
+  from completed installation status), separate registration/approval
+  (POSIX-quoting and terminal-sanitizing every argument), and deployment
+  (displaying licence, model, fit warnings, approval gaps, and `deploy_digest`,
+  defaulting activation to No).
+- Updated [Deploy a model](../guide/deploy.md), [The web UI](../guide/web-ui.md),
+  [Exit codes and errors](../guide/errors.md),
+  [ADR 0045](../design/adr/0045-bundles-and-registries.md), and the Web UI
+  `/ui/bundles` registry form (optional subdirectory `path`), and wrote a
+  separate design note for standard-mode minimum build-tool version floors in
+  [Standard-mode minimum tool versions](../specs/2026-12-28-standard-tool-min-version.md)
+  (linked from [ADR 0044](../design/adr/0044-engine-installation.md)).
+
+Verification: unit and integration tests cover bounded stdin/URL fetching,
+public-origin IP table screening (IPv4/IPv6/NAT64/6to4/CGNAT/loopback),
+redirect/size/digest refusals, TTY/`--yes`/`--sha256` confirmation, scoped
+Git/local registry scanning, `bundle pack` / `--check`, end-to-end mock-server
+`bundle setup` flows (imported `publisher/slug` lookup, full Gate 1 plan
+display, install polling + `registration_path`, remote quoted handoff, Gate 3
+decision summary + deploy), Web UI `path` form/serialization tests, and full
+`scripts/ci-local.sh` / `--deep` verification. CPU, SQLite, Vitest, and
+Fake-engine tests are not qualification; end-to-end remote Git registry
+refreshes, real CMake/wheel bundle installs, and live GPU model activation
+remain live checks.
+
+## Opt-in Shardio KV external KV cache offload (ADR 0059) — 2026-12-26 (branch `feat/shardiokv-adr0059`)
+
+Adds opt-in deployment configuration and daemon supervision for **Shardio KV**
+([ADR 0059](../design/adr/0059-shardiokv.md)), an engine-independent Rust KV
+cache daemon (`shardiokv-daemon`) paired with pure-Python connector shims for
+vLLM (`ShardioKVConnector`) and SGLang (`ShardioHiCacheStorage`).
+
+- **Configuration (`keystone-config`):** adds a closed `shardiokv` block
+  (`mode`, `codec`, `pool_mib`, `per_salt_mib`, `chunk_blocks`, `l2_disk`,
+  `calib_path`, `daemon_bin`), `off` by default. Omitting `shardiokv` or
+  setting `mode: off` omits it from serialized `EffectiveDeployment` so existing
+  frozen revisions and fingerprints remain byte-identical. Enforces
+  `retention: zero` refusal (`retention_zero:shardiokv`), engine allowlist
+  (`vllm`, `sglang`), generative API allowlist (`chat`, `decisions`,
+  `extractions`), `lmcache: required` and `--kv-transfer-config` conflict
+  refusal, and LMCache suppression under `lmcache: auto` when `shardiokv.mode`
+  is `on`. Updates [data retention](../operations/data-retention.md).
+- **Supervision, runtime wiring & connector rendering (`keystone-adapters`, `keystone-agent`, `runtime/`):** adds
+  `ShardioKvPlan`, journaled `OwnedProcessLaunch` daemon startup (`start_owned`),
+  standalone `ShardioKvSupervisor` (`0700` owner-only non-symlink launch
+  directory, `0600` 256-bit `launch.token` never passed on argv, redacted
+  `Debug`, `<incarnation>.shardiokv.log`, `--kvtc-device cpu` default,
+  authenticated UDS `HELLO` + `METRICS` readiness probe, synchronous
+  `purge_salt` / `purge_all` revocation helpers, bounded `SIGTERM`→`SIGKILL`
+  teardown), host RAM admission charging (`pool_mib` + 64 MiB daemon overhead),
+  Landlock `engine_isolation: files` refusal, end-to-end wiring into
+  `keystone-agent` (`NativeHostExecution`), vLLM `initialize.rs`
+  (`--kv-transfer-config`), and SGLang `initialize.rs` + protected
+  `runtime/sglang_entry.py` / `runtime/sglang_server_args.py` dynamic HiCache
+  pinning.
+- **Verification:** CPU unit tests, snapshot round-trip tests, and Rust-to-Rust
+  daemon supervision tests cover schema validation, permission enforcement,
+  token rejection, live `purge_salt`/`purge_all`, and clean teardown. **CPU and
+  Fake-engine tests are not qualification.** Live single-GPU qualification on
+  the maintainer's discrete-GPU laptop (RTX 4090 Laptop GPU) passed across:
+  (1) vLLM 0.36.0 `Qwen/Qwen3-1.7B` BF16 `TurboQuant35` (364/364 hits, 3.29x
+  incl. verbatim sink, 0 cross-salt leaks) and `kv_cache_dtype=fp8` (224/224
+  bit-exact hits, 112 MB, 0 cross-salt leaks); (2) vLLM 0.36.0 `KvtcPerLayer`
+  + `0600` NVMe L2 spill (`--l1-mib 8`, 196/196 hits, 19.35x on non-sink
+  chunks / 5.34x overall, 148 `0600` L2 files, 0 leaks); (3) vLLM 0.36.0
+  `cumem` deep-park (`sleep` freed 8.12 GiB → `wake_up` 0.33s → 196/196 warm
+  hits + exact recall → `purge_salt` removed 196 chunks, 0 post-purge hits);
+  (4) stock SGLang 1.0.1 `HiCacheStorage` dynamic backend on `Qwen/Qwen3-1.7B`
+  BF16 (`4.33x`, 21/21 L3 hits after `/flush_cache`) and `fp8_e4m3` (35/35
+  bit-exact hits, 126 MB). Multi-host qualification remains queued separately.
+
+## Live discrete-GPU laptop checks for Dec 2026 engine releases and ADR 0057 priority/batch — 2026-12-25 (branch `docs/live-gpu-checks-2026-12-25`)
+
+Ran an isolated standalone live GPU session on Keystone `0.7.0-dev` (`77b3193e`)
+on the maintainer's discrete-GPU laptop (1× NVIDIA GeForce RTX 4090 Laptop GPU,
+16,376 MiB VRAM, driver `620.70.10`, x86-64 Linux, cgroup v2 host RAM
+`61,448,257,536 B`, idle baseline `109 MiB` used / `15,887 MiB` free) using the
+five 2026-12-25 owner-approved home-directory environments and a private
+state/model directory removed after the session. These single-GPU, single-model
+laptop checks exercise the December 2026 engine compatibility updates (#532,
+#533, #535) and ADR 0057 priority scheduling + standalone Batch API on real GPU
+hardware; they are discrete-GPU laptop evidence and do not promote any engine
+version into `VERIFIED`, `CERTIFICATIONS`, or `QUALIFIED_PARKING` (full
+multi-row qualification remains owed).
+
+- **Host readiness & registration (`keystone doctor host` + `keystone engine add`):**
+  `doctor host` reported `5 pass, 1 warn, 0 fail` (expected `development_controls`
+  warning with deep parking enabled) with 1 device domain (`gpu0`, `16.0 GiB`)
+  and 1 cgroup v2 host domain (`system`). All five installations registered and
+  measured cleanly:
+  - `vllm-0360` (`vllm 0.36.0`, `sha256:01b4ad81…`, `deep_park_probe: available`)
+  - `vllm-0360-lmcache` (`vllm 0.36.0`, `lmcache 0.6.0rc2` `sha256:a4febdcc…`,
+    `deep_park_probe: available` — real PyPI `lmcache==0.6.0rc2` passed the new
+    `ObjectKeyIdentity.for_chunks` `cache_salt` source check)
+  - `sglang-101` (`sglang 1.0.1`, `torch==2.15.0`, `torch-memory-saver==0.0.10`,
+    `sha256:dc0759d2…`, `deep_park_probe: available`)
+  - `llamacpp-120` (`llama-server` `1.2.0-dev+7b923e60a`, `sha256:37b11bea…`,
+    recognized as `1.2.0` from `RELEASE_COMMITS`)
+  - `tensorfold-1410` (`tensorfold-native 1.4.10`, `line: native`,
+    `checksums_verified: true`, `sha256:69a4f135…`, uncertified notice present)
+- **vLLM `0.36.0` (`Qwen/Qwen3-0.6B`, `residency: deep`, `vllm.priority_scheduling: true`):**
+  Cold start measured `gpu0` peak `3,026,190,336 B` and `system` peak
+  `3,294,375,936 B` (`2,755 MiB` VRAM ready); verified `VLLM_USE_RUST_FRONTEND=0`
+  and `VLLM_SERVER_DEV_MODE=1` in the spawned vLLM child process environment;
+  served authenticated `/v1/chat/completions` (`HTTP 200`); passed
+  `scripts/live/batch-priority-check.sh` (`interactive: 4/4 ok, ttft_p50=42.4ms`
+  vs `batch: 4/4 ok, ttft_p50=68.5ms`, plus `/v1/files` and `/v1/batches`
+  end-to-end); stop released GPU VRAM back to `109 MiB`.
+- **vLLM `0.36.0` + LMCache `0.6.0rc2` (`Qwen/Qwen3-0.6B`, `residency: deep`, `lmcache: required`):**
+  Cold start measured `gpu0` peak `2,803,892,224 B` and `system` peak
+  `3,010,478,080 B` (`3,004 MiB` VRAM ready) with `lmcache.state: on`,
+  `server: running` on loopback gRPC (`pool_bytes: 4,294,967,296`). Dual named
+  keys served `463`-token prefix requests (`HTTP 200`), and the LMCache server
+  logged `Stored 256 tokens in 0.228 seconds`. Awaited deep park transitioned to
+  `parked` in `1s` and dropped VRAM from `3,004 MiB` to `754 MiB`
+  (`measured: 658,505,728 B`, `within_limit`). On-demand wake served `HTTP 200`
+  (`3,008 MiB`), with the LMCache server logging
+  `Prefetch request completed (L1+L2): 1/1 retained keys (1 L1, 0 L2) in 2.2 ms`
+  and `Retrieved 256 tokens in 0.202 seconds`. Stop returned VRAM to `109 MiB`.
+- **SGLang `1.0.1` + `torch-memory-saver 0.0.10` (`Qwen/Qwen3-0.6B`, `residency: deep`, `sglang.priority_scheduling: true`):**
+  Cold start measured `gpu0` peak `3,688,890,368 B` and `system` peak
+  `2,253,168,640 B` (`3,625 MiB` VRAM ready); served authenticated chat
+  (`HTTP 200`). Awaited deep park transitioned to `parked` in `1s` and dropped
+  VRAM from `3,625 MiB` to `1,345 MiB` (`measured: 1,289,748,480 B`,
+  `within_limit`) through `torch-memory-saver 0.0.10` VMM sleep/wake and
+  `sglang_saver_residency`. On-demand wake served `HTTP 200` (`3,625 MiB`).
+  Passed `scripts/live/batch-priority-check.sh` (`interactive: 4/4 ok,
+  ttft_p50=37.2ms` vs `batch: 4/4 ok, ttft_p50=199.3ms`, plus `/v1/files` and
+  `/v1/batches` end-to-end). Stop returned VRAM to `109 MiB`.
+- **llama.cpp `1.2.0` (`7b923e60a`, `Qwen3-0.6B-Q8_0.gguf`, `residency: restart_only`):**
+  Verified live deployment refusal of reserved `--service-sock`; cold start on
+  `CUDA0` reached `ready` (`1,467 MiB` VRAM, `gpu0` peak `249,561,088 B`,
+  `system` peak `289,050,624 B`), served authenticated chat (`HTTP 200`), and
+  stopped cleanly (`109 MiB` VRAM).
+- **TensorFold native `1.4.10` (`mlx-community/Qwen3.5-0.8B-4bit`, `qwen3_5` `mlx-q4g64`, `residency: restart_only`):**
+  Verified live deployment refusal of unapproved `--dsv41-assets` and
+  `--dsv41-engram-dir` (`security.approved_options`); cold start on CUDA
+  `nvidia-sm89` (`resources: {gpu: 4GiB, ram: 4GiB}`) reached `ready`
+  (`1,337 MiB` VRAM), served authenticated chat (`HTTP 200`), and stopped
+  cleanly (`109 MiB` VRAM). Note from live `capabilities --json`: 1.4.10 also
+  lists experimental `TF_DSV41_ENGRAM_DIR` (`deepseek_v41`, `redact: true`),
+  worth tracking alongside `TF_DSV41_SSD_EXPERTS_DIR` in the next TensorFold
+  audit.
+
+## Move `main` to `0.7.0-dev` and fix multi-line keyword check in LMCache salt inspection — 2026-12-25 (branch `chore/bump-0.7.0-dev-and-p2-fix`)
+
+Post-`v0.6.0` development version bump and Fable review follow-up:
+
+- **Development version (`Cargo.toml`, `Cargo.lock`, `web/package.json`, `web/package-lock.json`, `AGENTS.md`):**
+  Moved `main` from `0.6.0` to `0.7.0-dev` so builds from `main` report
+  `"prerelease": true` and remain distinct from `release/0.6` (`v0.6.0`).
+  Updated `AGENTS.md` to list `0.6.0` on `release/0.6` as the previous release
+  and record the 2026-12-25 owner-approved laptop live qualification
+  environments.
+- **LMCache `assigns_identifier` multi-line depth fix (`crates/keystone-agent/src/lmcache_install.rs`, `tests/lmcache_install.rs`):**
+  Carried bracket depth across lines in `assigns_identifier` so multi-line
+  keyword arguments (`cache_salt=ipc_key.cache_salt,` inside `for_chunks(` and
+  `cache_salt=cache_salt,` inside `cls(`) are not falsely flagged as local
+  rebindings, and added positive keyword-form test coverage across vLLM and
+  SGLang.
+- **Doc cleanups (`crates/keystone-config/src/tensorfold_native.rs`, `docs/guide/engine-flags.md`, `docs/changes/engine-compat-hardening.md`):**
+  Updated `validate_args` doc comment to name `--dsv41-assets` and
+  `--dsv41-engram-dir`, noted `engine_isolation: files` directory scope in
+  `docs/guide/engine-flags.md`, and completed the qualification note in
+  `docs/changes/engine-compat-hardening.md`.
+
+CPU and Fake-engine tests are not qualification; live GPU qualification of the
+December 2026 engine releases remains separate.
+
+## Tighten TensorFold 1.4.10 directory flags and harden LMCache salt inspection — 2026-12-25 (branch `fix/engine-compat-hardening`)
+
+Follow-up hardening to PR #532:
+
+- **TensorFold native `--dsv41-assets` and `--dsv41-engram-dir` (`crates/keystone-config/src/tensorfold_native.rs`, `crates/keystone-adapters/src/tensorfold/frozen.rs`, `docs/design/adr/0039-tensorfold-1.md`, `docs/guide/engine-flags.md`):**
+  Per owner decision (2026-12-25), tightened both 1.4.10 external directory
+  options from ordinary `extra_args` to explicit `security.approved_options`
+  approval, lexical `security.approved_paths` containment at resolution, and
+  canonical symlink containment at launch (`tensorfold::plan_from_effective`),
+  matching `--drafter`.
+- **LMCache `cache_salt` source inspection (`crates/keystone-agent/src/lmcache_install.rs`, `tests/lmcache_install.rs`):**
+  Hardened `object_key_identity_source`, `identity_for_chunks_preserves_salt`,
+  `copies_salt_via_for_chunks`, and `call_has_argument_value` to fail closed on
+  import-alias and top-level assignment shadowing of `ObjectKeyIdentity`, local
+  `cache_salt` rebinding or `replace(...)`/`ObjectKeyIdentity(...)`
+  reconstruction inside `for_chunks` and `api.py`, and comment-only legacy
+  `ObjectKey(cache_salt=...)` lines. Added mutation tests covering partial
+  `cls(...)`, local rebinding, `replace(...)` pre-rebinding, alias/assignment
+  shadowing, and legacy comment bypass across vLLM and SGLang.
+
+CPU and Fake-engine tests are not qualification; live GPU qualification of the
+December 2026 engine releases and real-wheel LMCache `0.6.0rc2` / TensorFold
+`1.4.10` checks remains needed.
+
+## Engine compatibility updates for LMCache 0.6.0rc2, vLLM 0.36.0, SGLang 1.0.1, llama.cpp 1.2.0, TensorFold 1.4.10, and torch-memory-saver 0.0.10 — 2026-12-25 (branch `chore/engine-compat-2026-12`)
+
+Audited upstream releases published through 2026-12-25 against Keystone's
+patches, launch-time shape checks, runtime guards, and deploy-time policy
+tables ([ADR 0018](../design/adr/0018-engine-registration.md#amendment-a11-vllm-0360-and-sglang-101-source-audits-2026-12-25),
+[ADR 0029](../design/adr/0029-llamacpp-engine.md#amendment-a4-of-2026-12-25-v111-and-v120-source-audit),
+[ADR 0034](../design/adr/0034-lmcache-by-default.md#amendment-a7-of-2026-12-25-lmcache-059-and-060rc2-source-audit),
+[ADR 0039](../design/adr/0039-tensorfold-1.md#amendment-a6-2026-12-25-native-1481410-compatibility-audit-not-certification)):
+
+- **LMCache 0.6.0rc2 (`crates/keystone-agent/src/lmcache_install.rs`, `tests/lmcache_install.rs`, `tests/fixtures/lmcache/lmcache-0.6.0rc2/`):**
+  Followed `lmcache.v1.common.identity.ObjectKeyIdentity` when imported by
+  `lmcache/v1/distributed/api.py` (failing closed if shadowed by a local
+  class), stripped comments and triple-quoted docstrings before matching calls,
+  and verified the recognized `ObjectKeyIdentity.for_chunks` → every
+  `cls(..., cache_salt, ...)` → `_with_chunk` → every keyword-only
+  `ObjectKey(identity=<ident>, ...)` chain fail-closed across both vLLM and
+  SGLang, with a `0.6.0rc2` source-excerpt fixture (`identity.py` verbatim) and
+  salt-drop mutation tests. Refreshed `scripts/live/v020/lmcache-lc12.patch` and
+  `scripts/live/v020/lmcache-lc18.patch` line offsets.
+- **`torch-memory-saver` 0.0.10 observer patch (`runtime/patches/torch-memory-saver-0.0.10-observer.patch`, `runtime/memory_saver_observer.py`, `runtime/patches/README.md`, `runtime/tests/memory_saver_stub/`, `runtime/tests/test_memory_saver_observer.py`, `CONTRIBUTING.md`, `scripts/ci-local.sh`, `.github/workflows/ci.yml`):**
+  Added a `--fuzz=0` observer patch for `torch_memory_saver-0.0.10` exporting
+  the same 104-byte `tms_snapshot_v1` ABI layout (`allocation_size`,
+  `CpuBackupSlot`, `TMS_RETAIN_CPU_BACKUP`, `TMS_SNAPSHOT_UNSUPPORTED` on
+  ROCm/XPU/`enable_disk_backup`) alongside `0.0.9.post1`, and updated
+  `memory_saver_observer.observe_saver` to accept `0 < backup_bytes <= size_bytes`
+  for VMM-granularity-aligned allocations (covered by a 2 MiB granularity stub
+  test). Both archives are checksum-pinned, fail hard when missing, and compile
+  with `-Wall -Wextra -Werror` against CPU stubs in CI.
+- **vLLM 0.36.0 (`crates/keystone-config/src/{engine_policy.rs,engine_env.rs}`, `runtime/vllm_entry.py`):**
+  Reserved `--model-share-config` (TCP weight-sharing listener and `token_file`)
+  at deploy and launch time; owned `VLLM_USE_RUST_FRONTEND` and
+  `VLLM_RUST_FRONTEND_PATH` and pinned `VLLM_USE_RUST_FRONTEND=0` in
+  `vllm_entry.py` so the protected Python ASGI middleware stays active.
+- **SGLang 1.0.1 (`crates/keystone-config/src/{engine_policy.rs,engine_env.rs}`, `runtime/{sglang_server_args.py,sglang_saver_residency.py,sglang_scheduler_observer.py}`):**
+  Reserved and pinned `dense_dwdp_size`, `shared_experts_dwdp_size`,
+  `lm_head_vp_size` (also enforced in saver observation topology),
+  `allow_private_media_hosts`, `allowed_local_media_paths`,
+  `weight_cache_transport`, `checkpoint_prepare_on_startup`,
+  `cuda_graph_persistence`, `cuda_graph_persistence_config`, and
+  `watermark_algorithm`; added `--hi-engram-config` to `SGLANG_SHAPED`; added
+  `SGLANG_HICACHE_NIXL_BACKEND_PLUGIN`, `SGLANG_ENABLE_EXTERNAL_ENCODER_HANDOFF`,
+  and `SGLANG_EXPERT_PACK_PATH` to `OWNED_NAMES`,
+  `SGLANG_ENABLE_REQUEST_TRACE_LEVEL` to `TRACING_RESERVED_NAMES`, and
+  `SGLANG_RUST_REQUEST_LOG_FULL_BUFFER`, `TMS_DISK_BACKUP_DIR`, and
+  `TMS_DISK_BACKUP_CHUNK_MB` to `DUMP_RESERVED_NAMES`.
+- **llama.cpp 1.1.1 & 1.2.0 (`crates/keystone-config/src/llamacpp.rs`, `tests/fixtures/llama-server-1.2.0-options.txt`):**
+  Added `1.1.1` (`1579b025`) and `1.2.0` (`7b923e60`) to `RELEASE_COMMITS` and
+  reserved `--service-sock` in `RESERVED_NEVER_RENDERED`.
+- **TensorFold native 1.4.8–1.4.10 (`crates/keystone-config/src/tensorfold_native.rs`, `crates/keystone-testkit/src/tensorfold_native.rs`, `crates/keystone-adapters/tests/tensorfold_native.rs`):**
+  Reserved `--allow-myelin-install` and `--auto-serve-tuner`, added 9
+  release-scoped 1.4.10 peer, SSD-spill, external-loader, and ANE-cache
+  environment variables to `REFUSED_ENV`, and added `NativeRelease::V1_4_10` /
+  `FLAGS_1_4_10` testkit coverage.
+- **Operator docs (`docs/guide/{engine-flags,install-engines,engines}.md`):**
+  Documented the new reserved/ordinary options and audited versions.
+
+CPU and Fake-engine tests are not qualification. None of vLLM 0.36.0, SGLang
+1.0.1, llama.cpp 1.1.1/1.2.0, TensorFold 1.4.8–1.4.10, LMCache 0.5.9/0.6.0rc2,
+or `torch-memory-saver` 0.0.10 enters `VERIFIED`, `CERTIFICATIONS`, or
+`QUALIFIED_PARKING`; live GPU qualification of each new engine version remains
+owed.
+
+## Opt-in router-level conversation recall (ADR 0058) — 2026-12-25 (branch `feat/recall-adr0058-followup`)
+
+Added ADR 0058 (`docs/design/adr/0058-conversation-recall.md`) and implemented opt-in,
+engine-agnostic conversation recall (retrieval-augmented prompt trimming) in the
+router for interactive `api: chat` deployments, followed by review hardening and live
+GB10 qualification:
+
+- **Configuration (`keystone-config`):** Added closed `recall:` block (`mode: off | prompt`,
+  `budget_tokens`, `keep_recent_turns`, `top_k`, `store: memory | files`, `ttl`, `max_bytes`),
+  off by default and omitted from serialized `EffectiveDeployment` when off so existing frozen
+  snapshots remain byte-identical. Refuses non-chat APIs, `budget_tokens > context_length`, and
+  `recall.mode: prompt` (both `memory` and `files`) under `retention: zero`
+  (`retention_zero:recall`). Restores `recall` in `decode_effective_snapshot` for exact-equality
+  frozen revision verification. Also documented ADR 0057's `priority_scheduling` flags in
+  `../guide/engine-flags.md` so `engine_flag_table` passes.
+- **Byte-preserving splice (`keystone-adapters`):** Added `InferenceRequest::with_member_replaced`
+  to replace only top-level `messages` in place while keeping every other member byte-identical.
+- **Scoped recall store and BM25 retrieval (`keystone-router::recall`):** Deterministic pure-Rust
+  BM25 with identifier-preserving tokenization and mild recency tie-breaking; strict authenticated
+  cross-request scoping requiring explicit `X-Keystone-Conversation` (`cache_salt`-only, untagged,
+  and keyless/Playground requests run purely statelessly and store nothing); per-deployment
+  `max_bytes` O(log N) LRU quotas with bounded chunks/scopes; non-blocking `spawn_blocking`
+  execution (without deep-cloning request bodies) with disk I/O outside the mutex; immediate
+  drop-on-hit of expired in-memory scopes; streaming metadata-only startup scan of
+  `<state_dir>/recall/`; strict-alternation message splicing with delimiter-spoofing and role
+  sanitization; tool-call pair boundary preservation; multimodal image exclusion; private
+  `0700`/`0600` file staging with supervised 60s TTL sweeping and immediate purge on key
+  revocation and deployment stop/deletion; fail-open error handling; content-free counters
+  exported on `GET /management/v1/metrics/load` (filtered per deployment when `?deployment=<id>`
+  is passed); and `X-Keystone-Recall: applied` across streaming and non-streaming
+  `/v1/chat/completions`.
+- **Retention docs:** Documented opt-in conversation recall and its `retention: zero` refusal in
+  `../operations/data-retention.md`.
+- **Tests:** `scripts/ci-local.sh` passed all 9 steps; `engine_flag_table` (3/3), `keystone-config`
+  recall (6/6), `keystone-router::recall` unit tests (19/19), and HTTP Fake-engine integration
+  tests (4/4) pass.
+- **Live GB10 qualification (2026-12-25 UTC):** Measured live through Keystone standalone on 1×
+  NVIDIA DGX Spark GB10 with `Qwen4-35B-A3B` EXLR8 (`4×16k` Full-KV custom engine,
+  `recall.mode: prompt`, `budget_tokens: 12000`):
+  - **Short-context parity (Tools-30 & GSM8K-250, thinking off):** `recall: off` scored
+    `239/250` (`95.6%`) GSM8K and `30/30` (`100%`) Tools; `recall.mode: prompt` (`store: files`)
+    scored `242/250` (`96.8%`) GSM8K and `30/30` (`100%`) Tools (`0` truncated, `0` errors,
+    `0` markup leaks).
+  - **Live `store: files` restart durability, metrics & purge:** verified `0700`/`0600` staging,
+    per-deployment `/management/v1/metrics/load?deployment=<id>` filtering, startup scan
+    rebuilding `store_bytes` after a full Keystone process restart, post-restart disk hydration
+    recalling a secret omitted from the Turn-2 request body, immediate on-disk file deletion on
+    `POST /management/v1/inference/keys/{id}/revoke`, and immediate purge on `stop deployment`.
+  - **Long-context & non-lexical recall:** `24/24` (`100%`) lexical multi-needle (`22.8k–250.8k`,
+    `736–870 ms` TTFT), `24/24` (`100%`) multi-turn variable tracking (`21.1k–235.0k`, `0` stale,
+    `359–405 ms` TTFT), `4/4` C4 mixed-session isolation (`0` leaks), and `6/8` (`75%`) on the
+    zero-content-word-overlap `non_lexical` paraphrase suite (vs `8/8` Full-KV and `0/8`
+    Bounded-KV Merge).
+
 ## Priority scheduling and standalone Batch API (ADR 0057) — 2026-12-22 (branch `feat/batch-inference-and-priority`)
 
 Implemented ADR 0057 (`../design/adr/0057-batch-inference.md`):

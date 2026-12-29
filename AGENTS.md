@@ -4,12 +4,17 @@ Rust controller for managing inference-engine deployments on hardware that canno
 keep all model weights resident. The primary audience is home users and prosumers
 running models on GPU machines they own.
 
-Current phase: 0.7.0 is being prepared on `main`: opt-in conversation recall
-(ADR 0058), December 2026 engine compatibility audits and hardening (LMCache
-0.5.9/0.6.0rc2 `ObjectKeyIdentity.for_chunks` salt verification,
-`torch-memory-saver` 0.0.10 observer patch, vLLM 0.36.0, SGLang 1.0.1,
-llama.cpp 1.1.1/1.2.0, and TensorFold 1.4.8–1.4.10 with path-approved
-`--dsv41-assets`/`--dsv41-engram-dir`). 0.6.0 was the previous release, cut
+Current phase: 0.7.0 is being cut from `main`: direct `--url`/`--file -`
+deployment, subdirectory-scoped registries (`--path`, CLI and Web UI),
+`keystone bundle pack`, and interactive `keystone bundle setup` (ADR 0045),
+opt-in Shardio KV external KV cache with `v0.6.0` durable L2 / peer pools and
+`v0.7.0` built-in `rustls` peer TLS/mTLS (`shardiokv_v1`, ADR 0059 A1–A2),
+opt-in conversation recall (ADR 0058), December 2026 engine compatibility
+audits and hardening (LMCache 0.5.9/0.6.0rc2 `ObjectKeyIdentity.for_chunks`
+salt verification, `torch-memory-saver` 0.0.10 observer patch, vLLM 0.36.0,
+SGLang 1.0.1, llama.cpp 1.1.1/1.2.0, and TensorFold 1.4.8–1.4.10 with
+path-approved `--dsv41-assets`/`--dsv41-engram-dir`), and portable bundle
+`hf_quant_config.json` support. 0.6.0 was the previous release, cut
 from `release/0.6` (shipping the start-admission query ADR 0048, held starts
 and explicit resume ADR 0047, kernel-build phase ADR 0049, opt-in Landlock
 `files` engine isolation ADR 0051, model bundles and local/Git directory-tree
