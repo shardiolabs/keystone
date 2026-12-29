@@ -30,6 +30,12 @@ pub const CACHE_PROFILE_CAPABILITY_MISSING: &str = "host_capability_missing:cach
 pub const SHARDIOKV_ZERO_CAPABILITY: &str = "shardiokv_zero_v1";
 pub const SHARDIOKV_ZERO_CAPABILITY_MISSING: &str = "host_capability_missing:shardiokv_zero_v1";
 
+/// ADR 0060 / ADR 0059 A3: set to `true` once Slice 2 runtime execution
+/// (sealed connector injection and `--retention memory-only` supervision) lands.
+/// While `false`, agents do not advertise `cache_profile_v1` / `shardiokv_zero_v1`
+/// and embedded/agent launchers refuse `cache.mode: on` fail-closed.
+pub const RUNTIME_EXECUTION_IMPLEMENTED: bool = false;
+
 /// ADR 0059 A3: mandatory bounded TTL range (seconds) for memory-only ZDR mode.
 pub const DEFAULT_ZDR_MAX_TTL_SECS: u64 = 1800;
 pub const MIN_MAX_TTL_SECS: u64 = 60;
@@ -467,6 +473,17 @@ impl CacheProfileRegistration {
                     format!("duplicate engine `{}` in supported_engines", engine.name()),
                 ));
             }
+        }
+        if self.attachment_mode == CacheAttachmentMode::Connector
+            && !self
+                .supported_engines
+                .iter()
+                .all(|e| matches!(e, Engine::Vllm | Engine::Sglang))
+        {
+            return Err(invalid(
+                format!("{base}.supported_engines"),
+                "connector attachment mode supports only `vllm` and `sglang` engines",
+            ));
         }
         if self.supported_apis.is_empty() {
             return Err(invalid(
@@ -1425,6 +1442,58 @@ connector_artifact:
         .unwrap_err();
         assert_eq!(err.path, "cache.max_ttl_secs");
 
+        // Host-level `retention: zero` with deployment `retention: standard` enforces
+        // the exact same ZDR constraints and defaults `max_ttl_secs` to 1800 s.
+        let host_zdr = resolve_cache(
+            Some(base_zdr.clone()),
+            &profiles,
+            Engine::Vllm,
+            "0.36.0",
+            DeploymentApi::Chat,
+            Retention::Standard,
+            Retention::Zero,
+            LmcacheMode::Auto,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(host_zdr.is_memory_only_zdr());
+        assert_eq!(
+            host_zdr.shardiokv().max_ttl_secs,
+            Some(DEFAULT_ZDR_MAX_TTL_SECS)
+        );
+
+        // Unbound profile (`profile: None`) is refused under `retention: zero`.
+        let unbound_zdr = RawCacheConfig {
+            mode: CacheMode::On,
+            kind: Some(CacheBackend::ShardioKv),
+            codec: ShardioKvCodec::Fp8,
+            ..Default::default()
+        };
+        let err = resolve_cache(
+            Some(unbound_zdr),
+            &profiles,
+            Engine::Vllm,
+            "0.36.0",
+            DeploymentApi::Chat,
+            Retention::Zero,
+            Retention::Standard,
+            LmcacheMode::Auto,
+            false,
+        )
+        .unwrap_err();
+        assert!(err
+            .detail
+            .contains("retention_zero:shardiokv_zdr_unsupported"));
+
+        // Connector-mode registration rejects non-vLLM/SGLang engines at validation time.
+        let mut bad_reg = sample_registration(false);
+        bad_reg.supported_engines = vec![Engine::Llamacpp];
+        assert_eq!(
+            bad_reg.validate("bad").unwrap_err().path,
+            "cache_profiles.bad.supported_engines"
+        );
+
         // Host scope refused in Phase 1.
         let mut host_scope = base_zdr;
         host_scope.scope = CacheScope::Host;
@@ -1535,6 +1604,25 @@ connector_artifact:
         let mut tampered_ttl: serde_json::Value = serde_json::from_str(&encoded).unwrap();
         tampered_ttl["cache"]["max_ttl_secs"] = serde_json::json!(99999);
         assert!(crate::effective::decode_effective_snapshot(&tampered_ttl.to_string()).is_err());
+
+        // Tampering with frozen profile fields (`build_fingerprint`, `daemon_bin`,
+        // `connector_dir`, `supports_memory_only_zdr`) fails exact-equality decode.
+        for (field, value) in [
+            (
+                "build_fingerprint",
+                serde_json::json!(format!("sha256:{}", sample_sha('c'))),
+            ),
+            ("daemon_bin", serde_json::json!("/tmp/evil-shardiokv")),
+            ("connector_dir", serde_json::json!("/tmp/evil-connector")),
+            ("supports_memory_only_zdr", serde_json::json!(false)),
+        ] {
+            let mut tampered_prof: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            tampered_prof["cache"]["profile"][field] = value;
+            assert!(
+                crate::effective::decode_effective_snapshot(&tampered_prof.to_string()).is_err(),
+                "expected tampered cache.profile.{field} to be rejected"
+            );
+        }
 
         // 4. Upgrading host cache profile revision / build_fingerprint changes
         // `recipe_fingerprint` while keeping host-free `deployment_command_fingerprint` stable.

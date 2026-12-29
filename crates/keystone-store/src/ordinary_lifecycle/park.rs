@@ -408,11 +408,11 @@ pub(super) fn charged_footprints(
     e: &EffectiveDeployment,
 ) -> Result<Footprints, LifecycleError> {
     use super::lmcache::{
-        charge_of, external_cache_charge, lay, park_mode, with_observed, Charged, ParkMode,
+        cache_charge, charge_of, lay, park_mode, with_observed, Charged, ParkMode,
     };
     let (charge, restart_park) = match charge_of(tx, &p.binding_id, Charged::Reported)? {
         Some(pair) => pair,
-        None => match external_cache_charge(e) {
+        None => match cache_charge(e) {
             Some(charge) => (charge, false),
             None => {
                 let measured = super::parked_charge::measured(tx, &p.deployment_id, p.revision, e)?;

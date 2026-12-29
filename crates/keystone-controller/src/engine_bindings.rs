@@ -260,6 +260,12 @@ impl ProfileBindings {
         work: &InitializeWork,
         effective: &keystone_config::effective::EffectiveDeployment,
     ) -> Result<Option<keystone_adapters::shardiokv::ShardioKvPlan>, CoordinatorError> {
+        if effective.cache.is_some() && !keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED {
+            return Err(CoordinatorError::Service(format!(
+                "{}: decoupled `cache:` runtime execution is not yet implemented on this host",
+                keystone_config::cache::CACHE_PROFILE_CAPABILITY_MISSING
+            )));
+        }
         let Some(skv) = &effective.shardiokv else {
             return Ok(None);
         };

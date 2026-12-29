@@ -1116,9 +1116,15 @@ impl crate::Store {
             whole_host,
             estimated,
         } = startup::frozen_plan_startup(tx, &f.deployment_id, f.revision, &e, &{
-            // #456: a solo first start leaves room for the LMCache charge it was granted.
-            match lmcache::charge_of(tx, &binding_id, lmcache::Charged::Planned)? {
-                Some((charge, _)) => lmcache::charge_by_domain(&e, &charge)?,
+            // #456 / ADR 0060 §5: a solo first start leaves room for the LMCache
+            // or generic `cache:` host-RAM charge it was granted.
+            let beside_charge = match lmcache::cache_charge(&e) {
+                Some(charge) => Some(charge),
+                None => lmcache::charge_of(tx, &binding_id, lmcache::Charged::Planned)?
+                    .map(|(charge, _)| charge),
+            };
+            match beside_charge {
+                Some(charge) => lmcache::charge_by_domain(&e, &charge)?,
                 None => std::collections::BTreeMap::new(),
             }
         })?;

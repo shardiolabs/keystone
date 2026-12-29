@@ -241,17 +241,17 @@ pub(super) fn lay(
     Ok(out)
 }
 
-/// ADR 0059 & ADR 0060 §5: host-RAM reservation for an opt-in external cache
-/// (`cache:` uses the slab-aware reservation; legacy `shardiokv:` keeps its
-/// `0.7.0` charge).
-pub(super) fn external_cache_charge(e: &EffectiveDeployment) -> Option<LmcacheCharge> {
-    if let Some(cache) = &e.cache {
-        return Some(cache.host_charge(e.local_tensor_parallel()));
-    }
-    e.shardiokv.as_ref().map(|skv| skv.host_charge())
+/// ADR 0060 §5: slab-aware host-RAM reservation for generic `cache:` launches.
+/// Legacy `0.7.0` `shardiokv:` launches are intentionally excluded here so
+/// live `0.7.0` armed/Ready rows keep exact `resource_grants.request_json`
+/// equality across upgrades.
+pub(super) fn cache_charge(e: &EffectiveDeployment) -> Option<LmcacheCharge> {
+    e.cache
+        .as_ref()
+        .map(|cache| cache.host_charge(e.local_tensor_parallel()))
 }
 
-/// `footprint` of `binding_id`'s launch with its LMCache (or external cache)
+/// `footprint` of `binding_id`'s launch with its LMCache (or generic `cache:`)
 /// charge, if any.
 pub(super) fn charged(
     conn: &rusqlite::Connection,
@@ -260,7 +260,7 @@ pub(super) fn charged(
     footprint: PhaseFootprint,
     which: Charged,
 ) -> Result<PhaseFootprint, LifecycleError> {
-    if let Some(charge) = external_cache_charge(e) {
+    if let Some(charge) = cache_charge(e) {
         return lay(e, &footprint, &charge, false, false);
     }
     match charge_of(conn, binding_id, which)? {
@@ -829,8 +829,11 @@ pub(super) fn prospective_charge(
     host: &str,
     e: &EffectiveDeployment,
 ) -> Result<Option<LmcacheCharge>, LifecycleError> {
-    if let Some(charge) = external_cache_charge(e) {
+    if let Some(charge) = cache_charge(e) {
         return Ok(Some(charge));
+    }
+    if let Some(skv) = &e.shardiokv {
+        return Ok(Some(skv.host_charge()));
     }
     let sized = sized_plan(tx, deployment_id, revision, instance, host, e)?;
     Ok(plan_charge(tx, &sized.plan, deployment_id, revision, host, e)?.map(|(charge, _)| charge))

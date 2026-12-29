@@ -584,7 +584,7 @@ fn a_connect_declaration_is_bounded() {
     connect.capabilities = capabilities::agent_capabilities();
     assert_eq!(
         capabilities::declared(&connect).unwrap().len(),
-        capabilities::CATALOGUE.len()
+        capabilities::agent_capabilities().len()
     );
     connect.capabilities = vec!["Bad-Name".into()];
     assert!(capabilities::declared(&connect).is_none());
@@ -2072,8 +2072,15 @@ fn cache_profile_v1_and_shardiokv_zero_v1_capability_gating() {
     assert_eq!(SHARDIOKV_ZERO_V1, "shardiokv_zero_v1");
     assert!(CATALOGUE.contains(&(CACHE_PROFILE_V1, Direction::ServerToHost)));
     assert!(CATALOGUE.contains(&(SHARDIOKV_ZERO_V1, Direction::ServerToHost)));
-    assert!(agent_capabilities().contains(&CACHE_PROFILE_V1.to_owned()));
-    assert!(agent_capabilities().contains(&SHARDIOKV_ZERO_V1.to_owned()));
+    // Slice 1 must not advertise unimplemented runtime capabilities on agents.
+    assert_eq!(
+        agent_capabilities().contains(&CACHE_PROFILE_V1.to_owned()),
+        keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED
+    );
+    assert_eq!(
+        agent_capabilities().contains(&SHARDIOKV_ZERO_V1.to_owned()),
+        keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED
+    );
     assert!(is_gate_refusal("host_capability_missing:cache_profile_v1"));
     assert!(is_gate_refusal("host_capability_missing:shardiokv_zero_v1"));
 
@@ -2139,7 +2146,9 @@ fn cache_profile_v1_and_shardiokv_zero_v1_capability_gating() {
         Some("host_capability_missing:shardiokv_zero_v1")
     );
 
-    let current_caps: BTreeSet<String> = agent_capabilities().into_iter().collect();
-    assert_eq!(cache_profile_refusal(&current_caps), None);
-    assert_eq!(shardiokv_zero_refusal(&current_caps), None);
+    let mut capable_caps: BTreeSet<String> = agent_capabilities().into_iter().collect();
+    capable_caps.insert(CACHE_PROFILE_V1.to_owned());
+    capable_caps.insert(SHARDIOKV_ZERO_V1.to_owned());
+    assert_eq!(cache_profile_refusal(&capable_caps), None);
+    assert_eq!(shardiokv_zero_refusal(&capable_caps), None);
 }

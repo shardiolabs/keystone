@@ -1634,14 +1634,21 @@ fn inspect_portable_shardiokv(value: &Value) -> Result<()> {
             "portable bundle deployment cannot set shardiokv.codec to kvtc (requires host-local calib_path)",
         );
     }
-    // ADR 0060 §4: durable L2 in a portable bundle must declare an explicit disk cap.
-    if map.get("l2_durable").and_then(Value::as_bool) == Some(true)
-        && map.get("l2_max_mib").is_none_or(Value::is_null)
-    {
-        return refuse(
-            "non_portable_bundle_deployment",
-            "portable bundle deployment with shardiokv.l2_durable: true must specify an explicit shardiokv.l2_max_mib disk cap",
-        );
+    // ADR 0060 §4: durable L2 in a portable bundle must declare an explicit
+    // positive integer disk cap (`1..=MAX_L2_MAX_MIB`).
+    if map.get("l2_durable").and_then(Value::as_bool) == Some(true) {
+        let valid_cap = map
+            .get("l2_max_mib")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| {
+                (crate::shardiokv::MIN_L2_MAX_MIB..=crate::shardiokv::MAX_L2_MAX_MIB).contains(&v)
+            });
+        if !valid_cap {
+            return refuse(
+                "non_portable_bundle_deployment",
+                "portable bundle deployment with shardiokv.l2_durable: true must specify an explicit integer shardiokv.l2_max_mib disk cap",
+            );
+        }
     }
     Ok(())
 }
@@ -1698,7 +1705,13 @@ fn inspect_portable_cache(value: &Value) -> Result<()> {
             }
         }
     }
-    if let Some(scope) = map.get("scope").and_then(Value::as_str) {
+    if let Some(scope_val) = map.get("scope").filter(|v| !v.is_null()) {
+        let Some(scope) = scope_val.as_str() else {
+            return refuse(
+                "invalid_bundle_deployment",
+                "cache.scope in portable bundle deployment must be a string",
+            );
+        };
         if scope != "launch" {
             return refuse(
                 "non_portable_bundle_deployment",
@@ -1714,14 +1727,21 @@ fn inspect_portable_cache(value: &Value) -> Result<()> {
             "portable bundle deployment cannot set cache.codec to kvtc (requires host-local calib_path)",
         );
     }
-    // ADR 0060 §4: durable L2 in a portable bundle must declare an explicit disk cap.
-    if map.get("l2_durable").and_then(Value::as_bool) == Some(true)
-        && map.get("l2_max_mib").is_none_or(Value::is_null)
-    {
-        return refuse(
-            "non_portable_bundle_deployment",
-            "portable bundle deployment with cache.l2_durable: true must specify an explicit cache.l2_max_mib disk cap",
-        );
+    // ADR 0060 §4: durable L2 in a portable bundle must declare an explicit
+    // positive integer disk cap (`1..=MAX_L2_MAX_MIB`).
+    if map.get("l2_durable").and_then(Value::as_bool) == Some(true) {
+        let valid_cap = map
+            .get("l2_max_mib")
+            .and_then(Value::as_u64)
+            .is_some_and(|v| {
+                (crate::shardiokv::MIN_L2_MAX_MIB..=crate::shardiokv::MAX_L2_MAX_MIB).contains(&v)
+            });
+        if !valid_cap {
+            return refuse(
+                "non_portable_bundle_deployment",
+                "portable bundle deployment with cache.l2_durable: true must specify an explicit integer cache.l2_max_mib disk cap",
+            );
+        }
     }
     Ok(())
 }
@@ -2545,20 +2565,33 @@ mod credential_screen_tests {
             "invalid_bundle_deployment"
         );
 
-        // `l2_durable: true` without explicit `l2_max_mib` is refused.
-        let unbounded_durable = json!({
-            "kind": "deployment",
-            "cache": {
-                "mode": "on",
-                "kind": "shardiokv",
-                "l2_durable": true
+        // `l2_durable: true` without a valid positive integer `l2_max_mib` is refused.
+        for bad_cap in [Value::Null, json!(0), json!("unlimited")] {
+            let mut cache = serde_json::Map::new();
+            cache.insert("mode".into(), json!("on"));
+            cache.insert("kind".into(), json!("shardiokv"));
+            cache.insert("l2_durable".into(), json!(true));
+            if !bad_cap.is_null() {
+                cache.insert("l2_max_mib".into(), bad_cap);
             }
-        });
+            let doc = json!({ "kind": "deployment", "cache": Value::Object(cache) });
+            assert_eq!(
+                inspect_portable_deployment(&doc, Some("vllm"))
+                    .unwrap_err()
+                    .code,
+                "non_portable_bundle_deployment"
+            );
+        }
+
+        // Non-string `cache.scope` fails closed with `invalid_bundle_deployment`.
         assert_eq!(
-            inspect_portable_deployment(&unbounded_durable, Some("vllm"))
-                .unwrap_err()
-                .code,
-            "non_portable_bundle_deployment"
+            inspect_portable_deployment(
+                &json!({"kind": "deployment", "cache": {"mode": "on", "scope": 1}}),
+                Some("vllm")
+            )
+            .unwrap_err()
+            .code,
+            "invalid_bundle_deployment"
         );
 
         // Host-local profile/path/peer/TLS fields, `scope: host`, and `codec: kvtc` are refused.

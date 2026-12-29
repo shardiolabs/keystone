@@ -1892,7 +1892,7 @@ mod identity_tests {
         assert_ne!(base_key, rev1_key);
 
         // Slab-aware host charge: 2048 MiB pool + 64 MiB daemon + 128 MiB slab (TP=1).
-        let charge = super::super::lmcache::external_cache_charge(&e).unwrap();
+        let charge = super::super::lmcache::cache_charge(&e).unwrap();
         assert_eq!(charge.pool_bytes, 2048 * 1024 * 1024);
         assert_eq!(charge.overhead_bytes, (64 + 128) * 1024 * 1024);
 
@@ -1908,5 +1908,56 @@ mod identity_tests {
         }
         let fp_key = evidence_key(&e, &d).unwrap();
         assert_ne!(rev2_key, fp_key);
+
+        // Legacy 0.7.0 `shardiokv: on` launches are excluded from `cache_charge`
+        // so live armed/Ready `resource_grants.request_json` rows remain valid
+        // across upgrades without Conflict.
+        let mut legacy = e.clone();
+        legacy.cache = None;
+        legacy.shardiokv = Some(EffectiveShardioKv {
+            mode: ShardioKvMode::On,
+            codec: ShardioKvCodec::Fp8,
+            pool_mib: 1024,
+            per_salt_mib: None,
+            chunk_blocks: 4,
+            l2_disk: false,
+            l2_max_mib: None,
+            l2_durable: false,
+            l2_dir: None,
+            peer_listen: None,
+            peers: Vec::new(),
+            peer_token_file: None,
+            peer_timeout_ms: None,
+            peer_promote: true,
+            peer_tls_cert: None,
+            peer_tls_key: None,
+            peer_tls_ca: None,
+            peer_tls_server_name: None,
+            calib_path: None,
+            daemon_bin: None,
+        });
+        assert!(super::super::lmcache::cache_charge(&legacy).is_none());
+        let tx = store.conn.unchecked_transaction().unwrap();
+        let (plan, _, _) = load(&tx, &context.token.step_id).unwrap();
+        let base_fp = phase(&legacy.resources.ready, ResourcePhase::Ready);
+        let charged_fp = super::super::lmcache::charged(
+            &tx,
+            &plan.binding_id,
+            &legacy,
+            base_fp.clone(),
+            super::super::lmcache::Charged::Planned,
+        )
+        .unwrap();
+        assert_eq!(charged_fp, base_fp);
+        tx.commit().unwrap();
+
+        // Cache/retention gates stay disjoint from `PLACEMENT_REFUSALS` so parked
+        // wakes never clear them.
+        for code in super::super::placement::CACHE_PLACEMENT_REFUSALS {
+            assert!(
+                !super::super::placement::PLACEMENT_REFUSALS.contains(&code),
+                "wake path must not clear cache/retention gate `{code}`"
+            );
+        }
     }
 }

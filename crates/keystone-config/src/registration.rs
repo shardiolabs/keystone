@@ -1219,8 +1219,10 @@ fn without_profiles(document: &Value) -> Value {
     let mut copy = document.clone();
     if let Some(map) = copy.as_object_mut() {
         map.remove("runtime_profiles");
+        map.remove("cache_profiles");
         if let Some(host) = map.get_mut("host").and_then(Value::as_object_mut) {
             host.remove("runtime_profiles");
+            host.remove("cache_profiles");
         }
     }
     copy
