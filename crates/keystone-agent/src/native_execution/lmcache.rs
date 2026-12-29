@@ -355,8 +355,9 @@ impl NativeHostExecution {
     /// ADR 0059 / ADR 0060: build a launch's private `ShardioKvPlan` when either
     /// generic `effective.cache` or legacy `effective.shardiokv` is enabled
     /// (`mode: on`). Runs `shardiokv` inside `<log_dir>/shardiokv/<incarnation>`
-    /// (`0700` dir, `0600` socket + token; `<incarnation>.shardiokv.log` omitted
-    /// under `retention: zero`), pinned to the launch's GPU namespace with
+    /// (`0700` dir, `0600` socket + token; daemon output is routed solely into
+    /// the in-memory log relay via `SpawnPolicy.memory_logs` under
+    /// `retention: zero` with no disk log file), pinned to the launch's GPU namespace with
     /// `--kvtc-device cpu` by default so GPU 0 is never pinned during deep-park.
     pub(super) fn shardiokv_plan(
         &self,

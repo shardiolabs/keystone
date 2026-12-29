@@ -3322,6 +3322,7 @@ async fn dispatch_batch_item(
     match endpoint {
         "/v1/chat/completions" => {
             Endpoint::ChatCompletions.validate(&request)?;
+            chat::check_pre_activation_cache_salt(deps, model, &request)?;
             let (mut answer, timing) = chat::dispatch_timed_with_priority(
                 deps,
                 Endpoint::ChatCompletions,

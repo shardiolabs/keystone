@@ -579,27 +579,7 @@ async fn chat_completion(
     };
     // ADR 0059 A3: refuse unsalted chat requests before activating a cold or
     // parked deployment when every candidate target requires `cache_salt`.
-    if v.get("cache_salt")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| !s.is_empty())
-        .is_none()
-    {
-        if let Some(row) = deps
-            .controller
-            .find_deployment_by_route(&model)
-            .map_err(chat::map_controller)?
-        {
-            if deps
-                .controller
-                .deployment_always_requires_cache_salt(&row.id)
-                .map_err(chat::map_controller)?
-            {
-                return Err(chat::adapter_refusal(
-                    &keystone_adapters::traits::AdapterError::CacheSaltRequired,
-                ));
-            }
-        }
-    }
+    chat::check_pre_activation_cache_salt(deps, &model, &v)?;
     if v["stream"].as_bool() == Some(true) {
         // Streaming path: resolve + activate, then bridge the engine's SSE.
         // SPEC §10 step 1 and T19: a request that must wait holds its body's

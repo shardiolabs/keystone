@@ -873,7 +873,7 @@ impl crate::Store {
     pub fn binding_require_cache_salt(&self, binding_id: &str) -> Result<bool, StoreError> {
         struct BindingMeta {
             deployment_id: String,
-            kind: String,
+            is_managed: bool,
             revision: i64,
             host_id: Option<String>,
             device: Option<String>,
@@ -881,7 +881,16 @@ impl crate::Store {
         let meta = self
             .conn
             .prepare_cached(
-                "SELECT b.deployment_id, d.kind, b.revision, i.host_id, i.device \
+                "SELECT b.deployment_id, \
+                        (EXISTS(SELECT 1 FROM operations o \
+                                WHERE o.deployment_id = d.id \
+                                  AND o.kind = 'managed_configuration_create' \
+                                  AND o.state = 'succeeded') \
+                         OR EXISTS(SELECT 1 FROM effective_revisions er \
+                                   WHERE er.deployment_id = d.id)), \
+                        b.revision, \
+                        i.host_id, \
+                        COALESCE(i.device_set, i.device) \
                  FROM runtime_bindings b \
                  JOIN deployments d ON d.id = b.deployment_id \
                  LEFT JOIN deployment_instances i \
@@ -892,7 +901,7 @@ impl crate::Store {
             .query_row([binding_id], |row| {
                 Ok(BindingMeta {
                     deployment_id: row.get(0)?,
-                    kind: row.get(1)?,
+                    is_managed: row.get(1)?,
                     revision: row.get(2)?,
                     host_id: row.get(3)?,
                     device: row.get(4)?,
@@ -909,7 +918,7 @@ impl crate::Store {
             meta.device.as_deref(),
         )? {
             Some(json) => json,
-            None if meta.kind == "managed" => return Err(StoreError::Conflict),
+            None if meta.is_managed => return Err(StoreError::Conflict),
             None => return Ok(false),
         };
         effective_json_requires_cache_salt(&effective_json)
@@ -2273,24 +2282,33 @@ mod tests {
         let id = accepted.deployment_id.to_string();
 
         // Case 1: Host A (canonical) is standard, Host B is retention: zero.
+        // Keep realistic `kind = 'model'` (as `accept_managed_configuration` writes).
         let std_a = r#"{"host":{"name":"host-a"},"cache":{"kind":"shardiokv"}}"#;
         let zdr_b = r#"{"host":{"name":"host-b","retention":"zero"},"cache":{"kind":"shardiokv","memory_only_zdr":true}}"#;
+        let std_tp = r#"{"host":{"name":"host-b"},"cache":{"kind":"shardiokv"}}"#;
         store
             .conn
             .execute_batch(&format!(
-                "UPDATE deployments SET kind = 'managed', revision = 1 WHERE id = '{id}'; \
+                "UPDATE deployments SET kind = 'model', revision = 1 WHERE id = '{id}'; \
                  INSERT INTO effective_revisions VALUES ('{id}', 1, '{std_a}', 'fp-a'); \
                  INSERT INTO host_effective_revisions(deployment_id,revision,host_id,outcome,effective_json,fingerprint) \
                    VALUES ('{id}', 1, 'host-b', 'resolved', '{zdr_b}', 'fp-b'); \
-                 INSERT OR REPLACE INTO deployment_instances(deployment_id,instance_index,host_id) VALUES \
-                   ('{id}', 0, 'host-a'), ('{id}', 1, 'host-b'); \
+                 INSERT INTO host_device_effective_revisions(deployment_id,revision,host_id,device,effective_json,fingerprint,source_json) \
+                   VALUES ('{id}', 1, 'host-b', 'gpu0,gpu1', '{std_tp}', 'fp-tp', '{{}}'); \
+                 INSERT OR REPLACE INTO deployment_instances(deployment_id,instance_index,host_id,device,device_set) VALUES \
+                   ('{id}', 0, 'host-a', NULL, NULL), \
+                   ('{id}', 1, 'host-b', NULL, NULL), \
+                   ('{id}', 4, 'host-b', 'gpu0', 'gpu0,gpu1'); \
                  INSERT INTO runtime_bindings(id,deployment_id,revision,incarnation,ownership,binding_json,identities_json,state,instance_index) VALUES \
                    ('bind-a', '{id}', 1, 'inc-a', 'managed', '{{}}', '[]', 'live', 0), \
-                   ('bind-b', '{id}', 1, 'inc-b', 'managed', '{{}}', '[]', 'live', 1);"
+                   ('bind-b', '{id}', 1, 'inc-b', 'managed', '{{}}', '[]', 'live', 1), \
+                   ('bind-tp', '{id}', 1, 'inc-tp', 'managed', '{{}}', '[]', 'live', 4);"
             ))
             .unwrap();
         assert!(!store.binding_require_cache_salt("bind-a").unwrap());
         assert!(store.binding_require_cache_salt("bind-b").unwrap());
+        // Multi-GPU TP placement resolves via COALESCE(device_set, device), overriding host-b's host-level row.
+        assert!(!store.binding_require_cache_salt("bind-tp").unwrap());
         // Mixed-retention deployment does NOT always require cache_salt before placement.
         assert!(!store.deployment_always_requires_cache_salt(&id).unwrap());
 
@@ -2302,7 +2320,7 @@ mod tests {
         store
             .conn
             .execute_batch(&format!(
-                "UPDATE deployments SET kind = 'managed', revision = 1 WHERE id = '{id2}'; \
+                "UPDATE deployments SET kind = 'model', revision = 1 WHERE id = '{id2}'; \
                  INSERT INTO effective_revisions VALUES ('{id2}', 1, '{zdr_b}', 'fp-b'); \
                  INSERT INTO host_effective_revisions(deployment_id,revision,host_id,outcome,effective_json,fingerprint) \
                    VALUES ('{id2}', 1, 'host-a', 'resolved', '{std_a}', 'fp-a'); \
@@ -2326,7 +2344,7 @@ mod tests {
         store
             .conn
             .execute_batch(&format!(
-                "UPDATE deployments SET kind = 'managed', revision = 1 WHERE id = '{id3}'; \
+                "UPDATE deployments SET kind = 'model', revision = 1 WHERE id = '{id3}'; \
                  INSERT INTO effective_revisions VALUES ('{id3}', 1, '{zdr_a}', 'fp-a'); \
                  INSERT INTO host_effective_revisions(deployment_id,revision,host_id,outcome,effective_json,fingerprint) \
                    VALUES ('{id3}', 1, 'host-b', 'resolved', '{zdr_b}', 'fp-b');"
@@ -2334,7 +2352,9 @@ mod tests {
             .unwrap();
         assert!(store.deployment_always_requires_cache_salt(&id3).unwrap());
 
-        // Case 4: Missing binding, missing managed snapshot, or corrupt JSON fails closed with Conflict.
+        // Case 4: Missing binding, missing managed snapshot (on real kind='model'),
+        // or corrupt JSON fails closed with Conflict; an unmanaged deployment
+        // (`revision IS NULL`) returns Ok(false).
         assert!(matches!(
             store.binding_require_cache_salt("missing-binding"),
             Err(StoreError::Conflict)
@@ -2358,5 +2378,40 @@ mod tests {
             store.binding_require_cache_salt("bind-missing-rev"),
             Err(StoreError::Conflict)
         ));
+        // Managed deployment (`kind = 'model'` + succeeded `managed_configuration_create`)
+        // with zero `effective_revisions` rows still fails closed with Conflict.
+        let managed_lost = store
+            .accept_deployment(req("managed-lost-snapshot", "managed-lost-snapshot"))
+            .unwrap();
+        let mlid = managed_lost.deployment_id.to_string();
+        store
+            .conn
+            .execute_batch(&format!(
+                "UPDATE deployments SET kind = 'model' WHERE id = '{mlid}'; \
+                 INSERT INTO operations(id,deployment_id,kind,state) \
+                   VALUES ('op-mc-1', '{mlid}', 'managed_configuration_create', 'succeeded'); \
+                 INSERT INTO runtime_bindings(id,deployment_id,revision,incarnation,ownership,binding_json,identities_json,state,instance_index) \
+                   VALUES ('bind-managed-lost', '{mlid}', 1, 'inc-ml', 'managed', '{{}}', '[]', 'live', 0);"
+            ))
+            .unwrap();
+        assert!(matches!(
+            store.binding_require_cache_salt("bind-managed-lost"),
+            Err(StoreError::Conflict)
+        ));
+
+        // Unmanaged deployment (no `managed_configuration_create` op and no
+        // `effective_revisions`) returns Ok(false).
+        let unmanaged = store
+            .accept_deployment(req("unmanaged-no-rev", "unmanaged-no-rev"))
+            .unwrap();
+        let uid = unmanaged.deployment_id.to_string();
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO runtime_bindings(id,deployment_id,revision,incarnation,ownership,binding_json,identities_json,state,instance_index) \
+                   VALUES ('bind-unmanaged', '{uid}', 1, 'inc-u', 'managed', '{{}}', '[]', 'live', 0);"
+            ))
+            .unwrap();
+        assert!(!store.binding_require_cache_salt("bind-unmanaged").unwrap());
     }
 }

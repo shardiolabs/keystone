@@ -70,6 +70,40 @@ pub async fn resolve_timed(
     .map(|(deployment, _)| deployment)
 }
 
+/// ADR 0059 A3: refuse unsalted chat requests (from `/v1/chat/completions` or
+/// `/v1/batches`) with HTTP 400 `cache_salt_required` before activating a cold
+/// or parked deployment when every candidate target requires `cache_salt`.
+pub(crate) fn check_pre_activation_cache_salt(
+    deps: &RouterDeps,
+    model: &str,
+    body: &keystone_adapters::request::InferenceRequest,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if body
+        .get("cache_salt")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        return Ok(());
+    }
+    if let Some(row) = deps
+        .controller
+        .find_deployment_by_route(model)
+        .map_err(map_controller)?
+    {
+        if deps
+            .controller
+            .deployment_always_requires_cache_salt(&row.id)
+            .map_err(map_controller)?
+        {
+            return Err(adapter_refusal(
+                &keystone_adapters::traits::AdapterError::CacheSaltRequired,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// How [`resolve_held`] found the deployment servable.
 enum Resolution {
     /// At once, on this read of its instances.
