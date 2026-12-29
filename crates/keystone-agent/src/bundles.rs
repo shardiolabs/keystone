@@ -358,6 +358,7 @@ fn walk_local_payload(
     dir: &File,
     prefix: &str,
     depth: usize,
+    skip_pack_tmp: bool,
     payload_files: &mut BTreeMap<String, Vec<u8>>,
     total_bytes: &mut u64,
 ) -> Result<(), BundleError> {
@@ -377,14 +378,14 @@ fn walk_local_payload(
         } else {
             format!("{prefix}/{name}")
         };
-        if prefix.is_empty()
-            && (name == "bundle.yaml"
-                || name == "content.json"
-                || name.starts_with(".content.json.tmp."))
-        {
+        if prefix.is_empty() && (name == "bundle.yaml" || name == "content.json") {
             continue;
         }
-        validate_payload_path(&rel)?;
+        let is_pack_tmp =
+            skip_pack_tmp && prefix.is_empty() && name.starts_with(".content.json.tmp.");
+        if !is_pack_tmp {
+            validate_payload_path(&rel)?;
+        }
         match stat_child_at(dir, &name)? {
             ChildKind::Symlink => {
                 return Err(BundleError::new(
@@ -399,6 +400,12 @@ fn walk_local_payload(
                 ));
             }
             ChildKind::Dir => {
+                if is_pack_tmp {
+                    return Err(BundleError::new(
+                        "unsafe_bundle_entry",
+                        format!("unexpected directory matching temporary manifest name: {rel}"),
+                    ));
+                }
                 if depth >= MAX_TRAVERSAL_DEPTH {
                     return Err(BundleError::new(
                         "bundle_depth_exceeded",
@@ -408,9 +415,20 @@ fn walk_local_payload(
                     ));
                 }
                 let child = openat_dir(dir, &name)?;
-                walk_local_payload(&child, &rel, depth + 1, payload_files, total_bytes)?;
+                walk_local_payload(
+                    &child,
+                    &rel,
+                    depth + 1,
+                    skip_pack_tmp,
+                    payload_files,
+                    total_bytes,
+                )?;
             }
             ChildKind::File => {
+                if is_pack_tmp {
+                    // Ignore leftover regular temporary files from an interrupted `bundle pack`.
+                    continue;
+                }
                 if payload_files.len() >= PAYLOAD_MAX_FILES {
                     return Err(BundleError::new(
                         "bundle_payload_too_many_files",
@@ -456,7 +474,14 @@ pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, 
 
     let mut payload_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
-    walk_local_payload(&root_dir, "", 1, &mut payload_files, &mut total_bytes)?;
+    walk_local_payload(
+        &root_dir,
+        "",
+        1,
+        !check_only,
+        &mut payload_files,
+        &mut total_bytes,
+    )?;
 
     let entries: Vec<ContentEntry> = payload_files
         .iter()
@@ -697,7 +722,7 @@ fn read_local_bundle_from_dir(
 
     let mut payload_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
-    walk_local_payload(root_dir, "", 1, &mut payload_files, &mut total_bytes)?;
+    walk_local_payload(root_dir, "", 1, false, &mut payload_files, &mut total_bytes)?;
 
     let manifest_preview = std::str::from_utf8(&manifest_bytes)
         .ok()
@@ -742,19 +767,17 @@ pub fn scan_local_registry_at(
 ) -> Result<ScannedRegistry, BundleError> {
     let root_dir = open_root_dir(root)?;
     let observed_git_head = observe_local_git_head(&root_dir);
-    let (scan_dir, initial_prefix, initial_depth) =
-        match subpath.filter(|s| !s.is_empty() && *s != ".") {
-            Some(sub) => {
-                validate_payload_path(sub)?;
-                let mut cur = root_dir;
-                for part in sub.split('/') {
-                    cur = openat_dir(&cur, part)?;
-                }
-                let sub_depth = sub.split('/').count();
-                (cur, sub.trim_matches('/').to_owned(), sub_depth)
+    let (scan_dir, initial_prefix) = match subpath.filter(|s| !s.is_empty() && *s != ".") {
+        Some(sub) => {
+            validate_payload_path(sub)?;
+            let mut cur = root_dir;
+            for part in sub.split('/') {
+                cur = openat_dir(&cur, part)?;
             }
-            None => (root_dir, String::new(), 0),
-        };
+            (cur, sub.trim_matches('/').to_owned())
+        }
+        None => (root_dir, String::new()),
+    };
     let mut bundles = Vec::new();
     let mut seen_ids: BTreeMap<String, String> = BTreeMap::new();
 
@@ -775,12 +798,18 @@ pub fn scan_local_registry_at(
                     format!("registry exceeds maximum of {MAX_REGISTRY_BUNDLES} bundles"),
                 ));
             }
-            let (_, verified) = read_local_bundle_from_dir(dir, observed_head.clone())?;
             let rel_path = if prefix.is_empty() {
                 ".".to_owned()
             } else {
                 prefix.to_owned()
             };
+            if rel_path != "." && rel_path.split('/').count() > MAX_TRAVERSAL_DEPTH {
+                return Err(BundleError::new(
+                    "registry_depth_exceeded",
+                    format!("bundle directory exceeds depth {MAX_TRAVERSAL_DEPTH}: {rel_path}"),
+                ));
+            }
+            let (_, verified) = read_local_bundle_from_dir(dir, observed_head.clone())?;
             if let Some(prev_path) = seen_ids.insert(verified.manifest.id.clone(), rel_path.clone())
             {
                 return Err(BundleError::new(
@@ -868,7 +897,7 @@ pub fn scan_local_registry_at(
     walk_registry(
         &scan_dir,
         &initial_prefix,
-        initial_depth,
+        0,
         &observed_git_head,
         &mut bundles,
         &mut seen_ids,
@@ -1678,16 +1707,6 @@ fn scan_git_objects(
         } else {
             continue;
         };
-        let depth = rel.split('/').count();
-        if depth > MAX_TRAVERSAL_DEPTH + 1 {
-            return Err(BundleError::new(
-                "registry_depth_exceeded",
-                format!(
-                    "Git registry contains path exceeding traversal depth {MAX_TRAVERSAL_DEPTH}: {}",
-                    obj.path
-                ),
-            ));
-        }
         if rel == "bundle.yaml" {
             let full_dir = prefix.trim_end_matches('/').to_owned();
             if !full_dir.is_empty() && full_dir.split('/').count() > MAX_TRAVERSAL_DEPTH {
@@ -1723,6 +1742,30 @@ fn scan_git_objects(
             .any(|parent| parent.is_empty() || dir.starts_with(&format!("{parent}/")));
         if !nested_under_existing {
             top_bundle_dirs.push(dir);
+        }
+    }
+    // Enforce subtree traversal depth on non-bundle objects; objects inside a
+    // discovered bundle root are depth-checked relative to that bundle root
+    // during extraction (matching local registry discovery semantics).
+    for obj in objects {
+        let rel = if prefix.is_empty() {
+            obj.path.as_str()
+        } else if let Some(stripped) = obj.path.strip_prefix(&prefix) {
+            stripped
+        } else {
+            continue;
+        };
+        let inside_bundle = top_bundle_dirs
+            .iter()
+            .any(|dir| dir.is_empty() || obj.path.starts_with(&format!("{dir}/")));
+        if !inside_bundle && rel.split('/').count() > MAX_TRAVERSAL_DEPTH + 1 {
+            return Err(BundleError::new(
+                "registry_depth_exceeded",
+                format!(
+                    "Git registry contains path exceeding traversal depth {MAX_TRAVERSAL_DEPTH}: {}",
+                    obj.path
+                ),
+            ));
         }
     }
     if top_bundle_dirs.len() > MAX_REGISTRY_BUNDLES {

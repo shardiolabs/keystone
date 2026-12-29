@@ -51,13 +51,35 @@ missing JSON/error line.
 | 2 | `deployment_url_redirect_refused` | `deploy model --url` received an HTTP redirect rather than a direct 2xx response. | Pass the final direct HTTPS URL (for example `raw.githubusercontent.com`). |
 | 2 | `disallowed_remote_origin` | A remote URL resolved to a loopback, private, link-local, or otherwise non-public address. | Pass a public HTTPS origin, configure an explicit mirror origin where supported, or copy the file locally and use `--file`. |
 | 2 | `bundle_outside_keystone` | The selected bundle variant has `management: outside_keystone` and cannot be deployed by Keystone. | Read the variant's documented README or choose a managed variant. |
+| 2 | `bundle_not_found` | No bundle was found with that ID, or the selected directory does not contain `bundle.yaml`. | Check the bundle ID, registry name, or directory path. |
+| 2 | `bundle_already_imported` | A bundle with that ID is already imported into Keystone. | Re-run with `--replace`, or use the existing imported snapshot. |
+| 2 | `bundle_symlink_refused` | A symbolic link was encountered inside a bundle or registry tree. | Replace or remove the symbolic link, or scope the registry to a clean subdirectory with `--path`. |
+| 2 | `unsafe_bundle_entry` | A non-regular special file (such as a FIFO, socket, or device node) was encountered in a bundle or registry. | Remove the special file from the bundle or registry directory. |
+| 2 | `unsafe_bundle_path` | A bundle or subdirectory path contains disallowed characters, `..`, `.git`, or an absolute path. | Use a clean relative path inside the repository or bundle directory. |
+| 2 | `bundle_depth_exceeded` | A bundle directory tree exceeds the maximum supported nesting depth. | Flatten the nested directories inside the bundle. |
+| 2 | `bundle_payload_too_many_files` | A bundle contains more payload files than the maximum allowed. | Remove unnecessary files from the bundle directory before packing or importing. |
+| 2 | `bundle_payload_too_large` | A bundle's total payload size exceeds the maximum allowed. | Keep model weights out of the bundle and reference them by model source instead. |
+| 2 | `bundle_manifest_too_large` | `bundle.yaml` exceeds the maximum manifest size. | Trim `bundle.yaml` to the required metadata and variants. |
+| 2 | `invalid_bundle_engine_spec` | A bundle's referenced `engine.yaml` failed validation. | Fix the reported field in the bundle's `engine.yaml` and re-pack with `keystone bundle pack`. |
+| 2 | `invalid_bundle_deployment` | A bundle's referenced `deployment.yaml` failed validation. | Fix the reported field in the bundle's `deployment.yaml` and re-pack with `keystone bundle pack`. |
+| 2 | `invalid_bundle_evidence` | A bundle's referenced evidence catalog failed validation. | Fix the reported field in the evidence catalog and re-pack with `keystone bundle pack`. |
+| 2 | `invalid_git_url` | The Git registry or bundle repository URL is not a valid supported HTTPS or SSH URL. | Pass an HTTPS or SSH Git repository URL. |
+| 2 | `invalid_git_ref` | The `--ref` value is not a valid Git branch, tag, or commit reference. | Pass a valid Git branch, tag, or commit SHA. |
+| 2 | `invalid_registry_name` | The registry name contains disallowed characters or length. | Choose a lowercase name using letters, digits, hyphens, or underscores. |
+| 2 | `registry_duplicate_bundle_id` | Two bundles in the same registry declare the same `id`. | Give each bundle a unique `publisher/slug` ID, or scope the registry with `--path`. |
+| 2 | `registry_depth_exceeded` | A registry tree or bundle path exceeds the maximum supported traversal depth. | Flatten the directory layout or scope the registry with `--path`. |
+| 2 | `registry_limit_exceeded` | A registry contains more bundles than the maximum allowed per registry. | Split the repository into smaller registries or scope with `--path`. |
+| 2 | `local_source_unreadable` | A local bundle or registry directory could not be opened or read. | Check that the directory exists and is readable by the invoking user. |
+| 2 | `local_source_not_configured` | Refreshing a local registry requires its recorded local root directory, which was not found on this machine. | Re-add the local registry from the machine holding that directory. |
 | 2 | `variant_not_found` | The requested variant ID does not exist in the bundle manifest. | Check available variants with `keystone bundle show <BUNDLE_ID>`. |
 | 2 | `bundle_content_mismatch` | One or more bundle payload files do not match `content.json`. | Re-pack the bundle with `keystone bundle pack <DIR>` if authoring, or verify the source is intact. |
 | 2 | `invalid_content_manifest` | `content.json` is missing, malformed, unsorted, or exceeds bounds. | Generate a valid `content.json` with `keystone bundle pack <DIR>`. |
 | 2 | `invalid_bundle` | `bundle.yaml` failed schema or portability validation. | Fix the reported field in `bundle.yaml` and re-check with `keystone bundle pack <DIR> --check`. |
 | 13 | `deployment_fetch_failed` | Fetching a deployment file from `--url` failed or returned a non-2xx HTTP status. | Check network connectivity and the URL, or download the file locally and pass `--file`. |
-| 13 | `remote_origin_unresolved` | DNS resolution failed for the remote URL host. | Check the hostname and DNS configuration. |
+| 13 | `remote_origin_unresolved` | DNS resolution failed or timed out for the remote URL host. | Check the hostname and DNS configuration. |
 | 13 | `engine_install_failed` | An engine installation operation ended in `failed`, `cancelled`, or `outcome_unknown`, or status polling timed out. | Inspect the operation with `keystone engine install status <OPERATION> --host <HOST>`. |
+| 13 | `completion_record_unavailable` | An engine installation finished without an exposed registration path (for example on an older host). | Inspect the completed installation with `keystone engine install status <OPERATION> --host <HOST>` and register it with `keystone engine add`. |
+| 13 | `snapshot_io_error` | Reading or atomically writing a local bundle manifest or snapshot failed due to a filesystem error. | Check filesystem permissions and free disk space, then retry. |
 | 23 | `interactive_terminal_required` | `keystone bundle setup` was invoked without an interactive terminal (stdin and stderr). | Run it in a terminal, or use the non-interactive commands (`bundle add`, `bundle plan`, `engine install --bundle --confirm`, `engine add`, `bundle deploy --confirm`). |
 | 3 | `unauthorized` | The credentials were refused. | Check the admin token or the host's identity. |
 | 3 | `unauthenticated` | The presented credential is missing or no longer accepted. | Recreate a desktop permission when using a grant; sign in again when using a browser session. |

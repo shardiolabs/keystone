@@ -525,6 +525,13 @@ async fn add_registry(State(state): State<Arc<BundleState>>, request: Request) -
                     "--ref is only valid for Git registries",
                 );
             }
+            if body.path.is_some() {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "top-level path is only valid for Git registries; pass subpath in staged_snapshot for local registries",
+                );
+            }
             let Some(snap) = body.staged_snapshot else {
                 return api_error(
                     StatusCode::BAD_REQUEST,

@@ -1097,14 +1097,7 @@ pub fn render(command: &Command, value: &Value) -> String {
                 "Revision",
                 value["revision"].as_i64().unwrap_or(0).to_string(),
             )
-            .row(
-                "Activated",
-                if value["activated"].as_bool().unwrap_or(false) {
-                    "yes"
-                } else {
-                    "no (stopped)"
-                },
-            )
+            .row("Activated", render_activated_state(value))
             .render(),
         Command::BundleRemove { .. } => Detail::new("Imported bundle removed")
             .row(
@@ -1207,18 +1200,26 @@ pub fn render(command: &Command, value: &Value) -> String {
                         "Revision",
                         value["revision"].as_i64().unwrap_or(0).to_string(),
                     )
-                    .row(
-                        "Activated",
-                        if value["activated"].as_bool().unwrap_or(false) {
-                            "yes"
-                        } else {
-                            "no (stopped)"
-                        },
-                    )
+                    .row("Activated", render_activated_state(value))
                     .render()
             }
         }
         _ => serde_json::to_string_pretty(value).unwrap_or_default(),
+    }
+}
+
+fn render_activated_state(value: &Value) -> String {
+    if value["activated"].as_bool().unwrap_or(false) {
+        if let Some(state) = value
+            .pointer("/deployment/observed_state")
+            .and_then(Value::as_str)
+        {
+            format!("yes ({})", terminal_text(state))
+        } else {
+            "yes".to_owned()
+        }
+    } else {
+        "no (stopped)".to_owned()
     }
 }
 

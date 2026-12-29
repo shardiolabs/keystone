@@ -1206,15 +1206,25 @@ describe('bundles and registries screen (ADR 0045 S7)', () => {
     expect(sentBodies.length).toBe(1);
     expect('path' in sentBodies[0]).toBe(false);
 
-    // 2. Add with subdirectory -> `path` key is sent and displayed in the list.
+    // 2. Add with subdirectory `.` -> normalized to omitted `path`.
+    setVal(inputs[0], 'dot-reg');
+    setVal(inputs[1], 'https://example.org/dot.git');
+    setVal(inputs[3], '.');
+    await tick();
+    button('Add Git registry').click();
+    await tick();
+    expect(sentBodies.length).toBe(2);
+    expect('path' in sentBodies[1]).toBe(false);
+
+    // 3. Add with subdirectory -> `path` key is sent and displayed in the list.
     setVal(inputs[0], 'scoped-reg');
     setVal(inputs[1], 'https://example.org/recipes.git');
     setVal(inputs[3], 'llamacpp');
     await tick();
     button('Add Git registry').click();
     await tick();
-    expect(sentBodies.length).toBe(2);
-    expect(sentBodies[1].path).toBe('llamacpp');
+    expect(sentBodies.length).toBe(3);
+    expect(sentBodies[2].path).toBe('llamacpp');
     expect(document.body.textContent).toContain('(path llamacpp)');
   });
 });

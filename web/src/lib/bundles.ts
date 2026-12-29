@@ -421,9 +421,10 @@ export async function addGitRegistry(input: {
     source: input.source,
     ref: input.ref && input.ref.trim() !== '' ? input.ref.trim() : null,
   };
-  // Omit `path` when unset so older management servers that deny unknown fields stay compatible.
-  if (input.path && input.path.trim() !== '') {
-    body.path = input.path.trim();
+  // Omit `path` when unset (or `.`) so older management servers that deny unknown fields stay compatible.
+  const trimmedPath = input.path?.trim() ?? '';
+  if (trimmedPath !== '' && trimmedPath !== '.') {
+    body.path = trimmedPath;
   }
   const res = await request<{ registry: RegistryView }>(REGISTRIES.add, {
     method: 'POST',

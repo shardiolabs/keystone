@@ -866,6 +866,8 @@ pub(crate) fn refusal(status: reqwest::StatusCode, value: &Value) -> StructuredE
             keystone_config::registration::RETIRED_ENGINE_CODE
         }
         "not_found" => "not_found",
+        "bundle_already_imported" => "bundle_already_imported",
+        "bundle_not_found" => "bundle_not_found",
         "invalid_config"
         | "invalid_request"
         | "body_too_large"
@@ -1327,6 +1329,36 @@ pub async fn host_names(state_dir: &Path, config: Option<&Path>) -> crate::table
         Ok(inventory) => crate::table::host_names(&inventory),
         Err(_) => Default::default(),
     }
+}
+
+/// Best-effort lookup of a deployment's human name for text output when the
+/// input came from `--file -` or `--url` and `--wait` was not set.
+pub async fn deployment_name_for_text(
+    state_dir: &Path,
+    config: Option<&Path>,
+    deployment_id: &str,
+) -> Option<String> {
+    let (endpoint, token, _) = management_context(state_dir, config).ok()?;
+    let client = Client::builder()
+        .timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .ok()?;
+    let response = client
+        .get(format!("{endpoint}/deployments/{deployment_id}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = response.json::<Value>().await.ok()?;
+    body["name"]
+        .as_str()
+        .or_else(|| body.pointer("/deployment/name").and_then(Value::as_str))
+        .map(str::to_owned)
 }
 
 /// SPEC §6.4: as [`execute_with_evict`], with `--wait` for `start deployment`

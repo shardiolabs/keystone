@@ -251,15 +251,20 @@ async fn execute_with_client_and_io<R: BufRead, W: Write>(
 
                     // Gate 2 (ADR 0018 / ADR 0045 §4): separate registration & approvals.
                     let derived = extract_derived_approvals(&detail, &variant_id);
-                    if !is_local_standalone(state_dir, config, host_name) {
+                    if !is_local_standalone(state_dir, config) {
                         let cmd =
                             format_engine_add_command(&installed_path, &suggested_name, &derived);
+                        let name_flag = opts
+                            .name
+                            .map(|n| format!(" --name {}", shell_quote(n)))
+                            .unwrap_or_default();
                         let deploy_hint = format!(
-                            "keystone bundle plan {} --host {} --variant {} --engine {}{}",
+                            "keystone bundle plan {} --host {} --variant {} --engine {}{}{}",
                             shell_quote(&bundle_id),
                             shell_quote(host_name),
                             shell_quote(&variant_id),
                             shell_quote(&suggested_name),
+                            name_flag,
                             if activate { " --activate" } else { "" }
                         );
                         let _ = writeln!(
@@ -402,9 +407,22 @@ async fn execute_with_client_and_io<R: BufRead, W: Write>(
         if opts.wait {
             true
         } else {
-            let w = prompt_line(input, output, "Wait until the deployment is ready? [Y/n]: ")?;
-            let wl = w.to_ascii_lowercase();
-            wl.is_empty() || wl == "y" || wl == "yes"
+            match prompt_line(input, output, "Wait until the deployment is ready? [Y/n]: ") {
+                Ok(w) => {
+                    let wl = w.to_ascii_lowercase();
+                    wl.is_empty() || wl == "y" || wl == "yes"
+                }
+                Err(_) => {
+                    let dep_id = result["deployment_id"].as_str().unwrap_or("<deployment>");
+                    let _ = writeln!(
+                        output,
+                        "Input closed; detaching from wait. Deployment {} was created and activation was requested. Inspect it with `keystone status deployment {}`.",
+                        terminal_text(dep_id),
+                        terminal_text(dep_id)
+                    );
+                    false
+                }
+            }
         }
     } else {
         false
@@ -517,7 +535,7 @@ async fn resolve_or_import_bundle<R: BufRead, W: Write>(
             }
             Err(e) if e.code == "bundle_already_imported" && !opts.replace => {
                 let (existing_id, existing_digest, existing_source) =
-                    find_existing_imported(api, &parsed).await?;
+                    find_existing_imported(api, &parsed, &e.message).await?;
                 let _ = writeln!(
                     output,
                     "Bundle {} is already imported (digest {}, source {}).",
@@ -598,9 +616,19 @@ async fn lookup_imported_bundle_id(
     Ok(bundle_id.to_owned())
 }
 
+fn extract_already_imported_id(message: &str) -> Option<String> {
+    let (_, after) = message.split_once("Bundle ")?;
+    let (candidate, _) = after.split_once(" is already imported")?;
+    let candidate = candidate.trim();
+    validate_bundle_id(candidate)
+        .ok()
+        .map(|_| candidate.to_owned())
+}
+
 async fn find_existing_imported(
     api: &RoleClient,
     selector: &BundleSelector,
+    error_message: &str,
 ) -> Result<(String, String, String), StructuredError> {
     let list = api.request(Method::GET, "/bundles", None).await?;
     let imported = list["imported"].as_array();
@@ -623,6 +651,7 @@ async fn find_existing_imported(
                 })
                 .and_then(|b| b["id"].as_str())
                 .map(ToOwned::to_owned)
+                .or_else(|| extract_already_imported_id(error_message))
         }
     };
     let Some(id) = candidate_id else {
@@ -910,6 +939,12 @@ fn print_deploy_confirmation_summary<W: Write>(
         .and_then(Value::as_str)
     {
         let _ = writeln!(output, "  Model          {}", terminal_text(model));
+    }
+    if let Some(draft) = plan
+        .pointer("/variant/normalized_draft_source")
+        .and_then(Value::as_str)
+    {
+        let _ = writeln!(output, "  Draft          {}", terminal_text(draft));
     }
     if let Some(lic_b) = plan.pointer("/license/bundle").and_then(Value::as_str) {
         let lic_m = plan
@@ -1346,11 +1381,16 @@ async fn run_local_registration_gate<R: BufRead, W: Write>(
     Ok(profile_name)
 }
 
-fn is_local_standalone(state_dir: &Path, config: Option<&Path>, host: &str) -> bool {
-    if host == "standalone" {
-        return true;
-    }
-    crate::local_role::resolve(state_dir, config).is_ok_and(|target| target.role == "standalone")
+fn is_local_standalone(state_dir: &Path, config: Option<&Path>) -> bool {
+    let Ok(target) = crate::local_role::resolve(state_dir, config) else {
+        return false;
+    };
+    target.role == "standalone"
+        && target.address.ip().is_loopback()
+        && target
+            .journal_root
+            .join(keystone_agent::control_socket::SOCKET_NAME)
+            .exists()
 }
 
 fn prompt_line<R: BufRead, W: Write>(
@@ -1744,6 +1784,236 @@ mod tests {
         assert!(rendered.contains("provenance is unknown"), "{rendered}");
         assert_eq!(result["deployment_id"], "01DEP");
         assert_eq!(result["activated"], false);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn setup_already_imported_409_offers_use_and_replace_and_git_registry_404_falls_back() {
+        let deploy_digest = format!("sha256:{}", "e".repeat(64));
+        let deploy_digest_plan = deploy_digest.clone();
+        let replace_calls = Arc::new(AtomicUsize::new(0));
+        let replace_calls_srv = replace_calls.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/management/v1/registries",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "registries": [{
+                            "name": "shardio",
+                            "kind": "git",
+                            "source": "https://example.org/recipes.git"
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/management/v1/bundles",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "imported": [{
+                            "id": "shardio/demo",
+                            "bundle_digest": "sha256:old111",
+                            "source": {"kind": "local"}
+                        }],
+                        "discovered": [],
+                        "collisions": []
+                    }))
+                })
+                .post(move |axum::Json(body): axum::Json<Value>| {
+                    let replace_calls = replace_calls_srv.clone();
+                    async move {
+                        if body.pointer("/registry/name").and_then(Value::as_str) == Some("shardio")
+                            && body.pointer("/registry/bundle_id").and_then(Value::as_str)
+                                == Some("demo")
+                        {
+                            return (
+                                axum::http::StatusCode::NOT_FOUND,
+                                axum::Json(json!({
+                                    "error": {
+                                        "code": "bundle_not_found",
+                                        "message": "Bundle demo not found in registry shardio"
+                                    }
+                                })),
+                            );
+                        }
+                        if body["replace"].as_bool() == Some(true) {
+                            replace_calls.fetch_add(1, Ordering::SeqCst);
+                            return (
+                                axum::http::StatusCode::OK,
+                                axum::Json(json!({
+                                    "bundle": {
+                                        "id": "shardio/demo",
+                                        "bundle_digest": "sha256:new222"
+                                    }
+                                })),
+                            );
+                        }
+                        (
+                            axum::http::StatusCode::CONFLICT,
+                            axum::Json(json!({
+                                "error": {
+                                    "code": "bundle_already_imported",
+                                    "message": "Bundle shardio/demo is already imported; pass --replace to replace it"
+                                }
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/management/v1/bundles/{id}",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "imported": true,
+                        "bundle": {
+                            "id": "shardio/demo",
+                            "manifest": {
+                                "variants": [{
+                                    "id": "linux-x86_64",
+                                    "management": "managed",
+                                    "hardware": {"os": "linux", "arch": "x86_64"}
+                                }]
+                            },
+                            "lock": {"variants": []}
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/management/v1/bundles/{id}/plan",
+                axum::routing::post(move || {
+                    let dd = deploy_digest_plan.clone();
+                    async move {
+                        axum::Json(json!({
+                            "plan": {
+                                "bundle_id": "shardio/demo",
+                                "publisher_claim": "shardiolabs",
+                                "host": "standalone",
+                                "variant": {
+                                    "id": "linux-x86_64",
+                                    "normalized_model_source": "0xref/model@abcd",
+                                    "normalized_draft_source": "0xref/draft@1234"
+                                },
+                                "engine_match": {"status": "receipt_matched", "profile": "llamacpp"},
+                                "fit": {"verdict": "fits"},
+                                "approvals": {},
+                                "deploy_digest": dd
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/management/v1/bundles/{id}/deploy",
+                axum::routing::post(|| async {
+                    axum::Json(json!({
+                        "bundle_id": "shardio/demo",
+                        "variant": "linux-x86_64",
+                        "host": "standalone",
+                        "engine": "llamacpp",
+                        "deployment_id": "01DEP2",
+                        "revision": 1,
+                        "activated": true
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let api =
+            RoleClient::at(format!("http://{addr}/management/v1"), "test-token".into()).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Git URL hitting 409 bundle_already_imported (even when existing import was local):
+        // choose [u] (use existing), [y] activate, [y] deploy, then EOF on wait prompt -> Ok(result).
+        let git_opts = SetupOptions {
+            selector: "https://example.org/recipes.git",
+            reference: None,
+            path: Some("llamacpp/demo"),
+            host: None,
+            variant: None,
+            engine: Some("llamacpp"),
+            name: None,
+            replace: false,
+            activate: false,
+            wait: false,
+        };
+        let mut input = std::io::Cursor::new(b"u\ny\ny\n");
+        let mut out = Vec::new();
+        let res_u = execute_with_client_and_io(
+            &api,
+            &git_opts,
+            None,
+            tmp.path(),
+            Duration::from_millis(1),
+            &mut input,
+            &mut out,
+        )
+        .await
+        .unwrap();
+        let rendered_u = String::from_utf8(out).unwrap();
+        assert!(rendered_u.contains("already imported"), "{rendered_u}");
+        assert!(rendered_u.contains("0xref/draft@1234"), "{rendered_u}");
+        assert!(rendered_u.contains("detaching from wait"), "{rendered_u}");
+        assert_eq!(res_u["deployment_id"], "01DEP2");
+        assert_eq!(replace_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Same Git URL choosing [r] (replace from source) sends replace=true.
+        let mut input_r = std::io::Cursor::new(b"r\n\ny\n");
+        let mut out_r = Vec::new();
+        let res_r = execute_with_client_and_io(
+            &api,
+            &git_opts,
+            None,
+            tmp.path(),
+            Duration::from_millis(1),
+            &mut input_r,
+            &mut out_r,
+        )
+        .await
+        .unwrap();
+        let rendered_r = String::from_utf8(out_r).unwrap();
+        assert!(
+            rendered_r.contains("Replaced imported snapshot"),
+            "{rendered_r}"
+        );
+        assert_eq!(res_r["deployment_id"], "01DEP2");
+        assert_eq!(replace_calls.load(Ordering::SeqCst), 1);
+
+        // 3. `shardio/demo` when Git registry `shardio` returns 404 bundle_not_found
+        // falls back to GET /bundles/shardio%2Fdemo (imported=true).
+        let id_opts = SetupOptions {
+            selector: "shardio/demo",
+            reference: None,
+            path: None,
+            host: None,
+            variant: None,
+            engine: Some("llamacpp"),
+            name: None,
+            replace: false,
+            activate: false,
+            wait: false,
+        };
+        let mut input_id = std::io::Cursor::new(b"\ny\n");
+        let mut out_id = Vec::new();
+        let res_id = execute_with_client_and_io(
+            &api,
+            &id_opts,
+            None,
+            tmp.path(),
+            Duration::from_millis(1),
+            &mut input_id,
+            &mut out_id,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_id["deployment_id"], "01DEP2");
+
+        // 4. `is_local_standalone` must be false when no local standalone socket exists.
+        assert!(!is_local_standalone(tmp.path(), None));
 
         server.abort();
     }

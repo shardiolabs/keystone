@@ -122,10 +122,17 @@ fn bare_host(host: &str) -> &str {
     host.trim_start_matches('[').trim_end_matches(']')
 }
 
+fn is_lexical_localhost(host: &str) -> bool {
+    let bare = bare_host(host).trim_end_matches('.');
+    bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .rsplit_once('.')
+            .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case("localhost"))
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let bare = bare_host(host);
-    bare.eq_ignore_ascii_case("localhost")
-        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    is_lexical_localhost(bare) || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Screen a resolved IP address against Keystone's shared public-origin policy.
@@ -159,19 +166,38 @@ async fn fetch_url_with_policy(
         .port_or_known_default()
         .ok_or_else(|| invalid("Deployment URL has no known port"))?;
 
+    if !allow_loopback_http && is_lexical_localhost(&host) {
+        return Err(err(
+            "disallowed_remote_origin",
+            format!("Refusing deployment URL {host}: localhost origins are not allowed"),
+        ));
+    }
+
     let is_ip_literal = host.parse::<IpAddr>().is_ok();
     let resolved: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
     } else {
-        tokio::net::lookup_host((host.as_str(), port))
-            .await
-            .map_err(|e| {
-                err(
-                    "remote_origin_unresolved",
-                    format!("Cannot resolve {host}: {e}"),
-                )
-            })?
-            .collect()
+        tokio::time::timeout(
+            FETCH_TIMEOUT,
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| {
+            err(
+                "remote_origin_unresolved",
+                format!(
+                    "Timed out resolving {host} after {}s",
+                    FETCH_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+        .map_err(|e| {
+            err(
+                "remote_origin_unresolved",
+                format!("Cannot resolve {host}: {e}"),
+            )
+        })?
+        .collect()
     };
     if resolved.is_empty() {
         return Err(err(
@@ -240,6 +266,12 @@ async fn fetch_url_with_policy(
                 response.status().as_u16()
             ),
         ));
+    }
+    if response
+        .content_length()
+        .is_some_and(|n| n > MAX_BYTES as u64)
+    {
+        return Err(invalid("Deployment file from URL exceeds 1 MiB limit"));
     }
 
     let mut bytes = Vec::new();
@@ -1158,5 +1190,38 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(eof_cancelled.code, "declined");
+    }
+
+    #[tokio::test]
+    async fn fetch_url_rejects_lexical_localhost_and_oversized_content_length() {
+        for blocked in [
+            "https://localhost/d.yaml",
+            "https://foo.localhost/d.yaml",
+            "https://sub.LOCALHOST./d.yaml",
+        ] {
+            let err = fetch_url(blocked).await.unwrap_err();
+            assert_eq!(err.code, "disallowed_remote_origin", "{blocked}");
+        }
+
+        // Content-Length > 1 MiB fails fast before body transfer.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_BYTES + 1
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        let url = format!("http://{addr}/huge.yaml");
+        let err = fetch_url_with_policy(&url, true).await.unwrap_err();
+        assert_eq!(err.code, "invalid_config");
+        assert!(err.message.contains("1 MiB"), "{}", err.message);
+        server.abort();
     }
 }

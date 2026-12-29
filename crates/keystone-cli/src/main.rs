@@ -554,9 +554,27 @@ fn main() -> ExitCode {
                 } else {
                     Default::default()
                 };
+                let deployment_name = if context.deployment_name.is_some() {
+                    context.deployment_name.clone()
+                } else if format == OutputFormat::Text
+                    && matches!(invocation.command, Command::Deploy { .. })
+                    && !value["deployment"].is_object()
+                {
+                    if let Some(dep_id) = value["deployment_id"].as_str() {
+                        runtime.block_on(keystone_cli::client::deployment_name_for_text(
+                            &state_root,
+                            invocation.config.as_deref(),
+                            dep_id,
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
                 let context = keystone_cli::views::Context {
                     names: &names,
-                    deployment_name: context.deployment_name.clone(),
+                    deployment_name,
                 };
                 emit(&invocation.command, &value, format, &context);
                 warn_development_controls(&value, format);
