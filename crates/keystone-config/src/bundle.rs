@@ -1433,6 +1433,13 @@ fn inspect_portable_deployment(
     let draft_pin =
         extract_and_check_model_pin(obj.get("model").and_then(|m| m.get("draft")), "model.draft")?;
 
+    // Check optional Shardio KV settings for portability: refuse host-local
+    // executables/paths and peer/TLS network bindings, and fail closed on
+    // unknown keys.
+    if let Some(skv) = obj.get("shardiokv") {
+        inspect_portable_shardiokv(skv)?;
+    }
+
     // Derive approval requirements from engine_config and security sections.
     let mut options = BTreeSet::new();
     let mut paths = BTreeSet::new();
@@ -1557,6 +1564,65 @@ fn inspect_portable_deployment(
             remote_code,
         },
     ))
+}
+
+fn inspect_portable_shardiokv(value: &Value) -> Result<()> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(map) = value.as_object() else {
+        return refuse(
+            "invalid_bundle_deployment",
+            "shardiokv in portable bundle deployment must be a YAML mapping",
+        );
+    };
+    for (k, v) in map {
+        match k.as_str() {
+            "mode" | "codec" | "pool_mib" | "per_salt_mib" | "chunk_blocks" | "l2_disk"
+            | "l2_max_mib" | "l2_durable" => {}
+            "daemon_bin"
+            | "l2_dir"
+            | "calib_path"
+            | "peer_listen"
+            | "peer_token_file"
+            | "peer_timeout_ms"
+            | "peer_promote"
+            | "peer_tls_cert"
+            | "peer_tls_key"
+            | "peer_tls_ca"
+            | "peer_tls_server_name" => {
+                if !v.is_null() {
+                    return refuse(
+                        "non_portable_bundle_deployment",
+                        format!(
+                            "portable bundle deployment cannot set host-specific field shardiokv.{k}"
+                        ),
+                    );
+                }
+            }
+            "peers" => {
+                if !v.is_null() && v.as_array().is_none_or(|arr| !arr.is_empty()) {
+                    return refuse(
+                        "non_portable_bundle_deployment",
+                        "portable bundle deployment cannot set host-specific field shardiokv.peers",
+                    );
+                }
+            }
+            other => {
+                return refuse(
+                    "invalid_bundle_deployment",
+                    format!("unknown shardiokv field `{other}` in portable bundle deployment"),
+                );
+            }
+        }
+    }
+    if map.get("codec").and_then(Value::as_str) == Some("kvtc") {
+        return refuse(
+            "non_portable_bundle_deployment",
+            "portable bundle deployment cannot set shardiokv.codec to kvtc (requires host-local calib_path)",
+        );
+    }
+    Ok(())
 }
 
 fn check_no_embedded_credentials(value: &Value, path: &str) -> Result<()> {
@@ -2236,5 +2302,93 @@ mod credential_screen_tests {
         let keyed = json!({ "hf_token": "short" });
         let err = check_no_embedded_credentials(&keyed, "").unwrap_err();
         assert_eq!(err.code, "non_portable_bundle_deployment");
+    }
+
+    #[test]
+    fn portable_bundle_deployment_refuses_host_specific_shardiokv_fields() {
+        // Portable Shardio KV tuning (plus explicit null/empty host-specific
+        // defaults) is accepted.
+        let portable = json!({
+            "kind": "deployment",
+            "shardiokv": {
+                "mode": "on",
+                "codec": "fp8",
+                "pool_mib": 2048,
+                "per_salt_mib": 512,
+                "chunk_blocks": 4,
+                "l2_disk": false,
+                "l2_max_mib": null,
+                "l2_durable": false,
+                "daemon_bin": null,
+                "peers": []
+            }
+        });
+        inspect_portable_deployment(&portable, Some("vllm")).unwrap();
+
+        // Explicit `shardiokv: null` is accepted.
+        let null_skv = json!({
+            "kind": "deployment",
+            "shardiokv": null
+        });
+        inspect_portable_deployment(&null_skv, Some("vllm")).unwrap();
+
+        // Every host-local path, executable, peer network, and TLS field is refused,
+        // even when `mode` is omitted or `off`.
+        let forbidden_cases: Vec<(&str, Value)> = vec![
+            ("daemon_bin", json!("/usr/local/bin/shardiokv")),
+            ("l2_dir", json!("/var/lib/shardiokv-l2")),
+            ("calib_path", json!("/var/lib/models/model.skvcalib")),
+            ("peer_listen", json!("10.0.0.1:19850")),
+            ("peers", json!(["10.0.0.2:19850"])),
+            ("peers", json!("not-an-array")),
+            ("peer_token_file", json!("/etc/keystone/secret.token")),
+            ("peer_timeout_ms", json!(2000)),
+            ("peer_promote", json!(false)),
+            ("peer_tls_cert", json!("/etc/keystone/node.crt")),
+            ("peer_tls_key", json!("/etc/keystone/node.key")),
+            ("peer_tls_ca", json!("/etc/keystone/ca.crt")),
+            ("peer_tls_server_name", json!("peer.internal")),
+            ("codec", json!("kvtc")),
+        ];
+        for (field, val) in forbidden_cases {
+            let mut skv = serde_json::Map::new();
+            skv.insert("mode".into(), json!("off"));
+            skv.insert(field.into(), val);
+            let doc = json!({
+                "kind": "deployment",
+                "shardiokv": Value::Object(skv),
+            });
+            let err = inspect_portable_deployment(&doc, Some("vllm")).unwrap_err();
+            assert_eq!(
+                err.code, "non_portable_bundle_deployment",
+                "expected non_portable_bundle_deployment for shardiokv.{field}, got {err}"
+            );
+        }
+
+        // Non-mapping and unknown fields under `shardiokv` fail closed.
+        let non_map = json!({
+            "kind": "deployment",
+            "shardiokv": "on"
+        });
+        assert_eq!(
+            inspect_portable_deployment(&non_map, Some("vllm"))
+                .unwrap_err()
+                .code,
+            "invalid_bundle_deployment"
+        );
+
+        let unknown = json!({
+            "kind": "deployment",
+            "shardiokv": {
+                "mode": "on",
+                "future_host_path": "/etc/passwd"
+            }
+        });
+        assert_eq!(
+            inspect_portable_deployment(&unknown, Some("vllm"))
+                .unwrap_err()
+                .code,
+            "invalid_bundle_deployment"
+        );
     }
 }
