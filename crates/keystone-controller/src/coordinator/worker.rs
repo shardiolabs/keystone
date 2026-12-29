@@ -1642,6 +1642,12 @@ pub trait EngineBindings: Send + Sync {
     /// directory) can be removed on verified evidence only.
     fn launch_gone(&self, _incarnation: &str) {}
 
+    /// ADR 0059 A3: per-launch Shardio KV socket/token directory used for
+    /// best-effort synchronous `PURGE("all")` before `SIGTERM` under ZDR.
+    fn shardiokv_launch_dir(&self, _incarnation: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// ADR 0008 (owner decision 2026-09-23): the engine installation the
     /// embedded host registered for `work`'s profile, measured again before
     /// each Initialize for drift. Bindings that keep no registration have none.
@@ -1720,12 +1726,26 @@ fn observed_gone(
 pub(super) struct ShardioKvCleanup {
     pub(super) durable: bool,
     pub(super) ephemeral_l2_base: Option<std::path::PathBuf>,
+    /// ADR 0059 A3: when set, issue a best-effort synchronous UDS `PURGE("all")`
+    /// right before `SIGTERM` on `Stop` and failed-launch teardown.
+    pub(super) zdr_purge_codec: Option<keystone_config::shardiokv::ShardioKvCodec>,
 }
 
 impl ShardioKvCleanup {
     pub(super) fn from_effective(
         effective: &keystone_config::effective::EffectiveDeployment,
     ) -> Self {
+        if let Some(cache) = effective.cache.as_ref() {
+            let skv_cache = cache.shardiokv();
+            let skv = &skv_cache.config;
+            return Self {
+                durable: skv.l2_durable,
+                ephemeral_l2_base: (skv.l2_disk && !skv.l2_durable)
+                    .then(|| skv.l2_dir.as_deref().map(std::path::PathBuf::from))
+                    .flatten(),
+                zdr_purge_codec: skv_cache.memory_only_zdr.then_some(skv.codec),
+            };
+        }
         let Some(skv) = effective.shardiokv.as_ref() else {
             return Self::default();
         };
@@ -1734,6 +1754,7 @@ impl ShardioKvCleanup {
             ephemeral_l2_base: (skv.l2_disk && !skv.l2_durable)
                 .then(|| skv.l2_dir.as_deref().map(std::path::PathBuf::from))
                 .flatten(),
+            zdr_purge_codec: None,
         }
     }
 }
@@ -1754,6 +1775,17 @@ fn terminate_then_prove_gone(
         let bindings = bindings.clone();
         let isolation_root = isolation_root.clone();
         Box::pin(async move {
+            // ADR 0059 A3: under `retention: zero`, best-effort synchronous UDS
+            // `PURGE("all")` immediately before `SIGTERM` zeroes L1 before exit.
+            if let (Some(codec), Some(launch_dir)) = (
+                shardiokv.zdr_purge_codec,
+                bindings.shardiokv_launch_dir(&context.incarnation),
+            ) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    keystone_adapters::shardiokv::purge_all_on_launch_dir(&launch_dir, codec, false)
+                })
+                .await;
+            }
             let effective_grace = if shardiokv.durable {
                 let now = (clock)()?;
                 let remaining = Duration::from_millis(

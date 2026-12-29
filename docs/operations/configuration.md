@@ -881,6 +881,46 @@ snapshots unchanged.
   host that does not advertise `shardiokv_v1` is refused before any download or
   launch with `host_capability_missing:shardiokv_v1`.
 
+## Decoupled external KV cache (`cache` and `cache_profiles`)
+
+[ADR 0060](../design/adr/0060-decoupled-cache-components.md) decouples external
+KV cache binaries and connectors from engine virtual environments via host
+`cache_profiles:` (merged from `<state_dir>/caches.yaml` alongside
+`engines.yaml` under `engines.yaml.lock` and the shared 32 KiB publication
+ceiling) and a generic deployment `cache:` block mutually exclusive with legacy
+`shardiokv:` (`cache_shardiokv_conflict`).
+
+| Setting | YAML | Default |
+|---|---|---|
+| Mode | `cache.mode: off\|on` | `off` |
+| Bound host profile | `cache.profile` (optional `cache.profile_revision`) | unset (requires `cache.kind` when omitted) |
+| Backend kind | `cache.kind: shardiokv` | inferred from `cache.profile` |
+| Ownership scope | `cache.scope: launch` (`host` reserved) | `launch` |
+| Bounded TTL | `cache.max_ttl_secs` (`60..=3600`) | unset (`1800` under `retention: zero`) |
+| Shardio KV options | `cache.codec`, `cache.pool_mib`, `cache.per_salt_mib`, `cache.chunk_blocks`, `cache.l2_*`, `cache.peer_*`, `cache.calib_path`, `cache.daemon_bin` (mutually exclusive with `cache.profile`) | same defaults as `shardiokv` |
+
+- **Sealed connector injection:** when `cache.profile` names a measured
+  `connector_dir`, Keystone re-measures the SHA-256 fingerprint of
+  `daemon_bin` and `connector_dir` right before spawn (`cache_profile_drifted`
+  on drift or unsafe permissions/symlinks/`.pth`/`*.dist-info`), passes the
+  verified directory via sealed entrypoint plumbing (`cache_connector_dir` in
+  the SGLang protected descriptor or `KEYSTONE_CACHE_CONNECTOR_DIR` for vLLM,
+  never `PYTHONPATH`), appends it at the tail of `sys.path`, and verifies that
+  imported connector modules resolve strictly inside `connector_dir`.
+- **Host RAM accounting:** `cache.mode: on` reserves
+  `pool_mib + 64 MiB + local_tp * 128 MiB` on the host `system` domain so
+  anonymous `memfd` transfer slabs are accounted for alongside L1 RAM.
+- **Zero Data Retention ([ADR 0059 A3](../design/adr/0059-shardiokv.md)):**
+  under `retention: zero` (deployment or host), `cache.mode: on` is admitted
+  only on `vllm` (`>= 0.30.0`), `api: chat`, with a measured
+  `supports_memory_only_zdr: true` profile, no L2 disk, no peers, no daemon
+  disk log, bounded `max_ttl_secs` (`60..=3600`), mandatory router HTTP `400
+  cache_salt_required` enforcement, and `shardiokv_zero_v1` host capability.
+- **Remote hosts:** placements with `cache.mode: on` require `cache_profile_v1`
+  (`host_capability_missing:cache_profile_v1`); combining `cache.mode: on` with
+  `retention: zero` additionally requires `shardiokv_zero_v1`
+  (`host_capability_missing:shardiokv_zero_v1`).
+
 ## Custom engines
 
 A custom engine is a program Keystone has no integration for, registered with

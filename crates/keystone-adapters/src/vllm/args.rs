@@ -28,6 +28,12 @@ pub const USER_ARGS_MARKER: &str = "--keystone-user-args";
 /// Must match `runtime/vllm_entry.py` `EXTRA_MARKER`.
 pub const EXTRA_ARGS_MARKER: &str = "--keystone-extra-args";
 
+/// ADR 0060 §3: sealed environment variable naming the verified cache
+/// connector directory for `runtime/vllm_entry.py` to append at the tail of
+/// `sys.path` (never `PYTHONPATH`). `KEYSTONE_*` is forbidden in user/profile
+/// `engine_env`.
+pub const CACHE_CONNECTOR_DIR_ENV: &str = "KEYSTONE_CACHE_CONNECTOR_DIR";
+
 #[derive(Clone, Default)]
 pub struct PlanInputVllm {
     /// The engine executable (profile-owned launch context, SPEC §8.1).
@@ -136,6 +142,10 @@ pub struct PlanInputVllm {
     /// Initialize starts the daemon first via `OwnedProcessLaunch` and renders
     /// `--kv-transfer-config` pointing `ShardioKVConnector` at its private UDS.
     pub shardiokv: Option<crate::shardiokv::ShardioKvPlan>,
+    /// ADR 0060 §3: verified cache connector directory delivered to
+    /// `runtime/vllm_entry.py` via `KEYSTONE_CACHE_CONNECTOR_DIR` (never
+    /// `PYTHONPATH`) for tail `sys.path.append` injection.
+    pub cache_connector_dir: Option<std::path::PathBuf>,
     /// ADR 0036 §2: the API the deployment serves. An embeddings deployment
     /// renders `--runner pooling` in the reserved block; every other renders
     /// nothing, and vLLM's own `auto` applies.
@@ -189,6 +199,7 @@ impl std::fmt::Debug for PlanInputVllm {
             .field("kv_transfer_config", &self.kv_transfer_config)
             .field("lmcache", &self.lmcache)
             .field("shardiokv", &self.shardiokv)
+            .field("cache_connector_dir", &self.cache_connector_dir)
             .field("api", &self.api)
             .field("engine_tracing", &self.engine_tracing)
             .finish()
@@ -464,6 +475,14 @@ pub fn render_command(input: &PlanInputVllm) -> Result<RenderedCommand, ArgsErro
         // so no resolved env replaces it.
         for (name, value) in crate::lmcache::NO_USAGE_TRACKING {
             env.insert(name.into(), value.into());
+        }
+        // ADR 0060 §3: deliver a decoupled cache profile's verified connector
+        // directory via a sealed KEYSTONE_* variable (never PYTHONPATH).
+        if let Some(conn_dir) = &input.cache_connector_dir {
+            env.insert(
+                CACHE_CONNECTOR_DIR_ENV.into(),
+                conn_dir.to_string_lossy().into_owned(),
+            );
         }
     }
     // ADR 0037 §7: engine tracing, in the reserved block like the connector:

@@ -1051,6 +1051,7 @@ fn adapter_code(err: &AdapterError) -> String {
         AdapterError::RequestTooLarge { limit } => format!("request_too_large:{limit}"),
         AdapterError::EngineError { status, .. } => format!("engine_error:{status}"),
         AdapterError::CacheSaltUnsupported => "cache_salt_unsupported".to_string(),
+        AdapterError::CacheSaltRequired => "cache_salt_required".to_string(),
     }
 }
 

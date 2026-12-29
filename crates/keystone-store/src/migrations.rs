@@ -148,6 +148,16 @@ pub const MIGRATIONS: &[&str] = &[
     crate::bundles::SCHEMA,
     // ADR 0057: durable batch files, batches, and per-item tracking.
     crate::batch_jobs::SCHEMA,
+    // ADR 0060 §1: durable cache profile retirements, separate from engine `profile_retirements`.
+    "CREATE TABLE IF NOT EXISTS cache_profile_retirements(
+       host_id TEXT NOT NULL CHECK(length(host_id) BETWEEN 1 AND 128),
+       profile TEXT NOT NULL CHECK(length(profile) BETWEEN 1 AND 64),
+       retire_key TEXT NOT NULL CHECK(length(retire_key) BETWEEN 1 AND 128),
+       state TEXT NOT NULL CHECK(state IN ('retiring','confirmed')),
+       recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0),
+       deadline_ms INTEGER NOT NULL CHECK(deadline_ms>=recorded_at_ms),
+       PRIMARY KEY(host_id, profile)
+     );",
 ];
 
 /// The newest schema version this binary knows how to read and write.

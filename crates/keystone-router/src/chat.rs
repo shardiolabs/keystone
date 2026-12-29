@@ -1128,6 +1128,7 @@ pub(crate) fn forward_code(error: &AdapterError) -> &'static str {
         AdapterError::EngineError { .. } => "engine_error",
         AdapterError::PolicyDenied => "invalid_request",
         AdapterError::CacheSaltUnsupported => "cache_salt_unsupported",
+        AdapterError::CacheSaltRequired => "cache_salt_required",
         error if refused_before_sending(error) => "unsupported",
         _ => "engine_error",
     }
@@ -1190,6 +1191,7 @@ pub(crate) fn refused_before_sending(error: &AdapterError) -> bool {
             | AdapterError::UnsupportedCapability
             | AdapterError::UnsupportedCombination
             | AdapterError::CacheSaltUnsupported
+            | AdapterError::CacheSaltRequired
     )
 }
 
@@ -1204,6 +1206,9 @@ pub(crate) fn adapter_refusal(error: &AdapterError) -> (StatusCode, Json<serde_j
         // SPEC §10: the request asks for a prefix-cache partition this
         // deployment's engine would ignore; isolation is never silently absent.
         AdapterError::CacheSaltUnsupported => err("cache_salt_unsupported", &format!("{error}")),
+        // ADR 0059 A3: `retention: zero` with external KV cache requires a
+        // non-empty caller `cache_salt` before anything reaches the engine.
+        AdapterError::CacheSaltRequired => err("cache_salt_required", &format!("{error}")),
         _ => err("unsupported", &format!("{error}")),
     }
 }
@@ -1335,6 +1340,7 @@ fn err(code: &str, message: &str) -> (StatusCode, Json<serde_json::Value>) {
             "invalid_request"
             | "unsupported_parameter"
             | "cache_salt_unsupported"
+            | "cache_salt_required"
             | "api_mismatch" => StatusCode::BAD_REQUEST,
             // SPEC §10 (T19): a full queue is transient; 413 is for body size.
             "queue_full" => StatusCode::TOO_MANY_REQUESTS,

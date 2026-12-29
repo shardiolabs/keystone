@@ -89,6 +89,7 @@ impl Authority {
             request_abort: false,
             engine_trace: self.engine_trace.load(Ordering::SeqCst),
             cache_salt_supported: false,
+            require_cache_salt: false,
             priority_scheduling: false,
         }
     }

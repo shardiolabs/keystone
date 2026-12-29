@@ -9,7 +9,9 @@ use crate::control_socket::{ControlHandler, ControlRequest};
 use crate::journal::HostJournal;
 use crate::profiles::ProfileSet;
 use crate::session::{ProfileUpdates, PublishOutcome, RetireOutcome};
-use keystone_config::registration::{only_profiles_differ, removed_profiles};
+use keystone_config::registration::{
+    only_profiles_differ, removed_cache_profiles, removed_profiles,
+};
 use keystone_config::remote_roles::HostConfig;
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -584,7 +586,12 @@ impl HostControl {
         {
             return true;
         }
-        let dropped = removed_profiles(&accepted.config.document, &set.config.document);
+        let mut dropped = removed_profiles(&accepted.config.document, &set.config.document);
+        dropped.extend(
+            removed_cache_profiles(&accepted.config.document, &set.config.document)
+                .into_iter()
+                .map(|name| format!("cache:{name}")),
+        );
         match self.updates.publish(set, PUBLISH_BOUND).await {
             // `RestartRequired` means an older server lacks `live_profile_update`
             // (ADR 0017); nothing more can be published on this session, and the
@@ -664,7 +671,12 @@ impl HostControl {
         {
             return json!({"ok": true, "published": "unchanged"});
         }
-        let dropped = removed_profiles(&accepted.config.document, &set.config.document);
+        let mut dropped = removed_profiles(&accepted.config.document, &set.config.document);
+        dropped.extend(
+            removed_cache_profiles(&accepted.config.document, &set.config.document)
+                .into_iter()
+                .map(|name| format!("cache:{name}")),
+        );
         match self.updates.publish(set, PUBLISH_BOUND).await {
             PublishOutcome::Accepted => {
                 self.hold.notify_changed();

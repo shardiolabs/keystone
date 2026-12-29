@@ -2,22 +2,29 @@
 //! probe, bounded teardown, and engine connector rendering for vLLM and SGLang.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::fmt;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
+#[cfg(test)]
 use std::thread;
 use std::time::{Duration, Instant};
 
+use keystone_config::cache::{measure_cache_prefix, CacheBackend, EffectiveCache};
 use keystone_config::shardiokv::{EffectiveShardioKv, ShardioKvCodec};
 use keystone_domain::completion::{Presence, ProcessIdentity};
 use nix::fcntl::OFlag;
+#[cfg(test)]
 use nix::sys::signal::{kill, Signal};
-use nix::unistd::{geteuid, Pid};
+use nix::unistd::geteuid;
+#[cfg(test)]
+use nix::unistd::Pid;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -290,7 +297,22 @@ pub struct ShardioKvPlan {
     pub peer_tls_ca: Option<PathBuf>,
     pub peer_tls_server_name: Option<String>,
     pub calib_path: Option<PathBuf>,
+    /// ADR 0060 §1/§3: optional verified connector directory for sealed
+    /// entrypoint `sys.path.append` injection (never `PYTHONPATH`).
+    pub connector_dir: Option<PathBuf>,
+    /// ADR 0060 §1/§3: expected `sha256:<hex>` build fingerprint of the cache
+    /// prefix (`daemon_bin` + optional `connector_dir`), re-verified right
+    /// before daemon spawn (`cache_profile_drifted` on mismatch).
+    pub expected_build_fingerprint: Option<String>,
+    /// ADR 0059 A3: run daemon with `--retention memory-only` (RAM-only,
+    /// mandatory per-request `cache_salt`, bounded TTL, no L2 disk, no peers,
+    /// no daemon disk log).
+    pub memory_only_zdr: bool,
+    /// ADR 0059 A3: optional bounded TTL in seconds (`--max-ttl-secs <N>`).
+    /// Always `Some(60..=3600)` when `memory_only_zdr` is true.
+    pub max_ttl_secs: Option<u64>,
     /// Private daemon log file beside the engine log (`<stem>.shardiokv.log`).
+    /// Always `None` when `memory_only_zdr` is true.
     pub log: Option<PathBuf>,
     /// Optional `CUDA_VISIBLE_DEVICES` matching the deployment's selected GPU(s).
     pub cuda_visible_devices: Option<String>,
@@ -342,10 +364,49 @@ impl ShardioKvPlan {
             peer_tls_ca: effective.peer_tls_ca.as_deref().map(PathBuf::from),
             peer_tls_server_name: effective.peer_tls_server_name.clone(),
             calib_path: effective.calib_path.as_deref().map(PathBuf::from),
+            connector_dir: None,
+            expected_build_fingerprint: None,
+            memory_only_zdr: false,
+            max_ttl_secs: None,
             log: None,
             cuda_visible_devices: None,
             cuda_device_order: None,
             kvtc_device: Some("cpu".into()),
+        }
+    }
+
+    /// ADR 0060 & ADR 0059 A3: build a daemon plan from a resolved generic
+    /// [`EffectiveCache`] snapshot and a private launch directory.
+    #[must_use]
+    pub fn from_effective_cache(cache: &EffectiveCache, launch_dir: PathBuf) -> Self {
+        match cache {
+            EffectiveCache::ShardioKv(skv_cache) => {
+                let mut plan = Self::from_effective(&skv_cache.config, launch_dir);
+                if let Some(profile) = &skv_cache.profile {
+                    plan.daemon_bin = PathBuf::from(&profile.daemon_bin);
+                    plan.connector_dir = profile.connector_dir.as_deref().map(PathBuf::from);
+                    plan.expected_build_fingerprint = Some(profile.build_fingerprint.clone());
+                }
+                plan.memory_only_zdr = skv_cache.memory_only_zdr;
+                plan.max_ttl_secs = skv_cache.max_ttl_secs;
+                if skv_cache.memory_only_zdr {
+                    plan.l2_disk = false;
+                    plan.l2_durable = false;
+                    plan.l2_max_mib = None;
+                    plan.l2_dir_override = None;
+                    plan.peer_listen = None;
+                    plan.peers.clear();
+                    plan.peer_token_file = None;
+                    plan.peer_timeout_ms = None;
+                    plan.peer_promote = false;
+                    plan.peer_tls_cert = None;
+                    plan.peer_tls_key = None;
+                    plan.peer_tls_ca = None;
+                    plan.peer_tls_server_name = None;
+                    plan.log = None;
+                }
+                plan
+            }
         }
     }
 
@@ -407,8 +468,16 @@ impl ShardioKvPlan {
             "--codec".into(),
             self.codec.daemon_flag().into(),
             "--retention".into(),
-            "standard".into(),
+            if self.memory_only_zdr {
+                "memory-only".into()
+            } else {
+                "standard".into()
+            },
         ];
+        if let Some(ttl) = self.max_ttl_secs {
+            args.push("--max-ttl-secs".into());
+            args.push(ttl.to_string());
+        }
         if let Some(per_salt) = self.per_salt_mib {
             args.push("--per-salt-mib".into());
             args.push(per_salt.to_string());
@@ -487,11 +556,13 @@ impl ShardioKvPlan {
         if let Some(order) = &self.cuda_device_order {
             env.insert("CUDA_DEVICE_ORDER".into(), order.clone());
         }
-        if let Some(log) = &self.log {
-            env.insert(
-                "KEYSTONE_ENGINE_LOG".into(),
-                log.to_string_lossy().into_owned(),
-            );
+        if !self.memory_only_zdr {
+            if let Some(log) = &self.log {
+                env.insert(
+                    "KEYSTONE_ENGINE_LOG".into(),
+                    log.to_string_lossy().into_owned(),
+                );
+            }
         }
         RenderedCommand { argv, env }
     }
@@ -532,6 +603,10 @@ pub struct ShardioKvReadyReport {
     pub l1_capacity_bytes: u64,
     pub l2_enabled: bool,
     pub l1_used_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ttl_secs: Option<u64>,
 }
 
 /// Content-free metrics snapshot returned by `METRICS`.
@@ -610,10 +685,10 @@ pub fn sglang_hicache_config(
     Value::Object(cfg).to_string()
 }
 
-/// Supervised lifecycle owner of a private `shardiokv-daemon` child process.
-///
-/// Dropping the supervisor stops the child cleanly and removes its socket and
-/// launch token.
+/// Test-only direct supervisor for a private `shardiokv-daemon` child process.
+/// Production launches always use [`start_owned`] through [`OwnedProcessLaunch`]
+/// so daemon ownership is journaled before exec.
+#[cfg(test)]
 pub struct ShardioKvSupervisor {
     child: Option<Child>,
     plan: ShardioKvPlan,
@@ -622,6 +697,7 @@ pub struct ShardioKvSupervisor {
 }
 
 /// SPEC §13.3: the per-launch token is never formatted.
+#[cfg(test)]
 impl fmt::Debug for ShardioKvSupervisor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ShardioKvSupervisor")
@@ -633,6 +709,7 @@ impl fmt::Debug for ShardioKvSupervisor {
     }
 }
 
+#[cfg(test)]
 impl ShardioKvSupervisor {
     /// Prepare the `0700` launch directory and `0600` token file, spawn
     /// `shardiokv-daemon`, and verify readiness with authenticated `HELLO` + `METRICS`.
@@ -774,20 +851,43 @@ impl ShardioKvSupervisor {
     }
 }
 
+#[cfg(test)]
 impl Drop for ShardioKvSupervisor {
     fn drop(&mut self) {
         self.stop();
     }
 }
 
-/// ADR 0059: start `shardiokv-daemon` as a journaled owned process group via
-/// [`OwnedProcessLaunch::spawn_lmcache`], prove UDS readiness (`HELLO` + `METRICS`),
-/// and tear down cleanly if readiness fails.
+/// ADR 0059 / ADR 0060: start `shardiokv-daemon` as a journaled owned process
+/// group via [`OwnedProcessLaunch::spawn_lmcache`], verify the measured cache
+/// prefix fingerprint before spawning, prove UDS readiness (`HELLO` + `METRICS`)
+/// including ZDR `retention: "memory_only"` attestation when required, and tear
+/// down cleanly if readiness fails.
 pub async fn start_owned(
     tools: Arc<dyn OwnedProcessLaunch>,
     incarnation: &str,
     plan: &ShardioKvPlan,
 ) -> Result<(Vec<ProcessIdentity>, ShardioKvReadyReport), RuntimeError> {
+    if let Some(expected_fp) = plan.expected_build_fingerprint.clone() {
+        let daemon_bin = plan.daemon_bin.clone();
+        let connector_dir = plan.connector_dir.clone();
+        let measured = tokio::task::spawn_blocking(move || {
+            measure_cache_prefix(
+                &daemon_bin,
+                connector_dir.as_deref(),
+                CacheBackend::ShardioKv,
+            )
+        })
+        .await
+        .map_err(|_| RuntimeError::Uncertain("cache profile measurement task failed".into()))?
+        .map_err(|err| RuntimeError::LaunchFailed(format!("cache_profile_drifted: {err}")))?;
+        if measured != expected_fp {
+            return Err(RuntimeError::LaunchFailed(format!(
+                "cache_profile_drifted: measured cache prefix fingerprint {measured} does not match expected {expected_fp}"
+            )));
+        }
+    }
+
     let setup_plan = plan.clone();
     let launch_token_hex =
         tokio::task::spawn_blocking(move || -> Result<String, ShardioKvError> {
@@ -851,19 +951,32 @@ pub async fn start_owned(
             let mut stream = UnixStream::connect(&sock)?;
             stream.set_read_timeout(Some(Duration::from_secs(2)))?;
             stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-            let (protocol_version, active_codec, l1_capacity_bytes, l2_enabled) =
-                send_hello(&mut stream, &tok, codec)?;
+            let hello = send_hello(&mut stream, &tok, codec)?;
             let metrics = send_metrics(&mut stream)?;
             Ok::<_, ShardioKvError>(ShardioKvReadyReport {
-                protocol_version,
-                active_codec,
-                l1_capacity_bytes,
-                l2_enabled,
+                protocol_version: hello.protocol_version,
+                active_codec: hello.active_codec,
+                l1_capacity_bytes: hello.l1_capacity_bytes,
+                l2_enabled: hello.l2_enabled,
                 l1_used_bytes: metrics.l1_used_bytes,
+                retention: hello.retention,
+                max_ttl_secs: hello.max_ttl_secs,
             })
         })
         .await;
         if let Ok(Ok(report)) = probe {
+            if plan.memory_only_zdr
+                && (report.retention.as_deref() != Some("memory_only")
+                    || report.l2_enabled
+                    || report.max_ttl_secs != plan.max_ttl_secs)
+            {
+                break Err(format!(
+                    "shardiokv_zdr_unverified: daemon did not attest retention=memory_only \
+                     without L2 and expected max_ttl_secs={:?} (got retention={:?}, \
+                     l2_enabled={}, max_ttl_secs={:?})",
+                    plan.max_ttl_secs, report.retention, report.l2_enabled, report.max_ttl_secs
+                ));
+            }
             break Ok(report);
         }
         if Instant::now() >= deadline {
@@ -933,6 +1046,25 @@ pub fn purge_salt_on_launch_dir(
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let _ = send_hello(&mut stream, &token_hex, codec)?;
     send_purge(&mut stream, json!({ "salt": cache_salt }), false)
+}
+
+/// ADR 0059 A3: synchronously purge all cached KV chunks from a running
+/// `shardiokv` daemon identified by its private launch directory before `Stop`
+/// teardown (`SIGTERM`). Uses bounded 2 s write / 3 s read timeouts so a
+/// best-effort pre-stop purge never starves the termination budget.
+pub fn purge_all_on_launch_dir(
+    launch_dir: &Path,
+    codec: ShardioKvCodec,
+    propagate: bool,
+) -> Result<u64, ShardioKvError> {
+    let token_hex = fs::read_to_string(launch_dir.join(TOKEN_FILE))?
+        .trim()
+        .to_owned();
+    let mut stream = UnixStream::connect(socket_path_for_launch_dir(launch_dir))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    let _ = send_hello(&mut stream, &token_hex, codec)?;
+    send_purge(&mut stream, Value::String("all".into()), propagate)
 }
 
 fn prepare_launch_filesystem(plan: &ShardioKvPlan) -> Result<(), ShardioKvError> {
@@ -1257,6 +1389,7 @@ fn remove_stale_file(path: &Path) {
     }
 }
 
+#[cfg(test)]
 fn terminate_child(child: &mut Child, grace: Duration) {
     if let Ok(Some(_)) = child.try_wait() {
         return;
@@ -1278,6 +1411,7 @@ fn terminate_child(child: &mut Child, grace: Duration) {
     let _ = child.wait();
 }
 
+#[cfg(test)]
 fn wait_for_ready(
     child: &mut Child,
     socket_path: &Path,
@@ -1292,15 +1426,16 @@ fn wait_for_ready(
         if let Ok(mut stream) = UnixStream::connect(socket_path) {
             stream.set_read_timeout(Some(Duration::from_secs(2)))?;
             stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-            let (protocol_version, active_codec, l1_capacity_bytes, l2_enabled) =
-                send_hello(&mut stream, token_hex, codec)?;
+            let hello = send_hello(&mut stream, token_hex, codec)?;
             let metrics = send_metrics(&mut stream)?;
             return Ok(ShardioKvReadyReport {
-                protocol_version,
-                active_codec,
-                l1_capacity_bytes,
-                l2_enabled,
+                protocol_version: hello.protocol_version,
+                active_codec: hello.active_codec,
+                l1_capacity_bytes: hello.l1_capacity_bytes,
+                l2_enabled: hello.l2_enabled,
                 l1_used_bytes: metrics.l1_used_bytes,
+                retention: hello.retention,
+                max_ttl_secs: hello.max_ttl_secs,
             });
         }
         if Instant::now() >= deadline {
@@ -1345,11 +1480,21 @@ fn send_frame(stream: &mut UnixStream, body: &Value) -> Result<Value, ShardioKvE
     Ok(resp)
 }
 
+#[derive(Debug)]
+struct HelloAckFields {
+    protocol_version: u32,
+    active_codec: String,
+    l1_capacity_bytes: u64,
+    l2_enabled: bool,
+    retention: Option<String>,
+    max_ttl_secs: Option<u64>,
+}
+
 fn send_hello(
     stream: &mut UnixStream,
     token_hex: &str,
     codec: ShardioKvCodec,
-) -> Result<(u32, String, u64, bool), ShardioKvError> {
+) -> Result<HelloAckFields, ShardioKvError> {
     let zero_digest = [0u8; 32];
     let req = json!({
         "op": "hello",
@@ -1397,12 +1542,19 @@ fn send_hello(
         .get("l2_enabled")
         .and_then(Value::as_bool)
         .ok_or_else(|| ShardioKvError::Protocol("missing l2_enabled in hello_ack".into()))?;
-    Ok((
+    let retention = resp
+        .get("retention")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let max_ttl_secs = resp.get("max_ttl_secs").and_then(Value::as_u64);
+    Ok(HelloAckFields {
         protocol_version,
         active_codec,
         l1_capacity_bytes,
         l2_enabled,
-    ))
+        retention,
+        max_ttl_secs,
+    })
 }
 
 fn send_purge(
@@ -1658,6 +1810,10 @@ mod tests {
             peer_tls_ca: Some(ca.clone()),
             peer_tls_server_name: Some("skv_node.internal".into()),
             calib_path: None,
+            connector_dir: None,
+            expected_build_fingerprint: None,
+            memory_only_zdr: false,
+            max_ttl_secs: None,
             log: None,
             cuda_visible_devices: None,
             cuda_device_order: None,
@@ -1848,6 +2004,10 @@ mod tests {
             peer_tls_ca: None,
             peer_tls_server_name: None,
             calib_path: None,
+            connector_dir: None,
+            expected_build_fingerprint: None,
+            memory_only_zdr: false,
+            max_ttl_secs: None,
             log: None,
             cuda_visible_devices: None,
             cuda_device_order: None,
@@ -2118,6 +2278,10 @@ mod tests {
             peer_tls_ca: None,
             peer_tls_server_name: None,
             calib_path: None,
+            connector_dir: None,
+            expected_build_fingerprint: None,
+            memory_only_zdr: false,
+            max_ttl_secs: None,
             log: Some(tmp.path().join("daemon.shardiokv.log")),
             cuda_visible_devices: None,
             cuda_device_order: None,
@@ -2409,6 +2573,10 @@ mod tests {
             peer_tls_ca: None,
             peer_tls_server_name: None,
             calib_path: None,
+            connector_dir: None,
+            expected_build_fingerprint: None,
+            memory_only_zdr: false,
+            max_ttl_secs: None,
             log: Some(tmp.path().join("a.shardiokv.log")),
             cuda_visible_devices: None,
             cuda_device_order: None,
@@ -2435,6 +2603,10 @@ mod tests {
             peer_tls_ca: None,
             peer_tls_server_name: None,
             calib_path: None,
+            connector_dir: None,
+            expected_build_fingerprint: None,
+            memory_only_zdr: false,
+            max_ttl_secs: None,
             log: Some(tmp.path().join("b.shardiokv.log")),
             cuda_visible_devices: None,
             cuda_device_order: None,
@@ -2654,6 +2826,10 @@ mod tests {
             peer_tls_ca: Some(ca_crt.clone()),
             peer_tls_server_name: Some("peer.internal".into()),
             calib_path: None,
+            connector_dir: None,
+            expected_build_fingerprint: None,
+            memory_only_zdr: false,
+            max_ttl_secs: None,
             log: Some(tmp.path().join("mtls-a.shardiokv.log")),
             cuda_visible_devices: None,
             cuda_device_order: None,
@@ -2680,6 +2856,10 @@ mod tests {
             peer_tls_ca: Some(ca_crt),
             peer_tls_server_name: Some("peer.internal".into()),
             calib_path: None,
+            connector_dir: None,
+            expected_build_fingerprint: None,
+            memory_only_zdr: false,
+            max_ttl_secs: None,
             log: Some(tmp.path().join("mtls-b.shardiokv.log")),
             cuda_visible_devices: None,
             cuda_device_order: None,
@@ -2706,5 +2886,420 @@ mod tests {
 
         sup_b.stop();
         sup_a.stop();
+    }
+
+    #[test]
+    fn from_effective_cache_zdr_renders_memory_only_ttl_and_omits_disk_log() {
+        use keystone_config::cache::{
+            CacheAttachmentMode, CacheScope, EffectiveCache, EffectiveShardioKvCache,
+            ResolvedCacheProfile,
+        };
+        use keystone_config::effective::DeploymentApi;
+        use keystone_config::engine_policy::Engine;
+        use keystone_config::shardiokv::{EffectiveShardioKv, ShardioKvMode};
+
+        let cache = EffectiveCache::ShardioKv(EffectiveShardioKvCache {
+            profile: Some(ResolvedCacheProfile {
+                name: "skv-080".into(),
+                revision: 1,
+                version: "0.8.0".into(),
+                attachment_mode: CacheAttachmentMode::Connector,
+                daemon_bin: "/var/lib/keystone/caches/skv/bin/shardiokv".into(),
+                connector_dir: Some("/var/lib/keystone/caches/skv/connector".into()),
+                supported_engines: vec![Engine::Vllm],
+                supported_apis: vec![DeploymentApi::Chat],
+                supports_memory_only_zdr: true,
+                build_fingerprint: format!("sha256:{}", "a".repeat(64)),
+                install_receipt: None,
+            }),
+            scope: CacheScope::Launch,
+            max_ttl_secs: Some(900),
+            memory_only_zdr: true,
+            config: EffectiveShardioKv {
+                mode: ShardioKvMode::On,
+                codec: ShardioKvCodec::Fp8,
+                pool_mib: 1024,
+                per_salt_mib: Some(256),
+                chunk_blocks: 4,
+                l2_disk: false,
+                l2_max_mib: None,
+                l2_durable: false,
+                l2_dir: None,
+                peer_listen: None,
+                peers: Vec::new(),
+                peer_token_file: None,
+                peer_timeout_ms: None,
+                peer_promote: false,
+                peer_tls_cert: None,
+                peer_tls_key: None,
+                peer_tls_ca: None,
+                peer_tls_server_name: None,
+                calib_path: None,
+                daemon_bin: None,
+            },
+        });
+
+        let mut plan =
+            ShardioKvPlan::from_effective_cache(&cache, PathBuf::from("/tmp/kskv-test/inc-1"));
+        assert!(plan.memory_only_zdr);
+        assert_eq!(plan.max_ttl_secs, Some(900));
+        assert_eq!(
+            plan.daemon_bin,
+            PathBuf::from("/var/lib/keystone/caches/skv/bin/shardiokv")
+        );
+        assert_eq!(
+            plan.connector_dir,
+            Some(PathBuf::from("/var/lib/keystone/caches/skv/connector"))
+        );
+        assert_eq!(
+            plan.expected_build_fingerprint.as_deref(),
+            Some(format!("sha256:{}", "a".repeat(64)).as_str())
+        );
+
+        let args = plan.render_daemon_args();
+        let ret_pos = args.iter().position(|a| a == "--retention").unwrap();
+        assert_eq!(args[ret_pos + 1], "memory-only");
+        let ttl_pos = args.iter().position(|a| a == "--max-ttl-secs").unwrap();
+        assert_eq!(args[ttl_pos + 1], "900");
+        assert!(!args.iter().any(|a| a == "--l2-dir" || a == "--l2-durable"));
+
+        // Even if a caller accidentally sets `plan.log`, `render_daemon_command`
+        // omits `KEYSTONE_ENGINE_LOG` under `memory_only_zdr`.
+        plan.log = Some(PathBuf::from("/tmp/should-not-appear.log"));
+        let cmd = plan.render_daemon_command();
+        assert!(!cmd.env.contains_key("KEYSTONE_ENGINE_LOG"));
+    }
+
+    #[tokio::test]
+    async fn start_owned_refuses_drifted_cache_prefix_before_spawning() {
+        struct PanicTools;
+        impl OwnedProcessLaunch for PanicTools {
+            fn spawn_durable(
+                &self,
+                _: &str,
+                _: &RenderedCommand,
+            ) -> Result<ProcessIdentity, RuntimeError> {
+                panic!("spawn_durable must not be called")
+            }
+            fn spawn_lmcache(
+                &self,
+                _: &str,
+                _: &RenderedCommand,
+            ) -> Result<ProcessIdentity, RuntimeError> {
+                panic!("spawn_lmcache must not be called when cache prefix has drifted")
+            }
+            fn present(&self, _: &ProcessIdentity) -> Presence {
+                Presence::Gone
+            }
+            fn observe_group(
+                &self,
+                _: &ProcessIdentity,
+            ) -> Result<Vec<ProcessIdentity>, RuntimeError> {
+                Ok(Vec::new())
+            }
+            fn terminate_owned(
+                &self,
+                _: &[ProcessIdentity],
+                _: Duration,
+            ) -> Result<(), RuntimeError> {
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("shardiokv");
+        fs::write(&bin, b"#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let conn = tmp.path().join("connector");
+        let pkg = conn.join("shardiokv_vllm");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::set_permissions(&conn, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&pkg, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(pkg.join("__init__.py"), b"").unwrap();
+        fs::write(pkg.join("connector.py"), b"x = 1\n").unwrap();
+        fs::set_permissions(pkg.join("__init__.py"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(pkg.join("connector.py"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        let original_fp = measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).unwrap();
+        // Tamper with connector source after measurement.
+        fs::write(pkg.join("connector.py"), b"x = 2\n").unwrap();
+        fs::set_permissions(pkg.join("connector.py"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        let plan = ShardioKvPlan {
+            daemon_bin: bin,
+            launch_dir: tmp.path().join("launch-drift"),
+            codec: ShardioKvCodec::Fp8,
+            pool_mib: 64,
+            per_salt_mib: None,
+            chunk_blocks: 4,
+            l2_disk: false,
+            l2_max_mib: None,
+            l2_durable: false,
+            l2_dir_override: None,
+            peer_listen: None,
+            peers: Vec::new(),
+            peer_token_file: None,
+            peer_timeout_ms: None,
+            peer_promote: false,
+            peer_tls_cert: None,
+            peer_tls_key: None,
+            peer_tls_ca: None,
+            peer_tls_server_name: None,
+            calib_path: None,
+            connector_dir: Some(conn),
+            expected_build_fingerprint: Some(original_fp),
+            memory_only_zdr: true,
+            max_ttl_secs: Some(600),
+            log: None,
+            cuda_visible_devices: None,
+            cuda_device_order: None,
+            kvtc_device: Some("cpu".into()),
+        };
+
+        let err = start_owned(Arc::new(PanicTools), "inc-drift", &plan)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::LaunchFailed(ref msg) if msg.contains("cache_profile_drifted")),
+            "expected cache_profile_drifted LaunchFailed, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_owned_zdr_verifies_hello_ack_and_refuses_unverified_daemon() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Mutex;
+
+        struct StubTools {
+            sock: PathBuf,
+            token_path: PathBuf,
+            hello_retention: Option<String>,
+            hello_ttl: Option<u64>,
+            stopped: Arc<AtomicBool>,
+            purged: Arc<AtomicBool>,
+            server_stop: Arc<AtomicBool>,
+            handle: Mutex<Option<thread::JoinHandle<()>>>,
+        }
+
+        impl OwnedProcessLaunch for StubTools {
+            fn spawn_durable(
+                &self,
+                _: &str,
+                _: &RenderedCommand,
+            ) -> Result<ProcessIdentity, RuntimeError> {
+                Err(RuntimeError::Unsupported)
+            }
+            fn spawn_lmcache(
+                &self,
+                _: &str,
+                _: &RenderedCommand,
+            ) -> Result<ProcessIdentity, RuntimeError> {
+                let sock = self.sock.clone();
+                let token_path = self.token_path.clone();
+                let retention = self.hello_retention.clone();
+                let ttl = self.hello_ttl;
+                let purged = self.purged.clone();
+                let server_stop = self.server_stop.clone();
+                let listener = UnixListener::bind(&sock).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let h = thread::spawn(move || {
+                    let expected_tok = fs::read_to_string(&token_path).unwrap().trim().to_owned();
+                    while !server_stop.load(Ordering::SeqCst) {
+                        let Ok((mut stream, _)) = listener.accept() else {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        };
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
+                        loop {
+                            let mut hdr = [0u8; 4];
+                            if stream.read_exact(&mut hdr).is_err() {
+                                break;
+                            }
+                            let len = u32::from_le_bytes(hdr) as usize;
+                            let mut buf = vec![0u8; len];
+                            if stream.read_exact(&mut buf).is_err() {
+                                break;
+                            }
+                            let req: Value = serde_json::from_slice(&buf).unwrap();
+                            let resp = match req.get("op").and_then(Value::as_str) {
+                                Some("hello") => {
+                                    assert_eq!(
+                                        req.get("launch_token_hex").and_then(Value::as_str),
+                                        Some(expected_tok.as_str())
+                                    );
+                                    let mut obj = serde_json::Map::new();
+                                    obj.insert("status".into(), json!("hello_ack"));
+                                    obj.insert("protocol_version".into(), json!(1));
+                                    obj.insert("active_codec".into(), json!("Fp8E4m3"));
+                                    obj.insert("l1_capacity_bytes".into(), json!(64 * 1024 * 1024));
+                                    obj.insert("l2_enabled".into(), json!(false));
+                                    if let Some(ref r) = retention {
+                                        obj.insert("retention".into(), json!(r));
+                                    }
+                                    if let Some(t) = ttl {
+                                        obj.insert("max_ttl_secs".into(), json!(t));
+                                    }
+                                    Value::Object(obj)
+                                }
+                                Some("metrics") => json!({
+                                    "status": "metrics",
+                                    "l1_used_bytes": 0,
+                                    "l1_capacity_bytes": 64 * 1024 * 1024,
+                                    "l2_used_bytes": 0,
+                                    "raw_bytes_stored": 0,
+                                    "compressed_bytes_stored": 0,
+                                    "lookup_hits": 0,
+                                    "lookup_misses": 0,
+                                    "evictions_total": 0,
+                                    "quota_rejections_total": 0,
+                                }),
+                                Some("purge") => {
+                                    if req.get("scope").and_then(Value::as_str) == Some("all") {
+                                        purged.store(true, Ordering::SeqCst);
+                                    }
+                                    json!({"status": "purged", "chunks_removed": 2})
+                                }
+                                _ => {
+                                    json!({"status": "error", "code": "unknown", "message": "bad"})
+                                }
+                            };
+                            let out = serde_json::to_vec(&resp).unwrap();
+                            let out_len = (out.len() as u32).to_le_bytes();
+                            let _ = stream.write_all(&out_len);
+                            let _ = stream.write_all(&out);
+                            let _ = stream.flush();
+                        }
+                    }
+                });
+                *self.handle.lock().unwrap() = Some(h);
+                Ok(ProcessIdentity {
+                    pid: 999_999,
+                    role: "shardiokv".into(),
+                    boot_id: "boot-1".into(),
+                    start_ticks: 1,
+                })
+            }
+            fn present(&self, _: &ProcessIdentity) -> Presence {
+                if self.stopped.load(Ordering::SeqCst) {
+                    Presence::Gone
+                } else {
+                    Presence::Alive
+                }
+            }
+            fn observe_group(
+                &self,
+                _: &ProcessIdentity,
+            ) -> Result<Vec<ProcessIdentity>, RuntimeError> {
+                Ok(Vec::new())
+            }
+            fn terminate_owned(
+                &self,
+                _: &[ProcessIdentity],
+                _: Duration,
+            ) -> Result<(), RuntimeError> {
+                self.stopped.store(true, Ordering::SeqCst);
+                self.server_stop.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            fn stop_group(&self, _: &[ProcessIdentity], _: Duration) -> Result<(), RuntimeError> {
+                self.stopped.store(true, Ordering::SeqCst);
+                self.server_stop.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_plan = |name: &str| ShardioKvPlan {
+            daemon_bin: PathBuf::from("/bin/true"),
+            launch_dir: tmp.path().join(name),
+            codec: ShardioKvCodec::Fp8,
+            pool_mib: 64,
+            per_salt_mib: None,
+            chunk_blocks: 4,
+            l2_disk: false,
+            l2_max_mib: None,
+            l2_durable: false,
+            l2_dir_override: None,
+            peer_listen: None,
+            peers: Vec::new(),
+            peer_token_file: None,
+            peer_timeout_ms: None,
+            peer_promote: false,
+            peer_tls_cert: None,
+            peer_tls_key: None,
+            peer_tls_ca: None,
+            peer_tls_server_name: None,
+            calib_path: None,
+            connector_dir: None,
+            expected_build_fingerprint: None,
+            memory_only_zdr: true,
+            max_ttl_secs: Some(900),
+            log: None,
+            cuda_visible_devices: None,
+            cuda_device_order: None,
+            kvtc_device: Some("cpu".into()),
+        };
+
+        // 1. Daemon answering hello_ack WITHOUT `retention: "memory_only"` fails closed
+        //    with `shardiokv_zdr_unverified` and stops the daemon cleanly.
+        let bad_plan = make_plan("zdr-bad");
+        let stopped_bad = Arc::new(AtomicBool::new(false));
+        let server_stop_bad = Arc::new(AtomicBool::new(false));
+        let bad_tools = Arc::new(StubTools {
+            sock: bad_plan.socket_path(),
+            token_path: bad_plan.token_path(),
+            hello_retention: None,
+            hello_ttl: None,
+            stopped: stopped_bad.clone(),
+            purged: Arc::new(AtomicBool::new(false)),
+            server_stop: server_stop_bad.clone(),
+            handle: Mutex::new(None),
+        });
+        let err = start_owned(bad_tools.clone(), "inc-zdr-bad", &bad_plan)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RuntimeError::LaunchFailed(ref msg) if msg.contains("shardiokv_zdr_unverified")),
+            "expected shardiokv_zdr_unverified, got {err:?}"
+        );
+        assert!(stopped_bad.load(Ordering::SeqCst));
+        let handle = bad_tools.handle.lock().unwrap().take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
+
+        // 2. Daemon attesting `retention: "memory_only"` + exact `max_ttl_secs`
+        //    succeeds, and `purge_all_on_launch_dir` purges it synchronously over UDS.
+        let good_plan = make_plan("zdr-good");
+        let purged = Arc::new(AtomicBool::new(false));
+        let server_stop_good = Arc::new(AtomicBool::new(false));
+        let good_tools = Arc::new(StubTools {
+            sock: good_plan.socket_path(),
+            token_path: good_plan.token_path(),
+            hello_retention: Some("memory_only".into()),
+            hello_ttl: Some(900),
+            stopped: Arc::new(AtomicBool::new(false)),
+            purged: purged.clone(),
+            server_stop: server_stop_good.clone(),
+            handle: Mutex::new(None),
+        });
+        let (_members, report) = start_owned(good_tools.clone(), "inc-zdr-good", &good_plan)
+            .await
+            .expect("ZDR start_owned should succeed when daemon attests memory_only");
+        assert_eq!(report.retention.as_deref(), Some("memory_only"));
+        assert_eq!(report.max_ttl_secs, Some(900));
+        let removed =
+            purge_all_on_launch_dir(&good_plan.launch_dir, ShardioKvCodec::Fp8, false).unwrap();
+        assert_eq!(removed, 2);
+        assert!(purged.load(Ordering::SeqCst));
+        server_stop_good.store(true, Ordering::SeqCst);
+        let handle = good_tools.handle.lock().unwrap().take();
+        if let Some(h) = handle {
+            let _ = h.join();
+        }
     }
 }

@@ -30,8 +30,10 @@ that a vLLM build serves a model.
 """
 
 import dataclasses
+import importlib.util
 import json
 import os
+import stat
 import sys
 import uuid
 
@@ -130,7 +132,12 @@ _CODES = frozenset({"invalid_launch_arguments", "config_file_refused",
                     # malformed approvals document.
                     "sensitive_option_refused", "invalid_extra_approvals",
                     # ADR 0012 / T21: an installed plugin that is not vLLM's own.
-                    "plugin_refused"})
+                    "plugin_refused",
+                    # ADR 0060 §3: sealed cache connector directory validation and origin check.
+                    "cache_connector_invalid", "cache_connector_origin_mismatch"})
+
+# ADR 0060 §3: sealed cache connector directory passed by Keystone (never PYTHONPATH).
+CACHE_CONNECTOR_DIR = "KEYSTONE_CACHE_CONNECTOR_DIR"
 
 
 # ADR 0028 §10: the multi-node destinations a group member's rendered vector
@@ -579,10 +586,90 @@ def _rendezvous():
     return loopback_rendezvous
 
 
+def _pop_cache_connector_dir():
+    """Read and remove `KEYSTONE_CACHE_CONNECTOR_DIR` so engine children never
+    see raw Keystone control env vars; `sys.path` carries the verified path to
+    spawned workers via CPython `multiprocessing` `spawn` `preparation_data`.
+    """
+    raw = os.environ.pop(CACHE_CONNECTOR_DIR, None)
+    if raw is None:
+        return None
+    if (type(raw) is not str or not 0 < len(raw.encode("utf-8")) <= 4096
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+            or not raw.startswith("/")
+            or any(part in ("", ".", "..") for part in raw[1:].split("/"))):
+        raise LaunchError("cache_connector_invalid")
+    return raw
+
+
+def _attach_cache_connector(connector_dir, args, reserved):
+    """ADR 0060 §3: validate `connector_dir`, append it at the tail of `sys.path`
+    (never prepending ahead of stdlib or site-packages), and prove that the
+    Shardio KV vLLM connector modules resolve strictly inside `connector_dir`.
+    """
+    has_reserved_kv = any(
+        token == "--kv-transfer-config" or token.startswith("--kv-transfer-config=")
+        for token in reserved
+    )
+    if not has_reserved_kv or getattr(args, "kv_transfer_config", None) is None:
+        raise LaunchError("cache_connector_invalid")
+    try:
+        info = os.lstat(connector_dir)
+    except OSError:
+        raise LaunchError("cache_connector_invalid") from None
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022) != 0):
+        raise LaunchError("cache_connector_invalid")
+    try:
+        entries = os.listdir(connector_dir)
+    except OSError:
+        raise LaunchError("cache_connector_invalid") from None
+    for name in entries:
+        if (name.endswith(".pth") or name.endswith(".dist-info")
+                or name.endswith(".egg-info") or name == "__pycache__"):
+            raise LaunchError("cache_connector_invalid")
+        try:
+            entry_info = os.lstat(os.path.join(connector_dir, name))
+        except OSError:
+            raise LaunchError("cache_connector_invalid") from None
+        if stat.S_ISLNK(entry_info.st_mode):
+            raise LaunchError("cache_connector_invalid")
+
+    real_conn = os.path.realpath(connector_dir)
+    if real_conn not in sys.path:
+        sys.path.append(real_conn)
+
+    # Check parent package before submodules so an unverified wheel in
+    # site-packages is refused before any submodule import executes.
+    prefix = real_conn.rstrip(os.sep) + os.sep
+    for mod_name in ("shardiokv_vllm", "shardiokv_vllm.connector", "shardiokv_vllm.client"):
+        try:
+            mod_spec = importlib.util.find_spec(mod_name)
+        except Exception:
+            raise LaunchError("cache_connector_origin_mismatch") from None
+        origin = getattr(mod_spec, "origin", None) if mod_spec is not None else None
+        if not origin or origin in ("built-in", "frozen"):
+            raise LaunchError("cache_connector_origin_mismatch")
+        try:
+            orig_info = os.lstat(origin)
+        except OSError:
+            raise LaunchError("cache_connector_origin_mismatch") from None
+        if (not stat.S_ISREG(orig_info.st_mode) or stat.S_ISLNK(orig_info.st_mode)
+                or not os.path.realpath(origin).startswith(prefix)):
+            raise LaunchError("cache_connector_origin_mismatch")
+
+
 def _hint(code):
     if code.startswith("capability_missing:"):
         return (" (this vLLM installation lacks what parking (deep or host_backed)"
                 " needs; declare residency restart_only, or use a build that provides it)")
+    if code == "cache_connector_origin_mismatch":
+        return (" (the Shardio KV connector module did not resolve inside the registered"
+                " cache profile's connector_dir; remove any conflicting connector wheel from"
+                " the engine venv or re-register the cache profile)")
+    if code == "cache_connector_invalid":
+        return (" (the registered cache profile's connector_dir failed ownership, mode,"
+                " or layout validation)")
     return ""
 
 
@@ -593,7 +680,7 @@ def main(argv=None, runtime=None, stderr=None):
     rendezvous = _rendezvous()
     try:
         # Cheap refusals first: nothing is imported for a refused vector.
-        _, user = split_argv(argv)
+        reserved, user = split_argv(argv)
         fixed, extra = split_user(user)
         check_user_tokens(fixed)
         check_user_tokens(extra)
@@ -604,6 +691,7 @@ def main(argv=None, runtime=None, stderr=None):
             approvals = policy.approvals_from_environment()
         except policy.Refused:
             raise LaunchError("invalid_extra_approvals") from None
+        cache_connector_dir = _pop_cache_connector_dir()
         # ADR 0012 / T21: no plugin loads; a foreign one refuses the launch.
         os.environ["VLLM_PLUGINS"] = ""
         # ADR 0018 amendment A11 / SPEC §9.1 (vLLM 0.36.0): keep the protected
@@ -641,6 +729,8 @@ def main(argv=None, runtime=None, stderr=None):
         runtime.env_setup()
         parser = runtime.parser()
         args = resolve(argv, parser, approvals)
+        if cache_connector_dir is not None:
+            _attach_cache_connector(cache_connector_dir, args, reserved)
         try:
             runtime.validate(args)
         except Exception:

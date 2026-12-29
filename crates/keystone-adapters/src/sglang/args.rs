@@ -220,6 +220,27 @@ impl SglangLaunch {
         Ok(self)
     }
 
+    /// ADR 0060 §3: sealed connector directory (`cache_connector_dir`) validated
+    /// by `runtime/sglang_entry.py` and appended at the tail of `sys.path`
+    /// under `-BIS` (never `PYTHONPATH`). Requires `shardiokv_hicache_config`
+    /// and is refused on multi-node groups or LMCache launches.
+    pub fn with_cache_connector_dir(mut self, path: &Path) -> Result<Self, RuntimeError> {
+        let path = path
+            .to_str()
+            .filter(|path| absolute_path(path) && !path.split('/').any(|p| p == "." || p == ".."))
+            .ok_or(RuntimeError::Unsupported)?;
+        if self.public["settings"].get("group").is_some()
+            || self.public["settings"].get("lmcache_config_file").is_some()
+            || self.public["settings"]
+                .get("shardiokv_hicache_config")
+                .is_none()
+        {
+            return Err(RuntimeError::Unsupported);
+        }
+        self.public["settings"]["cache_connector_dir"] = json!(path);
+        Ok(self)
+    }
+
     /// ADR 0036 §2: an embeddings deployment's launch, a public setting
     /// (`is_embedding`, always `true`) the entry validates and renders as the
     /// reserved `is_embedding=True`, pinned after SGLang resolved its

@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sys
 import unittest
 from unittest import mock
 import types
@@ -1127,3 +1128,125 @@ class LocalTensorParallelTests(unittest.TestCase):
                 self.assertEqual(entry.main(TP2, runtime, error), 1)
                 self.assertEqual(error.getvalue(), "vllm_startup_failed: " + code + "\n")
                 self.assertNotIn("run", runtime.events)
+
+
+def _spawn_probe_child(expected_dir, queue):
+    """Top-level multiprocessing.spawn target proving sys.path inheritance."""
+    import importlib.util
+    spec = importlib.util.find_spec("shardiokv_vllm.connector")
+    queue.put((sys.path[-1] if sys.path else None,
+               getattr(spec, "origin", None),
+               expected_dir in sys.path))
+
+
+class CacheConnectorTests(unittest.TestCase):
+    def setUp(self):
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+
+    # ADR 0060 §3: KEYSTONE_CACHE_CONNECTOR_DIR appends at the tail of sys.path
+    # (never shadows stdlib/site-packages), requires a reserved --kv-transfer-config,
+    # refuses conflicting wheels earlier on sys.path or unsafe dirs, and propagates
+    # sys.path into spawned multiprocessing children.
+    def test_sealed_cache_connector_dir_appends_tail_verifies_origin_and_spawns(self):
+        import multiprocessing
+        import tempfile
+
+        kv_cfg = json.dumps({
+            "kv_connector": "ShardioKVConnector",
+            "kv_connector_module_path": "shardiokv_vllm.connector",
+            "kv_role": "kv_both",
+            "kv_connector_extra_config": {
+                "socket_path": "/tmp/skv.sock",
+                "token_file": "/tmp/skv.tok",
+                "codec": "Fp8E4m3",
+                "chunk_blocks": 4,
+            },
+        })
+        base_argv = [*RESERVED, entry.MARKER]
+        reserved_with_kv = [*RESERVED, "--kv-transfer-config", kv_cfg, entry.MARKER]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = os.path.join(tmp, "connector")
+            os.makedirs(os.path.join(conn, "shardiokv_vllm"), mode=0o755)
+            os.chmod(conn, 0o755)
+            for rel in ("shardiokv_vllm/__init__.py", "shardiokv_vllm/connector.py",
+                        "shardiokv_vllm/client.py"):
+                with open(os.path.join(conn, rel), "w", encoding="utf-8") as fh:
+                    fh.write("ORIGIN = 'verified'\n")
+
+            saved_path = list(sys.path)
+            saved_mods = {k: sys.modules.pop(k) for k in list(sys.modules)
+                          if k.startswith("shardiokv_vllm")}
+            try:
+                # 1. Refused without reserved --kv-transfer-config.
+                os.environ[entry.CACHE_CONNECTOR_DIR] = conn
+                runtime = FakeRuntime()
+                err = io.StringIO()
+                self.assertEqual(entry.main(base_argv, runtime, err), 1)
+                self.assertIn("cache_connector_invalid", err.getvalue())
+                self.assertNotIn(entry.CACHE_CONNECTOR_DIR, os.environ)
+                self.assertNotIn("run", runtime.events)
+
+                # 2. Valid launch appends connector_dir at tail of sys.path, consumes
+                #    the env var, and propagates sys.path to a spawned child.
+                os.environ[entry.CACHE_CONNECTOR_DIR] = conn
+                runtime = FakeRuntime()
+                err = io.StringIO()
+                self.assertEqual(entry.main(reserved_with_kv, runtime, err), 0, err.getvalue())
+                self.assertNotIn(entry.CACHE_CONNECTOR_DIR, os.environ)
+                real_conn = os.path.realpath(conn)
+                self.assertEqual(sys.path[-1], real_conn)
+                self.assertEqual(sys.path[:-1], saved_path)
+
+                ctx = multiprocessing.get_context("spawn")
+                q = ctx.Queue()
+                p = ctx.Process(target=_spawn_probe_child, args=(real_conn, q))
+                p.start()
+                tail_entry, child_origin, present = q.get(timeout=15)
+                p.join(timeout=15)
+                self.assertEqual(p.exitcode, 0)
+                self.assertTrue(present)
+                self.assertEqual(tail_entry, real_conn)
+                self.assertTrue(
+                    os.path.realpath(child_origin).startswith(real_conn + os.sep)
+                )
+
+                # 3. Conflicting earlier wheel on sys.path fails closed.
+                shadow = os.path.join(tmp, "shadow")
+                os.makedirs(os.path.join(shadow, "shardiokv_vllm"), mode=0o755)
+                for rel in ("shardiokv_vllm/__init__.py", "shardiokv_vllm/connector.py",
+                            "shardiokv_vllm/client.py"):
+                    with open(os.path.join(shadow, rel), "w", encoding="utf-8") as fh:
+                        fh.write("ORIGIN = 'shadow'\n")
+                sys.path[:] = [shadow, *saved_path]
+                for k in list(sys.modules):
+                    if k.startswith("shardiokv_vllm"):
+                        sys.modules.pop(k, None)
+                os.environ[entry.CACHE_CONNECTOR_DIR] = conn
+                runtime = FakeRuntime()
+                err = io.StringIO()
+                self.assertEqual(entry.main(reserved_with_kv, runtime, err), 1)
+                self.assertIn("cache_connector_origin_mismatch", err.getvalue())
+                self.assertNotIn("run", runtime.events)
+            finally:
+                sys.path[:] = saved_path
+                for k in list(sys.modules):
+                    if k.startswith("shardiokv_vllm"):
+                        sys.modules.pop(k, None)
+                sys.modules.update(saved_mods)
+
+            # 4. Unsafe permissions / .pth file are refused.
+            os.chmod(conn, 0o775)
+            os.environ[entry.CACHE_CONNECTOR_DIR] = conn
+            err = io.StringIO()
+            self.assertEqual(entry.main(reserved_with_kv, FakeRuntime(), err), 1)
+            self.assertIn("cache_connector_invalid", err.getvalue())
+            os.chmod(conn, 0o755)
+            with open(os.path.join(conn, "bad.pth"), "w", encoding="utf-8") as fh:
+                fh.write("import os\n")
+            os.environ[entry.CACHE_CONNECTOR_DIR] = conn
+            err = io.StringIO()
+            self.assertEqual(entry.main(reserved_with_kv, FakeRuntime(), err), 1)
+            self.assertIn("cache_connector_invalid", err.getvalue())

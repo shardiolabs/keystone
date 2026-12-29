@@ -69,6 +69,11 @@ pub struct RuntimeEndpoint {
     /// partitioning during readiness (for engines like `llamacpp` whose
     /// support depends on the launched server build).
     pub cache_salt_supported: bool,
+    /// ADR 0059 A3: true when this launch runs under `retention: zero` with an
+    /// external KV cache, so the router refuses requests lacking a non-empty
+    /// `cache_salt` with HTTP 400 `cache_salt_required` before sending anything
+    /// to the engine.
+    pub require_cache_salt: bool,
     /// ADR 0057: true when this launch enabled engine-level priority scheduling.
     pub priority_scheduling: bool,
 }

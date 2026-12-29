@@ -98,7 +98,9 @@ _CODES = frozenset({"invalid_descriptor", "invalid_credentials", "descriptor_io"
                         "ep_size", "enable_dp_attention", "attn_dp_size", "nnodes", "devices")),
                     # ADR 0028 §10: a group field SGLang's resolution changed.
                     "group_drift:tp_size", "group_drift:pp_size", "group_drift:nnodes",
-                    "group_drift:node_rank", "group_drift:dist_init_addr"})
+                    "group_drift:node_rank", "group_drift:dist_init_addr",
+                    # ADR 0060 §3: sealed cache connector directory validation and origin check.
+                    "cache_connector_invalid", "cache_connector_origin_mismatch"})
 # ADR 0014 §2: the typed settings a deployment may state. None means the
 # engine's own default applies; keystone validates type and range only (ADR 0011).
 _SETTINGS = ("dtype", "quantization", "kv_cache_dtype", "context_length",
@@ -124,6 +126,7 @@ _PARSER_SETTINGS = ("tool_call_parser", "reasoning_parser")
 # `enable_trace`, `otlp_traces_endpoint` and `otlp_service_name`.
 _OPTIONAL_SETTINGS = _PARSER_SETTINGS + ("max_mamba_cache_size", "group", "draft_model_path",
                                          "lmcache_config_file", "shardiokv_hicache_config",
+                                         "cache_connector_dir",
                                          "is_embedding", "trace_endpoint",
                                          "priority_scheduling")
 # ADR 0028 §10: a member's group object (crates/keystone-adapters/src/sglang/
@@ -278,6 +281,15 @@ def _validate_settings(settings):
             p = _text(parsed_skv.get(path_key), 4096)
             if not p.startswith("/") or any(part in (".", "..") for part in p.split("/")):
                 _reject()
+    if "cache_connector_dir" in settings:
+        conn_dir = _text(settings["cache_connector_dir"], 4096)
+        # ADR 0060 §3: sealed connector dir requires shardiokv_hicache_config
+        # and is forbidden on multi-node groups or LMCache launches.
+        if (not conn_dir.startswith("/") or "group" in settings
+                or "lmcache_config_file" in settings
+                or "shardiokv_hicache_config" not in settings
+                or any(part in ("", ".", "..") for part in conn_dir[1:].split("/"))):
+            _reject()
     if "trace_endpoint" in settings:
         endpoint = _text(settings["trace_endpoint"], 4096)
         # ADR 0037 §7: an http(s) URL without whitespace; never a group
@@ -788,6 +800,63 @@ def _require_capabilities(spec, arguments, launch):
         raise LaunchError(missing.code) from None
 
 
+def _attach_cache_connector(connector_dir):
+    """ADR 0060 §3: validate `connector_dir`, append it at the tail of `sys.path`
+    (never prepending ahead of stdlib or site-packages), and prove that the
+    Shardio KV SGLang connector modules resolve strictly inside `connector_dir`.
+
+    CPython `multiprocessing` `spawn` carries `sys.path` in `preparation_data`
+    to every spawned scheduler and detokenizer child.
+    """
+    import importlib.util
+
+    try:
+        info = os.lstat(connector_dir)
+    except OSError:
+        raise LaunchError("cache_connector_invalid") from None
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022) != 0):
+        raise LaunchError("cache_connector_invalid")
+    try:
+        entries = os.listdir(connector_dir)
+    except OSError:
+        raise LaunchError("cache_connector_invalid") from None
+    for name in entries:
+        if (name.endswith(".pth") or name.endswith(".dist-info")
+                or name.endswith(".egg-info") or name == "__pycache__"):
+            raise LaunchError("cache_connector_invalid")
+        try:
+            entry_info = os.lstat(os.path.join(connector_dir, name))
+        except OSError:
+            raise LaunchError("cache_connector_invalid") from None
+        if stat.S_ISLNK(entry_info.st_mode):
+            raise LaunchError("cache_connector_invalid")
+
+    real_conn = os.path.realpath(connector_dir)
+    if real_conn not in sys.path:
+        sys.path.append(real_conn)
+
+    # Check parent packages before submodules so an unverified wheel in
+    # site-packages is refused before any submodule import executes.
+    prefix = real_conn.rstrip(os.sep) + os.sep
+    for mod_name in ("shardiokv_sglang", "shardiokv_sglang.hicache",
+                     "shardiokv_vllm", "shardiokv_vllm.client"):
+        try:
+            mod_spec = importlib.util.find_spec(mod_name)
+        except Exception:
+            raise LaunchError("cache_connector_origin_mismatch") from None
+        origin = getattr(mod_spec, "origin", None) if mod_spec is not None else None
+        if not origin or origin in ("built-in", "frozen"):
+            raise LaunchError("cache_connector_origin_mismatch")
+        try:
+            orig_info = os.lstat(origin)
+        except OSError:
+            raise LaunchError("cache_connector_origin_mismatch") from None
+        if (not stat.S_ISREG(orig_info.st_mode) or stat.S_ISLNK(orig_info.st_mode)
+                or not os.path.realpath(origin).startswith(prefix)):
+            raise LaunchError("cache_connector_origin_mismatch")
+
+
 def _import_and_launch(spec, contract, approvals=None):
     """The guarded launch boundary; the verified contract is the only key.
 
@@ -827,6 +896,9 @@ def _import_and_launch(spec, contract, approvals=None):
     except sglang_server_args.ServerArgsError as error:
         # ADR 0014 §6: the mapper's closed category reaches the operator.
         raise LaunchError(error.code) from None
+    connector_dir = json.loads(spec._public_json)["settings"].get("cache_connector_dir")
+    if connector_dir is not None:
+        _attach_cache_connector(connector_dir)
     if json.loads(spec._public_json)["settings"]["memory_saver"] is True:
         # The saver preloads in a fresh interpreter, before torch can locate
         # wheel-shipped libcudart. Compose its loader path before any spawn.
@@ -1429,6 +1501,13 @@ def _hint(code):
                 " install -e, as in the lmsysorg/sglang image) is not supported: reinstall"
                 " SGLang without -e; otherwise a module SGLang imports failed, so check"
                 " that the environment's python3 can import sglang.srt.entrypoints.http_server)")
+    if code == "cache_connector_origin_mismatch":
+        return (" (the Shardio KV connector module did not resolve inside the registered"
+                " cache profile's connector_dir; remove any conflicting connector wheel from"
+                " the engine venv or re-register the cache profile)")
+    if code == "cache_connector_invalid":
+        return (" (the registered cache profile's connector_dir failed ownership, mode,"
+                " or layout validation)")
     return ""
 
 

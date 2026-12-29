@@ -861,6 +861,31 @@ impl crate::Store {
         Ok(enabled == Some(1))
     }
 
+    /// ADR 0059 A3: whether the frozen revision combines `retention: zero`
+    /// (deployment or host) with an external KV cache (`cache` or `shardiokv`),
+    /// requiring a non-empty per-request `cache_salt` at the router.
+    pub fn revision_require_cache_salt(
+        &self,
+        deployment_id: &str,
+        revision: i64,
+    ) -> Result<bool, StoreError> {
+        let required: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT CASE WHEN json_valid(effective_json) \
+                   AND (json_extract(effective_json,'$.retention') = 'zero' \
+                        OR json_extract(effective_json,'$.host.retention') = 'zero' \
+                        OR json_extract(effective_json,'$.cache.memory_only_zdr') = 1) \
+                   AND (json_type(effective_json,'$.cache') = 'object' \
+                        OR json_type(effective_json,'$.shardiokv') = 'object') \
+                   THEN 1 ELSE 0 END \
+                 FROM effective_revisions WHERE deployment_id=?1 AND revision=?2",
+            )?
+            .query_row(params![deployment_id, revision], |row| row.get(0))
+            .optional()?;
+        Ok(required == Some(1))
+    }
+
     /// All enabled routes for `/v1/models` (F1 design §5), each with the API
     /// its deployment's current revision serves (ADR 0030 §5): enabled routes
     /// are listed without waking anything.
@@ -2054,5 +2079,36 @@ mod tests {
         assert!(store.revision_priority_scheduling(&id, 3).unwrap());
         assert!(!store.revision_priority_scheduling(&id, 4).unwrap());
         assert!(!store.revision_priority_scheduling(&id, 99).unwrap());
+    }
+
+    /// ADR 0059 A3: `revision_require_cache_salt` is true only when a frozen
+    /// revision combines `retention: zero` (deployment, host, or `memory_only_zdr`)
+    /// with an active external KV cache (`cache` or `shardiokv`).
+    #[test]
+    fn revision_require_cache_salt_reads_frozen_zdr_cache_policy() {
+        let store = Store::open_in_memory().unwrap();
+        let accepted = store
+            .accept_deployment(req("zdr-salt", "zdr-salt"))
+            .unwrap();
+        let id = accepted.deployment_id.to_string();
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO effective_revisions VALUES \
+                    ('{id}', 1, '{{\"host\":{{}}}}', 'f1'), \
+                    ('{id}', 2, '{{\"cache\":{{\"kind\":\"shardiokv\"}}}}', 'f2'), \
+                    ('{id}', 3, '{{\"retention\":\"zero\",\"host\":{{}}}}', 'f3'), \
+                    ('{id}', 4, '{{\"retention\":\"zero\",\"cache\":{{\"kind\":\"shardiokv\",\"memory_only_zdr\":true}}}}', 'f4'), \
+                    ('{id}', 5, '{{\"host\":{{\"retention\":\"zero\"}},\"cache\":{{\"kind\":\"shardiokv\",\"memory_only_zdr\":true}}}}', 'f5'), \
+                    ('{id}', 6, 'not json', 'f6');"
+            ))
+            .unwrap();
+        assert!(!store.revision_require_cache_salt(&id, 1).unwrap());
+        assert!(!store.revision_require_cache_salt(&id, 2).unwrap());
+        assert!(!store.revision_require_cache_salt(&id, 3).unwrap());
+        assert!(store.revision_require_cache_salt(&id, 4).unwrap());
+        assert!(store.revision_require_cache_salt(&id, 5).unwrap());
+        assert!(!store.revision_require_cache_salt(&id, 6).unwrap());
+        assert!(!store.revision_require_cache_salt(&id, 99).unwrap());
     }
 }

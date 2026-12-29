@@ -5105,6 +5105,7 @@ async fn shardiokv_failed_launch_and_adopted_init_apply_durable_grace_and_epheme
                     ShardioKvCleanup {
                         durable: true,
                         ephemeral_l2_base: None,
+                        zdr_purge_codec: None,
                     },
                 ))
             }),
@@ -5164,6 +5165,7 @@ async fn shardiokv_failed_launch_and_adopted_init_apply_durable_grace_and_epheme
                     ShardioKvCleanup {
                         durable: false,
                         ephemeral_l2_base: Some(ext_clone.clone()),
+                        zdr_purge_codec: None,
                     },
                 ))
             }),

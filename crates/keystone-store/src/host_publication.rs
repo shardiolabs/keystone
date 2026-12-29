@@ -49,9 +49,15 @@ impl RepublishRefusal {
                     .into()
             }
             Self::NotRetired(name) => {
-                format!(
-                    "profile {name} is still in use or was not retired; run keystone engine remove"
-                )
+                if let Some(cache_name) = name.strip_prefix("cache:") {
+                    format!(
+                        "cache profile {cache_name} is still in use or was not retired; run keystone cache remove"
+                    )
+                } else {
+                    format!(
+                        "profile {name} is still in use or was not retired; run keystone engine remove"
+                    )
+                }
             }
             Self::Store => "the server could not record the publication".into(),
         }
@@ -79,6 +85,20 @@ pub(crate) fn clear_unlisted_confirmed(
         if document["runtime_profiles"].get(&profile).is_none() {
             tx.execute(
                 "DELETE FROM profile_retirements WHERE host_id=?1 AND profile=?2",
+                params![host, profile],
+            )?;
+        }
+    }
+    let confirmed_caches: Vec<String> = tx
+        .prepare(
+            "SELECT profile FROM cache_profile_retirements WHERE host_id=?1 AND state='confirmed'",
+        )?
+        .query_map([host], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for profile in confirmed_caches {
+        if document["cache_profiles"].get(&profile).is_none() {
+            tx.execute(
+                "DELETE FROM cache_profile_retirements WHERE host_id=?1 AND profile=?2",
                 params![host, profile],
             )?;
         }
@@ -282,6 +302,20 @@ impl Store {
             )?;
             if !confirmed {
                 return Err(RepublishRefusal::NotRetired(dropped));
+            }
+        }
+        // ADR 0060 §1: dropping a published cache profile live likewise
+        // requires a confirmed retirement in `cache_profile_retirements` so an
+        // active cache profile cannot vanish out from under live launches.
+        for dropped in keystone_config::registration::removed_cache_profiles(&old, &config.document)
+        {
+            let confirmed: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM cache_profile_retirements WHERE host_id=?1 AND profile=?2 AND state='confirmed')",
+                params![publication.host_id, dropped],
+                |r| r.get(0),
+            )?;
+            if !confirmed {
+                return Err(RepublishRefusal::NotRetired(format!("cache:{dropped}")));
             }
         }
         // ADR 0044 §5: removal fencing precedes every publication effect.
@@ -571,5 +605,83 @@ mod tests {
             .execute("DELETE FROM remote_binding_ingress", [])
             .unwrap();
         assert!(store.remote_ingress_endpoint("binding").is_err());
+    }
+
+    #[test]
+    fn live_republish_refuses_dropping_unretired_cache_profile_and_allows_confirmed() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch("INSERT INTO enrolled_hosts VALUES('remote','spark','key',0);")
+            .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut base: serde_json::Value = serde_json::from_str(
+            &keystone_config::remote_roles::HostConfig::template(dir.path()),
+        )
+        .unwrap();
+        let cache_reg = serde_json::json!({
+            "kind": "shardiokv",
+            "version": "0.8.0",
+            "attachment_mode": "connector",
+            "daemon_bin": "/var/lib/keystone/caches/skv/bin/shardiokv",
+            "connector_dir": "/var/lib/keystone/caches/skv/connector",
+            "supported_engines": ["vllm", "sglang"],
+            "supported_apis": ["chat"],
+            "supports_memory_only_zdr": true,
+            "build_fingerprint": format!("sha256:{}", "a".repeat(64)),
+            "revision": 1,
+            "state": "measured"
+        });
+        let mut with_cache = base.clone();
+        with_cache["cache_profiles"] = serde_json::json!({ "skv-080": cache_reg });
+
+        let fp_with = keystone_config::remote_resources::policy_fingerprint(&with_cache);
+        store
+            .publish_host_configuration(&HostPublication {
+                host_id: "remote".into(),
+                config_json: with_cache.to_string(),
+                boot_id: "boot-1".into(),
+                fingerprint: fp_with.clone(),
+                received_at_ms: 1000,
+            })
+            .unwrap();
+
+        // Dropping `skv-080` without a confirmed retirement is refused.
+        base["cache_profiles"] = serde_json::json!({});
+        let fp_without = keystone_config::remote_resources::policy_fingerprint(&base);
+        let pub_without = HostPublication {
+            host_id: "remote".into(),
+            config_json: base.to_string(),
+            boot_id: "boot-1".into(),
+            fingerprint: fp_without.clone(),
+            received_at_ms: 2000,
+        };
+        assert_eq!(
+            store.republish_host_configuration(&pub_without, &fp_with),
+            Err(RepublishRefusal::NotRetired("cache:skv-080".into()))
+        );
+
+        // Once confirmed retired, live republication succeeds and clears the retirement row.
+        store
+            .conn
+            .execute(
+                "INSERT INTO cache_profile_retirements(host_id,profile,retire_key,state,recorded_at_ms,deadline_ms) \
+                 VALUES('remote','skv-080','retire-1','confirmed',1500,60000)",
+                [],
+            )
+            .unwrap();
+        store
+            .republish_host_configuration(&pub_without, &fp_with)
+            .unwrap();
+        let remaining: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM cache_profile_retirements WHERE host_id='remote' AND profile='skv-080'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
     }
 }

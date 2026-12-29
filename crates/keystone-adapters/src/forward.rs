@@ -606,6 +606,17 @@ pub enum CacheSalt {
         deployment_id: String,
         revision: u64,
     },
+    /// ADR 0059 A3: as [`Self::Namespaced`], AND every request MUST supply a
+    /// non-empty `cache_salt` (missing or `null` is refused before anything is
+    /// sent with [`AdapterError::CacheSaltRequired`]).
+    RequiredNamespaced {
+        deployment_id: String,
+        revision: u64,
+    },
+    /// Fail-closed fallback when `require_cache_salt` is set for an engine that
+    /// does not honour `cache_salt`: missing salt returns `CacheSaltRequired`,
+    /// present salt returns `CacheSaltUnsupported`.
+    RequiredUnsupported,
 }
 
 impl CacheSalt {
@@ -629,15 +640,38 @@ impl CacheSalt {
         deployment_id: &str,
         revision: u64,
     ) -> Self {
-        if engine_honours_cache_salt(engine)
-            || (matches!(engine, Some("llamacpp" | "tensorfold")) && cache_salt_supported)
-        {
-            Self::Namespaced {
+        Self::for_verified_launch_with_requirement(
+            engine,
+            cache_salt_supported,
+            false,
+            deployment_id,
+            revision,
+        )
+    }
+
+    /// ADR 0059 A3: as [`Self::for_verified_launch`], additionally enforcing
+    /// mandatory per-request `cache_salt` when `require_cache_salt` is `true`
+    /// (for `retention: zero` deployments with external KV caching).
+    pub fn for_verified_launch_with_requirement(
+        engine: Option<&str>,
+        cache_salt_supported: bool,
+        require_cache_salt: bool,
+        deployment_id: &str,
+        revision: u64,
+    ) -> Self {
+        let honours = engine_honours_cache_salt(engine)
+            || (matches!(engine, Some("llamacpp" | "tensorfold")) && cache_salt_supported);
+        match (require_cache_salt, honours) {
+            (false, true) => Self::Namespaced {
                 deployment_id: deployment_id.to_owned(),
                 revision,
-            }
-        } else {
-            Self::Refused
+            },
+            (false, false) => Self::Refused,
+            (true, true) => Self::RequiredNamespaced {
+                deployment_id: deployment_id.to_owned(),
+                revision,
+            },
+            (true, false) => Self::RequiredUnsupported,
         }
     }
 }
@@ -1361,11 +1395,20 @@ impl ChatHttp {
             body.get("cache_salt").and_then(Value::as_str),
             &self.cache_salt,
         ) {
-            (None, _) => None,
-            (Some(_), CacheSalt::Refused) => return Err(AdapterError::CacheSaltUnsupported),
+            (None, CacheSalt::Refused | CacheSalt::Namespaced { .. }) => None,
+            (None, CacheSalt::RequiredNamespaced { .. } | CacheSalt::RequiredUnsupported) => {
+                return Err(AdapterError::CacheSaltRequired);
+            }
+            (Some(_), CacheSalt::Refused | CacheSalt::RequiredUnsupported) => {
+                return Err(AdapterError::CacheSaltUnsupported);
+            }
             (
                 Some(salt),
                 CacheSalt::Namespaced {
+                    deployment_id,
+                    revision,
+                }
+                | CacheSalt::RequiredNamespaced {
                     deployment_id,
                     revision,
                 },

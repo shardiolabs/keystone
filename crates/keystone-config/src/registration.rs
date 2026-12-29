@@ -1236,7 +1236,16 @@ fn profile_names(document: &Value) -> std::collections::BTreeSet<String> {
         .unwrap_or_default()
 }
 
-/// ADR 0018 §3: whether `new` differs from `old` in runtime profiles alone.
+fn cache_profile_names(document: &Value) -> std::collections::BTreeSet<String> {
+    document["cache_profiles"]
+        .as_object()
+        .or_else(|| document["host"]["cache_profiles"].as_object())
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// ADR 0018 §3 / ADR 0060 §1: whether `new` differs from `old` in runtime or
+/// cache profiles alone.
 pub fn only_profiles_differ(old: &Value, new: &Value) -> bool {
     without_profiles(old) == without_profiles(new)
 }
@@ -1249,10 +1258,26 @@ pub fn removed_profiles(old: &Value, new: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Cache profiles in `old` that `new` no longer has (ADR 0060 §1).
+pub fn removed_cache_profiles(old: &Value, new: &Value) -> Vec<String> {
+    cache_profile_names(old)
+        .difference(&cache_profile_names(new))
+        .cloned()
+        .collect()
+}
+
 /// Profiles in `new` that `old` did not have.
 pub fn added_profiles(old: &Value, new: &Value) -> Vec<String> {
     profile_names(new)
         .difference(&profile_names(old))
+        .cloned()
+        .collect()
+}
+
+/// Cache profiles in `new` that `old` did not have (ADR 0060 §1).
+pub fn added_cache_profiles(old: &Value, new: &Value) -> Vec<String> {
+    cache_profile_names(new)
+        .difference(&cache_profile_names(old))
         .cloned()
         .collect()
 }

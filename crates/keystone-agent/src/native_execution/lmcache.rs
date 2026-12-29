@@ -352,11 +352,12 @@ impl NativeHostExecution {
         Ok(Some(state))
     }
 
-    /// ADR 0059: build a launch's private `ShardioKvPlan` when `effective.shardiokv`
-    /// is enabled (`mode: on`). Runs `shardiokv-daemon` inside `<log_dir>/shardiokv/<incarnation>`
-    /// (`0700` dir, `0600` socket + token, `<incarnation>.shardiokv.log`), pinned to
-    /// the launch's GPU namespace with `--kvtc-device cpu` by default so GPU 0 is never
-    /// pinned during engine deep-park.
+    /// ADR 0059 / ADR 0060: build a launch's private `ShardioKvPlan` when either
+    /// generic `effective.cache` or legacy `effective.shardiokv` is enabled
+    /// (`mode: on`). Runs `shardiokv` inside `<log_dir>/shardiokv/<incarnation>`
+    /// (`0700` dir, `0600` socket + token; `<incarnation>.shardiokv.log` omitted
+    /// under `retention: zero`), pinned to the launch's GPU namespace with
+    /// `--kvtc-device cpu` by default so GPU 0 is never pinned during deep-park.
     pub(super) fn shardiokv_plan(
         &self,
         effective: &EffectiveDeployment,
@@ -364,7 +365,6 @@ impl NativeHostExecution {
         deployment_id: &str,
         instance_index: u32,
     ) -> Option<keystone_adapters::shardiokv::ShardioKvPlan> {
-        let skv = effective.shardiokv.as_ref()?;
         if plan.incarnation.is_empty()
             || plan.incarnation.contains('/')
             || plan.incarnation.contains("..")
@@ -372,9 +372,13 @@ impl NativeHostExecution {
             return None;
         }
         let launch_dir = self.log_dir.join("shardiokv").join(&plan.incarnation);
-        let mut skv_plan =
-            keystone_adapters::shardiokv::ShardioKvPlan::from_effective(skv, launch_dir);
-        if skv.l2_durable && skv_plan.l2_dir_override.is_none() {
+        let mut skv_plan = if let Some(cache) = effective.cache.as_ref() {
+            keystone_adapters::shardiokv::ShardioKvPlan::from_effective_cache(cache, launch_dir)
+        } else {
+            let skv = effective.shardiokv.as_ref()?;
+            keystone_adapters::shardiokv::ShardioKvPlan::from_effective(skv, launch_dir)
+        };
+        if skv_plan.l2_durable && skv_plan.l2_dir_override.is_none() {
             skv_plan.l2_dir_override = Some(keystone_adapters::shardiokv::durable_l2_dir(
                 &self.log_dir,
                 deployment_id,
@@ -394,9 +398,12 @@ impl NativeHostExecution {
         };
         skv_plan.cuda_visible_devices = find("CUDA_VISIBLE_DEVICES");
         skv_plan.cuda_device_order = find("CUDA_DEVICE_ORDER");
-        skv_plan.log = Some(keystone_adapters::shardiokv::daemon_log_path(
-            &self.engine_log_path(&plan.incarnation),
-        ));
+        // ADR 0059 A3: never create a disk daemon log under `retention: zero`.
+        if !skv_plan.memory_only_zdr {
+            skv_plan.log = Some(keystone_adapters::shardiokv::daemon_log_path(
+                &self.engine_log_path(&plan.incarnation),
+            ));
+        }
         Some(skv_plan)
     }
 

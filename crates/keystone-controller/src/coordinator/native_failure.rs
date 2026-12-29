@@ -231,6 +231,20 @@ pub(super) async fn settle_failed_launch(
                 .await;
             }
         };
+        // ADR 0059 A3: under `retention: zero`, best-effort synchronous UDS
+        // `PURGE("all")` immediately before `SIGTERM` zeroes L1 before exit.
+        if let (Some(codec), Some(launch_dir)) = (
+            driver.shardiokv_cleanup.zdr_purge_codec,
+            driver
+                .bindings
+                .as_ref()
+                .and_then(|b| b.shardiokv_launch_dir(&incarnation)),
+        ) {
+            let _ = tokio::task::spawn_blocking(move || {
+                keystone_adapters::shardiokv::purge_all_on_launch_dir(&launch_dir, codec, false)
+            })
+            .await;
+        }
         // Spec §5: the signal and its grace period are blocking work; keeping them
         // off the async threads is what lets a slow stop be interrupted.
         let terminated =

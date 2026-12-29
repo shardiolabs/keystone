@@ -404,6 +404,9 @@ impl CoordinatorLifecycle {
         let priority_scheduling = owner
             .store()
             .revision_priority_scheduling(deployment, binding.revision)?;
+        let require_cache_salt = owner
+            .store()
+            .revision_require_cache_salt(deployment, binding.revision)?;
         // ADR 0033 §5: the salt namespace is the launch's own deployment and
         // the revision its binding runs, never the deployment's current one.
         let revision = u64::try_from(binding.revision).map_err(|_| {
@@ -430,6 +433,7 @@ impl CoordinatorLifecycle {
                 engine_trace: lane.as_ref().is_some_and(|lane| lane.engine_trace),
                 // SPEC §10: proven at launch readiness; false when unknown.
                 cache_salt_supported: lane.as_ref().is_some_and(|lane| lane.cache_salt_supported),
+                require_cache_salt,
                 priority_scheduling,
             },
             lane,

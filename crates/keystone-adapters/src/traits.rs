@@ -335,6 +335,10 @@ pub enum AdapterError {
     /// partition (`cache_salt`) and this engine would ignore it, so forwarding
     /// would silently share its cache. Refused before anything is sent.
     CacheSaltUnsupported,
+    /// ADR 0059 A3 (`cache_salt_required`): this deployment runs under
+    /// `retention: zero` with an external KV cache, so every inference request
+    /// must supply a non-empty `cache_salt` before anything is sent.
+    CacheSaltRequired,
 }
 
 /// Spec §3: an adapter error is quoted into failure reasons that reach a journal,
@@ -368,6 +372,9 @@ impl std::fmt::Display for AdapterError {
             }
             AdapterError::CacheSaltUnsupported => f.write_str(
                 "this deployment's engine does not partition its prefix cache by cache_salt",
+            ),
+            AdapterError::CacheSaltRequired => f.write_str(
+                "this deployment runs under retention: zero with an external KV cache and requires a non-empty cache_salt",
             ),
         }
     }

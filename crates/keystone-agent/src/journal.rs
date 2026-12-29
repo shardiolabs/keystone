@@ -1366,17 +1366,9 @@ impl HostJournal {
                 {
                     return Err(JournalError::Unauthorized);
                 }
-                let durable_shardiokv = owner
-                    .action
-                    .launch_plan()
-                    .and_then(|plan| {
-                        keystone_config::effective::decode_effective_snapshot(
-                            &plan.deployment_config,
-                        )
-                        .ok()
-                    })
-                    .and_then(|eff| eff.shardiokv)
-                    .is_some_and(|s| s.l2_durable);
+                let durable_shardiokv = owner.action.launch_plan().is_some_and(|plan| {
+                    deployment_config_has_durable_shardiokv(&plan.deployment_config)
+                });
                 (record(&db, owned_handle)?, durable_shardiokv)
             }
         };
@@ -3162,6 +3154,32 @@ enum TerminateTarget {
     },
     /// The handle names no command this host ever accepted.
     Unknown,
+}
+
+/// ADR 0059 A1 / ADR 0060: whether a launch's `deployment_config` (raw
+/// deployment document or `EffectiveDeployment` snapshot) runs a durable L2
+/// Shardio KV daemon requiring extended `SIGTERM` grace.
+fn deployment_config_has_durable_shardiokv(deployment_config: &str) -> bool {
+    if let Ok(eff) = keystone_config::effective::decode_effective_snapshot(deployment_config) {
+        if let Some(cache) = eff.cache {
+            return cache.shardiokv().config.l2_durable;
+        }
+        return eff.shardiokv.is_some_and(|s| s.l2_durable);
+    }
+    let doc =
+        keystone_config::parse_strict(keystone_config::ConfigKind::Deployment, deployment_config)
+            .ok()
+            .or_else(|| serde_json::from_str::<serde_json::Value>(deployment_config).ok());
+    let Some(doc) = doc else {
+        return false;
+    };
+    for key in ["cache", "shardiokv"] {
+        if doc[key]["mode"].as_str() == Some("on") && doc[key]["l2_durable"].as_bool() == Some(true)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// A retained launch may only be acted on by commands for the same member,

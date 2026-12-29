@@ -465,6 +465,89 @@ class LaunchTests(LaunchFixture, unittest.TestCase):
         with self.assertRaises(entry.LaunchError):
             self.build_member(grp)
 
+    # ADR 0060 §3: sealed cache_connector_dir validates strictly, appends at
+    # the tail of sys.path (never shadowing stdlib/site-packages), and proves
+    # connector module origins live strictly inside connector_dir.
+    def test_cache_connector_dir_validates_strictly_and_enforces_tail_origin(self):
+        import tempfile
+
+        valid_skv = json.dumps({
+            "backend_name": "shardiokv",
+            "module_path": "shardiokv_sglang.hicache",
+            "class_name": "ShardioHiCacheStorage",
+            "socket_path": "/var/lib/keystone/shardiokv/i/shardiokv.sock",
+            "token_file": "/var/lib/keystone/shardiokv/i/launch.token",
+            "codec": "TurboQuant35",
+        })
+        public = copy.deepcopy(self.public)
+        public["settings"]["shardiokv_hicache_config"] = valid_skv
+        public["settings"]["cache_connector_dir"] = "/var/lib/keystone/caches/skv/connector"
+        self.build(self.argv(public), self.payloads(public))
+
+        # Refused without shardiokv_hicache_config, on relative/.. paths, or on group.
+        without_skv = copy.deepcopy(self.public)
+        without_skv["settings"]["cache_connector_dir"] = "/var/lib/keystone/caches/skv/connector"
+        self.rejects(self.argv(without_skv), self.payloads(without_skv))
+        for bad in (None, "", "relative/conn", "/var/lib/../conn", "/var/lib//conn"):
+            with self.subTest(bad=bad):
+                p = copy.deepcopy(public)
+                p["settings"]["cache_connector_dir"] = bad
+                self.rejects(self.argv(p), self.payloads(p))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = os.path.join(tmp, "connector")
+            os.makedirs(os.path.join(conn, "shardiokv_sglang"), mode=0o755)
+            os.makedirs(os.path.join(conn, "shardiokv_vllm"), mode=0o755)
+            os.chmod(conn, 0o755)
+            for rel in ("shardiokv_sglang/__init__.py", "shardiokv_sglang/hicache.py",
+                        "shardiokv_vllm/__init__.py", "shardiokv_vllm/client.py"):
+                with open(os.path.join(conn, rel), "w", encoding="utf-8") as fh:
+                    fh.write("MARKER = 'trusted'\n")
+
+            saved_path = list(sys.path)
+            saved_mods = {k: sys.modules.pop(k) for k in list(sys.modules)
+                          if k.startswith(("shardiokv_sglang", "shardiokv_vllm"))}
+            try:
+                entry._attach_cache_connector(conn)
+                self.assertEqual(sys.path[-1], os.path.realpath(conn))
+                self.assertEqual(sys.path[:-1], saved_path)
+
+                # Shadowing by an earlier sys.path entry must fail closed.
+                shadow = os.path.join(tmp, "shadow")
+                os.makedirs(os.path.join(shadow, "shardiokv_sglang"), mode=0o755)
+                with open(os.path.join(shadow, "shardiokv_sglang/__init__.py"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write("")
+                with open(os.path.join(shadow, "shardiokv_sglang/hicache.py"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write("")
+                sys.path.insert(0, shadow)
+                for k in list(sys.modules):
+                    if k.startswith(("shardiokv_sglang", "shardiokv_vllm")):
+                        sys.modules.pop(k, None)
+                with self.assertRaises(entry.LaunchError) as ctx:
+                    entry._attach_cache_connector(conn)
+                self.assertEqual(ctx.exception.code, "cache_connector_origin_mismatch")
+            finally:
+                sys.path[:] = saved_path
+                for k in list(sys.modules):
+                    if k.startswith(("shardiokv_sglang", "shardiokv_vllm")):
+                        sys.modules.pop(k, None)
+                sys.modules.update(saved_mods)
+
+            # Group-writable dir or .pth file is refused as cache_connector_invalid.
+            os.chmod(conn, 0o775)
+            with self.assertRaises(entry.LaunchError) as ctx:
+                entry._attach_cache_connector(conn)
+            self.assertEqual(ctx.exception.code, "cache_connector_invalid")
+            os.chmod(conn, 0o755)
+            pth = os.path.join(conn, "evil.pth")
+            with open(pth, "w", encoding="utf-8") as fh:
+                fh.write("import os\n")
+            with self.assertRaises(entry.LaunchError) as ctx:
+                entry._attach_cache_connector(conn)
+            self.assertEqual(ctx.exception.code, "cache_connector_invalid")
+
     # T48 (ADR 0037 §7): present only on a traced single launch: the host's
     # http(s) OTLP endpoint, never on a group member.
     def test_a_trace_endpoint_is_an_optional_http_url(self):

@@ -401,6 +401,7 @@ impl StubAuthority {
                 request_abort: false,
                 engine_trace: false,
                 cache_salt_supported: false,
+                require_cache_salt: false,
                 priority_scheduling: false,
             }),
             leases: Mutex::new(Vec::new()),
@@ -449,6 +450,7 @@ impl StubAuthority {
                 request_abort,
                 engine_trace: false,
                 cache_salt_supported: false,
+                require_cache_salt: false,
                 priority_scheduling: false,
             }),
             leases: Mutex::new(Vec::new()),
@@ -904,6 +906,7 @@ async fn the_router_forwards_to_the_deployments_live_endpoint_with_its_key() {
             request_abort: false,
             engine_trace: false,
             cache_salt_supported: false,
+            require_cache_salt: false,
             priority_scheduling: false,
         }),
         leases: Mutex::new(Vec::new()),
@@ -1012,6 +1015,7 @@ fn stub_router_serving(
             request_abort: false,
             engine_trace: false,
             cache_salt_supported: false,
+            require_cache_salt: false,
             priority_scheduling: false,
         }),
         leases: Mutex::new(Vec::new()),
@@ -2707,6 +2711,97 @@ async fn llamacpp_cache_salt_requires_verified_launch_capability() {
         assert_eq!(sent["cache_salt"], expected.as_str());
         assert_ne!(sent["cache_salt"], "tenant-a");
     }
+}
+
+// ADR 0059 A3: a `retention: zero` deployment with an external KV cache
+// (`require_cache_salt: true`) refuses any request lacking a non-empty
+// `cache_salt` with HTTP 400 `cache_salt_required` before sending anything to
+// the engine, forwards salted requests with the hashed `effective_cache_salt`,
+// and invalidates `LiveForwarders` when `require_cache_salt` flips.
+#[tokio::test]
+async fn zdr_cache_requires_non_empty_cache_salt_before_forwarding() {
+    use keystone_adapters::forward::effective_cache_salt;
+
+    let (endpoint, seen) = recording_engine().await;
+    let (auth, deps) = stub_router_serving(&endpoint, Some("vllm"), "dep-zdr", 7);
+    auth.runtime.lock().unwrap().require_cache_salt = true;
+    let router = keystone_router::serve_router(deps);
+
+    // 1. Missing or null `cache_salt` is refused `cache_salt_required` before
+    //    anything reaches the engine: HTTP 400 JSON for non-streaming, and an
+    //    in-band SSE error event for streaming (matching `cache_salt_unsupported`).
+    for (label, extra) in [
+        ("missing-nonstream", serde_json::json!({})),
+        ("null-nonstream", serde_json::json!({"cache_salt": null})),
+    ] {
+        let body = chat_body("public-alias", extra);
+        let (status, answer) = post_raw(&router, body, None).await;
+        assert_eq!(status, 400, "{label}: {answer}");
+        assert_eq!(answer["code"], "cache_salt_required", "{label}: {answer}");
+    }
+    for (label, extra) in [
+        ("missing-stream", serde_json::json!({"stream": true})),
+        (
+            "null-stream",
+            serde_json::json!({"cache_salt": null, "stream": true}),
+        ),
+    ] {
+        let streamed = chat_body("public-alias", extra);
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(streamed))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("cache_salt_required"), "{label}: {text}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "unsalted ZDR requests must never reach the engine"
+    );
+    assert_eq!(
+        ends(&auth),
+        vec![Some(keystone_controller::LeaseEnd::NotAccepted); 4]
+    );
+
+    // 2. Non-empty `cache_salt` succeeds on both non-streaming and streaming
+    //    and reaches the engine as the hashed `effective_cache_salt`.
+    for stream in [false, true] {
+        let body = chat_body(
+            "public-alias",
+            serde_json::json!({"cache_salt": "acct-42", "stream": stream}),
+        );
+        let (status, answer) = post_raw(&router, body, None).await;
+        assert_eq!(status, 200, "stream={stream}: {answer}");
+    }
+    let forwarded = seen.lock().unwrap().clone();
+    assert_eq!(forwarded.len(), 2);
+    let expected = effective_cache_salt("dep-zdr", 7, "acct-42");
+    for sent in &forwarded {
+        assert_eq!(sent["cache_salt"], expected.as_str());
+        assert_ne!(sent["cache_salt"], "acct-42");
+    }
+
+    // 3. Flipping `require_cache_salt` to false on the same incarnation
+    //    rebuilds the cached forwarder and allows unsalted requests again.
+    auth.runtime.lock().unwrap().require_cache_salt = false;
+    let (status, answer) = post_raw(
+        &router,
+        chat_body("public-alias", serde_json::json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
 }
 
 // T41 TF3 (SPEC §10): a `tensorfold` launch refuses `cache_salt`

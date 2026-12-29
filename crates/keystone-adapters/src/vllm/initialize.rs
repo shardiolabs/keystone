@@ -154,6 +154,10 @@ fn engine_environment(
             || (plan.engine_tracing.is_some()
                 && crate::engine_tracing::VLLM_ENV.contains(&name.as_str())
                 && rendered.contains_key(name))
+            || (plan.cache_connector_dir.is_some()
+                && plan.kv_transfer_config.is_some()
+                && name == crate::vllm::args::CACHE_CONNECTOR_DIR_ENV
+                && rendered.contains_key(name))
     });
     env
 }
@@ -256,6 +260,7 @@ async fn launch(
                     .await?;
             shardiokv_members = members;
             plan.kv_transfer_config = Some(skv_plan.vllm_kv_transfer_config());
+            plan.cache_connector_dir = skv_plan.connector_dir.clone();
         }
     }
 
