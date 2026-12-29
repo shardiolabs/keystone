@@ -1574,11 +1574,15 @@ fn check_no_embedded_credentials(value: &Value, path: &str) -> Result<()> {
                     }
                 }
             }
-            if s.starts_with("hf_") && s.len() >= 20 {
-                return refuse(
-                    "non_portable_bundle_deployment",
-                    format!("portable bundle deployment appears to embed a Hugging Face token at {path}"),
-                );
+            if let Some(rest) = s.strip_prefix("hf_") {
+                // Hugging Face access tokens are `hf_` followed by ASCII alphanumeric characters;
+                // filenames such as `hf_quant_config.json` contain underscores/dots and are not tokens.
+                if rest.len() >= 17 && rest.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                    return refuse(
+                        "non_portable_bundle_deployment",
+                        format!("portable bundle deployment appears to embed a Hugging Face token at {path}"),
+                    );
+                }
             }
             if s.starts_with("Bearer ") || s.starts_with("ghp_") || s.starts_with("github_pat_") {
                 return refuse(
@@ -2127,4 +2131,32 @@ pub fn bind_deployment_for_deploy(
         }
     }
     Ok(doc)
+}
+
+#[cfg(test)]
+mod credential_screen_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hf_quant_config_filename_is_allowed_while_hf_tokens_are_refused() {
+        let doc = json!({
+            "model": {
+                "source": {
+                    "type": "huggingface",
+                    "repo": "nvidia/MiniMax-M3-NVFP4",
+                    "files": ["config.json", "hf_quant_config.json"]
+                }
+            }
+        });
+        check_no_embedded_credentials(&doc, "").unwrap();
+
+        let bad = json!({
+            "engine_config": {
+                "extra_args": ["--token", "hf_AbCdEfGhIjKlMnOpQrStUvWxYz012345"]
+            }
+        });
+        let err = check_no_embedded_credentials(&bad, "").unwrap_err();
+        assert_eq!(err.code, "non_portable_bundle_deployment");
+    }
 }
