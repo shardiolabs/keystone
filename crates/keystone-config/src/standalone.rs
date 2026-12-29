@@ -711,15 +711,39 @@ pub fn check_honoured(
             ));
         }
     }
+    // ADR 0060 §1: validate declarative `host.cache_profiles` when present.
+    if let Some(raw_caches) = host.get("cache_profiles") {
+        let caches = raw_caches
+            .as_object()
+            .ok_or_else(|| refuse("host.cache_profiles", "must be a mapping"))?;
+        if caches.len() > crate::registration::MAX_PUBLISHED_ITEMS {
+            return Err(refuse(
+                "host.cache_profiles",
+                "at most 128 cache profiles may be declared",
+            ));
+        }
+        for (name, entry) in caches {
+            let reg: crate::cache::CacheProfileRegistration = serde_json::from_value(entry.clone())
+                .map_err(|e| {
+                    ConfigError::new(
+                        ConfigErrorCode::InvalidValue,
+                        format!("host.cache_profiles.{name}"),
+                        format!("invalid cache profile: {e}"),
+                    )
+                })?;
+            reg.validate(name).map_err(host_error)?;
+        }
+    }
     Ok(ignored)
 }
 
-/// ADR 0033 §9, §10, §13: the embedded host publishes its stated `lmcache`
-/// and `retention` in the host document deployments resolve against, so
-/// placement sees them as it would a host's. Copied as stated (checked by
-/// [`check_honoured`]); an unstated one stays absent, its default.
+/// ADR 0033 §9, §10, §13 & ADR 0060 §1: the embedded host publishes its stated
+/// `lmcache`, `retention`, `engine_isolation`, and declarative `cache_profiles`
+/// in the host document deployments resolve against, so placement sees them as
+/// it would a host's. Copied as stated (checked by [`check_honoured`]); an
+/// unstated one stays absent, its default.
 pub fn publish_host_settings(document: &mut Value, stated_host: &Value) {
-    for field in ["lmcache", "retention", "engine_isolation"] {
+    for field in ["lmcache", "retention", "engine_isolation", "cache_profiles"] {
         if let Some(value) = stated_host.get(field) {
             document[field] = value.clone();
         }

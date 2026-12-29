@@ -657,12 +657,13 @@ pub fn build_isolation_policy(
             "the LMCache helper cannot run through the isolation shim; disable lmcache (`lmcache: off`) or use `engine_isolation: off`".into(),
         ));
     }
-    // ADR 0059 / ADR 0051: Shardio KV runs a sibling UDS daemon outside the
-    // engine's Landlock root; refuse `engine_isolation: files` cleanly.
-    if eff.shardiokv.is_some() {
+    // ADR 0059 / ADR 0060 §5 / ADR 0051: external KV caches run a sibling UDS
+    // daemon outside the engine's Landlock root; refuse `engine_isolation: files`
+    // cleanly in Phase 1.
+    if eff.shardiokv.is_some() || eff.cache.is_some() {
         return Err((
             ENGINE_ISOLATION_SIDECAR_UNSUPPORTED,
-            "the Shardio KV helper cannot run through the isolation shim; disable shardiokv (`shardiokv.mode: off`) or use `engine_isolation: off`".into(),
+            "the external KV cache helper cannot run through the isolation shim; disable shardiokv/cache (`mode: off`) or use `engine_isolation: off`".into(),
         ));
     }
 

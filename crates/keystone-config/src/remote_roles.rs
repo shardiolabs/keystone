@@ -882,6 +882,29 @@ impl HostConfig {
                 publication_error(format!("runtime_profiles.{name}.build_fingerprint"), rule)
             })?;
         }
+        // ADR 0060 §1: validate declarative or merged `cache_profiles`.
+        if let Some(raw_caches) = document.get("cache_profiles") {
+            let caches = raw_caches
+                .as_object()
+                .ok_or_else(|| invalid("cache_profiles"))?;
+            if caches.len() > crate::registration::MAX_PUBLISHED_ITEMS {
+                return Err(publication_error(
+                    "cache_profiles".into(),
+                    "at most 128 cache profiles may be published by one host".into(),
+                ));
+            }
+            for (name, entry) in caches {
+                let reg: crate::cache::CacheProfileRegistration =
+                    serde_json::from_value(entry.clone()).map_err(|e| {
+                        ConfigError::new(
+                            ConfigErrorCode::InvalidValue,
+                            format!("cache_profiles.{name}"),
+                            format!("invalid cache profile: {e}"),
+                        )
+                    })?;
+                reg.validate(name)?;
+            }
+        }
         if let Some(domains) = document["resource_policy"]["domains"].as_object() {
             if domains.len() > crate::registration::MAX_PUBLISHED_ITEMS {
                 return Err(publication_error(
@@ -1115,6 +1138,11 @@ impl HostConfig {
             }
         }
         crate::registration::merge_into_host(&mut document, &engines)?;
+        // ADR 0060 §1: merge `caches.yaml` beside `engines.yaml`.
+        let caches = crate::registration::CachesFile::load(&crate::registration::caches_beside(
+            &engines.path,
+        ))?;
+        crate::registration::merge_caches_into_host(&mut document, &caches)?;
         let mut config = Self::parse(&document.to_string()).map_err(|e| overrides.annotate(e))?;
         config.overrides = overrides.clone();
         config.skipped_profiles = skipped_profiles;

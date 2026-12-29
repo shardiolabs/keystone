@@ -241,7 +241,18 @@ pub(super) fn lay(
     Ok(out)
 }
 
-/// `footprint` of `binding_id`'s launch with its LMCache charge, if any.
+/// ADR 0060 §5: slab-aware host-RAM reservation for generic `cache:` launches.
+/// Legacy `0.7.0` `shardiokv:` launches are intentionally excluded here so
+/// live `0.7.0` armed/Ready rows keep exact `resource_grants.request_json`
+/// equality across upgrades.
+pub(super) fn cache_charge(e: &EffectiveDeployment) -> Option<LmcacheCharge> {
+    e.cache
+        .as_ref()
+        .map(|cache| cache.host_charge(e.local_tensor_parallel()))
+}
+
+/// `footprint` of `binding_id`'s launch with its LMCache (or generic `cache:`)
+/// charge, if any.
 pub(super) fn charged(
     conn: &rusqlite::Connection,
     binding_id: &str,
@@ -249,6 +260,9 @@ pub(super) fn charged(
     footprint: PhaseFootprint,
     which: Charged,
 ) -> Result<PhaseFootprint, LifecycleError> {
+    if let Some(charge) = cache_charge(e) {
+        return lay(e, &footprint, &charge, false, false);
+    }
     match charge_of(conn, binding_id, which)? {
         Some((charge, _)) => lay(e, &footprint, &charge, false, false),
         None => Ok(footprint),
@@ -612,7 +626,8 @@ fn plan_for(
         kv_transfer_config_set: keystone_config::engine_policy::kv_transfer_config_set(
             e.profile.engine,
             e.engine_config.extra_args(),
-        ) || e.shardiokv.is_some(),
+        ) || e.shardiokv.is_some()
+            || e.cache.is_some(),
         radix_cache_disabled: keystone_config::engine_policy::radix_cache_disabled(
             e.profile.engine,
             &e.profile
@@ -814,6 +829,9 @@ pub(super) fn prospective_charge(
     host: &str,
     e: &EffectiveDeployment,
 ) -> Result<Option<LmcacheCharge>, LifecycleError> {
+    if let Some(charge) = cache_charge(e) {
+        return Ok(Some(charge));
+    }
     if let Some(skv) = &e.shardiokv {
         return Ok(Some(skv.host_charge()));
     }

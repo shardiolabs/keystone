@@ -3,6 +3,8 @@
 
 // ADR 0045 / T80–T82: distributable model bundles, content manifests, locks, and registry rules.
 pub mod bundle;
+// ADR 0060 & ADR 0059 A3: decoupled cache specs, registrations, generic `cache:` policy, and ZDR.
+pub mod cache;
 // ADR 0028 §5 (amendment of 2026-10-07): a group member's share of the weights.
 pub mod checkpoint_layout;
 // ADR 0014 §5 (owner decision 2026-09-25): context fitted to the KV grant.

@@ -407,10 +407,18 @@ pub(super) fn charged_footprints(
     p: &Plan,
     e: &EffectiveDeployment,
 ) -> Result<Footprints, LifecycleError> {
-    use super::lmcache::{charge_of, lay, park_mode, with_observed, Charged, ParkMode};
-    let Some((charge, restart_park)) = charge_of(tx, &p.binding_id, Charged::Reported)? else {
-        let measured = super::parked_charge::measured(tx, &p.deployment_id, p.revision, e)?;
-        return Ok(footprints_with(e, &measured));
+    use super::lmcache::{
+        cache_charge, charge_of, lay, park_mode, with_observed, Charged, ParkMode,
+    };
+    let (charge, restart_park) = match charge_of(tx, &p.binding_id, Charged::Reported)? {
+        Some(pair) => pair,
+        None => match cache_charge(e) {
+            Some(charge) => (charge, false),
+            None => {
+                let measured = super::parked_charge::measured(tx, &p.deployment_id, p.revision, e)?;
+                return Ok(footprints_with(e, &measured));
+            }
+        },
     };
     let observed = super::lmcache::observed_device(tx, &p.binding_id)?;
     let floor = |footprint, held| with_observed(e, footprint, &charge, held, observed);

@@ -17,6 +17,9 @@ pub enum ConfigKind {
     /// ADR 0031 amendment A1: the keystone-owned `custom-engines.yaml` beside
     /// `engines.yaml`, which holds the custom engines' profiles.
     CustomEngines,
+    /// ADR 0060 §1: the keystone-owned `caches.yaml` beside `engines.yaml`,
+    /// holding measured cache profiles.
+    Caches,
 }
 
 impl ConfigKind {
@@ -28,6 +31,7 @@ impl ConfigKind {
             ConfigKind::Standalone => "standalone",
             ConfigKind::Engines => "engines",
             ConfigKind::CustomEngines => "custom_engines",
+            ConfigKind::Caches => "caches",
         }
     }
 }
@@ -43,6 +47,7 @@ impl std::str::FromStr for ConfigKind {
             "standalone" => Ok(ConfigKind::Standalone),
             "engines" => Ok(ConfigKind::Engines),
             "custom_engines" => Ok(ConfigKind::CustomEngines),
+            "caches" => Ok(ConfigKind::Caches),
             _ => Err(crate::error::ConfigError::new(
                 crate::error::ConfigErrorCode::SchemaVersion,
                 "kind",
@@ -660,6 +665,24 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
         ("max_concurrent", SCALAR),
         ("signing_secret_file", SCALAR),
     ];
+    /// ADR 0060 §1: one measured cache profile registration (`caches.yaml` or
+    /// declarative `cache_profiles:` on a host/standalone role document).
+    const CACHE_INSTALL_RECEIPT: FieldSpec = FieldSpec::Struct(&[("spec_digest", SCALAR)]);
+    const CACHE_PROFILE: FieldSpec = FieldSpec::Struct(&[
+        ("kind", SCALAR),
+        ("version", SCALAR),
+        ("attachment_mode", SCALAR),
+        ("daemon_bin", SCALAR),
+        ("connector_dir", SCALAR),
+        ("supported_engines", FieldSpec::Seq(&SCALAR)),
+        ("supported_apis", FieldSpec::Seq(&SCALAR)),
+        ("supports_memory_only_zdr", SCALAR),
+        ("build_fingerprint", SCALAR),
+        ("revision", SCALAR),
+        ("state", SCALAR),
+        ("install_receipt", CACHE_INSTALL_RECEIPT),
+    ]);
+
     const STANDALONE_HOST: &[(&str, FieldSpec)] = &[
         ("name", SCALAR),
         ("state_dir", SCALAR),
@@ -678,6 +701,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
         // Emitted empty by the generator; empty allowlist accepts `{}`
         // only until profile shapes are specified.
         ("runtime_profiles", FieldSpec::Struct(NO_FIELDS)),
+        // ADR 0060 §1: declarative pre-verified cache profiles.
+        ("cache_profiles", FieldSpec::MapOf(&CACHE_PROFILE)),
         // SPEC §6.5, §10: the embedded host's activation policy, as on a host.
         ("lifecycle", FieldSpec::Struct(HOST_LIFECYCLE)),
         // Owner decision 2026-10-20: where engine output is kept, as on a host.
@@ -776,6 +801,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 // ADR 0031 §1: a role document may declare a custom engine's
                 // profile by hand, in the shape `engine add --custom` writes.
                 ("runtime_profiles", FieldSpec::MapOf(&CUSTOM_PROFILE)),
+                // ADR 0060 §1: declarative pre-verified cache profiles (or merged from `caches.yaml`).
+                ("cache_profiles", FieldSpec::MapOf(&CACHE_PROFILE)),
                 // Role-local: the period of the agent's engine load reports.
                 ("load_report_interval", DURATION),
                 ("shutdown", FieldSpec::Struct(SHUTDOWN)),
@@ -827,6 +854,38 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                         ("store", SCALAR),
                         ("ttl", DURATION),
                         ("max_bytes", SCALAR),
+                    ]),
+                ),
+                // ADR 0060 §2: generic opt-in external KV cache block (`off` by default;
+                // mutually exclusive with legacy `shardiokv:`).
+                (
+                    "cache",
+                    FieldSpec::Struct(&[
+                        ("mode", SCALAR),
+                        ("profile", SCALAR),
+                        ("profile_revision", SCALAR),
+                        ("kind", SCALAR),
+                        ("scope", SCALAR),
+                        ("codec", SCALAR),
+                        ("pool_mib", SCALAR),
+                        ("per_salt_mib", SCALAR),
+                        ("chunk_blocks", SCALAR),
+                        ("max_ttl_secs", SCALAR),
+                        ("l2_disk", SCALAR),
+                        ("l2_max_mib", SCALAR),
+                        ("l2_durable", SCALAR),
+                        ("l2_dir", SCALAR),
+                        ("peer_listen", SCALAR),
+                        ("peers", FieldSpec::Seq(&SCALAR)),
+                        ("peer_token_file", SCALAR),
+                        ("peer_timeout_ms", SCALAR),
+                        ("peer_promote", SCALAR),
+                        ("peer_tls_cert", SCALAR),
+                        ("peer_tls_key", SCALAR),
+                        ("peer_tls_ca", SCALAR),
+                        ("peer_tls_server_name", SCALAR),
+                        ("calib_path", SCALAR),
+                        ("daemon_bin", SCALAR),
                     ]),
                 ),
                 // ADR 0059 §1 & A1: opt-in external KV cache offload with Shardio KV (`off` by default).
@@ -945,6 +1004,15 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 ("schema_version", SCALAR),
                 ("kind", SCALAR),
                 ("runtime_profiles", FieldSpec::MapOf(&CUSTOM_PROFILE)),
+            ],
+        },
+        // ADR 0060 §1: the keystone-owned caches file beside engines.yaml.
+        ConfigKind::Caches => &KindSchema {
+            required: &["schema_version", "kind"],
+            fields: &[
+                ("schema_version", SCALAR),
+                ("kind", SCALAR),
+                ("cache_profiles", FieldSpec::MapOf(&CACHE_PROFILE)),
             ],
         },
     }

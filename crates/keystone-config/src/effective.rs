@@ -240,6 +240,10 @@ pub struct EffectiveDeployment {
     /// when `off` so every revision without it keeps byte-identical encoding.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shardiokv: Option<crate::shardiokv::EffectiveShardioKv>,
+    /// ADR 0060 §2: generic opt-in external KV cache block (tagged by backend),
+    /// omitted when `off` so every `0.7.0` revision keeps byte-identical encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<crate::cache::EffectiveCache>,
     pub model: ModelIdentity,
     pub routes: Vec<String>,
     pub recipe: String,
@@ -1184,6 +1188,10 @@ struct DeploymentInput {
     /// ADR 0059 §1: optional opt-in Shardio KV external cache (`off` by default).
     #[serde(default)]
     shardiokv: Option<crate::shardiokv::RawShardioKvConfig>,
+    /// ADR 0060 §2: optional generic external KV cache block (`off` by default;
+    /// mutually exclusive with legacy `shardiokv:`).
+    #[serde(default)]
+    cache: Option<crate::cache::RawCacheConfig>,
     model: RawModel,
     routes: Vec<String>,
     runtime_profile: String,
@@ -1303,6 +1311,10 @@ struct HostInput {
     engine_install: Option<crate::install_settings::RawEngineInstall>,
     resource_policy: RawHostPolicy,
     runtime_profiles: BTreeMap<String, RawProfile>,
+    /// ADR 0060 §1: measured cache profiles declared on the host or merged from
+    /// `caches.yaml`. Resolved into `EffectiveDeployment.cache` when selected.
+    #[serde(default)]
+    cache_profiles: BTreeMap<String, crate::cache::CacheProfileRegistration>,
     /// ADR 0033 §9, §10: the host's `lmcache` and `retention`, published
     /// with the document (`remote_resources::local_host_document` keeps
     /// them); absent is `auto` and `standard`.
@@ -1846,7 +1858,7 @@ fn resolve_with(
     };
     let ranks = local.map_or(1, |topology| topology.tensor_parallel);
     let mut d: DeploymentInput = decode(deployment, "deployment")?;
-    let h: HostInput = decode_host(host)?;
+    let mut h: HostInput = decode_host(host)?;
     if d.schema_version != 1 || d.kind != "deployment" {
         return Err(invalid(
             "schema_version",
@@ -1978,6 +1990,7 @@ fn resolve_with(
             return Err(invalid("engine_config.env", reason));
         }
     }
+    let host_cache_profiles = std::mem::take(&mut h.cache_profiles);
     let host = core::normalize_host(h)?;
     let devices = d.devices.take().unwrap_or_default();
     // ADR 0035 §1: a unified host has one GPU domain; the N GPUs are N
@@ -2416,9 +2429,27 @@ fn resolve_with(
     };
     let raw_kv_transfer_config_set =
         crate::engine_policy::kv_transfer_config_set(profile.engine, &engine_args);
+    // ADR 0060 §2: generic `cache:` and legacy `shardiokv:` are mutually exclusive.
+    if d.cache.is_some() && d.shardiokv.is_some() {
+        return Err(invalid(
+            "cache",
+            "cache_shardiokv_conflict: `cache` and legacy `shardiokv` cannot both be set in the same deployment",
+        ));
+    }
     let shardiokv = crate::shardiokv::resolve_shardiokv(
         d.shardiokv,
         profile.engine,
+        d.api,
+        d.retention,
+        host.retention,
+        d.lmcache,
+        raw_kv_transfer_config_set,
+    )?;
+    let cache = crate::cache::resolve_cache(
+        d.cache,
+        &host_cache_profiles,
+        profile.engine,
+        &profile.build_fingerprint,
         d.api,
         d.retention,
         host.retention,
@@ -2439,7 +2470,9 @@ fn resolve_with(
         // `required`, which is not refused for it.
         multi_gpu: ranks > 1,
         registration: profile.lmcache.as_ref(),
-        kv_transfer_config_set: raw_kv_transfer_config_set || shardiokv.is_some(),
+        kv_transfer_config_set: raw_kv_transfer_config_set
+            || shardiokv.is_some()
+            || cache.is_some(),
         radix_cache_disabled: crate::engine_policy::radix_cache_disabled(
             profile.engine,
             &engine_args,
@@ -2670,6 +2703,7 @@ fn resolve_with(
         retention: d.retention,
         engine_isolation,
         shardiokv,
+        cache,
         model,
         recipe: d.recipe,
         residency,
@@ -2706,6 +2740,7 @@ fn resolve_with(
         engine_isolation_source,
         recall,
         shardiokv: recipe.shardiokv,
+        cache: recipe.cache,
         model: recipe.model,
         routes: d.routes,
         recipe: recipe.recipe,

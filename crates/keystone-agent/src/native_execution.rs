@@ -1142,6 +1142,11 @@ impl NativeHostExecution {
                 return Err(JournalError::Unauthorized);
             }
         }
+        // ADR 0060: refuse generic `cache:` launches fail-closed until Slice 2
+        // implements sealed connector injection and memory-only ZDR supervision.
+        if effective.cache.is_some() && !keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED {
+            return Err(JournalError::Unauthorized);
+        }
         // ADR 0059: lay the Shardio KV host-RAM charge over the launch phases
         // so host admission and co-residence reserve the daemon's L1 pool.
         if let Some(skv) = &effective.shardiokv {

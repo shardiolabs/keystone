@@ -442,6 +442,10 @@ fn every_post_baseline_field_names_its_capability() {
             HOST_STAGED_TABLES,
             // ADR 0059: opt-in Shardio KV external cache sidecar (including peer TLS/mTLS).
             SHARDIOKV_V1,
+            // ADR 0060: generic `cache:` profiles and sealed connector injection.
+            CACHE_PROFILE_V1,
+            // ADR 0059 A3: memory-only ZDR external KV caching under `retention: zero`.
+            SHARDIOKV_ZERO_V1,
         ]
         .contains(name)
         {
@@ -580,7 +584,7 @@ fn a_connect_declaration_is_bounded() {
     connect.capabilities = capabilities::agent_capabilities();
     assert_eq!(
         capabilities::declared(&connect).unwrap().len(),
-        capabilities::CATALOGUE.len()
+        capabilities::agent_capabilities().len()
     );
     connect.capabilities = vec!["Bad-Name".into()];
     assert!(capabilities::declared(&connect).is_none());
@@ -2051,4 +2055,100 @@ fn shardiokv_v1_capability_refusal_and_launch_requirement() {
     );
     let current_caps: BTreeSet<String> = agent_capabilities().into_iter().collect();
     assert_eq!(shardiokv_refusal(&current_caps), None);
+}
+
+// ADR 0060 §5 & ADR 0059 A3 / ADR 0017: generic `cache.mode: on` requires
+// `cache_profile_v1`, and `retention: zero` with `cache.mode: on` additionally
+// requires `shardiokv_zero_v1`.
+#[test]
+fn cache_profile_v1_and_shardiokv_zero_v1_capability_gating() {
+    use keystone_protocol::capabilities::{
+        agent_capabilities, cache_profile_refusal, is_gate_refusal, refusal, required,
+        shardiokv_zero_refusal, Direction, CACHE_PROFILE_V1, CATALOGUE, CHECKPOINT_DIGEST,
+        RETENTION, SHARDIOKV_ZERO_V1,
+    };
+
+    assert_eq!(CACHE_PROFILE_V1, "cache_profile_v1");
+    assert_eq!(SHARDIOKV_ZERO_V1, "shardiokv_zero_v1");
+    assert!(CATALOGUE.contains(&(CACHE_PROFILE_V1, Direction::ServerToHost)));
+    assert!(CATALOGUE.contains(&(SHARDIOKV_ZERO_V1, Direction::ServerToHost)));
+    // Slice 1 must not advertise unimplemented runtime capabilities on agents.
+    assert_eq!(
+        agent_capabilities().contains(&CACHE_PROFILE_V1.to_owned()),
+        keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED
+    );
+    assert_eq!(
+        agent_capabilities().contains(&SHARDIOKV_ZERO_V1.to_owned()),
+        keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED
+    );
+    assert!(is_gate_refusal("host_capability_missing:cache_profile_v1"));
+    assert!(is_gate_refusal("host_capability_missing:shardiokv_zero_v1"));
+
+    let MemberAction::LaunchSingle(base_plan) = launch(true, false) else {
+        unreachable!()
+    };
+    let base_cmd = wire(MemberAction::LaunchSingle(base_plan.clone()), 0);
+    assert!(!required(&base_cmd).contains(&CACHE_PROFILE_V1));
+    assert!(!required(&base_cmd).contains(&SHARDIOKV_ZERO_V1));
+
+    // `cache.mode: off` requires neither capability.
+    let mut off_plan = base_plan.clone();
+    let mut cfg: serde_json::Value = serde_json::from_str(&off_plan.deployment_config).unwrap();
+    cfg["cache"] = serde_json::json!({ "mode": "off" });
+    off_plan.deployment_config = cfg.to_string();
+    let off_cmd = wire(MemberAction::LaunchSingle(off_plan), 0);
+    assert!(!required(&off_cmd).contains(&CACHE_PROFILE_V1));
+    assert!(!required(&off_cmd).contains(&SHARDIOKV_ZERO_V1));
+
+    // `cache.mode: on` under standard retention requires `cache_profile_v1` only.
+    let mut on_plan = base_plan.clone();
+    let mut cfg: serde_json::Value = serde_json::from_str(&on_plan.deployment_config).unwrap();
+    cfg["cache"] = serde_json::json!({ "mode": "on", "profile": "skv-070" });
+    on_plan.deployment_config = cfg.to_string();
+    let on_cmd = wire(MemberAction::LaunchSingle(on_plan), 0);
+    assert!(required(&on_cmd).contains(&CACHE_PROFILE_V1));
+    assert!(!required(&on_cmd).contains(&SHARDIOKV_ZERO_V1));
+
+    let older_caps = BTreeSet::from([CHECKPOINT_DIGEST.to_owned()]);
+    assert_eq!(
+        refusal(false, &older_caps, &on_cmd).as_deref(),
+        Some("host_capability_missing:cache_profile_v1")
+    );
+    assert_eq!(
+        cache_profile_refusal(&older_caps).as_deref(),
+        Some("host_capability_missing:cache_profile_v1")
+    );
+
+    // `cache.mode: on` under `retention: zero` requires `cache_profile_v1`,
+    // `shardiokv_zero_v1`, and `retention`.
+    let mut zdr_plan = base_plan;
+    let mut cfg: serde_json::Value = serde_json::from_str(&zdr_plan.deployment_config).unwrap();
+    cfg["retention"] = serde_json::json!("zero");
+    cfg["cache"] = serde_json::json!({ "mode": "on", "profile": "skv-080" });
+    zdr_plan.deployment_config = cfg.to_string();
+    let zdr_cmd = wire(MemberAction::LaunchSingle(zdr_plan), 0);
+    let zdr_reqs = required(&zdr_cmd);
+    assert!(zdr_reqs.contains(&CACHE_PROFILE_V1));
+    assert!(zdr_reqs.contains(&SHARDIOKV_ZERO_V1));
+    assert!(zdr_reqs.contains(&RETENTION));
+
+    let no_zdr_caps = BTreeSet::from([
+        CHECKPOINT_DIGEST.to_owned(),
+        RETENTION.to_owned(),
+        CACHE_PROFILE_V1.to_owned(),
+    ]);
+    assert_eq!(
+        refusal(false, &no_zdr_caps, &zdr_cmd).as_deref(),
+        Some("host_capability_missing:shardiokv_zero_v1")
+    );
+    assert_eq!(
+        shardiokv_zero_refusal(&no_zdr_caps).as_deref(),
+        Some("host_capability_missing:shardiokv_zero_v1")
+    );
+
+    let mut capable_caps: BTreeSet<String> = agent_capabilities().into_iter().collect();
+    capable_caps.insert(CACHE_PROFILE_V1.to_owned());
+    capable_caps.insert(SHARDIOKV_ZERO_V1.to_owned());
+    assert_eq!(cache_profile_refusal(&capable_caps), None);
+    assert_eq!(shardiokv_zero_refusal(&capable_caps), None);
 }

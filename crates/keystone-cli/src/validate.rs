@@ -147,6 +147,12 @@ pub fn validate_config_at(
                 .map_err(|e| named(file, Some(kind), &e))?;
             Value::Null
         }
+        // ADR 0060 §1: `caches.yaml` validates strictly like `engines.yaml`.
+        ConfigKind::Caches => {
+            keystone_config::registration::CachesFile::parse(file, &text)
+                .map_err(|e| named(file, Some(kind), &e))?;
+            Value::Null
+        }
         ConfigKind::Deployment => {
             let deployment = parse_strict(kind, &text).map_err(|e| named(file, Some(kind), &e))?;
             return validate_deployment_value(file, &deployment, hosts);
@@ -794,6 +800,7 @@ fn detect_kind(text: &str) -> Result<ConfigKind, ConfigError> {
         ConfigKind::Standalone,
         ConfigKind::Engines,
         ConfigKind::CustomEngines,
+        ConfigKind::Caches,
     ];
     let mut failures = Vec::new();
     for kind in kinds {
@@ -807,7 +814,7 @@ fn detect_kind(text: &str) -> Result<ConfigKind, ConfigError> {
         [] => Err(ConfigError::new(
             ConfigErrorCode::SchemaVersion,
             "kind",
-            "document kind is not one of server, host, deployment, standalone, engines",
+            "document kind is not one of server, host, deployment, standalone, engines, caches",
         )),
         [(kind, _)] => Ok(*kind),
         [(_, first), ..] => Err(first.clone()),
@@ -890,5 +897,67 @@ fn invalid(message: String) -> StructuredError {
         code: "invalid_config",
         message,
         retry_after_ms: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_config_detects_and_validates_caches_yaml() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("caches.yaml");
+        let sha = "a".repeat(64);
+        std::fs::write(
+            &path,
+            format!(
+                r#"schema_version: 1
+kind: caches
+cache_profiles:
+  skv-080:
+    kind: shardiokv
+    version: "0.8.0"
+    attachment_mode: connector
+    daemon_bin: /var/lib/keystone/caches/skv/bin/shardiokv
+    connector_dir: /var/lib/keystone/caches/skv/connector
+    supported_engines: [vllm, sglang]
+    supported_apis: [chat]
+    supports_memory_only_zdr: true
+    build_fingerprint: "sha256:{sha}"
+    revision: 1
+    state: measured
+"#
+            ),
+        )
+        .unwrap();
+
+        let out = validate_config(&path, &[]).unwrap();
+        assert_eq!(out["valid"], true);
+        assert_eq!(out["kind"], "caches");
+
+        // Invalid connector engine fails closed through `keystone validate`.
+        let bad = dir.path().join("bad-caches.yaml");
+        std::fs::write(
+            &bad,
+            format!(
+                r#"schema_version: 1
+kind: caches
+cache_profiles:
+  bad-skv:
+    kind: shardiokv
+    version: "0.8.0"
+    attachment_mode: connector
+    daemon_bin: /var/lib/keystone/caches/skv/bin/shardiokv
+    connector_dir: /var/lib/keystone/caches/skv/connector
+    supported_engines: [llamacpp]
+    supported_apis: [chat]
+    build_fingerprint: "sha256:{sha}"
+    revision: 1
+"#
+            ),
+        )
+        .unwrap();
+        assert!(validate_config(&bad, &[]).is_err());
     }
 }

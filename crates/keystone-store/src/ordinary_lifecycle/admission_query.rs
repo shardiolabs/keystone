@@ -1686,7 +1686,8 @@ fn evaluate_instance(
         } => {
             let is_gate = keystone_config::lmcache::PLACEMENT_REFUSALS.contains(&code)
                 || keystone_config::tensorfold_native::PLACEMENT_REFUSALS.contains(&code)
-                || placement::PLACEMENT_REFUSALS.contains(&code);
+                || placement::PLACEMENT_REFUSALS.contains(&code)
+                || placement::CACHE_PLACEMENT_REFUSALS.contains(&code);
             let (verdict, with_eviction) = if let Some((ms_code, ms_detail)) = &model_source_blocker
             {
                 let v = if code == "checkpoint_digest_pending" {
@@ -1986,7 +1987,8 @@ fn finalize_group_instance(
         } => {
             let is_gate = keystone_config::lmcache::PLACEMENT_REFUSALS.contains(&code)
                 || keystone_config::tensorfold_native::PLACEMENT_REFUSALS.contains(&code)
-                || placement::PLACEMENT_REFUSALS.contains(&code);
+                || placement::PLACEMENT_REFUSALS.contains(&code)
+                || placement::CACHE_PLACEMENT_REFUSALS.contains(&code);
             let all_hosts_evictable = !candidate_reports.is_empty()
                 && candidate_reports
                     .iter()

@@ -3084,7 +3084,9 @@ impl AgentControl for AgentSessions {
         let missing: Vec<String> = capabilities::CATALOGUE
             .iter()
             .filter(|(name, direction)| {
-                *direction == capabilities::Direction::ServerToHost && !declared.contains(*name)
+                *direction == capabilities::Direction::ServerToHost
+                    && capabilities::is_implemented(name)
+                    && !declared.contains(*name)
             })
             .map(|(name, _)| (*name).to_owned())
             .collect();

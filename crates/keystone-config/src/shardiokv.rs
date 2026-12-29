@@ -218,45 +218,42 @@ fn validate_abs_path(path: &str, value: &str) -> Result<String, ConfigError> {
     Ok(value.to_owned())
 }
 
-fn validate_peer_listen(value: &str) -> Result<String, ConfigError> {
+fn validate_peer_listen(prefix: &str, value: &str) -> Result<String, ConfigError> {
+    let field = format!("{prefix}.peer_listen");
     let addr: std::net::SocketAddr = value.parse().map_err(|_| {
         invalid(
-            "shardiokv.peer_listen",
-            format!(
-                "shardiokv.peer_listen must be a valid `ip:port` socket address, got `{value}`"
-            ),
+            &field,
+            format!("{field} must be a valid `ip:port` socket address, got `{value}`"),
         )
     })?;
     if addr.port() == 0 {
-        return Err(invalid(
-            "shardiokv.peer_listen",
-            "shardiokv.peer_listen port must be non-zero",
-        ));
+        return Err(invalid(&field, format!("{field} port must be non-zero")));
     }
     Ok(value.to_owned())
 }
 
-fn validate_peer_endpoint(value: &str) -> Result<String, ConfigError> {
+fn validate_peer_endpoint(prefix: &str, value: &str) -> Result<String, ConfigError> {
+    let field = format!("{prefix}.peers");
     if value.is_empty()
         || value.contains('\0')
         || value.chars().any(char::is_whitespace)
         || value.starts_with('-')
     {
         return Err(invalid(
-            "shardiokv.peers",
+            &field,
             format!("invalid peer address `{value}`; expected `host:port`"),
         ));
     }
     let (host, port_str) = if let Some(rest) = value.strip_prefix('[') {
         let Some((h, tail)) = rest.split_once("]:") else {
             return Err(invalid(
-                "shardiokv.peers",
+                &field,
                 format!("invalid IPv6 peer address `{value}`; expected `[host]:port`"),
             ));
         };
         if h.parse::<std::net::Ipv6Addr>().is_err() {
             return Err(invalid(
-                "shardiokv.peers",
+                &field,
                 format!("bracketed peer host `{value}` must be a valid IPv6 address"),
             ));
         }
@@ -264,13 +261,13 @@ fn validate_peer_endpoint(value: &str) -> Result<String, ConfigError> {
     } else {
         let Some((h, p)) = value.rsplit_once(':') else {
             return Err(invalid(
-                "shardiokv.peers",
+                &field,
                 format!("invalid peer address `{value}`; expected `host:port`"),
             ));
         };
         if h.contains(':') {
             return Err(invalid(
-                "shardiokv.peers",
+                &field,
                 format!("IPv6 peer address `{value}` must bracket the host as `[host]:port`"),
             ));
         }
@@ -278,19 +275,19 @@ fn validate_peer_endpoint(value: &str) -> Result<String, ConfigError> {
     };
     if host.is_empty() {
         return Err(invalid(
-            "shardiokv.peers",
+            &field,
             format!("peer address `{value}` must include a non-empty host"),
         ));
     }
     let port: u16 = port_str.parse().map_err(|_| {
         invalid(
-            "shardiokv.peers",
+            &field,
             format!("peer address `{value}` must include a valid TCP port (1..=65535)"),
         )
     })?;
     if port == 0 {
         return Err(invalid(
-            "shardiokv.peers",
+            &field,
             format!("peer address `{value}` port must be non-zero"),
         ));
     }
@@ -392,12 +389,13 @@ fn extract_peer_host(endpoint: &str) -> &str {
     }
 }
 
-fn validate_peer_tls_server_name(value: &str) -> Result<String, ConfigError> {
+fn validate_peer_tls_server_name(prefix: &str, value: &str) -> Result<String, ConfigError> {
+    let field = format!("{prefix}.peer_tls_server_name");
     if !is_valid_rustls_server_name(value) {
         return Err(invalid(
-            "shardiokv.peer_tls_server_name",
+            &field,
             format!(
-                "shardiokv.peer_tls_server_name must be a valid DNS name or IP address accepted by rustls, got `{value}`"
+                "{field} must be a valid DNS name or IP address accepted by rustls, got `{value}`"
             ),
         ));
     }
@@ -529,49 +527,61 @@ pub fn resolve_shardiokv(
 fn normalize_shardiokv_fields(
     raw: RawShardioKvConfig,
 ) -> Result<Option<EffectiveShardioKv>, ConfigError> {
+    normalize_shardiokv_fields_at("shardiokv", raw)
+}
+
+/// Shared field normalization for both legacy `shardiokv:` and generic `cache:`
+/// (with `prefix` naming the error path root, e.g. `"shardiokv"` or `"cache"`).
+pub(crate) fn normalize_shardiokv_fields_at(
+    prefix: &str,
+    raw: RawShardioKvConfig,
+) -> Result<Option<EffectiveShardioKv>, ConfigError> {
+    let field = |name: &str| format!("{prefix}.{name}");
     let pool_mib = raw.pool_mib.unwrap_or(DEFAULT_POOL_MIB);
     if !(MIN_POOL_MIB..=MAX_POOL_MIB).contains(&pool_mib) {
+        let p = field("pool_mib");
         return Err(invalid(
-            "shardiokv.pool_mib",
-            format!(
-                "shardiokv.pool_mib must be between {MIN_POOL_MIB} and {MAX_POOL_MIB}, got {pool_mib}"
-            ),
+            &p,
+            format!("{p} must be between {MIN_POOL_MIB} and {MAX_POOL_MIB}, got {pool_mib}"),
         ));
     }
 
     let l2_durable = raw.l2_durable.unwrap_or(false);
+    let l2_dir_path = field("l2_dir");
     let l2_dir = raw
         .l2_dir
         .as_deref()
-        .map(|p| validate_abs_path("shardiokv.l2_dir", p))
+        .map(|p| validate_abs_path(&l2_dir_path, p))
         .transpose()?;
     if l2_durable && raw.l2_disk == Some(false) {
+        let p = field("l2_durable");
         return Err(invalid(
-            "shardiokv.l2_durable",
-            "shardiokv.l2_durable: true conflicts with `shardiokv.l2_disk: false`",
+            &p,
+            format!("{p}: true conflicts with `{prefix}.l2_disk: false`"),
         ));
     }
     if l2_dir.is_some() && raw.l2_disk == Some(false) {
         return Err(invalid(
-            "shardiokv.l2_dir",
-            "shardiokv.l2_dir conflicts with `shardiokv.l2_disk: false`",
+            &l2_dir_path,
+            format!("{l2_dir_path} conflicts with `{prefix}.l2_disk: false`"),
         ));
     }
     let l2_disk = raw.l2_disk.unwrap_or(l2_durable || l2_dir.is_some());
 
     let l2_max_mib = match raw.l2_max_mib {
         Some(limit) => {
+            let p = field("l2_max_mib");
             if !l2_disk {
                 return Err(invalid(
-                    "shardiokv.l2_max_mib",
-                    "shardiokv.l2_max_mib requires L2 disk storage (`l2_disk: true`, `l2_durable: true`, or `l2_dir`)",
+                    &p,
+                    format!("{p} requires L2 disk storage (`l2_disk: true`, `l2_durable: true`, or `l2_dir`)"),
                 ));
             }
             if !(MIN_L2_MAX_MIB..=MAX_L2_MAX_MIB).contains(&limit) {
                 return Err(invalid(
-                    "shardiokv.l2_max_mib",
+                    &p,
                     format!(
-                        "shardiokv.l2_max_mib must be between {MIN_L2_MAX_MIB} and {MAX_L2_MAX_MIB}, got {limit}"
+                        "{p} must be between {MIN_L2_MAX_MIB} and {MAX_L2_MAX_MIB}, got {limit}"
                     ),
                 ));
             }
@@ -584,11 +594,10 @@ fn normalize_shardiokv_fields(
     let per_salt_mib = match raw.per_salt_mib {
         Some(limit) => {
             if limit == 0 || limit > per_salt_cap {
+                let p = field("per_salt_mib");
                 return Err(invalid(
-                    "shardiokv.per_salt_mib",
-                    format!(
-                        "shardiokv.per_salt_mib must be between 1 and {per_salt_cap} MiB, got {limit}"
-                    ),
+                    &p,
+                    format!("{p} must be between 1 and {per_salt_cap} MiB, got {limit}"),
                 ));
             }
             Some(limit)
@@ -598,10 +607,11 @@ fn normalize_shardiokv_fields(
 
     let chunk_blocks = raw.chunk_blocks.unwrap_or(DEFAULT_CHUNK_BLOCKS);
     if !(MIN_CHUNK_BLOCKS..=MAX_CHUNK_BLOCKS).contains(&chunk_blocks) {
+        let p = field("chunk_blocks");
         return Err(invalid(
-            "shardiokv.chunk_blocks",
+            &p,
             format!(
-                "shardiokv.chunk_blocks must be between {MIN_CHUNK_BLOCKS} and {MAX_CHUNK_BLOCKS}, got {chunk_blocks}"
+                "{p} must be between {MIN_CHUNK_BLOCKS} and {MAX_CHUNK_BLOCKS}, got {chunk_blocks}"
             ),
         ));
     }
@@ -609,13 +619,14 @@ fn normalize_shardiokv_fields(
     let peer_listen = raw
         .peer_listen
         .as_deref()
-        .map(validate_peer_listen)
+        .map(|v| validate_peer_listen(prefix, v))
         .transpose()?;
     if raw.peers.len() > MAX_PEERS {
+        let p = field("peers");
         return Err(invalid(
-            "shardiokv.peers",
+            &p,
             format!(
-                "shardiokv.peers supports at most {MAX_PEERS} entries, got {}",
+                "{p} supports at most {MAX_PEERS} entries, got {}",
                 raw.peers.len()
             ),
         ));
@@ -623,41 +634,48 @@ fn normalize_shardiokv_fields(
     let mut peers = Vec::with_capacity(raw.peers.len());
     let mut seen_peers = std::collections::BTreeSet::new();
     for peer in &raw.peers {
-        let validated = validate_peer_endpoint(peer)?;
+        let validated = validate_peer_endpoint(prefix, peer)?;
         if !seen_peers.insert(validated.clone()) {
+            let p = field("peers");
             return Err(invalid(
-                "shardiokv.peers",
-                format!("duplicate peer address `{validated}` in shardiokv.peers"),
+                &p,
+                format!("duplicate peer address `{validated}` in {p}"),
             ));
         }
         peers.push(validated);
     }
     let peer_enabled = peer_listen.is_some() || !peers.is_empty();
 
+    let peer_token_path = field("peer_token_file");
     let peer_token_file = match (peer_enabled, raw.peer_token_file.as_deref()) {
-        (true, Some(path)) => Some(validate_abs_path("shardiokv.peer_token_file", path)?),
+        (true, Some(path)) => Some(validate_abs_path(&peer_token_path, path)?),
         (true, None) => {
             return Err(invalid(
-                "shardiokv.peer_token_file",
-                "shardiokv.peer_token_file is required when `peer_listen` or `peers` is configured",
+                &peer_token_path,
+                format!(
+                    "{peer_token_path} is required when `peer_listen` or `peers` is configured"
+                ),
             ));
         }
         (false, Some(_)) => {
             return Err(invalid(
-                "shardiokv.peer_token_file",
-                "shardiokv.peer_token_file is only valid when `peer_listen` or `peers` is configured",
+                &peer_token_path,
+                format!(
+                    "{peer_token_path} is only valid when `peer_listen` or `peers` is configured"
+                ),
             ));
         }
         (false, None) => None,
     };
 
+    let peer_timeout_path = field("peer_timeout_ms");
     let peer_timeout_ms = match (peer_enabled, raw.peer_timeout_ms) {
         (true, Some(ms)) => {
             if !(MIN_PEER_TIMEOUT_MS..=MAX_PEER_TIMEOUT_MS).contains(&ms) {
                 return Err(invalid(
-                    "shardiokv.peer_timeout_ms",
+                    &peer_timeout_path,
                     format!(
-                        "shardiokv.peer_timeout_ms must be between {MIN_PEER_TIMEOUT_MS} and {MAX_PEER_TIMEOUT_MS}, got {ms}"
+                        "{peer_timeout_path} must be between {MIN_PEER_TIMEOUT_MS} and {MAX_PEER_TIMEOUT_MS}, got {ms}"
                     ),
                 ));
             }
@@ -666,8 +684,10 @@ fn normalize_shardiokv_fields(
         (true, None) => None,
         (false, Some(_)) => {
             return Err(invalid(
-                "shardiokv.peer_timeout_ms",
-                "shardiokv.peer_timeout_ms is only valid when `peer_listen` or `peers` is configured",
+                &peer_timeout_path,
+                format!(
+                    "{peer_timeout_path} is only valid when `peer_listen` or `peers` is configured"
+                ),
             ));
         }
         (false, None) => None,
@@ -677,121 +697,124 @@ fn normalize_shardiokv_fields(
         (true, Some(v)) => v,
         (true, None) => true,
         (false, Some(_)) => {
+            let p = field("peer_promote");
             return Err(invalid(
-                "shardiokv.peer_promote",
-                "shardiokv.peer_promote is only valid when `peer_listen` or `peers` is configured",
+                &p,
+                format!("{p} is only valid when `peer_listen` or `peers` is configured"),
             ));
         }
         (false, None) => true,
     };
 
     let first_peer_tls_field = if raw.peer_tls_cert.is_some() {
-        Some("shardiokv.peer_tls_cert")
+        Some(field("peer_tls_cert"))
     } else if raw.peer_tls_key.is_some() {
-        Some("shardiokv.peer_tls_key")
+        Some(field("peer_tls_key"))
     } else if raw.peer_tls_ca.is_some() {
-        Some("shardiokv.peer_tls_ca")
+        Some(field("peer_tls_ca"))
     } else if raw.peer_tls_server_name.is_some() {
-        Some("shardiokv.peer_tls_server_name")
+        Some(field("peer_tls_server_name"))
     } else {
         None
     };
     let any_peer_tls = first_peer_tls_field.is_some();
-    if let Some(field) = first_peer_tls_field.filter(|_| !peer_enabled) {
+    if let Some(tls_field) = first_peer_tls_field.filter(|_| !peer_enabled) {
         return Err(invalid(
-            field,
-            "shardiokv.peer_tls_* options are only valid when `peer_listen` or `peers` is configured",
+            &tls_field,
+            format!("{prefix}.peer_tls_* options are only valid when `peer_listen` or `peers` is configured"),
         ));
     }
+    let cert_path = field("peer_tls_cert");
+    let key_path = field("peer_tls_key");
+    let ca_path = field("peer_tls_ca");
+    let sni_path = field("peer_tls_server_name");
     let peer_tls_cert = raw
         .peer_tls_cert
         .as_deref()
-        .map(|p| validate_abs_path("shardiokv.peer_tls_cert", p))
+        .map(|p| validate_abs_path(&cert_path, p))
         .transpose()?;
     let peer_tls_key = raw
         .peer_tls_key
         .as_deref()
-        .map(|p| validate_abs_path("shardiokv.peer_tls_key", p))
+        .map(|p| validate_abs_path(&key_path, p))
         .transpose()?;
     let peer_tls_ca = raw
         .peer_tls_ca
         .as_deref()
-        .map(|p| validate_abs_path("shardiokv.peer_tls_ca", p))
+        .map(|p| validate_abs_path(&ca_path, p))
         .transpose()?;
     let peer_tls_server_name = raw
         .peer_tls_server_name
         .as_deref()
-        .map(validate_peer_tls_server_name)
+        .map(|v| validate_peer_tls_server_name(prefix, v))
         .transpose()?;
     if peer_tls_cert.is_some() != peer_tls_key.is_some() {
-        let field = if peer_tls_cert.is_some() {
-            "shardiokv.peer_tls_key"
+        let missing_field = if peer_tls_cert.is_some() {
+            &key_path
         } else {
-            "shardiokv.peer_tls_cert"
+            &cert_path
         };
         return Err(invalid(
-            field,
-            "shardiokv.peer_tls_cert and shardiokv.peer_tls_key must be set together",
+            missing_field,
+            format!("{cert_path} and {key_path} must be set together"),
         ));
     }
     if any_peer_tls && peer_listen.is_some() && peer_tls_cert.is_none() {
         return Err(invalid(
-            "shardiokv.peer_tls_cert",
-            "shardiokv.peer_tls_cert and shardiokv.peer_tls_key are required when peer TLS is enabled with `peer_listen`",
+            &cert_path,
+            format!("{cert_path} and {key_path} are required when peer TLS is enabled with `peer_listen`"),
         ));
     }
     if any_peer_tls && !peers.is_empty() && peer_tls_ca.is_none() {
         return Err(invalid(
-            "shardiokv.peer_tls_ca",
-            "shardiokv.peer_tls_ca is required when peer TLS is enabled with outbound `peers`",
+            &ca_path,
+            format!("{ca_path} is required when peer TLS is enabled with outbound `peers`"),
         ));
     }
     if peer_tls_server_name.is_some() && (peers.is_empty() || peer_tls_ca.is_none()) {
         return Err(invalid(
-            "shardiokv.peer_tls_server_name",
-            "shardiokv.peer_tls_server_name requires outbound `peers` and `peer_tls_ca`",
+            &sni_path,
+            format!("{sni_path} requires outbound `peers` and `peer_tls_ca`"),
         ));
     }
-    // When outbound peer TLS derives the TLS server name from each peer endpoint,
-    // validate each derived host up front so malformed hosts fail at config time
-    // rather than at peer connection time inside `shardiokv`.
     if any_peer_tls && peer_tls_server_name.is_none() {
+        let peers_field = field("peers");
         for peer in &peers {
             let host = extract_peer_host(peer);
             if !is_valid_rustls_server_name(host) {
                 return Err(invalid(
-                    "shardiokv.peers",
+                    &peers_field,
                     format!(
-                        "peer `{peer}` host `{host}` is not a valid TLS DNS name or IP address; fix the host or set `shardiokv.peer_tls_server_name`"
+                        "peer `{peer}` host `{host}` is not a valid TLS DNS name or IP address; fix the host or set `{sni_path}`"
                     ),
                 ));
             }
         }
     }
 
+    let calib_field = field("calib_path");
     let calib_path = match (raw.codec, raw.calib_path.as_deref()) {
-        (ShardioKvCodec::Kvtc, Some(path)) => {
-            Some(validate_abs_path("shardiokv.calib_path", path)?)
-        }
+        (ShardioKvCodec::Kvtc, Some(path)) => Some(validate_abs_path(&calib_field, path)?),
         (ShardioKvCodec::Kvtc, None) => {
             return Err(invalid(
-                "shardiokv.calib_path",
-                "shardiokv.calib_path is required when `shardiokv.codec` is `kvtc`",
+                &calib_field,
+                format!("{calib_field} is required when `{prefix}.codec` is `kvtc`"),
             ));
         }
         (_, Some(_)) => {
             return Err(invalid(
-                "shardiokv.calib_path",
-                "shardiokv.calib_path is only valid when `shardiokv.codec` is `kvtc`",
+                &calib_field,
+                format!("{calib_field} is only valid when `{prefix}.codec` is `kvtc`"),
             ));
         }
         (_, None) => None,
     };
 
+    let daemon_field = field("daemon_bin");
     let daemon_bin = raw
         .daemon_bin
         .as_deref()
-        .map(|p| validate_abs_path("shardiokv.daemon_bin", p))
+        .map(|p| validate_abs_path(&daemon_field, p))
         .transpose()?;
 
     Ok(Some(EffectiveShardioKv {
