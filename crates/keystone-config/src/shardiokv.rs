@@ -117,6 +117,14 @@ pub struct RawShardioKvConfig {
     #[serde(default)]
     pub peer_promote: Option<bool>,
     #[serde(default)]
+    pub peer_tls_cert: Option<String>,
+    #[serde(default)]
+    pub peer_tls_key: Option<String>,
+    #[serde(default)]
+    pub peer_tls_ca: Option<String>,
+    #[serde(default)]
+    pub peer_tls_server_name: Option<String>,
+    #[serde(default)]
     pub calib_path: Option<String>,
     #[serde(default)]
     pub daemon_bin: Option<String>,
@@ -148,6 +156,14 @@ pub struct EffectiveShardioKv {
     pub peer_timeout_ms: Option<u64>,
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub peer_promote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_tls_cert: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_tls_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_tls_ca: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_tls_server_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calib_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -263,6 +279,45 @@ fn validate_peer_endpoint(value: &str) -> Result<String, ConfigError> {
         return Err(invalid(
             "shardiokv.peers",
             format!("peer address `{value}` port must be non-zero"),
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+fn validate_peer_tls_server_name(value: &str) -> Result<String, ConfigError> {
+    if value.is_empty()
+        || value.len() > 253
+        || value.contains('\0')
+        || value.starts_with('-')
+        || value
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(invalid(
+            "shardiokv.peer_tls_server_name",
+            format!("invalid TLS server name `{value}`"),
+        ));
+    }
+    if value.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(value.to_owned());
+    }
+    let trimmed = value.strip_suffix('.').unwrap_or(value);
+    if trimmed.is_empty()
+        || !trimmed.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err(invalid(
+            "shardiokv.peer_tls_server_name",
+            format!(
+                "shardiokv.peer_tls_server_name must be a valid DNS name or IP address, got `{value}`"
+            ),
         ));
     }
     Ok(value.to_owned())
@@ -491,6 +546,61 @@ pub fn resolve_shardiokv(
         (false, None) => true,
     };
 
+    let any_peer_tls = raw.peer_tls_cert.is_some()
+        || raw.peer_tls_key.is_some()
+        || raw.peer_tls_ca.is_some()
+        || raw.peer_tls_server_name.is_some();
+    if any_peer_tls && !peer_enabled {
+        return Err(invalid(
+            "shardiokv.peer_tls_cert",
+            "shardiokv.peer_tls_* options are only valid when `peer_listen` or `peers` is configured",
+        ));
+    }
+    let peer_tls_cert = raw
+        .peer_tls_cert
+        .as_deref()
+        .map(|p| validate_abs_path("shardiokv.peer_tls_cert", p))
+        .transpose()?;
+    let peer_tls_key = raw
+        .peer_tls_key
+        .as_deref()
+        .map(|p| validate_abs_path("shardiokv.peer_tls_key", p))
+        .transpose()?;
+    let peer_tls_ca = raw
+        .peer_tls_ca
+        .as_deref()
+        .map(|p| validate_abs_path("shardiokv.peer_tls_ca", p))
+        .transpose()?;
+    let peer_tls_server_name = raw
+        .peer_tls_server_name
+        .as_deref()
+        .map(validate_peer_tls_server_name)
+        .transpose()?;
+    if peer_tls_cert.is_some() != peer_tls_key.is_some() {
+        return Err(invalid(
+            "shardiokv.peer_tls_cert",
+            "shardiokv.peer_tls_cert and shardiokv.peer_tls_key must be set together",
+        ));
+    }
+    if any_peer_tls && peer_listen.is_some() && peer_tls_cert.is_none() {
+        return Err(invalid(
+            "shardiokv.peer_tls_cert",
+            "shardiokv.peer_tls_cert and shardiokv.peer_tls_key are required when peer TLS is enabled with `peer_listen`",
+        ));
+    }
+    if any_peer_tls && !peers.is_empty() && peer_tls_ca.is_none() {
+        return Err(invalid(
+            "shardiokv.peer_tls_ca",
+            "shardiokv.peer_tls_ca is required when peer TLS is enabled with outbound `peers`",
+        ));
+    }
+    if peer_tls_server_name.is_some() && (peers.is_empty() || peer_tls_ca.is_none()) {
+        return Err(invalid(
+            "shardiokv.peer_tls_server_name",
+            "shardiokv.peer_tls_server_name requires outbound `peers` and `peer_tls_ca`",
+        ));
+    }
+
     let calib_path = match (raw.codec, raw.calib_path.as_deref()) {
         (ShardioKvCodec::Kvtc, Some(path)) => {
             Some(validate_abs_path("shardiokv.calib_path", path)?)
@@ -531,6 +641,10 @@ pub fn resolve_shardiokv(
         peer_token_file,
         peer_timeout_ms,
         peer_promote,
+        peer_tls_cert,
+        peer_tls_key,
+        peer_tls_ca,
+        peer_tls_server_name,
         calib_path,
         daemon_bin,
     }))
@@ -905,6 +1019,7 @@ mod tests {
                 peer_promote: Some(false),
                 calib_path: None,
                 daemon_bin: Some("/usr/local/bin/shardiokv".into()),
+                ..Default::default()
             }),
             Engine::Vllm,
             DeploymentApi::Chat,
@@ -997,5 +1112,122 @@ mod tests {
         let json_v060 = serde_json::to_string(&resolved_v060).unwrap();
         let decoded_v060 = crate::effective::decode_effective_snapshot(&json_v060).unwrap();
         assert_eq!(decoded_v060, resolved_v060);
+        // Omitting peer_tls_* preserves clean serialization without extra keys.
+        assert!(!json_v060.contains("peer_tls_"));
+
+        // Full v0.7.0 peer mTLS config round-trips cleanly through schema & snapshot decoding.
+        all["deployment"]["shardiokv"]["peer_tls_cert"] =
+            serde_json::json!("/etc/keystone/skv-node.crt");
+        all["deployment"]["shardiokv"]["peer_tls_key"] =
+            serde_json::json!("/etc/keystone/skv-node.key");
+        all["deployment"]["shardiokv"]["peer_tls_ca"] =
+            serde_json::json!("/etc/keystone/skv-ca.crt");
+        all["deployment"]["shardiokv"]["peer_tls_server_name"] =
+            serde_json::json!("skv-peer.internal");
+        let resolved_v070 =
+            crate::effective::resolve_effective(&all["deployment"], &all["host"]).unwrap();
+        let skv_v070 = resolved_v070.shardiokv.as_ref().unwrap();
+        assert_eq!(
+            skv_v070.peer_tls_cert.as_deref(),
+            Some("/etc/keystone/skv-node.crt")
+        );
+        assert_eq!(
+            skv_v070.peer_tls_key.as_deref(),
+            Some("/etc/keystone/skv-node.key")
+        );
+        assert_eq!(
+            skv_v070.peer_tls_ca.as_deref(),
+            Some("/etc/keystone/skv-ca.crt")
+        );
+        assert_eq!(
+            skv_v070.peer_tls_server_name.as_deref(),
+            Some("skv-peer.internal")
+        );
+        let json_v070 = serde_json::to_string(&resolved_v070).unwrap();
+        let decoded_v070 = crate::effective::decode_effective_snapshot(&json_v070).unwrap();
+        assert_eq!(decoded_v070, resolved_v070);
+    }
+
+    #[test]
+    fn peer_tls_validation_enforces_pairing_and_endpoints() {
+        let resolve = |raw: RawShardioKvConfig| {
+            resolve_shardiokv(
+                Some(raw),
+                Engine::Vllm,
+                DeploymentApi::Chat,
+                Retention::Standard,
+                Retention::Standard,
+                LmcacheMode::Auto,
+                false,
+            )
+        };
+
+        // TLS without peer_listen/peers is refused.
+        let mut no_peers = on_config();
+        no_peers.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+        assert!(resolve(no_peers).is_err());
+
+        // Cert without key is refused.
+        let mut cert_only = on_config();
+        cert_only.peer_listen = Some("127.0.0.1:19850".into());
+        cert_only.peer_token_file = Some("/etc/keystone/peer.token".into());
+        cert_only.peer_tls_cert = Some("/etc/keystone/node.crt".into());
+        assert!(resolve(cert_only).is_err());
+
+        // Listener with CA only (no cert/key) is refused.
+        let mut listen_ca_only = on_config();
+        listen_ca_only.peer_listen = Some("127.0.0.1:19850".into());
+        listen_ca_only.peer_token_file = Some("/etc/keystone/peer.token".into());
+        listen_ca_only.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+        assert!(resolve(listen_ca_only).is_err());
+
+        // Outbound peers with cert/key but no CA is refused.
+        let mut outbound_no_ca = on_config();
+        outbound_no_ca.peers = vec!["10.0.0.2:19850".into()];
+        outbound_no_ca.peer_token_file = Some("/etc/keystone/peer.token".into());
+        outbound_no_ca.peer_tls_cert = Some("/etc/keystone/node.crt".into());
+        outbound_no_ca.peer_tls_key = Some("/etc/keystone/node.key".into());
+        assert!(resolve(outbound_no_ca).is_err());
+
+        // server_name without outbound peers is refused.
+        let mut sni_no_peers = on_config();
+        sni_no_peers.peer_listen = Some("127.0.0.1:19850".into());
+        sni_no_peers.peer_token_file = Some("/etc/keystone/peer.token".into());
+        sni_no_peers.peer_tls_cert = Some("/etc/keystone/node.crt".into());
+        sni_no_peers.peer_tls_key = Some("/etc/keystone/node.key".into());
+        sni_no_peers.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+        sni_no_peers.peer_tls_server_name = Some("node.internal".into());
+        assert!(resolve(sni_no_peers).is_err());
+
+        // Malformed server_name is refused.
+        let mut bad_sni = on_config();
+        bad_sni.peers = vec!["10.0.0.2:19850".into()];
+        bad_sni.peer_token_file = Some("/etc/keystone/peer.token".into());
+        bad_sni.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+        bad_sni.peer_tls_server_name = Some("bad host!".into());
+        assert!(resolve(bad_sni).is_err());
+
+        // Relative path or `..` traversal in TLS paths is refused.
+        let mut rel_ca = on_config();
+        rel_ca.peers = vec!["10.0.0.2:19850".into()];
+        rel_ca.peer_token_file = Some("/etc/keystone/peer.token".into());
+        rel_ca.peer_tls_ca = Some("../ca.crt".into());
+        assert!(resolve(rel_ca).is_err());
+
+        // Valid client-only server-verified TLS (outbound peers + CA + IP/DNS server_name).
+        let mut client_tls = on_config();
+        client_tls.peers = vec!["10.0.0.2:19850".into()];
+        client_tls.peer_token_file = Some("/etc/keystone/peer.token".into());
+        client_tls.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+        client_tls.peer_tls_server_name = Some("10.0.0.2".into());
+        assert!(resolve(client_tls).is_ok());
+
+        // Valid listener-only server TLS (cert + key, no CA).
+        let mut server_tls = on_config();
+        server_tls.peer_listen = Some("10.0.0.1:19850".into());
+        server_tls.peer_token_file = Some("/etc/keystone/peer.token".into());
+        server_tls.peer_tls_cert = Some("/etc/keystone/node.crt".into());
+        server_tls.peer_tls_key = Some("/etc/keystone/node.key".into());
+        assert!(resolve(server_tls).is_ok());
     }
 }
