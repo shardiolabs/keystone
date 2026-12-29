@@ -38,7 +38,7 @@ A distributable bundle is a directory containing `bundle.yaml` (`schema_version:
 
 A registry is an owner-added local directory or Git repository discovered by `bundle.yaml` marker files without running repository code.
 
-- Discovery bounds: traversal depth 8, at most 1024 bundle directories, payload bounds from §1, no descent into `.git`, no symlinks, no hardlinks on payload files (`st_nlink > 1`), no devices/FIFOs/sockets, no duplicate normalized or ASCII-case-colliding names. Exceeded limits fail explicitly rather than presenting a partial registry as complete.
+- Discovery bounds: traversal depth 8, at most 1024 bundle directories, payload bounds from §1, no descent into `.git`, no symlinks, no hardlinks on payload files (`st_nlink > 1`), no devices/FIFOs/sockets, no duplicate normalized or ASCII-case-colliding names. Exceeded limits fail explicitly rather than presenting a partial registry as complete. When an owner explicitly scopes `registry add` or `bundle add` to a validated relative subdirectory (`--path <SUBDIR>`), symlink, gitlink, and traversal-depth checks apply to that requested subtree (and combined bundle paths still remain within depth 8), ignoring unrelated directories elsewhere in the repository.
 - Duplicate bundle IDs within one registry are an error naming both paths. Registries are namespaced by their owner-selected name. Cross-registry ID collisions are displayed with registry and source provenance, never merged or resolved by last-writer-wins.
 - Adding a Git registry resolves its requested ref (or advertised default `HEAD`) once to a full immutable 40-hex commit and pins it. Discovery and import from `NAME/ID` read only that pinned commit without refreshing it. `registry refresh NAME` explicitly resolves a new commit, moves the pin, and reports old/new commits and added/removed/changed bundles.
 - Adding or refreshing a local registry records bundle content digests from the bounded scan plus informational Git HEAD/dirty state if the root is a Git work tree. Local import always rereads and snapshots the bundle rather than trusting an earlier listing digest.
@@ -65,7 +65,7 @@ A registry is an owner-added local directory or Git repository discovered by `bu
 
 ### 5. Shared management API and CLI
 
-Management routes under `/management/v1/registries` and `/management/v1/bundles` serve both standalone and server roles under the existing authenticated admin/browser session boundary (and remain default-denied to desktop grants under ADR 0046). CLI commands (`registry add|refresh|list|remove`, `bundle list|show|add|plan|deploy|remove`, and `engine install --bundle ...`) call the same management API with text by default and JSON on request (ADR 0021).
+Management routes under `/management/v1/registries` and `/management/v1/bundles` serve both standalone and server roles under the existing authenticated admin/browser session boundary (and remain default-denied to desktop grants under ADR 0046). CLI commands (`registry add [--ref] [--path]|refresh|list|remove`, `bundle list|show|add|plan|deploy|remove|pack [--check]|setup`, and `engine install --bundle ...`) call the same management API (except `bundle pack`, which is a pure local data-only authoring tool) with text by default and JSON on request (ADR 0021). `bundle setup` is an interactive terminal wrapper that orchestrates the existing routes while preserving all three separate confirmations.
 
 ## Delivery and evidence
 

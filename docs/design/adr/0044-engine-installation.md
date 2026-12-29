@@ -210,6 +210,11 @@ T56 requires hostile-input rejection, honest missing-versus-mismatched hash hand
 - Standard mode continues to permit absent independent hashes and records them
   as observed-only evidence. Requiring hashes on direct artifacts is a policy
   change, not implied by these fixes.
+- Exact version matching on `build.tools` (for example `cmake`) limits
+  cross-distribution portability of standard-mode source-build bundles;
+  minimum-version floors for standard mode are recorded as a separate design
+  note in [Standard-mode minimum tool versions](../../specs/2026-12-28-standard-tool-min-version.md)
+  (not yet implemented).
 
 ## Amendment 2026-12-09: interpreter and tool directories, three ways
 

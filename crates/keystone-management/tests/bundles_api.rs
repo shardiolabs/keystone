@@ -289,6 +289,7 @@ fn scan_to_snapshot(dir: &std::path::Path) -> RegistryDiscoverySnapshot {
         .collect();
     RegistryDiscoverySnapshot {
         schema_version: 1,
+        subpath: None,
         bundles,
     }
 }

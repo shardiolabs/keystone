@@ -1337,7 +1337,7 @@ pub fn validate_tool_directories(_: &HostFacts, _: u32, _: Mode) -> Result<()> {
     refuse("safe tool-directory validation is unsupported on this platform")
 }
 
-fn public_origin_address(address: IpAddr) -> bool {
+pub fn public_origin_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(ip) => {
             let [a, b, _, _] = ip.octets();

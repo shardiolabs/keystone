@@ -27,10 +27,11 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use keystone_config::bundle::{
-    is_hex_pin, sha256_hex, validate_git_ref, validate_git_url, validate_payload_path,
-    verify_bundle_payload, BundleError, BundleLock, BundleManifest, BundleProvenance,
-    GitTransportKind, VariantManagement, VerifiedBundle, BUNDLE_MANIFEST_MAX_BYTES,
-    MAX_REGISTRY_BUNDLES, MAX_TRAVERSAL_DEPTH, PAYLOAD_MAX_BYTES, PAYLOAD_MAX_FILES,
+    is_hex_pin, parse_content_manifest, sha256_hex, validate_git_ref, validate_git_url,
+    validate_payload_path, verify_bundle_payload, BundleError, BundleLock, BundleManifest,
+    BundleProvenance, ContentEntry, GitTransportKind, VariantManagement, VerifiedBundle,
+    BUNDLE_MANIFEST_MAX_BYTES, MAX_REGISTRY_BUNDLES, MAX_TRAVERSAL_DEPTH, PAYLOAD_MAX_BYTES,
+    PAYLOAD_MAX_FILES,
 };
 use keystone_config::engine_install;
 use serde::{Deserialize, Serialize};
@@ -344,6 +345,334 @@ fn observe_local_git_head(root_dir: &File) -> Option<String> {
     is_hex_pin(sha, 40).then(|| sha.to_owned())
 }
 
+/// Result of packing or checking a local bundle directory (`keystone bundle pack`).
+#[derive(Debug, Clone)]
+pub struct PackedBundle {
+    pub verified: VerifiedBundle,
+    pub content_manifest_written: bool,
+    pub file_count: usize,
+    pub total_bytes: u64,
+}
+
+fn walk_local_payload(
+    dir: &File,
+    prefix: &str,
+    depth: usize,
+    skip_pack_tmp: bool,
+    payload_files: &mut BTreeMap<String, Vec<u8>>,
+    total_bytes: &mut u64,
+) -> Result<(), BundleError> {
+    if depth > MAX_TRAVERSAL_DEPTH {
+        return Err(BundleError::new(
+            "bundle_depth_exceeded",
+            format!("bundle directory exceeds maximum depth {MAX_TRAVERSAL_DEPTH}"),
+        ));
+    }
+    for name in read_dir_entries(dir)? {
+        // Never descend into `.git` metadata directories.
+        if name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if prefix.is_empty() && (name == "bundle.yaml" || name == "content.json") {
+            continue;
+        }
+        let is_pack_tmp =
+            skip_pack_tmp && prefix.is_empty() && name.starts_with(".content.json.tmp.");
+        if !is_pack_tmp {
+            validate_payload_path(&rel)?;
+        }
+        match stat_child_at(dir, &name)? {
+            ChildKind::Symlink => {
+                return Err(BundleError::new(
+                    "bundle_symlink_refused",
+                    format!("symbolic link refused in bundle: {rel}"),
+                ));
+            }
+            ChildKind::Other => {
+                return Err(BundleError::new(
+                    "unsafe_bundle_entry",
+                    format!("special file refused in bundle: {rel}"),
+                ));
+            }
+            ChildKind::Dir => {
+                if is_pack_tmp {
+                    return Err(BundleError::new(
+                        "unsafe_bundle_entry",
+                        format!("unexpected directory matching temporary manifest name: {rel}"),
+                    ));
+                }
+                if depth >= MAX_TRAVERSAL_DEPTH {
+                    return Err(BundleError::new(
+                        "bundle_depth_exceeded",
+                        format!(
+                            "bundle directory exceeds maximum depth {MAX_TRAVERSAL_DEPTH}: {rel}"
+                        ),
+                    ));
+                }
+                let child = openat_dir(dir, &name)?;
+                walk_local_payload(
+                    &child,
+                    &rel,
+                    depth + 1,
+                    skip_pack_tmp,
+                    payload_files,
+                    total_bytes,
+                )?;
+            }
+            ChildKind::File => {
+                if is_pack_tmp {
+                    // Ignore leftover regular temporary files from an interrupted `bundle pack`.
+                    continue;
+                }
+                if payload_files.len() >= PAYLOAD_MAX_FILES {
+                    return Err(BundleError::new(
+                        "bundle_payload_too_many_files",
+                        format!("bundle exceeds {PAYLOAD_MAX_FILES} payload files"),
+                    ));
+                }
+                let remaining = PAYLOAD_MAX_BYTES.saturating_sub(*total_bytes);
+                let bytes = read_regular_file_at(dir, &name, &rel, remaining, true)?;
+                *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+                payload_files.insert(rel, bytes);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Generate (or with `check_only: true`, verify) `content.json` for a local
+/// bundle directory and run full ADR 0045 payload verification on `bundle.yaml`,
+/// embedded `engine.yaml` specs, deployments, approvals, and optional evidence.
+///
+/// Pure local data-only authoring operation: never runs repository code or
+/// contacts the network. When `check_only` is true, nothing is written.
+pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, BundleError> {
+    let root_dir = open_root_dir(root)?;
+    let observed_head = observe_local_git_head(&root_dir);
+    let manifest_bytes = read_regular_file_at(
+        &root_dir,
+        "bundle.yaml",
+        "bundle.yaml",
+        BUNDLE_MANIFEST_MAX_BYTES,
+        true,
+    )
+    .map_err(|e| {
+        if e.code == "not_found" {
+            BundleError::new(
+                "bundle_not_found",
+                "no bundle.yaml found in the selected directory",
+            )
+        } else {
+            e
+        }
+    })?;
+
+    let mut payload_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut total_bytes: u64 = 0;
+    walk_local_payload(
+        &root_dir,
+        "",
+        1,
+        !check_only,
+        &mut payload_files,
+        &mut total_bytes,
+    )?;
+
+    let entries: Vec<ContentEntry> = payload_files
+        .iter()
+        .map(|(path, bytes)| ContentEntry {
+            path: path.clone(),
+            bytes: bytes.len() as u64,
+            sha256: sha256_hex(bytes),
+        })
+        .collect();
+    let generated_json = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&entries)
+            .map_err(|e| BundleError::new("invalid_content_manifest", e.to_string()))?
+    );
+    let generated_bytes = generated_json.as_bytes();
+
+    let manifest_preview = std::str::from_utf8(&manifest_bytes)
+        .ok()
+        .and_then(|s| keystone_config::bundle::parse_manifest(s).ok());
+    let attribution_repository = manifest_preview
+        .and_then(|m| m.source)
+        .and_then(|s| s.repository);
+
+    if check_only {
+        let existing_bytes = read_regular_file_at(
+            &root_dir,
+            "content.json",
+            "content.json",
+            BUNDLE_MANIFEST_MAX_BYTES,
+            true,
+        )
+        .map_err(|e| {
+            if e.code == "not_found" {
+                BundleError::new(
+                    "invalid_content_manifest",
+                    "missing content.json beside bundle.yaml (run `keystone bundle pack` to generate it)",
+                )
+            } else {
+                e
+            }
+        })?;
+        let existing_text = std::str::from_utf8(&existing_bytes).map_err(|_| {
+            BundleError::new(
+                "invalid_content_manifest",
+                "content.json must be valid UTF-8",
+            )
+        })?;
+        let existing_entries = parse_content_manifest(existing_text)?;
+        if existing_entries != entries {
+            return Err(BundleError::new(
+                "bundle_content_mismatch",
+                "content.json is out of date with the directory contents (run `keystone bundle pack` to update it)",
+            ));
+        }
+        let verified =
+            verify_bundle_payload(&manifest_bytes, &existing_bytes, &payload_files, |digest| {
+                BundleProvenance::Local {
+                    content_digest: digest,
+                    attribution_repository,
+                    observed_git_head: observed_head,
+                    observed_git_dirty: None,
+                }
+            })?;
+        return Ok(PackedBundle {
+            file_count: payload_files.len(),
+            total_bytes,
+            content_manifest_written: false,
+            verified,
+        });
+    }
+
+    // Verify everything BEFORE writing content.json so invalid bundles never
+    // leave a half-packed manifest behind.
+    let verified =
+        verify_bundle_payload(&manifest_bytes, generated_bytes, &payload_files, |digest| {
+            BundleProvenance::Local {
+                content_digest: digest,
+                attribution_repository,
+                observed_git_head: observed_head,
+                observed_git_dirty: None,
+            }
+        })?;
+
+    // Write content.json strictly through the opened root_dir descriptor
+    // (no path re-resolution, no symlink overwrite, preserve existing file mode).
+    let dest_cstr = CString::new("content.json").expect("valid C string");
+    let mut existing_st: libc::stat = unsafe { std::mem::zeroed() };
+    let preserved_mode: Option<u32> = if unsafe {
+        libc::fstatat(
+            root_dir.as_raw_fd(),
+            dest_cstr.as_ptr(),
+            &mut existing_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        if (existing_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(BundleError::new(
+                "bundle_symlink_refused",
+                "refusing to overwrite non-regular or symlinked content.json",
+            ));
+        }
+        Some(existing_st.st_mode & 0o777)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::NotFound {
+            return Err(BundleError::new(
+                "snapshot_io_error",
+                format!("cannot stat content.json: {err}"),
+            ));
+        }
+        None
+    };
+
+    let tmp_name = format!(".content.json.tmp.{}", ulid::Ulid::new());
+    let tmp_cstr = CString::new(tmp_name.as_str()).expect("valid C string");
+    let create_mode = preserved_mode.unwrap_or(0o644);
+    // SAFETY: `root_dir` is an open directory fd, `tmp_cstr` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            root_dir.as_raw_fd(),
+            tmp_cstr.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            create_mode,
+        )
+    };
+    if fd < 0 {
+        return Err(BundleError::new(
+            "snapshot_io_error",
+            format!("stage content.json: {}", io::Error::last_os_error()),
+        ));
+    }
+    // SAFETY: `fd` is a newly opened descriptor owned by this function.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    if let Some(mode) = preserved_mode {
+        // Restore exact existing mode bypassing process umask.
+        if unsafe { libc::fchmod(file.as_raw_fd(), mode) } != 0 {
+            let err_io = io::Error::last_os_error();
+            drop(file);
+            unsafe {
+                libc::unlinkat(root_dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Err(BundleError::new(
+                "snapshot_io_error",
+                format!("preserve content.json mode: {err_io}"),
+            ));
+        }
+    }
+    if let Err(e) = file
+        .write_all(generated_bytes)
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        unsafe {
+            libc::unlinkat(root_dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+        }
+        return Err(BundleError::new(
+            "snapshot_io_error",
+            format!("write content.json: {e}"),
+        ));
+    }
+    drop(file);
+    // SAFETY: both descriptors are the open `root_dir` fd; both names are NUL-terminated.
+    if unsafe {
+        libc::renameat(
+            root_dir.as_raw_fd(),
+            tmp_cstr.as_ptr(),
+            root_dir.as_raw_fd(),
+            dest_cstr.as_ptr(),
+        )
+    } != 0
+    {
+        let err_io = io::Error::last_os_error();
+        unsafe {
+            libc::unlinkat(root_dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+        }
+        return Err(BundleError::new(
+            "snapshot_io_error",
+            format!("save content.json: {err_io}"),
+        ));
+    }
+    let _ = root_dir.sync_all();
+
+    Ok(PackedBundle {
+        file_count: payload_files.len(),
+        total_bytes,
+        content_manifest_written: true,
+        verified,
+    })
+}
+
 /// Read, bound-check, and verify a local bundle directory under the invoking
 /// user's permissions without following symlinks or reading special files.
 pub fn read_local_bundle(root: &Path) -> Result<(StagedBundle, VerifiedBundle), BundleError> {
@@ -393,75 +722,7 @@ fn read_local_bundle_from_dir(
 
     let mut payload_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut total_bytes: u64 = 0;
-
-    fn walk_payload(
-        dir: &File,
-        prefix: &str,
-        depth: usize,
-        payload_files: &mut BTreeMap<String, Vec<u8>>,
-        total_bytes: &mut u64,
-    ) -> Result<(), BundleError> {
-        if depth > MAX_TRAVERSAL_DEPTH {
-            return Err(BundleError::new(
-                "bundle_depth_exceeded",
-                format!("bundle directory exceeds maximum depth {MAX_TRAVERSAL_DEPTH}"),
-            ));
-        }
-        for name in read_dir_entries(dir)? {
-            // Never descend into `.git` metadata directories.
-            if name.eq_ignore_ascii_case(".git") {
-                continue;
-            }
-            let rel = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if prefix.is_empty() && (name == "bundle.yaml" || name == "content.json") {
-                continue;
-            }
-            validate_payload_path(&rel)?;
-            match stat_child_at(dir, &name)? {
-                ChildKind::Symlink => {
-                    return Err(BundleError::new(
-                        "bundle_symlink_refused",
-                        format!("symbolic link refused in bundle: {rel}"),
-                    ));
-                }
-                ChildKind::Other => {
-                    return Err(BundleError::new(
-                        "unsafe_bundle_entry",
-                        format!("special file refused in bundle: {rel}"),
-                    ));
-                }
-                ChildKind::Dir => {
-                    if depth >= MAX_TRAVERSAL_DEPTH {
-                        return Err(BundleError::new(
-                            "bundle_depth_exceeded",
-                            format!("bundle directory exceeds maximum depth {MAX_TRAVERSAL_DEPTH}: {rel}"),
-                        ));
-                    }
-                    let child = openat_dir(dir, &name)?;
-                    walk_payload(&child, &rel, depth + 1, payload_files, total_bytes)?;
-                }
-                ChildKind::File => {
-                    if payload_files.len() >= PAYLOAD_MAX_FILES {
-                        return Err(BundleError::new(
-                            "bundle_payload_too_many_files",
-                            format!("bundle exceeds {PAYLOAD_MAX_FILES} payload files"),
-                        ));
-                    }
-                    let remaining = PAYLOAD_MAX_BYTES.saturating_sub(*total_bytes);
-                    let bytes = read_regular_file_at(dir, &name, &rel, remaining, true)?;
-                    *total_bytes = total_bytes.saturating_add(bytes.len() as u64);
-                    payload_files.insert(rel, bytes);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    walk_payload(root_dir, "", 1, &mut payload_files, &mut total_bytes)?;
+    walk_local_payload(root_dir, "", 1, false, &mut payload_files, &mut total_bytes)?;
 
     let manifest_preview = std::str::from_utf8(&manifest_bytes)
         .ok()
@@ -495,8 +756,28 @@ fn read_local_bundle_from_dir(
 /// `bundle.yaml` (ADR 0045 §2). Refuses symlinks, special files, hardlinks,
 /// exceeded depth/bundle limits, and duplicate bundle IDs within the registry.
 pub fn scan_local_registry(root: &Path) -> Result<ScannedRegistry, BundleError> {
+    scan_local_registry_at(root, None)
+}
+
+/// Scan a local directory tree, optionally scoped to a safe relative
+/// subdirectory beneath `root` without following symbolic links.
+pub fn scan_local_registry_at(
+    root: &Path,
+    subpath: Option<&str>,
+) -> Result<ScannedRegistry, BundleError> {
     let root_dir = open_root_dir(root)?;
     let observed_git_head = observe_local_git_head(&root_dir);
+    let (scan_dir, initial_prefix) = match subpath.filter(|s| !s.is_empty() && *s != ".") {
+        Some(sub) => {
+            validate_payload_path(sub)?;
+            let mut cur = root_dir;
+            for part in sub.split('/') {
+                cur = openat_dir(&cur, part)?;
+            }
+            (cur, sub.trim_matches('/').to_owned())
+        }
+        None => (root_dir, String::new()),
+    };
     let mut bundles = Vec::new();
     let mut seen_ids: BTreeMap<String, String> = BTreeMap::new();
 
@@ -517,12 +798,18 @@ pub fn scan_local_registry(root: &Path) -> Result<ScannedRegistry, BundleError> 
                     format!("registry exceeds maximum of {MAX_REGISTRY_BUNDLES} bundles"),
                 ));
             }
-            let (_, verified) = read_local_bundle_from_dir(dir, observed_head.clone())?;
             let rel_path = if prefix.is_empty() {
                 ".".to_owned()
             } else {
                 prefix.to_owned()
             };
+            if rel_path != "." && rel_path.split('/').count() > MAX_TRAVERSAL_DEPTH {
+                return Err(BundleError::new(
+                    "registry_depth_exceeded",
+                    format!("bundle directory exceeds depth {MAX_TRAVERSAL_DEPTH}: {rel_path}"),
+                ));
+            }
+            let (_, verified) = read_local_bundle_from_dir(dir, observed_head.clone())?;
             if let Some(prev_path) = seen_ids.insert(verified.manifest.id.clone(), rel_path.clone())
             {
                 return Err(BundleError::new(
@@ -608,8 +895,8 @@ pub fn scan_local_registry(root: &Path) -> Result<ScannedRegistry, BundleError> 
     }
 
     walk_registry(
-        &root_dir,
-        "",
+        &scan_dir,
+        &initial_prefix,
         0,
         &observed_git_head,
         &mut bundles,
@@ -1028,6 +1315,7 @@ struct GitTreeObject {
 fn fetch_commit_objects(
     url: &str,
     commit: &str,
+    subpath: Option<&str>,
     policy: &GitFetchPolicy,
 ) -> Result<(BareTempRepo, Vec<GitTreeObject>), BundleError> {
     let transport = validate_git_url(url)?;
@@ -1083,13 +1371,45 @@ fn fetch_commit_objects(
         ));
     }
 
-    let ls_args = vec![
+    let scoped = subpath.filter(|s| !s.is_empty() && *s != ".");
+    if let Some(sub) = scoped {
+        validate_payload_path(sub)?;
+        let tree_spec = format!("{commit}:{sub}");
+        let tree_type_args = vec!["cat-file".to_owned(), "-t".to_owned(), tree_spec];
+        let tree_type = run_git_bounded(
+            isolated_git_cmd(&git_bin, None, &tree_type_args),
+            Some(&repo.path),
+            64,
+        )
+        .map_err(|e| {
+            if matches!(e.code, "git_timeout" | "git_unavailable") {
+                e
+            } else {
+                BundleError::new(
+                    "bundle_not_found",
+                    format!("subpath {sub} not found in Git commit {commit}"),
+                )
+            }
+        })?;
+        if std::str::from_utf8(&tree_type).map(str::trim) != Ok("tree") {
+            return Err(BundleError::new(
+                "bundle_not_found",
+                format!("subpath {sub} is not a directory in Git commit {commit}"),
+            ));
+        }
+    }
+
+    let mut ls_args = vec![
         "ls-tree".to_owned(),
         "-r".to_owned(),
         "-l".to_owned(),
         "-z".to_owned(),
         commit.to_owned(),
     ];
+    if let Some(sub) = scoped {
+        ls_args.push("--".to_owned());
+        ls_args.push(sub.to_owned());
+    }
     let raw = run_git_bounded(
         isolated_git_cmd(&git_bin, None, &ls_args),
         Some(&repo.path),
@@ -1333,7 +1653,8 @@ pub fn read_git_bundle_at_commit(
     policy: &GitFetchPolicy,
 ) -> Result<(StagedBundle, VerifiedBundle), BundleError> {
     let git_bin = trusted_git_binary(policy);
-    let (repo, objects) = fetch_commit_objects(url, pinned_commit, policy)?;
+    let scoped = (!subdir.is_empty() && subdir != ".").then_some(subdir);
+    let (repo, objects) = fetch_commit_objects(url, pinned_commit, scoped, policy)?;
     extract_git_bundle_from_objects(&git_bin, &repo.path, url, pinned_commit, subdir, &objects)
 }
 
@@ -1344,10 +1665,25 @@ pub fn scan_git_registry(
     reference: Option<&str>,
     policy: &GitFetchPolicy,
 ) -> Result<ScannedRegistry, BundleError> {
+    scan_git_registry_at(url, reference, None, policy)
+}
+
+/// Scan a Git repository at a resolved (or pinned) commit, optionally scoped
+/// to a safe relative subdirectory `subpath`, without checking out a working tree.
+pub fn scan_git_registry_at(
+    url: &str,
+    reference: Option<&str>,
+    subpath: Option<&str>,
+    policy: &GitFetchPolicy,
+) -> Result<ScannedRegistry, BundleError> {
+    let scoped = subpath.filter(|s| !s.is_empty() && *s != ".");
+    if let Some(sub) = scoped {
+        validate_payload_path(sub)?;
+    }
     let commit = resolve_git_commit(url, reference, policy)?;
     let git_bin = trusted_git_binary(policy);
-    let (repo, objects) = fetch_commit_objects(url, &commit, policy)?;
-    scan_git_objects(&git_bin, &repo.path, url, &commit, &objects)
+    let (repo, objects) = fetch_commit_objects(url, &commit, scoped, policy)?;
+    scan_git_objects(&git_bin, &repo.path, url, &commit, scoped, &objects)
 }
 
 fn scan_git_objects(
@@ -1355,31 +1691,44 @@ fn scan_git_objects(
     repo_dir: &Path,
     url: &str,
     commit: &str,
+    subpath: Option<&str>,
     objects: &[GitTreeObject],
 ) -> Result<ScannedRegistry, BundleError> {
+    let prefix = match subpath.filter(|s| !s.is_empty() && *s != ".") {
+        Some(sub) => format!("{}/", sub.trim_matches('/')),
+        None => String::new(),
+    };
     let mut bundle_dirs: Vec<String> = Vec::new();
     for obj in objects {
-        let depth = obj.path.split('/').count();
-        if depth > MAX_TRAVERSAL_DEPTH + 1 {
-            return Err(BundleError::new(
-                "registry_depth_exceeded",
-                format!(
-                    "Git registry contains path exceeding traversal depth {MAX_TRAVERSAL_DEPTH}: {}",
-                    obj.path
-                ),
-            ));
-        }
-        if obj.path == "bundle.yaml" {
-            bundle_dirs.push(String::new());
-        } else if let Some(dir) = obj.path.strip_suffix("/bundle.yaml") {
-            let dir_depth = dir.split('/').count();
-            if dir_depth > MAX_TRAVERSAL_DEPTH {
+        let rel = if prefix.is_empty() {
+            obj.path.as_str()
+        } else if let Some(stripped) = obj.path.strip_prefix(&prefix) {
+            stripped
+        } else {
+            continue;
+        };
+        if rel == "bundle.yaml" {
+            let full_dir = prefix.trim_end_matches('/').to_owned();
+            if !full_dir.is_empty() && full_dir.split('/').count() > MAX_TRAVERSAL_DEPTH {
                 return Err(BundleError::new(
                     "registry_depth_exceeded",
-                    format!("bundle directory exceeds depth {MAX_TRAVERSAL_DEPTH}: {dir}"),
+                    format!("bundle directory exceeds depth {MAX_TRAVERSAL_DEPTH}: {full_dir}"),
                 ));
             }
-            bundle_dirs.push(dir.to_owned());
+            bundle_dirs.push(full_dir);
+        } else if let Some(dir) = rel.strip_suffix("/bundle.yaml") {
+            let full_dir = if prefix.is_empty() {
+                dir.to_owned()
+            } else {
+                format!("{prefix}{dir}")
+            };
+            if full_dir.split('/').count() > MAX_TRAVERSAL_DEPTH {
+                return Err(BundleError::new(
+                    "registry_depth_exceeded",
+                    format!("bundle directory exceeds depth {MAX_TRAVERSAL_DEPTH}: {full_dir}"),
+                ));
+            }
+            bundle_dirs.push(full_dir);
         }
     }
     bundle_dirs.sort();
@@ -1393,6 +1742,30 @@ fn scan_git_objects(
             .any(|parent| parent.is_empty() || dir.starts_with(&format!("{parent}/")));
         if !nested_under_existing {
             top_bundle_dirs.push(dir);
+        }
+    }
+    // Enforce subtree traversal depth on non-bundle objects; objects inside a
+    // discovered bundle root are depth-checked relative to that bundle root
+    // during extraction (matching local registry discovery semantics).
+    for obj in objects {
+        let rel = if prefix.is_empty() {
+            obj.path.as_str()
+        } else if let Some(stripped) = obj.path.strip_prefix(&prefix) {
+            stripped
+        } else {
+            continue;
+        };
+        let inside_bundle = top_bundle_dirs
+            .iter()
+            .any(|dir| dir.is_empty() || obj.path.starts_with(&format!("{dir}/")));
+        if !inside_bundle && rel.split('/').count() > MAX_TRAVERSAL_DEPTH + 1 {
+            return Err(BundleError::new(
+                "registry_depth_exceeded",
+                format!(
+                    "Git registry contains path exceeding traversal depth {MAX_TRAVERSAL_DEPTH}: {}",
+                    obj.path
+                ),
+            ));
         }
     }
     if top_bundle_dirs.len() > MAX_REGISTRY_BUNDLES {
@@ -2057,6 +2430,7 @@ mod git_and_ip_unit_tests {
             &bare,
             "https://example.org/recipes.git",
             &commit,
+            None,
             &objects,
         )
         .unwrap();
@@ -2068,5 +2442,31 @@ mod git_and_ip_unit_tests {
             !bare.join("recipes").exists(),
             "must never check out a working tree"
         );
+
+        // Scoped scan under `recipes` also preserves full repo-relative paths.
+        let scoped = scan_git_objects(
+            &git_bin,
+            &bare,
+            "https://example.org/recipes.git",
+            &commit,
+            Some("recipes"),
+            &objects,
+        )
+        .unwrap();
+        assert_eq!(scoped.bundles.len(), 1);
+        assert_eq!(scoped.bundles[0].id, "example/small");
+        assert_eq!(scoped.bundles[0].relative_path, "recipes/small");
+
+        // Local scoped registry scan ignores unrelated symlinks and depth > 8
+        // directories outside the requested subpath.
+        let deep = work.join("comparisons/a/b/c/d/e/f/g/h/i");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("deep.json"), b"{}").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("deep.json", work.join("comparisons/link")).unwrap();
+        assert!(scan_local_registry(&work).is_err());
+        let local_scoped = scan_local_registry_at(&work, Some("recipes")).unwrap();
+        assert_eq!(local_scoped.bundles.len(), 1);
+        assert_eq!(local_scoped.bundles[0].id, "example/small");
     }
 }

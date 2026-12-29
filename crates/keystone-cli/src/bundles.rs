@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use keystone_agent::bundles::{
-    read_local_bundle, read_local_bundle_at_subpath, scan_local_registry, summarize_scanned_bundle,
-    StagedBundle,
+    pack_local_bundle, read_local_bundle, read_local_bundle_at_subpath, scan_local_registry_at,
+    summarize_scanned_bundle, StagedBundle,
 };
 use keystone_config::bundle::{
     parse_bundle_selector, validate_bundle_id, validate_git_ref, validate_git_url,
-    validate_registry_name, BundleError, BundleProvenance, BundleSelector,
+    validate_payload_path, validate_registry_name, BundleError, BundleProvenance, BundleSelector,
 };
 use keystone_config::engine_install::normalize_confirmation_digest;
 use keystone_store::bundles::{
@@ -35,6 +35,8 @@ const MAX_LOCAL_REGISTRIES_BYTES: usize = 256 * 1024;
 struct LocalRegistryRoots {
     schema_version: u32,
     roots: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    subpaths: BTreeMap<String, String>,
 }
 
 fn read_local_registry_roots(state_dir: &Path) -> Result<LocalRegistryRoots, StructuredError> {
@@ -49,6 +51,7 @@ fn read_local_registry_roots(state_dir: &Path) -> Result<LocalRegistryRoots, Str
             return Ok(LocalRegistryRoots {
                 schema_version: 1,
                 roots: BTreeMap::new(),
+                subpaths: BTreeMap::new(),
             });
         }
         Err(e) => {
@@ -165,31 +168,62 @@ pub fn save_local_registry_root(
     name: &str,
     canonical_dir: &Path,
 ) -> Result<(), StructuredError> {
+    save_local_registry_root_with_subpath(state_dir, name, canonical_dir, None)
+}
+
+/// Record a client-local directory root and optional scoped subpath.
+pub fn save_local_registry_root_with_subpath(
+    state_dir: &Path,
+    name: &str,
+    canonical_dir: &Path,
+    subpath: Option<&str>,
+) -> Result<(), StructuredError> {
     let mut table = read_local_registry_roots(state_dir)?;
     table.roots.insert(
         name.to_owned(),
         canonical_dir.to_string_lossy().into_owned(),
     );
+    match subpath.filter(|s| !s.is_empty() && *s != ".") {
+        Some(sub) => {
+            table.subpaths.insert(name.to_owned(), sub.to_owned());
+        }
+        None => {
+            table.subpaths.remove(name);
+        }
+    }
     write_local_registry_roots(state_dir, &table)
 }
 
 /// Look up a previously recorded client-local directory root for `name`.
 pub fn load_local_registry_root(state_dir: &Path, name: &str) -> Result<PathBuf, StructuredError> {
+    let (root, _) = load_local_registry_entry(state_dir, name)?;
+    Ok(root)
+}
+
+/// Look up both the recorded local root and optional scoped subpath for `name`.
+pub fn load_local_registry_entry(
+    state_dir: &Path,
+    name: &str,
+) -> Result<(PathBuf, Option<String>), StructuredError> {
     let table = read_local_registry_roots(state_dir)?;
-    table.roots.get(name).map(PathBuf::from).ok_or_else(|| {
+    let root = table.roots.get(name).map(PathBuf::from).ok_or_else(|| {
         err(
             "local_source_not_configured",
             format!(
                 "Local registry {name} has no local directory configured on this client; never trusting server-supplied paths. Re-add it from this machine with `keystone registry add <DIR> --name {name}`."
             ),
         )
-    })
+    })?;
+    let subpath = table.subpaths.get(name).cloned();
+    Ok((root, subpath))
 }
 
 /// Remove a client-local directory root when its registry is removed.
 pub fn remove_local_registry_root(state_dir: &Path, name: &str) {
     if let Ok(mut table) = read_local_registry_roots(state_dir) {
-        if table.roots.remove(name).is_some() {
+        let removed_root = table.roots.remove(name).is_some();
+        let removed_sub = table.subpaths.remove(name).is_some();
+        if removed_root || removed_sub {
             let _ = write_local_registry_roots(state_dir, &table);
         }
     }
@@ -213,7 +247,7 @@ fn from_bundle_err(e: BundleError) -> StructuredError {
     err(e.code, e.message)
 }
 
-fn encode_segment(value: &str) -> String {
+pub(crate) fn encode_segment(value: &str) -> String {
     use std::fmt::Write;
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
@@ -239,11 +273,14 @@ pub fn is_bundle_or_registry_command(command: &Command) -> bool {
             | Command::BundlePlan { .. }
             | Command::BundleDeploy { .. }
             | Command::BundleRemove { .. }
+            | Command::BundlePack { .. }
+            | Command::BundleSetup { .. }
     )
 }
 
 fn scanned_to_snapshot(
     scanned: &keystone_agent::bundles::ScannedRegistry,
+    subpath: Option<String>,
 ) -> RegistryDiscoverySnapshot {
     let bundles = scanned
         .bundles
@@ -278,6 +315,7 @@ fn scanned_to_snapshot(
         .collect();
     RegistryDiscoverySnapshot {
         schema_version: 1,
+        subpath,
         bundles,
     }
 }
@@ -318,19 +356,171 @@ fn staged_upload_json(staged: &StagedBundle, registry_name: Option<&str>, replac
     })
 }
 
+pub(crate) async fn import_bundle_selector(
+    api: &RoleClient,
+    state_dir: &Path,
+    parsed: &BundleSelector,
+    replace: bool,
+) -> Result<Value, StructuredError> {
+    match parsed {
+        BundleSelector::LocalPath(dir) => {
+            let (staged, _) = read_local_bundle(dir).map_err(from_bundle_err)?;
+            api.request(
+                Method::POST,
+                "/bundles",
+                Some(staged_upload_json(&staged, None, replace)),
+            )
+            .await
+        }
+        BundleSelector::Git {
+            url,
+            reference,
+            path,
+        } => {
+            api.request(
+                Method::POST,
+                "/bundles",
+                Some(json!({
+                    "git": {
+                        "url": url,
+                        "ref": reference,
+                        "path": path,
+                    },
+                    "replace": replace,
+                })),
+            )
+            .await
+        }
+        BundleSelector::Registry {
+            registry,
+            bundle_id,
+        } => {
+            let regs = api.request(Method::GET, "/registries", None).await?;
+            let found = regs["registries"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["name"] == registry.as_str()));
+            let Some(reg) = found else {
+                return Err(err("not_found", format!("Registry {registry} not found")));
+            };
+            if reg["kind"] == "local" {
+                let local_root = load_local_registry_root(state_dir, registry)?;
+                let entry = reg["bundles"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|b| b["id"] == bundle_id.as_str()))
+                    .ok_or_else(|| {
+                        err(
+                            "bundle_not_found",
+                            format!("Bundle {bundle_id} not found in registry {registry}"),
+                        )
+                    })?;
+                let rel = entry["path"].as_str().unwrap_or(".");
+                // Always reread local source bytes at import time under invoking user's permissions.
+                let (staged, _) =
+                    read_local_bundle_at_subpath(&local_root, rel).map_err(from_bundle_err)?;
+                api.request(
+                    Method::POST,
+                    "/bundles",
+                    Some(staged_upload_json(&staged, Some(registry), replace)),
+                )
+                .await
+            } else {
+                api.request(
+                    Method::POST,
+                    "/bundles",
+                    Some(json!({
+                        "registry": {
+                            "name": registry,
+                            "bundle_id": bundle_id,
+                        },
+                        "replace": replace,
+                    })),
+                )
+                .await
+            }
+        }
+    }
+}
+
 pub async fn execute(
     command: &Command,
     config: Option<&Path>,
     state_dir: &Path,
 ) -> Result<Value, StructuredError> {
+    // Pure local authoring command: requires no running Keystone role.
+    if let Command::BundlePack { path, check } = command {
+        let packed = pack_local_bundle(path, *check).map_err(from_bundle_err)?;
+        let variants: Vec<Value> = packed
+            .verified
+            .lock
+            .variants
+            .iter()
+            .map(|v| {
+                json!({
+                    "id": v.id,
+                    "management": v.management,
+                    "derived_approvals": v.derived_approvals,
+                    "approval_mismatches": v.approval_mismatches,
+                    "approval_mismatches_empty": v.approval_mismatches.is_empty(),
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "bundle_id": packed.verified.manifest.id,
+            "publisher_claim": packed.verified.manifest.publisher,
+            "bundle_digest": packed.verified.lock.bundle_digest,
+            "manifest_sha256": packed.verified.lock.manifest_sha256,
+            "content_manifest_sha256": packed.verified.lock.content_manifest_sha256,
+            "files": packed.file_count,
+            "total_bytes": packed.total_bytes,
+            "written": packed.content_manifest_written,
+            "checked": *check,
+            "variants": variants,
+        }));
+    }
+    if let Command::BundleSetup {
+        selector,
+        reference,
+        path,
+        host,
+        variant,
+        engine,
+        name,
+        replace,
+        activate,
+        wait,
+    } = command
+    {
+        let opts = crate::bundle_setup::SetupOptions {
+            selector,
+            reference: reference.as_deref(),
+            path: path.as_deref(),
+            host: host.as_deref(),
+            variant: variant.as_deref(),
+            engine: engine.as_deref(),
+            name: name.as_deref(),
+            replace: *replace,
+            activate: *activate,
+            wait: *wait,
+        };
+        return crate::bundle_setup::execute(&opts, config, state_dir).await;
+    }
+
     let api = RoleClient::with_timeout(state_dir, config, Duration::from_secs(120))?;
     match command {
         Command::RegistryAdd {
             source,
             name,
             reference,
+            path,
         } => {
             validate_registry_name(name).map_err(from_bundle_err)?;
+            let subpath = path
+                .as_deref()
+                .filter(|p| !p.is_empty() && *p != ".")
+                .map(ToOwned::to_owned);
+            if let Some(ref sub) = subpath {
+                validate_payload_path(sub).map_err(from_bundle_err)?;
+            }
             let is_url = source.contains("://")
                 || source.to_ascii_lowercase().starts_with("file:")
                 || source.to_ascii_lowercase().starts_with("ext:")
@@ -340,17 +530,18 @@ pub async fn execute(
                 if let Some(r) = reference {
                     validate_git_ref(r).map_err(from_bundle_err)?;
                 }
-                api.request(
-                    Method::POST,
-                    "/registries",
-                    Some(json!({
-                        "name": name,
-                        "kind": "git",
-                        "source": source,
-                        "ref": reference,
-                    })),
-                )
-                .await
+                let mut body = json!({
+                    "name": name,
+                    "kind": "git",
+                    "source": source,
+                    "ref": reference,
+                });
+                // Omit `path` when unset for wire compatibility with older
+                // `deny_unknown_fields` management servers.
+                if let Some(ref sub) = subpath {
+                    body["path"] = json!(sub);
+                }
+                api.request(Method::POST, "/registries", Some(body)).await
             } else {
                 if reference.is_some() {
                     return Err(err(
@@ -358,11 +549,12 @@ pub async fn execute(
                         "--ref is only valid for Git registries",
                     ));
                 }
-                let path = Path::new(source);
-                let canonical = std::fs::canonicalize(path)
+                let root_path = Path::new(source);
+                let canonical = std::fs::canonicalize(root_path)
                     .map_err(|e| err("local_source_unreadable", format!("{source}: {e}")))?;
-                let scanned = scan_local_registry(&canonical).map_err(from_bundle_err)?;
-                let snapshot = scanned_to_snapshot(&scanned);
+                let scanned = scan_local_registry_at(&canonical, subpath.as_deref())
+                    .map_err(from_bundle_err)?;
+                let snapshot = scanned_to_snapshot(&scanned, subpath.clone());
                 let result = api
                     .request(
                         Method::POST,
@@ -377,7 +569,12 @@ pub async fn execute(
                         })),
                     )
                     .await?;
-                save_local_registry_root(state_dir, name, &canonical)?;
+                save_local_registry_root_with_subpath(
+                    state_dir,
+                    name,
+                    &canonical,
+                    subpath.as_deref(),
+                )?;
                 Ok(result)
             }
         }
@@ -392,9 +589,10 @@ pub async fn execute(
             };
             let seg = encode_segment(name);
             if reg["kind"] == "local" {
-                let local_root = load_local_registry_root(state_dir, name)?;
-                let scanned = scan_local_registry(&local_root).map_err(from_bundle_err)?;
-                let snapshot = scanned_to_snapshot(&scanned);
+                let (local_root, client_subpath) = load_local_registry_entry(state_dir, name)?;
+                let scanned = scan_local_registry_at(&local_root, client_subpath.as_deref())
+                    .map_err(from_bundle_err)?;
+                let snapshot = scanned_to_snapshot(&scanned, client_subpath);
                 api.request(
                     Method::POST,
                     &format!("/registries/{seg}/refresh"),
@@ -463,83 +661,7 @@ pub async fn execute(
         } => {
             let parsed = parse_bundle_selector(selector, reference.as_deref(), path.as_deref())
                 .map_err(from_bundle_err)?;
-            match parsed {
-                BundleSelector::LocalPath(dir) => {
-                    let (staged, _) = read_local_bundle(&dir).map_err(from_bundle_err)?;
-                    api.request(
-                        Method::POST,
-                        "/bundles",
-                        Some(staged_upload_json(&staged, None, *replace)),
-                    )
-                    .await
-                }
-                BundleSelector::Git {
-                    url,
-                    reference,
-                    path,
-                } => {
-                    api.request(
-                        Method::POST,
-                        "/bundles",
-                        Some(json!({
-                            "git": {
-                                "url": url,
-                                "ref": reference,
-                                "path": path,
-                            },
-                            "replace": replace,
-                        })),
-                    )
-                    .await
-                }
-                BundleSelector::Registry {
-                    registry,
-                    bundle_id,
-                } => {
-                    let regs = api.request(Method::GET, "/registries", None).await?;
-                    let found = regs["registries"]
-                        .as_array()
-                        .and_then(|arr| arr.iter().find(|r| r["name"] == registry.as_str()));
-                    let Some(reg) = found else {
-                        return Err(err("not_found", format!("Registry {registry} not found")));
-                    };
-                    if reg["kind"] == "local" {
-                        let local_root = load_local_registry_root(state_dir, &registry)?;
-                        let entry = reg["bundles"]
-                            .as_array()
-                            .and_then(|arr| arr.iter().find(|b| b["id"] == bundle_id.as_str()))
-                            .ok_or_else(|| {
-                                err(
-                                    "bundle_not_found",
-                                    format!("Bundle {bundle_id} not found in registry {registry}"),
-                                )
-                            })?;
-                        let rel = entry["path"].as_str().unwrap_or(".");
-                        // Always reread local source bytes at import time under invoking user's permissions.
-                        let (staged, _) = read_local_bundle_at_subpath(&local_root, rel)
-                            .map_err(from_bundle_err)?;
-                        api.request(
-                            Method::POST,
-                            "/bundles",
-                            Some(staged_upload_json(&staged, Some(&registry), *replace)),
-                        )
-                        .await
-                    } else {
-                        api.request(
-                            Method::POST,
-                            "/bundles",
-                            Some(json!({
-                                "registry": {
-                                    "name": registry,
-                                    "bundle_id": bundle_id,
-                                },
-                                "replace": replace,
-                            })),
-                        )
-                        .await
-                    }
-                }
-            }
+            import_bundle_selector(&api, state_dir, &parsed, *replace).await
         }
         Command::BundlePlan {
             bundle_id,
@@ -695,6 +817,9 @@ pub fn render(command: &Command, value: &Value) -> String {
                     "Bundles",
                     r["bundle_count"].as_u64().unwrap_or(0).to_string(),
                 );
+            if let Some(sub) = r["path"].as_str() {
+                d = d.row("Path", terminal_text(sub).into_owned());
+            }
             if let Some(pin) = r["pinned_commit"].as_str() {
                 d = d.row("Pinned commit", terminal_text(pin).into_owned());
             }
@@ -972,14 +1097,7 @@ pub fn render(command: &Command, value: &Value) -> String {
                 "Revision",
                 value["revision"].as_i64().unwrap_or(0).to_string(),
             )
-            .row(
-                "Activated",
-                if value["activated"].as_bool().unwrap_or(false) {
-                    "yes"
-                } else {
-                    "no (stopped)"
-                },
-            )
+            .row("Activated", render_activated_state(value))
             .render(),
         Command::BundleRemove { .. } => Detail::new("Imported bundle removed")
             .row(
@@ -991,7 +1109,117 @@ pub fn render(command: &Command, value: &Value) -> String {
                 terminal_text(value["note"].as_str().unwrap_or("-")).into_owned(),
             )
             .render(),
+        Command::BundlePack { check, .. } => {
+            let mut d = Detail::new(if *check {
+                "Bundle verified (content.json up to date)"
+            } else {
+                "Bundle packed (content.json written and verified)"
+            })
+            .row(
+                "Bundle",
+                terminal_text(value["bundle_id"].as_str().unwrap_or("-")).into_owned(),
+            )
+            .row(
+                "Publisher claim",
+                terminal_text(value["publisher_claim"].as_str().unwrap_or("-")).into_owned(),
+            )
+            .row(
+                "Bundle digest",
+                terminal_text(value["bundle_digest"].as_str().unwrap_or("-")).into_owned(),
+            )
+            .row(
+                "Payload files",
+                format!(
+                    "{} ({} bytes)",
+                    value["files"].as_u64().unwrap_or(0),
+                    value["total_bytes"].as_u64().unwrap_or(0)
+                ),
+            );
+            let mismatches: Vec<String> = value["variants"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["approval_mismatches_empty"].as_bool() == Some(false))
+                .filter_map(|v| v["id"].as_str().map(ToOwned::to_owned))
+                .collect();
+            if !mismatches.is_empty() {
+                d = d.row(
+                    "Approval mismatch",
+                    format!(
+                        "variants have undeclared approvals: {} (update approvals_requested in bundle.yaml)",
+                        mismatches.join(", ")
+                    ),
+                );
+            }
+            d.render()
+        }
+        Command::BundleSetup { .. } => {
+            if value["status"].as_str() == Some("awaiting_host_registration") {
+                Detail::new("Engine installed; register on target host to continue")
+                    .row(
+                        "Bundle",
+                        terminal_text(value["bundle_id"].as_str().unwrap_or("-")).into_owned(),
+                    )
+                    .row(
+                        "Host",
+                        terminal_text(value["host"].as_str().unwrap_or("-")).into_owned(),
+                    )
+                    .row(
+                        "Installed path",
+                        terminal_text(value["installed_path"].as_str().unwrap_or("-")).into_owned(),
+                    )
+                    .row(
+                        "Next",
+                        terminal_text(value["registration_command"].as_str().unwrap_or("-"))
+                            .into_owned(),
+                    )
+                    .render()
+            } else {
+                Detail::new("Deployment created from bundle")
+                    .row(
+                        "Bundle",
+                        terminal_text(value["bundle_id"].as_str().unwrap_or("-")).into_owned(),
+                    )
+                    .row(
+                        "Variant",
+                        terminal_text(value["variant"].as_str().unwrap_or("-")).into_owned(),
+                    )
+                    .row(
+                        "Host",
+                        terminal_text(value["host"].as_str().unwrap_or("-")).into_owned(),
+                    )
+                    .row(
+                        "Engine",
+                        terminal_text(value["engine"].as_str().unwrap_or("-")).into_owned(),
+                    )
+                    .row(
+                        "Deployment ID",
+                        terminal_text(value["deployment_id"].as_str().unwrap_or("-")).into_owned(),
+                    )
+                    .row(
+                        "Revision",
+                        value["revision"].as_i64().unwrap_or(0).to_string(),
+                    )
+                    .row("Activated", render_activated_state(value))
+                    .render()
+            }
+        }
         _ => serde_json::to_string_pretty(value).unwrap_or_default(),
+    }
+}
+
+fn render_activated_state(value: &Value) -> String {
+    if value["activated"].as_bool().unwrap_or(false) {
+        if let Some(state) = value
+            .pointer("/deployment/observed_state")
+            .and_then(Value::as_str)
+        {
+            format!("yes ({})", terminal_text(state))
+        } else {
+            "yes".to_owned()
+        }
+    } else {
+        "no (stopped)".to_owned()
     }
 }
 

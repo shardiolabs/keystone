@@ -22,7 +22,9 @@ keystone engine install --file engine.yaml --host HOST --format json
 ```
 
 [Walk through an installation](#walk-through-an-installation) shows each step
-with its output.
+with its output. When installing an engine shipped inside a model bundle, see
+[Model bundles and registries](deploy.md#model-bundles-and-registries) for
+`keystone bundle setup` and `keystone engine install --bundle`.
 
 The plan shows the operation ID and digest, destination, origins, commands,
 patches, limits and unknown downloads or hashes. Preview runs no engine code,

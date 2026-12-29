@@ -104,6 +104,8 @@ pub struct DiscoveredVariantSummary {
 #[serde(deny_unknown_fields)]
 pub struct RegistryDiscoverySnapshot {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subpath: Option<String>,
     pub bundles: Vec<DiscoveredBundleSummary>,
 }
 
@@ -626,6 +628,7 @@ mod tests {
             observed_dirty: None,
             snapshot: RegistryDiscoverySnapshot {
                 schema_version: 1,
+                subpath: None,
                 bundles: vec![
                     sample_bundle("example/a", "sha256:111"),
                     sample_bundle("example/b", "sha256:222"),
@@ -657,6 +660,7 @@ mod tests {
 
         let new_snap = RegistryDiscoverySnapshot {
             schema_version: 1,
+            subpath: None,
             bundles: vec![
                 sample_bundle("example/a", "sha256:999"),
                 sample_bundle("example/c", "sha256:333"),

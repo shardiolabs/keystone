@@ -31,6 +31,7 @@ export interface RegistryView {
   name: string;
   kind: 'git' | 'local';
   source: string;
+  path?: string | null;
   unsigned: boolean;
   requested_ref: string | null;
   pinned_commit: string | null;
@@ -412,15 +413,22 @@ export async function addGitRegistry(input: {
   name: string;
   source: string;
   ref?: string;
+  path?: string;
 }): Promise<RegistryView> {
+  const body: Record<string, unknown> = {
+    name: input.name,
+    kind: 'git',
+    source: input.source,
+    ref: input.ref && input.ref.trim() !== '' ? input.ref.trim() : null,
+  };
+  // Omit `path` when unset (or `.`) so older management servers that deny unknown fields stay compatible.
+  const trimmedPath = input.path?.trim() ?? '';
+  if (trimmedPath !== '' && trimmedPath !== '.') {
+    body.path = trimmedPath;
+  }
   const res = await request<{ registry: RegistryView }>(REGISTRIES.add, {
     method: 'POST',
-    body: {
-      name: input.name,
-      kind: 'git',
-      source: input.source,
-      ref: input.ref && input.ref.trim() !== '' ? input.ref.trim() : null,
-    },
+    body,
   });
   return res.registry;
 }

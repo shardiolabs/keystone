@@ -683,10 +683,47 @@ impl StructuredError {
         }
         match code {
             "preflight_unavailable" => ExitCode::PREFLIGHT_UNAVAILABLE,
-            "internal" | "management_unavailable" | "operation_failed" => ExitCode::INTERNAL,
-            "invalid_config" | "command_rejected" | "not_found" | "deployment_already_running" => {
-                ExitCode::INVALID_CONFIG
-            }
+            "internal"
+            | "management_unavailable"
+            | "operation_failed"
+            | "deployment_fetch_failed"
+            | "remote_origin_unresolved"
+            | "engine_install_failed"
+            | "completion_record_unavailable"
+            | "snapshot_io_error" => ExitCode::INTERNAL,
+            "invalid_config"
+            | "command_rejected"
+            | "not_found"
+            | "deployment_already_running"
+            | "confirmation_required"
+            | "deployment_sha256_mismatch"
+            | "deployment_url_redirect_refused"
+            | "disallowed_remote_origin"
+            | "bundle_outside_keystone"
+            | "bundle_not_found"
+            | "bundle_already_imported"
+            | "bundle_symlink_refused"
+            | "unsafe_bundle_entry"
+            | "unsafe_bundle_path"
+            | "bundle_depth_exceeded"
+            | "bundle_payload_too_many_files"
+            | "bundle_payload_too_large"
+            | "bundle_manifest_too_large"
+            | "invalid_bundle_engine_spec"
+            | "invalid_bundle_deployment"
+            | "invalid_bundle_evidence"
+            | "invalid_git_url"
+            | "invalid_git_ref"
+            | "invalid_registry_name"
+            | "registry_duplicate_bundle_id"
+            | "registry_depth_exceeded"
+            | "registry_limit_exceeded"
+            | "local_source_unreadable"
+            | "local_source_not_configured"
+            | "variant_not_found"
+            | "bundle_content_mismatch"
+            | "invalid_content_manifest"
+            | "invalid_bundle" => ExitCode::INVALID_CONFIG,
             "inference_key_name_invalid"
             | "inference_key_name_in_use"
             | "inference_key_not_found"
@@ -739,7 +776,7 @@ impl StructuredError {
             "profile_in_use" => ExitCode::PROFILE_IN_USE,
             "publish_rejected" => ExitCode::PUBLISH_REJECTED,
             "agent_unreachable" => ExitCode::AGENT_UNREACHABLE,
-            "not_interactive" => ExitCode::NOT_INTERACTIVE,
+            "not_interactive" | "interactive_terminal_required" => ExitCode::NOT_INTERACTIVE,
             "profile_not_published" => ExitCode::PROFILE_NOT_PUBLISHED,
             "still_stopping" => ExitCode::STILL_STOPPING,
             "startup_held"
