@@ -1030,7 +1030,10 @@ async fn status_shows_the_version_after_the_session_ends() {
         .unwrap();
     assert_eq!(record.binary_version, BINARY_VERSION);
     assert_eq!(record.compatibility, "supported");
-    assert_eq!(record.capabilities.len(), capabilities::CATALOGUE.len());
+    assert_eq!(
+        record.capabilities.len(),
+        capabilities::agent_capabilities().len()
+    );
     // Offline, the recorded declaration still answers what the host supports.
     assert!(h
         .sessions

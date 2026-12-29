@@ -382,18 +382,22 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (SHARDIOKV_ZERO_V1, Direction::ServerToHost),
 ];
 
-/// What this build's agent declares: every feature it implements.
+/// Whether this build's runtime implements `capability`.
 ///
-/// ADR 0060 / ADR 0059 A3: `cache_profile_v1` and `shardiokv_zero_v1` stay out
-/// of `agent_capabilities()` until Slice 2 runtime execution lands so this
-/// build never advertises capabilities it cannot execute.
+/// ADR 0060 / ADR 0059 A3: `cache_profile_v1` and `shardiokv_zero_v1` are
+/// staged in [`CATALOGUE`] ahead of Slice 2 runtime execution so command gating
+/// and `is_gate_refusal` already know them, while agents do not advertise them
+/// and current-version hosts are not flagged as missing them until Slice 2 lands.
+pub fn is_implemented(capability: &str) -> bool {
+    keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED
+        || !matches!(capability, CACHE_PROFILE_V1 | SHARDIOKV_ZERO_V1)
+}
+
+/// What this build's agent declares: every feature it implements.
 pub fn agent_capabilities() -> Vec<String> {
     CATALOGUE
         .iter()
-        .filter(|(name, _)| {
-            keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED
-                || !matches!(*name, CACHE_PROFILE_V1 | SHARDIOKV_ZERO_V1)
-        })
+        .filter(|(name, _)| is_implemented(name))
         .map(|(name, _)| (*name).to_owned())
         .collect()
 }
