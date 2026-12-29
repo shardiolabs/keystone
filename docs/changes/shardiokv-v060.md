@@ -26,7 +26,9 @@ multi-host peer KV pooling, and the unified `shardiokv` binary.
   non-durable explicit `l2_dir` spills and removes it from the persisted
   `EffectiveDeployment` trusted base (surviving controller and agent restarts)
   only after verified process termination, places unspecified durable L2
-  directories under `<log_dir>/shardiokv-durable/<safe_binding_id>`, computes
+  directories under `<log_dir>/shardiokv-durable/<safe_deployment_id>/i<instance_index>`
+  so persisted `.skv` chunks and `manifest.v2.bin` survive managed stop/start cycles
+  with distinct `binding_id`s, computes
   the durable `SIGTERM` grace (up to 23 seconds, reserving 7 seconds for
   post-kill proof and commit margin inside the operation's remaining timeout
   budget and failing uncertain before dispatch if insufficient) at execution

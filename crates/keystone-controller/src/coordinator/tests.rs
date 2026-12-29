@@ -5374,3 +5374,210 @@ async fn shardiokv_failed_launch_and_adopted_init_apply_durable_grace_and_epheme
         w.shutdown().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn shardiokv_default_durable_l2_survives_managed_stop_start_with_distinct_bindings() {
+    use crate::ProfileBindings;
+    use keystone_adapters::resolve::AdapterSpec;
+    use keystone_adapters::shardiokv::durable_l2_dir;
+    use keystone_testkit::ScriptedTool;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, owner, _base_fence, observations) = setup().await;
+    let vllm: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../keystone-config/tests/fixtures/effective-vllm-golden.json"
+    ))
+    .unwrap();
+    let host = vllm["input"]["host"].clone();
+    let mut deployment = vllm["input"]["deployment"].clone();
+    deployment["name"] = serde_json::json!("skv-durable-restart");
+    deployment["routes"] = serde_json::json!(["skv-durable-restart"]);
+    deployment["shardiokv"] = serde_json::json!({
+        "mode": "on",
+        "codec": "fp8",
+        "pool_mib": 128,
+        "l2_disk": true,
+        "l2_max_mib": 256,
+        "l2_durable": true,
+    });
+    let fence = {
+        let o = owner.lock().unwrap();
+        let receipt = o
+            .store()
+            .create_stopped_managed_configuration(
+                o.session(),
+                "owner",
+                "skv-durable-restart",
+                &serde_json::json!({ "config": deployment }).to_string(),
+                &host,
+                1700,
+            )
+            .unwrap();
+        let digest = deployment["model"]["content_fingerprint"]
+            .as_str()
+            .filter(|s| s.starts_with("sha256:") && s.len() == 71)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("sha256:{}", "a".repeat(64)));
+        let _ = o.store().record_checkpoint_digest(
+            o.session(),
+            &receipt.deployment_id,
+            receipt.revision,
+            "lab",
+            &digest,
+            2_i64 << 30,
+            1700,
+        );
+        DeploymentFence {
+            deployment_id: receipt.deployment_id,
+            revision: receipt.revision,
+            generation: receipt.generation,
+        }
+    };
+
+    #[derive(Clone, Debug)]
+    struct RecordedStart {
+        binding_id: String,
+        incarnation: String,
+        launch_dir: std::path::PathBuf,
+        l2_dir: std::path::PathBuf,
+    }
+    struct RecordingDurableBindings {
+        profile: ProfileBindings,
+        starts: Arc<Mutex<Vec<RecordedStart>>>,
+    }
+    impl EngineBindings for RecordingDurableBindings {
+        fn spec(&self, work: &InitializeWork) -> Result<AdapterSpec, CoordinatorError> {
+            let spec = self.profile.spec(work)?;
+            let AdapterSpec::Vllm { launch, .. } = &spec else {
+                panic!("expected vLLM AdapterSpec");
+            };
+            let skv = launch
+                .as_ref()
+                .and_then(|l| l.shardiokv.as_ref())
+                .expect("expected ShardioKvPlan");
+            let l2_dir = skv.l2_dir().expect("expected durable l2_dir");
+            std::fs::create_dir_all(&skv.launch_dir).unwrap();
+            std::fs::set_permissions(&skv.launch_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::write(skv.launch_dir.join("shardiokv.sock"), b"sock").unwrap();
+            std::fs::create_dir_all(&l2_dir).unwrap();
+            std::fs::set_permissions(&l2_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut starts = self.starts.lock().unwrap();
+            if starts.is_empty() {
+                std::fs::write(l2_dir.join("manifest.v2.bin"), b"durable-manifest").unwrap();
+                std::fs::write(l2_dir.join("chunk.skv"), b"durable-chunk").unwrap();
+            }
+            starts.push(RecordedStart {
+                binding_id: work.binding_id().to_owned(),
+                incarnation: work.incarnation().to_owned(),
+                launch_dir: skv.launch_dir.clone(),
+                l2_dir,
+            });
+            Ok(spec)
+        }
+        fn spec_retained(&self, work: &InitializeWork) -> Result<AdapterSpec, CoordinatorError> {
+            self.profile.spec_retained(work)
+        }
+        fn adapter(
+            &self,
+            _declared: keystone_config::engine_policy::Engine,
+            _spec: AdapterSpec,
+            _tools: Arc<dyn OwnedProcessLaunch>,
+        ) -> Result<Arc<dyn EngineAdapter>, CoordinatorError> {
+            Ok(Arc::new(FakeEngine::with_lifecycle()))
+        }
+        fn launch_gone(&self, incarnation: &str) {
+            self.profile.launch_gone(incarnation);
+        }
+    }
+
+    let log_dir = dir.path().join("logs");
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let bindings = Arc::new(RecordingDurableBindings {
+        profile: ProfileBindings::new(log_dir.clone(), dir.path().join("runtime")),
+        starts: starts.clone(),
+    });
+    let tools = ScriptedTool::proving();
+    let t_clone = tools.clone();
+    let w = OwnedCoordinator::spawn_resolved(
+        owner.clone(),
+        Arc::new(Observations(observations)),
+        Arc::new(|| Ok(1900)),
+        CoordinatorOptions {
+            max_attempts: 1,
+            retry_cooldown: Duration::from_millis(20),
+            ..Default::default()
+        },
+        bindings,
+        Arc::new(move |_, _| t_clone.clone()),
+    )
+    .unwrap();
+
+    // Start 1 -> Stop -> Start 2 allocates fresh binding_id and incarnation ULIDs.
+    let start1 = w.start(&fence, 60_000).unwrap();
+    assert_eq!(
+        start1.wait(Duration::from_secs(60)).await.unwrap(),
+        InitializeStatus::Completed
+    );
+    let stop1 = w.stop("owner", &fence, "durable-restart", 60_000).unwrap();
+    assert_eq!(
+        stop1.wait(Duration::from_secs(60)).await.unwrap(),
+        OrdinaryCleanupStatus::Completed
+    );
+
+    let expected_durable = durable_l2_dir(&log_dir, &fence.deployment_id, 0);
+    {
+        let recorded = starts.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].l2_dir, expected_durable);
+        assert!(
+            !recorded[0].launch_dir.exists(),
+            "stop must clean up retired incarnation launch_dir"
+        );
+        assert!(
+            expected_durable.join("manifest.v2.bin").is_file(),
+            "durable manifest must survive managed stop"
+        );
+        assert!(
+            expected_durable.join("chunk.skv").is_file(),
+            "durable chunk must survive managed stop"
+        );
+    }
+
+    let next = DeploymentFence {
+        deployment_id: fence.deployment_id.clone(),
+        revision: stop1.receipt().revision,
+        generation: stop1.receipt().generation,
+    };
+    let start2 = w.start(&next, 60_000).unwrap();
+    assert_eq!(
+        start2.wait(Duration::from_secs(60)).await.unwrap(),
+        InitializeStatus::Completed
+    );
+
+    let recorded = starts.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2);
+    assert_ne!(
+        recorded[0].binding_id, recorded[1].binding_id,
+        "managed stop/start must allocate distinct binding IDs"
+    );
+    assert_ne!(
+        recorded[0].incarnation, recorded[1].incarnation,
+        "managed stop/start must allocate distinct incarnations"
+    );
+    assert_eq!(
+        recorded[0].l2_dir, recorded[1].l2_dir,
+        "default durable L2 dir must remain identical across distinct bindings"
+    );
+    assert_eq!(recorded[1].l2_dir, expected_durable);
+    assert_eq!(
+        std::fs::read(recorded[1].l2_dir.join("manifest.v2.bin")).unwrap(),
+        b"durable-manifest"
+    );
+    assert_eq!(
+        std::fs::read(recorded[1].l2_dir.join("chunk.skv")).unwrap(),
+        b"durable-chunk"
+    );
+
+    w.shutdown().await.unwrap();
+}

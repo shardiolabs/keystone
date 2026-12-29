@@ -36,7 +36,7 @@ pub const SOCKET_FILE: &str = "shardiokv.sock";
 pub const TOKEN_FILE: &str = "launch.token";
 /// Subdirectory inside the launch directory used when `l2_disk: true` without an explicit `l2_dir`.
 pub const L2_DIR_NAME: &str = "l2";
-/// Parent subdirectory under `log_dir` for binding-scoped durable L2 directories.
+/// Parent subdirectory under `log_dir` for deployment-and-instance-scoped durable L2 directories.
 pub const DURABLE_L2_PARENT: &str = "shardiokv-durable";
 /// Shardio KV wire protocol version negotiated during `HELLO`.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -126,13 +126,18 @@ fn sanitize_dir_component(raw: &str, prefix: &str) -> String {
     }
 }
 
-/// Derive a safe binding-scoped durable L2 directory under `<log_dir>/shardiokv-durable/`
-/// so durable `.skv` files and `manifest.v2.bin` survive per-incarnation cleanup.
+/// Derive a safe deployment-and-instance-scoped durable L2 directory under
+/// `<log_dir>/shardiokv-durable/<safe_deployment_id>/i<instance_index>`
+/// so durable `.skv` files and `manifest.v2.bin` survive per-incarnation cleanup
+/// and are recovered across managed stop/start cycles (which allocate fresh
+/// `binding_id` and `incarnation` ULIDs), while concurrent deployments and
+/// instances on the same host never collide.
 #[must_use]
-pub fn durable_l2_dir(log_dir: &Path, binding_id: &str) -> PathBuf {
+pub fn durable_l2_dir(log_dir: &Path, deployment_id: &str, instance_index: u32) -> PathBuf {
     log_dir
         .join(DURABLE_L2_PARENT)
-        .join(sanitize_dir_component(binding_id, "dep"))
+        .join(sanitize_dir_component(deployment_id, "dep"))
+        .join(format!("i{instance_index}"))
 }
 
 /// Compute the UDS socket path for `launch_dir`, falling back to a short
@@ -1465,16 +1470,26 @@ mod tests {
     }
 
     #[test]
-    fn durable_l2_dir_sanitizes_deployment_id() {
+    fn durable_l2_dir_sanitizes_deployment_and_instance_identity() {
         let log_dir = Path::new("/var/log/keystone");
         assert_eq!(
-            durable_l2_dir(log_dir, "dep-chat_01"),
-            PathBuf::from("/var/log/keystone/shardiokv-durable/dep-chat_01")
+            durable_l2_dir(log_dir, "dep-chat_01", 0),
+            PathBuf::from("/var/log/keystone/shardiokv-durable/dep-chat_01/i0")
         );
-        let escaped = durable_l2_dir(log_dir, "../escape/id");
+        assert_ne!(
+            durable_l2_dir(log_dir, "dep-chat_01", 0),
+            durable_l2_dir(log_dir, "dep-chat_01", 1)
+        );
+        // Two-level `<deployment>/i<instance>` avoids suffix collisions.
+        assert_ne!(
+            durable_l2_dir(log_dir, "dep-i0", 0),
+            durable_l2_dir(log_dir, "dep", 0)
+        );
+        let escaped = durable_l2_dir(log_dir, "../escape/id", 2);
         assert!(escaped.starts_with(log_dir.join(DURABLE_L2_PARENT)));
+        assert_eq!(escaped.file_name().and_then(|s| s.to_str()), Some("i2"));
         assert_eq!(
-            escaped.parent(),
+            escaped.parent().and_then(Path::parent),
             Some(log_dir.join(DURABLE_L2_PARENT).as_path())
         );
     }
@@ -2077,7 +2092,7 @@ mod tests {
         };
 
         let tmp = tempfile::tempdir().unwrap();
-        let durable_dir = durable_l2_dir(tmp.path(), "dep-v060-test");
+        let durable_dir = durable_l2_dir(tmp.path(), "dep-v060-test", 0);
         let peer_tok = tmp.path().join("cluster.token");
         write_owner_only_token(&peer_tok, &"ab".repeat(32)).unwrap();
 

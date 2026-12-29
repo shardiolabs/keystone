@@ -268,7 +268,8 @@ impl ProfileBindings {
         if skv.l2_durable && plan.l2_dir_override.is_none() {
             plan.l2_dir_override = Some(keystone_adapters::shardiokv::durable_l2_dir(
                 &self.log_dir,
-                work.binding_id(),
+                &work.fence().deployment_id,
+                work.instance_index(),
             ));
         }
         let (cuda_visible_devices, cuda_device_order) = match effective.cuda_namespace() {
