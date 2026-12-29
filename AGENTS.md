@@ -4,17 +4,17 @@ Rust controller for managing inference-engine deployments on hardware that canno
 keep all model weights resident. The primary audience is home users and prosumers
 running models on GPU machines they own.
 
-Current phase: 0.7.0 is being cut from `main`: direct `--url`/`--file -`
-deployment, subdirectory-scoped registries (`--path`, CLI and Web UI),
-`keystone bundle pack`, and interactive `keystone bundle setup` (ADR 0045),
-opt-in Shardio KV external KV cache with `v0.6.0` durable L2 / peer pools and
-`v0.7.0` built-in `rustls` peer TLS/mTLS (`shardiokv_v1`, ADR 0059 A1–A2),
-opt-in conversation recall (ADR 0058), December 2026 engine compatibility
-audits and hardening (LMCache 0.5.9/0.6.0rc2 `ObjectKeyIdentity.for_chunks`
-salt verification, `torch-memory-saver` 0.0.10 observer patch, vLLM 0.36.0,
-SGLang 1.0.1, llama.cpp 1.1.1/1.2.0, and TensorFold 1.4.8–1.4.10 with
-path-approved `--dsv41-assets`/`--dsv41-engram-dir`), and portable bundle
-`hf_quant_config.json` support. 0.6.0 was the previous release, cut
+Current phase: 0.8.0-dev is under development on `main`. 0.7.0 was the previous
+release, cut from `release/0.7` (shipping direct `--url`/`--file -` deployment,
+subdirectory-scoped registries `--path` in CLI and Web UI, `keystone bundle
+pack`, interactive `keystone bundle setup` ADR 0045, opt-in Shardio KV external
+KV cache with `v0.6.0` durable L2 / peer pools and `v0.7.0` built-in `rustls`
+peer TLS/mTLS `shardiokv_v1` ADR 0059 A1–A2, opt-in conversation recall
+ADR 0058, December 2026 engine compatibility audits and hardening for vLLM
+0.36.0, SGLang 1.0.1, LMCache 0.6.0rc2, `torch-memory-saver` 0.0.10, llama.cpp
+1.1.1/1.2.0, and TensorFold 1.4.8–1.4.10 with path-approved
+`--dsv41-assets`/`--dsv41-engram-dir`, and portable bundle
+`hf_quant_config.json` support). 0.6.0 was the prior minor line, cut
 from `release/0.6` (shipping the start-admission query ADR 0048, held starts
 and explicit resume ADR 0047, kernel-build phase ADR 0049, opt-in Landlock
 `files` engine isolation ADR 0051, model bundles and local/Git directory-tree
@@ -41,7 +41,7 @@ pre-launch source check, and the removal of TensorRT-LLM.
 Live qualification of the core 0.2 features is still incomplete; CPU and
 Fake-engine tests are not qualification. TensorRT-LLM was removed for 0.3.0
 (owner decision 2026-12-03). Keep its saved profiles readable and removable;
-do not reinstate a launch path. Only the owner publishes releases.
+do not reinstate a launch path.
 
 This file is the working agreement for every contributor, human or coding agent.
 
@@ -158,7 +158,7 @@ and verifies both Linux architectures and uploads artifacts; it never publishes.
 See `docs/operations/releasing.md`. Land fixes on `main` by pull request first.
 For a patch, backport the fix by pull request to the corresponding release
 branch and tag the tested commit on that branch. Never push directly to
-`main` or a release branch. Only the owner publishes releases.
+`main` or a release branch.
 
 ## Hard constraints
 
