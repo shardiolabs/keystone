@@ -77,6 +77,8 @@ impl CleanupGate {
             settle: None,
             lmcache: None,
             engine_tracing: None,
+            shardiokv_cleanup: ShardioKvCleanup::default(),
+            bindings: None,
         })
     }
     async fn entered(&self) {
@@ -708,6 +710,8 @@ async fn stop_claim_handoff_waits_for_running_initialize_exit() {
                 settle: None,
                 lmcache: None,
                 engine_tracing: None,
+                shardiokv_cleanup: ShardioKvCleanup::default(),
+                bindings: None,
             }))
         }),
     )
@@ -1060,6 +1064,8 @@ fn idle_checked_worker(
                 settle: None,
                 lmcache: None,
                 engine_tracing: None,
+                shardiokv_cleanup: ShardioKvCleanup::default(),
+                bindings: None,
             }))
         }),
     )

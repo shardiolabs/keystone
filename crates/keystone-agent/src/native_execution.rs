@@ -2027,6 +2027,7 @@ impl NativeHostExecution {
         tools: Arc<dyn OwnedProcessLaunch>,
         lmcache: Option<Arc<keystone_adapters::lmcache::LmcacheState>>,
         tracing: &keystone_adapters::engine_tracing::EngineTracing,
+        deployment_id: &str,
         instance: u32,
     ) -> Result<Box<dyn EngineAdapter>, SessionError> {
         Ok(match prepared {
@@ -2076,7 +2077,9 @@ impl NativeHostExecution {
                 if let Some(state) = lmcache {
                     adapter = adapter.with_lmcache(state);
                 }
-                if let Some(skv_plan) = self.shardiokv_plan(effective, plan) {
+                if let Some(skv_plan) =
+                    self.shardiokv_plan(effective, plan, deployment_id, instance)
+                {
                     adapter = adapter.with_shardiokv(skv_plan);
                 }
                 if let Some(endpoint) = tracing.endpoint() {
@@ -2093,7 +2096,7 @@ impl NativeHostExecution {
             }
             PreparedLaunch::Vllm(mut launch) => {
                 launch.lmcache = lmcache;
-                launch.shardiokv = self.shardiokv_plan(effective, plan);
+                launch.shardiokv = self.shardiokv_plan(effective, plan, deployment_id, instance);
                 launch.engine_tracing = keystone_adapters::engine_tracing::VllmTrace::for_launch(
                     tracing,
                     &effective.name,
@@ -2275,6 +2278,7 @@ impl NativeHostExecution {
             tools,
             lmcache.clone(),
             &tracing,
+            &command.identity.deployment_id,
             command.identity.instance_index,
         )?;
         if let Some(keys) = keys.as_ref().filter(|_| serves) {
@@ -3358,13 +3362,31 @@ impl NativeHostExecution {
                     if let Some(dirs) = &self.lmcache_dirs {
                         dirs.retire(&scope.incarnation);
                     }
-                    // ADR 0059: and its private Shardio KV launch directory.
+                    // ADR 0059: and its private Shardio KV launch directory (plus any
+                    // incarnation-scoped ephemeral external L2 child from the persisted
+                    // EffectiveDeployment so cleanup survives agent restarts).
                     if !scope.incarnation.is_empty()
                         && !scope.incarnation.contains('/')
                         && !scope.incarnation.contains("..")
                     {
-                        keystone_adapters::shardiokv::cleanup_launch_dir(
+                        let ephemeral_l2_base = self
+                            .journal
+                            .retained_command(owned_handle)
+                            .ok()
+                            .and_then(|owned| owned.action.launch_plan().cloned())
+                            .and_then(|plan| {
+                                keystone_config::effective::decode_effective_snapshot(
+                                    &plan.deployment_config,
+                                )
+                                .ok()
+                            })
+                            .and_then(|eff| eff.shardiokv)
+                            .filter(|s| s.l2_disk && !s.l2_durable)
+                            .and_then(|s| s.l2_dir)
+                            .map(PathBuf::from);
+                        keystone_adapters::shardiokv::cleanup_launch_dir_with_ephemeral_l2(
                             &self.log_dir.join("shardiokv").join(&scope.incarnation),
+                            ephemeral_l2_base.as_deref(),
                         );
                     }
                     // ADR 0051 §2: remove the launch's private isolation home/tmp
@@ -10073,6 +10095,56 @@ mod tests {
         assert_eq!(rr.state, "completed");
         assert_eq!(rr.refused, "kernel_build_ceiling_exceeded");
         assert_eq!(rr.residency.unwrap().state, "unchanged");
+    }
+
+    #[test]
+    fn shardiokv_default_durable_l2_reuses_deployment_instance_across_bindings() {
+        let root = directory();
+        let identity_dir = directory();
+        let (executor, deployment, policy) = checkpoint_fixture(root.path(), identity_dir.path());
+        let vllm: serde_json::Value = serde_json::from_str(include_str!(
+            "../../keystone-config/tests/fixtures/effective-vllm-golden.json"
+        ))
+        .unwrap();
+        let mut config = vllm["input"]["deployment"].clone();
+        config["shardiokv"] = serde_json::json!({
+            "mode": "on",
+            "codec": "fp8",
+            "pool_mib": 128,
+            "l2_disk": true,
+            "l2_max_mib": 256,
+            "l2_durable": true,
+        });
+        let effective =
+            keystone_config::effective::resolve_effective(&config, &vllm["input"]["host"]).unwrap();
+
+        let (_, mut plan1) = launch_with(&deployment, &policy, "");
+        plan1.binding_id = "binding-start-1".into();
+        plan1.incarnation = "incarnation-start-1".into();
+        let (_, mut plan2) = launch_with(&deployment, &policy, "");
+        plan2.binding_id = "binding-start-2".into();
+        plan2.incarnation = "incarnation-start-2".into();
+
+        let skv1 = executor
+            .shardiokv_plan(&effective, &plan1, "dep-stable-1", 0)
+            .expect("expected ShardioKvPlan for start 1");
+        let skv2 = executor
+            .shardiokv_plan(&effective, &plan2, "dep-stable-1", 0)
+            .expect("expected ShardioKvPlan for start 2");
+        let skv_other_instance = executor
+            .shardiokv_plan(&effective, &plan2, "dep-stable-1", 1)
+            .expect("expected ShardioKvPlan for instance 1");
+        let skv_other_dep = executor
+            .shardiokv_plan(&effective, &plan2, "dep-stable-2", 0)
+            .expect("expected ShardioKvPlan for other deployment");
+
+        let expected =
+            keystone_adapters::shardiokv::durable_l2_dir(&executor.log_dir, "dep-stable-1", 0);
+        assert_eq!(skv1.l2_dir(), Some(expected.clone()));
+        assert_eq!(skv2.l2_dir(), Some(expected));
+        assert_ne!(skv1.launch_dir, skv2.launch_dir);
+        assert_ne!(skv1.l2_dir(), skv_other_instance.l2_dir());
+        assert_ne!(skv1.l2_dir(), skv_other_dep.l2_dir());
     }
 }
 

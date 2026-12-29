@@ -17,9 +17,28 @@ pub const DEFAULT_POOL_MIB: u64 = 1024;
 pub const MIN_POOL_MIB: u64 = 64;
 pub const MAX_POOL_MIB: u64 = 1_048_576;
 
+pub const MIN_L2_MAX_MIB: u64 = 1;
+pub const MAX_L2_MAX_MIB: u64 = 16_777_216;
+
 pub const DEFAULT_CHUNK_BLOCKS: u32 = 4;
 pub const MIN_CHUNK_BLOCKS: u32 = 1;
 pub const MAX_CHUNK_BLOCKS: u32 = 64;
+
+pub const MIN_PEER_TIMEOUT_MS: u64 = 100;
+pub const MAX_PEER_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_PEERS: usize = 64;
+
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+const fn is_true(v: &bool) -> bool {
+    *v
+}
+
+const fn default_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +53,8 @@ pub enum ShardioKvMode {
 pub enum ShardioKvCodec {
     #[default]
     Turboquant35,
+    Fp8,
+    Turboquant25,
     Kvtc,
     Passthrough,
 }
@@ -44,16 +65,20 @@ impl ShardioKvCodec {
     pub const fn wire_name(self) -> &'static str {
         match self {
             Self::Turboquant35 => "TurboQuant35",
+            Self::Fp8 => "Fp8E4m3",
+            Self::Turboquant25 => "TurboQuant25",
             Self::Kvtc => "KvtcPerLayer",
             Self::Passthrough => "Passthrough",
         }
     }
 
-    /// CLI value passed to `shardiokv-daemon --codec`.
+    /// CLI value passed to `shardiokv serve --codec`.
     #[must_use]
     pub const fn daemon_flag(self) -> &'static str {
         match self {
             Self::Turboquant35 => "turboquant35",
+            Self::Fp8 => "fp8",
+            Self::Turboquant25 => "turboquant25",
             Self::Kvtc => "kvtc",
             Self::Passthrough => "passthrough",
         }
@@ -76,6 +101,22 @@ pub struct RawShardioKvConfig {
     #[serde(default)]
     pub l2_disk: Option<bool>,
     #[serde(default)]
+    pub l2_max_mib: Option<u64>,
+    #[serde(default)]
+    pub l2_durable: Option<bool>,
+    #[serde(default)]
+    pub l2_dir: Option<String>,
+    #[serde(default)]
+    pub peer_listen: Option<String>,
+    #[serde(default)]
+    pub peers: Vec<String>,
+    #[serde(default)]
+    pub peer_token_file: Option<String>,
+    #[serde(default)]
+    pub peer_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub peer_promote: Option<bool>,
+    #[serde(default)]
     pub calib_path: Option<String>,
     #[serde(default)]
     pub daemon_bin: Option<String>,
@@ -91,6 +132,22 @@ pub struct EffectiveShardioKv {
     pub per_salt_mib: Option<u64>,
     pub chunk_blocks: u32,
     pub l2_disk: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_max_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub l2_durable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l2_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_listen: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_token_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_timeout_ms: Option<u64>,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub peer_promote: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calib_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -120,10 +177,92 @@ fn validate_abs_path(path: &str, value: &str) -> Result<String, ConfigError> {
     if value.is_empty() || value.contains('\0') {
         return Err(invalid(path, format!("{path} must be a non-empty path")));
     }
-    if !Path::new(value).is_absolute() {
+    let p = Path::new(value);
+    if !p.is_absolute() {
         return Err(invalid(
             path,
             format!("{path} must be an absolute path, got `{value}`"),
+        ));
+    }
+    if p.components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(invalid(
+            path,
+            format!("{path} must not contain `..` path components, got `{value}`"),
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+fn validate_peer_listen(value: &str) -> Result<String, ConfigError> {
+    let addr: std::net::SocketAddr = value.parse().map_err(|_| {
+        invalid(
+            "shardiokv.peer_listen",
+            format!(
+                "shardiokv.peer_listen must be a valid `ip:port` socket address, got `{value}`"
+            ),
+        )
+    })?;
+    if addr.port() == 0 {
+        return Err(invalid(
+            "shardiokv.peer_listen",
+            "shardiokv.peer_listen port must be non-zero",
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+fn validate_peer_endpoint(value: &str) -> Result<String, ConfigError> {
+    if value.is_empty()
+        || value.contains('\0')
+        || value.chars().any(char::is_whitespace)
+        || value.starts_with('-')
+    {
+        return Err(invalid(
+            "shardiokv.peers",
+            format!("invalid peer address `{value}`; expected `host:port`"),
+        ));
+    }
+    let (host, port_str) = if let Some(rest) = value.strip_prefix('[') {
+        let Some((h, tail)) = rest.split_once("]:") else {
+            return Err(invalid(
+                "shardiokv.peers",
+                format!("invalid IPv6 peer address `{value}`; expected `[host]:port`"),
+            ));
+        };
+        (h, tail)
+    } else {
+        let Some((h, p)) = value.rsplit_once(':') else {
+            return Err(invalid(
+                "shardiokv.peers",
+                format!("invalid peer address `{value}`; expected `host:port`"),
+            ));
+        };
+        if h.contains(':') {
+            return Err(invalid(
+                "shardiokv.peers",
+                format!("IPv6 peer address `{value}` must bracket the host as `[host]:port`"),
+            ));
+        }
+        (h, p)
+    };
+    if host.is_empty() {
+        return Err(invalid(
+            "shardiokv.peers",
+            format!("peer address `{value}` must include a non-empty host"),
+        ));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        invalid(
+            "shardiokv.peers",
+            format!("peer address `{value}` must include a valid TCP port (1..=65535)"),
+        )
+    })?;
+    if port == 0 {
+        return Err(invalid(
+            "shardiokv.peers",
+            format!("peer address `{value}` port must be non-zero"),
         ));
     }
     Ok(value.to_owned())
@@ -206,13 +345,55 @@ pub fn resolve_shardiokv(
         ));
     }
 
+    let l2_durable = raw.l2_durable.unwrap_or(false);
+    let l2_dir = raw
+        .l2_dir
+        .as_deref()
+        .map(|p| validate_abs_path("shardiokv.l2_dir", p))
+        .transpose()?;
+    if l2_durable && raw.l2_disk == Some(false) {
+        return Err(invalid(
+            "shardiokv.l2_durable",
+            "shardiokv.l2_durable: true conflicts with `shardiokv.l2_disk: false`",
+        ));
+    }
+    if l2_dir.is_some() && raw.l2_disk == Some(false) {
+        return Err(invalid(
+            "shardiokv.l2_dir",
+            "shardiokv.l2_dir conflicts with `shardiokv.l2_disk: false`",
+        ));
+    }
+    let l2_disk = raw.l2_disk.unwrap_or(l2_durable || l2_dir.is_some());
+
+    let l2_max_mib = match raw.l2_max_mib {
+        Some(limit) => {
+            if !l2_disk {
+                return Err(invalid(
+                    "shardiokv.l2_max_mib",
+                    "shardiokv.l2_max_mib requires L2 disk storage (`l2_disk: true`, `l2_durable: true`, or `l2_dir`)",
+                ));
+            }
+            if !(MIN_L2_MAX_MIB..=MAX_L2_MAX_MIB).contains(&limit) {
+                return Err(invalid(
+                    "shardiokv.l2_max_mib",
+                    format!(
+                        "shardiokv.l2_max_mib must be between {MIN_L2_MAX_MIB} and {MAX_L2_MAX_MIB}, got {limit}"
+                    ),
+                ));
+            }
+            Some(limit)
+        }
+        None => None,
+    };
+
+    let per_salt_cap = pool_mib.saturating_add(l2_max_mib.unwrap_or(0));
     let per_salt_mib = match raw.per_salt_mib {
         Some(limit) => {
-            if limit == 0 || limit > pool_mib {
+            if limit == 0 || limit > per_salt_cap {
                 return Err(invalid(
                     "shardiokv.per_salt_mib",
                     format!(
-                        "shardiokv.per_salt_mib must be between 1 and pool_mib ({pool_mib}), got {limit}"
+                        "shardiokv.per_salt_mib must be between 1 and {per_salt_cap} MiB, got {limit}"
                     ),
                 ));
             }
@@ -230,6 +411,85 @@ pub fn resolve_shardiokv(
             ),
         ));
     }
+
+    let peer_listen = raw
+        .peer_listen
+        .as_deref()
+        .map(validate_peer_listen)
+        .transpose()?;
+    if raw.peers.len() > MAX_PEERS {
+        return Err(invalid(
+            "shardiokv.peers",
+            format!(
+                "shardiokv.peers supports at most {MAX_PEERS} entries, got {}",
+                raw.peers.len()
+            ),
+        ));
+    }
+    let mut peers = Vec::with_capacity(raw.peers.len());
+    let mut seen_peers = std::collections::BTreeSet::new();
+    for peer in &raw.peers {
+        let validated = validate_peer_endpoint(peer)?;
+        if !seen_peers.insert(validated.clone()) {
+            return Err(invalid(
+                "shardiokv.peers",
+                format!("duplicate peer address `{validated}` in shardiokv.peers"),
+            ));
+        }
+        peers.push(validated);
+    }
+    let peer_enabled = peer_listen.is_some() || !peers.is_empty();
+
+    let peer_token_file = match (peer_enabled, raw.peer_token_file.as_deref()) {
+        (true, Some(path)) => Some(validate_abs_path("shardiokv.peer_token_file", path)?),
+        (true, None) => {
+            return Err(invalid(
+                "shardiokv.peer_token_file",
+                "shardiokv.peer_token_file is required when `peer_listen` or `peers` is configured",
+            ));
+        }
+        (false, Some(_)) => {
+            return Err(invalid(
+                "shardiokv.peer_token_file",
+                "shardiokv.peer_token_file is only valid when `peer_listen` or `peers` is configured",
+            ));
+        }
+        (false, None) => None,
+    };
+
+    let peer_timeout_ms = match (peer_enabled, raw.peer_timeout_ms) {
+        (true, Some(ms)) => {
+            if !(MIN_PEER_TIMEOUT_MS..=MAX_PEER_TIMEOUT_MS).contains(&ms) {
+                return Err(invalid(
+                    "shardiokv.peer_timeout_ms",
+                    format!(
+                        "shardiokv.peer_timeout_ms must be between {MIN_PEER_TIMEOUT_MS} and {MAX_PEER_TIMEOUT_MS}, got {ms}"
+                    ),
+                ));
+            }
+            Some(ms)
+        }
+        (true, None) => None,
+        (false, Some(_)) => {
+            return Err(invalid(
+                "shardiokv.peer_timeout_ms",
+                "shardiokv.peer_timeout_ms is only valid when `peer_listen` or `peers` is configured",
+            ));
+        }
+        (false, None) => None,
+    };
+
+    let peer_promote = match (peer_enabled, raw.peer_promote) {
+        (true, Some(v)) => v,
+        (true, None) => true,
+        (false, Some(_)) => {
+            return Err(invalid(
+                "shardiokv.peer_promote",
+                "shardiokv.peer_promote is only valid when `peer_listen` or `peers` is configured",
+            ));
+        }
+        (false, None) => true,
+    };
 
     let calib_path = match (raw.codec, raw.calib_path.as_deref()) {
         (ShardioKvCodec::Kvtc, Some(path)) => {
@@ -262,7 +522,15 @@ pub fn resolve_shardiokv(
         pool_mib,
         per_salt_mib,
         chunk_blocks,
-        l2_disk: raw.l2_disk.unwrap_or(false),
+        l2_disk,
+        l2_max_mib,
+        l2_durable,
+        l2_dir,
+        peer_listen,
+        peers,
+        peer_token_file,
+        peer_timeout_ms,
+        peer_promote,
         calib_path,
         daemon_bin,
     }))
@@ -508,6 +776,7 @@ mod tests {
                 l2_disk: Some(true),
                 calib_path: Some("/var/lib/keystone/qwen3.skvcalib".into()),
                 daemon_bin: Some("/usr/local/bin/shardiokv-daemon".into()),
+                ..Default::default()
             }),
             Engine::Vllm,
             DeploymentApi::Chat,
@@ -523,6 +792,142 @@ mod tests {
         assert_eq!(ok.pool_mib, 2048);
         assert_eq!(ok.per_salt_mib, Some(512));
         assert!(ok.l2_disk);
+        assert!(!ok.l2_durable);
+        assert!(ok.peer_promote);
+    }
+
+    #[test]
+    fn validates_v060_codecs_durable_l2_and_peer_pool() {
+        // fp8 and turboquant25 wire names and daemon flags
+        assert_eq!(ShardioKvCodec::Fp8.wire_name(), "Fp8E4m3");
+        assert_eq!(ShardioKvCodec::Fp8.daemon_flag(), "fp8");
+        assert_eq!(ShardioKvCodec::Turboquant25.wire_name(), "TurboQuant25");
+        assert_eq!(ShardioKvCodec::Turboquant25.daemon_flag(), "turboquant25");
+
+        // l2_max_mib without L2 enabled is refused
+        let err = resolve_shardiokv(
+            Some(RawShardioKvConfig {
+                l2_max_mib: Some(1024),
+                ..on_config()
+            }),
+            Engine::Vllm,
+            DeploymentApi::Chat,
+            Retention::Standard,
+            Retention::Standard,
+            LmcacheMode::Auto,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.path, "shardiokv.l2_max_mib");
+
+        // l2_durable conflicts with l2_disk: false
+        let err = resolve_shardiokv(
+            Some(RawShardioKvConfig {
+                l2_disk: Some(false),
+                l2_durable: Some(true),
+                ..on_config()
+            }),
+            Engine::Vllm,
+            DeploymentApi::Chat,
+            Retention::Standard,
+            Retention::Standard,
+            LmcacheMode::Auto,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.path, "shardiokv.l2_durable");
+
+        // peer_listen requires peer_token_file
+        let err = resolve_shardiokv(
+            Some(RawShardioKvConfig {
+                peer_listen: Some("10.0.0.1:19850".into()),
+                ..on_config()
+            }),
+            Engine::Vllm,
+            DeploymentApi::Chat,
+            Retention::Standard,
+            Retention::Standard,
+            LmcacheMode::Auto,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.path, "shardiokv.peer_token_file");
+
+        // peer_token_file without peers or peer_listen is refused
+        let err = resolve_shardiokv(
+            Some(RawShardioKvConfig {
+                peer_token_file: Some("/etc/keystone/peer.token".into()),
+                ..on_config()
+            }),
+            Engine::Vllm,
+            DeploymentApi::Chat,
+            Retention::Standard,
+            Retention::Standard,
+            LmcacheMode::Auto,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.path, "shardiokv.peer_token_file");
+
+        // duplicate peers refused
+        let err = resolve_shardiokv(
+            Some(RawShardioKvConfig {
+                peers: vec!["10.0.0.2:19850".into(), "10.0.0.2:19850".into()],
+                peer_token_file: Some("/etc/keystone/peer.token".into()),
+                ..on_config()
+            }),
+            Engine::Vllm,
+            DeploymentApi::Chat,
+            Retention::Standard,
+            Retention::Standard,
+            LmcacheMode::Auto,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.path, "shardiokv.peers");
+
+        // full v0.6.0 fp8 + durable L2 + peer pool config resolves cleanly
+        let ok = resolve_shardiokv(
+            Some(RawShardioKvConfig {
+                mode: ShardioKvMode::On,
+                codec: ShardioKvCodec::Fp8,
+                pool_mib: Some(512),
+                per_salt_mib: Some(1024),
+                chunk_blocks: Some(4),
+                l2_disk: None,
+                l2_max_mib: Some(4096),
+                l2_durable: Some(true),
+                l2_dir: Some("/nvme/keystone-skv".into()),
+                peer_listen: Some("10.0.0.1:19850".into()),
+                peers: vec!["10.0.0.2:19850".into(), "[::1]:19851".into()],
+                peer_token_file: Some("/etc/keystone/peer.token".into()),
+                peer_timeout_ms: Some(1500),
+                peer_promote: Some(false),
+                calib_path: None,
+                daemon_bin: Some("/usr/local/bin/shardiokv".into()),
+            }),
+            Engine::Vllm,
+            DeploymentApi::Chat,
+            Retention::Standard,
+            Retention::Standard,
+            LmcacheMode::Auto,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.codec, ShardioKvCodec::Fp8);
+        assert!(ok.l2_disk);
+        assert!(ok.l2_durable);
+        assert_eq!(ok.l2_max_mib, Some(4096));
+        assert_eq!(ok.l2_dir.as_deref(), Some("/nvme/keystone-skv"));
+        assert_eq!(ok.peer_listen.as_deref(), Some("10.0.0.1:19850"));
+        assert_eq!(ok.peers.len(), 2);
+        assert_eq!(
+            ok.peer_token_file.as_deref(),
+            Some("/etc/keystone/peer.token")
+        );
+        assert_eq!(ok.peer_timeout_ms, Some(1500));
+        assert!(!ok.peer_promote);
     }
 
     #[test]
@@ -559,5 +964,38 @@ mod tests {
         let json = serde_json::to_string(&resolved).unwrap();
         let decoded = crate::effective::decode_effective_snapshot(&json).unwrap();
         assert_eq!(decoded, resolved);
+
+        // Legacy v0.1.0 snapshot JSON without v0.6.0 fields still decodes and re-encodes cleanly.
+        let legacy_skv_json = r#"{"mode":"on","codec":"turboquant35","pool_mib":512,"chunk_blocks":4,"l2_disk":false}"#;
+        let legacy_decoded: EffectiveShardioKv = serde_json::from_str(legacy_skv_json).unwrap();
+        assert!(!legacy_decoded.l2_durable);
+        assert!(legacy_decoded.peer_promote);
+        assert!(legacy_decoded.peers.is_empty());
+        assert_eq!(
+            serde_json::to_string(&legacy_decoded).unwrap(),
+            legacy_skv_json
+        );
+
+        // Full v0.6.0 config (fp8 + durable L2 + peer pool) round-trips through snapshot decoding.
+        all["deployment"]["shardiokv"] = serde_json::json!({
+            "mode": "on",
+            "codec": "fp8",
+            "pool_mib": 1024,
+            "chunk_blocks": 4,
+            "l2_durable": true,
+            "l2_max_mib": 4096,
+            "l2_dir": "/nvme/keystone-skv",
+            "peer_listen": "10.0.0.1:19850",
+            "peers": ["10.0.0.2:19850"],
+            "peer_token_file": "/etc/keystone/peer.token",
+            "peer_timeout_ms": 2000,
+            "peer_promote": false,
+            "daemon_bin": "/usr/local/bin/shardiokv"
+        });
+        let resolved_v060 =
+            crate::effective::resolve_effective(&all["deployment"], &all["host"]).unwrap();
+        let json_v060 = serde_json::to_string(&resolved_v060).unwrap();
+        let decoded_v060 = crate::effective::decode_effective_snapshot(&json_v060).unwrap();
+        assert_eq!(decoded_v060, resolved_v060);
     }
 }

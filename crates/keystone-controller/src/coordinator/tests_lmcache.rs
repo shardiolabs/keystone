@@ -1789,6 +1789,8 @@ async fn an_embedded_sglang_restart_park_is_proven_quiescent_on_the_engines_gaug
                 settle: None,
                 lmcache: binding.lmcache,
                 engine_tracing: binding.engine_tracing,
+                shardiokv_cleanup: ShardioKvCleanup::default(),
+                bindings: None,
             }))
         }),
     )
@@ -2043,6 +2045,7 @@ async fn adopted_restart_parked_wake(discrete: bool) {
         Arc::new(move |_, _| tools.clone()),
         Arc::new(|| Ok(keystone_protocol::now_unix_ms())),
         Duration::from_secs(1),
+        Duration::from_secs(30),
     );
     let driver = factory(&work)
         .expect("reconstruct retained launch without comparing its historical digest");

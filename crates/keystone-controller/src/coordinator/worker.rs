@@ -1481,6 +1481,13 @@ struct Driver {
     /// the router's lane and status read it. `None` when nothing decides it
     /// (an adopted launch, a test driver): nothing is recorded.
     engine_tracing: Option<Arc<keystone_adapters::engine_tracing::TracingReport>>,
+    /// ADR 0059 A1: Shardio KV durable shutdown grace and ephemeral external L2
+    /// base derived from the persisted `EffectiveDeployment`, used by both
+    /// steady-state cleanup and failed-launch settlement (`native_failure`).
+    shardiokv_cleanup: ShardioKvCleanup,
+    /// Host-side per-launch state bindings retired on verified gone proof in
+    /// failed-launch settlement as well as steady-state cleanup.
+    bindings: Option<Arc<dyn EngineBindings>>,
 }
 
 /// Builds the process tools for one launch around the association that records its
@@ -1709,27 +1716,76 @@ fn observed_gone(
 /// evidence, so the proof still runs, and it runs after the signal rather than
 /// instead of it. The blocking signal and wait go to a blocking thread, so a slow
 /// stop never holds an async worker for the length of a grace period.
+#[derive(Clone, Default)]
+pub(super) struct ShardioKvCleanup {
+    pub(super) durable: bool,
+    pub(super) ephemeral_l2_base: Option<std::path::PathBuf>,
+}
+
+impl ShardioKvCleanup {
+    pub(super) fn from_effective(
+        effective: &keystone_config::effective::EffectiveDeployment,
+    ) -> Self {
+        let Some(skv) = effective.shardiokv.as_ref() else {
+            return Self::default();
+        };
+        Self {
+            durable: skv.l2_durable,
+            ephemeral_l2_base: (skv.l2_disk && !skv.l2_durable)
+                .then(|| skv.l2_dir.as_deref().map(std::path::PathBuf::from))
+                .flatten(),
+        }
+    }
+}
+
 fn terminate_then_prove_gone(
     tools: Arc<dyn OwnedProcessLaunch>,
     clock: ServiceClock,
     grace: Duration,
+    protocol_timeout: Duration,
+    shardiokv: ShardioKvCleanup,
     bindings: Arc<dyn EngineBindings>,
     isolation_root: Option<std::path::PathBuf>,
 ) -> Arc<dyn Fn(CleanupExecutionContext) -> CleanupFuture + Send + Sync> {
     Arc::new(move |context| {
         let tools = tools.clone();
         let clock = clock.clone();
+        let shardiokv = shardiokv.clone();
         let bindings = bindings.clone();
         let isolation_root = isolation_root.clone();
         Box::pin(async move {
+            let effective_grace = if shardiokv.durable {
+                let now = (clock)()?;
+                let remaining = Duration::from_millis(
+                    u64::try_from(context.deadline_ms.saturating_sub(now)).unwrap_or(0),
+                )
+                .min(protocol_timeout);
+                keystone_adapters::shardiokv::stop_grace_for_timeout(true, grace, remaining)
+                    .ok_or_else(|| {
+                        CoordinatorError::Service(
+                            "insufficient cleanup deadline remaining for durable Shardio KV shutdown"
+                                .into(),
+                        )
+                    })?
+            } else {
+                grace
+            };
             let identities = context.identities.clone();
-            tokio::task::spawn_blocking(move || tools.terminate_owned(&identities, grace))
-                .await
-                .map_err(|_| CoordinatorError::Service("terminate task failed".into()))?
-                .map_err(|error| CoordinatorError::Service(error.to_string()))?;
+            tokio::task::spawn_blocking(move || {
+                tools.terminate_owned(&identities, effective_grace)
+            })
+            .await
+            .map_err(|_| CoordinatorError::Service("terminate task failed".into()))?
+            .map_err(|error| CoordinatorError::Service(error.to_string()))?;
             let evidence = observed_gone(&context, &clock)?;
             // SPEC §8.2 / T21: only after every recorded process is proved
             // gone is the launch's per-launch host state removed.
+            if let Some(base) = shardiokv.ephemeral_l2_base {
+                keystone_adapters::shardiokv::cleanup_ephemeral_external_l2_under(
+                    &base,
+                    &context.incarnation,
+                );
+            }
             bindings.launch_gone(&context.incarnation);
             // ADR 0051 §2: remove the launch's private isolation home/tmp tree
             // only after every recorded process is proved gone.
@@ -1780,6 +1836,8 @@ impl OwnedCoordinator {
                     settle: binding.settle,
                     lmcache: binding.lmcache,
                     engine_tracing: binding.engine_tracing,
+                    shardiokv_cleanup: ShardioKvCleanup::default(),
+                    bindings: None,
                 }))
             }),
             true,
@@ -1811,6 +1869,7 @@ impl OwnedCoordinator {
     ) -> Result<Self, CoordinatorError> {
         let cleanup_clock = clock.clone();
         let grace = options.terminate_grace;
+        let protocol_timeout = options.protocol_timeout;
         let factory_owner = owner.clone();
         let isolation_specs: Arc<
             Mutex<BTreeMap<String, Arc<keystone_launchers::IsolationLaunchSpec>>>,
@@ -1822,6 +1881,7 @@ impl OwnedCoordinator {
             tools_factory.clone(),
             clock.clone(),
             grace,
+            protocol_timeout,
         );
         Self::spawn_with(
             owner,
@@ -2140,12 +2200,15 @@ impl OwnedCoordinator {
                     ) as Arc<dyn EngineAdapter>,
                     None => engine,
                 };
+                let shardiokv_cleanup = ShardioKvCleanup::from_effective(work.effective());
                 Ok(Arc::new(Driver {
                     engine,
                     cleanup: terminate_then_prove_gone(
                         tools.clone(),
                         cleanup_clock.clone(),
                         grace,
+                        protocol_timeout,
+                        shardiokv_cleanup.clone(),
                         bindings.clone(),
                         Some(isolation_root),
                     ),
@@ -2153,6 +2216,8 @@ impl OwnedCoordinator {
                     settle: None,
                     lmcache,
                     engine_tracing,
+                    shardiokv_cleanup,
+                    bindings: Some(bindings.clone()),
                 }))
             }),
             false,

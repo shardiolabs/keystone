@@ -360,6 +360,8 @@ impl NativeHostExecution {
         &self,
         effective: &EffectiveDeployment,
         plan: &SingleLaunchPlan,
+        deployment_id: &str,
+        instance_index: u32,
     ) -> Option<keystone_adapters::shardiokv::ShardioKvPlan> {
         let skv = effective.shardiokv.as_ref()?;
         if plan.incarnation.is_empty()
@@ -371,6 +373,13 @@ impl NativeHostExecution {
         let launch_dir = self.log_dir.join("shardiokv").join(&plan.incarnation);
         let mut skv_plan =
             keystone_adapters::shardiokv::ShardioKvPlan::from_effective(skv, launch_dir);
+        if skv.l2_durable && skv_plan.l2_dir_override.is_none() {
+            skv_plan.l2_dir_override = Some(keystone_adapters::shardiokv::durable_l2_dir(
+                &self.log_dir,
+                deployment_id,
+                instance_index,
+            ));
+        }
         let gpu_env = effective
             .cuda_namespace()
             .ok()
@@ -635,6 +644,7 @@ impl NativeHostExecution {
                     tools,
                     Some(state.clone()),
                     &tracing,
+                    &owner.identity.deployment_id,
                     owner.identity.instance_index,
                 )?;
                 let id = &command.identity;
