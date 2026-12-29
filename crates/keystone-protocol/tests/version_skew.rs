@@ -440,6 +440,8 @@ fn every_post_baseline_field_names_its_capability() {
             ENGINE_ISOLATION_V1,
             // Discrete-GPU host-RAM-staged PLE tables.
             HOST_STAGED_TABLES,
+            // ADR 0059: opt-in Shardio KV external cache sidecar (including peer TLS/mTLS).
+            SHARDIOKV_V1,
         ]
         .contains(name)
         {
@@ -1993,4 +1995,60 @@ fn engine_isolation_v1_capability_refusal_and_receipt_round_trip() {
     let mut bad = encoded;
     bad.landlock_abi = 2;
     assert!(isolation_receipt_from_wire(&bad).is_none());
+}
+
+// ADR 0059 / ADR 0017: `shardiokv.mode: on` requires `shardiokv_v1` so an older
+// host is refused cleanly before source download or launch.
+#[test]
+fn shardiokv_v1_capability_refusal_and_launch_requirement() {
+    use keystone_protocol::capabilities::{
+        agent_capabilities, refusal, required, shardiokv_refusal, Direction, CATALOGUE,
+        CHECKPOINT_DIGEST, SHARDIOKV_V1,
+    };
+
+    assert_eq!(SHARDIOKV_V1, "shardiokv_v1");
+    assert!(CATALOGUE.contains(&(SHARDIOKV_V1, Direction::ServerToHost)));
+    assert!(agent_capabilities().contains(&SHARDIOKV_V1.to_owned()));
+
+    let MemberAction::LaunchSingle(base_plan) = launch(true, false) else {
+        unreachable!()
+    };
+    let base_cmd = wire(MemberAction::LaunchSingle(base_plan.clone()), 0);
+    assert!(!required(&base_cmd).contains(&SHARDIOKV_V1));
+
+    // `shardiokv.mode: off` does not require `shardiokv_v1`.
+    let mut off_plan = base_plan.clone();
+    let mut cfg: serde_json::Value = serde_json::from_str(&off_plan.deployment_config).unwrap();
+    cfg["shardiokv"] = serde_json::json!({ "mode": "off" });
+    off_plan.deployment_config = cfg.to_string();
+    let off_cmd = wire(MemberAction::LaunchSingle(off_plan), 0);
+    assert!(!required(&off_cmd).contains(&SHARDIOKV_V1));
+
+    // `shardiokv.mode: on` (including peer TLS/mTLS) requires `shardiokv_v1`.
+    let mut on_plan = base_plan;
+    let mut cfg: serde_json::Value = serde_json::from_str(&on_plan.deployment_config).unwrap();
+    cfg["shardiokv"] = serde_json::json!({
+        "mode": "on",
+        "peer_listen": "10.0.0.1:19850",
+        "peers": ["10.0.0.2:19850"],
+        "peer_token_file": "/etc/keystone/peer.token",
+        "peer_tls_cert": "/etc/keystone/node.crt",
+        "peer_tls_key": "/etc/keystone/node.key",
+        "peer_tls_ca": "/etc/keystone/ca.crt",
+    });
+    on_plan.deployment_config = cfg.to_string();
+    let on_cmd = wire(MemberAction::LaunchSingle(on_plan), 0);
+    assert!(required(&on_cmd).contains(&SHARDIOKV_V1));
+
+    let older_caps = BTreeSet::from([CHECKPOINT_DIGEST.to_owned()]);
+    assert_eq!(
+        refusal(false, &older_caps, &on_cmd).as_deref(),
+        Some("host_capability_missing:shardiokv_v1")
+    );
+    assert_eq!(
+        shardiokv_refusal(&older_caps).as_deref(),
+        Some("host_capability_missing:shardiokv_v1")
+    );
+    let current_caps: BTreeSet<String> = agent_capabilities().into_iter().collect();
+    assert_eq!(shardiokv_refusal(&current_caps), None);
 }

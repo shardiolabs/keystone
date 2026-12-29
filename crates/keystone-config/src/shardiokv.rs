@@ -28,6 +28,12 @@ pub const MIN_PEER_TIMEOUT_MS: u64 = 100;
 pub const MAX_PEER_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_PEERS: usize = 64;
 
+/// ADR 0059 / ADR 0017: remote host capability required to launch deployments
+/// with `shardiokv.mode: on` (including A1 durable L2 / peer pools and A2 peer
+/// TLS/mTLS).
+pub const HOST_CAPABILITY: &str = "shardiokv_v1";
+pub const HOST_CAPABILITY_MISSING: &str = "host_capability_missing:shardiokv_v1";
+
 const fn is_false(v: &bool) -> bool {
     !*v
 }
@@ -132,6 +138,7 @@ pub struct RawShardioKvConfig {
 
 /// Validated, normalized Shardio KV configuration stored inside `EffectiveDeployment`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EffectiveShardioKv {
     pub mode: ShardioKvMode,
     pub codec: ShardioKvCodec,
@@ -247,6 +254,12 @@ fn validate_peer_endpoint(value: &str) -> Result<String, ConfigError> {
                 format!("invalid IPv6 peer address `{value}`; expected `[host]:port`"),
             ));
         };
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(invalid(
+                "shardiokv.peers",
+                format!("bracketed peer host `{value}` must be a valid IPv6 address"),
+            ));
+        }
         (h, tail)
     } else {
         let Some((h, p)) = value.rsplit_once(':') else {
@@ -391,6 +404,58 @@ fn validate_peer_tls_server_name(value: &str) -> Result<String, ConfigError> {
     Ok(value.to_owned())
 }
 
+/// Validate and normalize an optional deployment `shardiokv` block using only
+/// intrinsic deployment fields (no host or runtime profile context).
+///
+/// Used by `deployment_command_fingerprint` so idempotency replay distinguishes
+/// changes to `shardiokv` (including `peer_tls_*`) while leaving omitted or
+/// `mode: off` commands byte-identical.
+pub fn resolve_shardiokv_intrinsic(
+    raw: Option<RawShardioKvConfig>,
+    api: DeploymentApi,
+    deployment_retention: Retention,
+    lmcache_mode: LmcacheMode,
+) -> Result<Option<EffectiveShardioKv>, ConfigError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.mode == ShardioKvMode::Off {
+        return Ok(None);
+    }
+
+    if !matches!(
+        api,
+        DeploymentApi::Chat | DeploymentApi::Decisions | DeploymentApi::Extractions
+    ) {
+        return Err(invalid(
+            "shardiokv.mode",
+            format!(
+                "shardiokv_unsupported_api: Shardio KV is only supported for generative APIs \
+                 (`chat`, `decisions`, `extractions`), not `api: {}`",
+                api.name()
+            ),
+        ));
+    }
+
+    if deployment_retention == Retention::Zero {
+        return Err(invalid(
+            "shardiokv.mode",
+            "retention_zero:shardiokv: `retention: zero` refuses `shardiokv.mode: on`; \
+             use `mode: off`",
+        ));
+    }
+
+    if lmcache_mode == LmcacheMode::Required {
+        return Err(invalid(
+            "shardiokv.mode",
+            "shardiokv_lmcache_conflict: `shardiokv.mode: on` cannot be combined with \
+             `lmcache: required`; set `lmcache: off` or `lmcache: auto`",
+        ));
+    }
+
+    normalize_shardiokv_fields(raw)
+}
+
 /// Resolve and validate an optional deployment `shardiokv` block.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_shardiokv(
@@ -458,6 +523,12 @@ pub fn resolve_shardiokv(
         ));
     }
 
+    normalize_shardiokv_fields(raw)
+}
+
+fn normalize_shardiokv_fields(
+    raw: RawShardioKvConfig,
+) -> Result<Option<EffectiveShardioKv>, ConfigError> {
     let pool_mib = raw.pool_mib.unwrap_or(DEFAULT_POOL_MIB);
     if !(MIN_POOL_MIB..=MAX_POOL_MIB).contains(&pool_mib) {
         return Err(invalid(
@@ -1243,6 +1314,17 @@ mod tests {
         let json_v070 = serde_json::to_string(&resolved_v070).unwrap();
         let decoded_v070 = crate::effective::decode_effective_snapshot(&json_v070).unwrap();
         assert_eq!(decoded_v070, resolved_v070);
+
+        // `recipe_fingerprint` stays identical when off, and distinguishes shardiokv & peer_tls_*.
+        assert_eq!(baseline.recipe_fingerprint, off.recipe_fingerprint);
+        assert_ne!(
+            baseline.recipe_fingerprint,
+            resolved_v060.recipe_fingerprint
+        );
+        assert_ne!(
+            resolved_v060.recipe_fingerprint,
+            resolved_v070.recipe_fingerprint
+        );
     }
 
     #[test]
@@ -1392,6 +1474,19 @@ mod tests {
             assert_eq!(resolve(cfg).unwrap_err().path, "shardiokv.peer_tls_ca");
         }
 
+        // Bracketed non-IPv6 peer hosts are refused at config time.
+        for bad_bracketed in ["[peer.internal]:19850", "[10.0.0.2]:19850"] {
+            let mut cfg = on_config();
+            cfg.peers = vec![bad_bracketed.into()];
+            cfg.peer_token_file = Some("/etc/keystone/peer.token".into());
+            cfg.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+            assert_eq!(
+                resolve(cfg).unwrap_err().path,
+                "shardiokv.peers",
+                "expected bracketed non-IPv6 `{bad_bracketed}` to be refused"
+            );
+        }
+
         // Valid listener-only server TLS (cert + key, no CA).
         let mut server_tls = on_config();
         server_tls.peer_listen = Some("10.0.0.1:19850".into());
@@ -1399,5 +1494,62 @@ mod tests {
         server_tls.peer_tls_cert = Some("/etc/keystone/node.crt".into());
         server_tls.peer_tls_key = Some("/etc/keystone/node.key".into());
         assert!(resolve(server_tls).is_ok());
+
+        // EffectiveShardioKv rejects unknown fields directly.
+        let unknown_eff = serde_json::json!({
+            "mode": "on",
+            "codec": "fp8",
+            "pool_mib": 1024,
+            "chunk_blocks": 4,
+            "l2_disk": false,
+            "bogus_field": true,
+        });
+        assert!(serde_json::from_value::<EffectiveShardioKv>(unknown_eff).is_err());
+    }
+
+    #[test]
+    fn shardiokv_and_peer_tls_participate_in_command_fingerprint() {
+        let all: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/f2-deployment.json")).unwrap();
+        let base = all["deployment"].clone();
+        let fp_base = crate::effective::deployment_command_fingerprint(&base, 60_000).unwrap();
+
+        // Explicit `shardiokv.mode: off` keeps the exact pre-ShardioKV fingerprint.
+        let mut with_off = base.clone();
+        with_off["shardiokv"] = serde_json::json!({ "mode": "off" });
+        let fp_off = crate::effective::deployment_command_fingerprint(&with_off, 60_000).unwrap();
+        assert_eq!(fp_base, fp_off);
+
+        // Enabling shardiokv changes the fingerprint, and explicit defaults match omitted defaults.
+        let mut with_on = base.clone();
+        with_on["shardiokv"] = serde_json::json!({
+            "mode": "on",
+            "peer_listen": "10.0.0.1:19850",
+            "peers": ["10.0.0.2:19850"],
+            "peer_token_file": "/etc/keystone/peer.token",
+        });
+        let fp_plain = crate::effective::deployment_command_fingerprint(&with_on, 60_000).unwrap();
+        assert_ne!(fp_base, fp_plain);
+
+        let mut with_on_defaults = with_on.clone();
+        with_on_defaults["shardiokv"]["pool_mib"] = serde_json::json!(DEFAULT_POOL_MIB);
+        with_on_defaults["shardiokv"]["peer_promote"] = serde_json::json!(true);
+        assert_eq!(
+            fp_plain,
+            crate::effective::deployment_command_fingerprint(&with_on_defaults, 60_000).unwrap()
+        );
+
+        // Adding or modifying peer_tls_* changes the fingerprint (no silent idempotency replay).
+        let mut with_tls = with_on.clone();
+        with_tls["shardiokv"]["peer_tls_cert"] = serde_json::json!("/etc/keystone/node.crt");
+        with_tls["shardiokv"]["peer_tls_key"] = serde_json::json!("/etc/keystone/node.key");
+        with_tls["shardiokv"]["peer_tls_ca"] = serde_json::json!("/etc/keystone/ca.crt");
+        let fp_tls = crate::effective::deployment_command_fingerprint(&with_tls, 60_000).unwrap();
+        assert_ne!(fp_plain, fp_tls);
+
+        let mut with_sni = with_tls.clone();
+        with_sni["shardiokv"]["peer_tls_server_name"] = serde_json::json!("peer.internal");
+        let fp_sni = crate::effective::deployment_command_fingerprint(&with_sni, 60_000).unwrap();
+        assert_ne!(fp_tls, fp_sni);
     }
 }

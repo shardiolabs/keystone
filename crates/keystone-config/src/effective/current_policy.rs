@@ -106,6 +106,17 @@ pub fn deployment_command_fingerprint(
         let mode = super::parse_engine_isolation("deployment.engine_isolation", raw)?;
         semantic["engine_isolation"] = json!(mode);
     }
+    // ADR 0059: Shardio KV (including A1 durable L2/peers and A2 peer TLS/mTLS)
+    // is part of what the command asks for. Omitted or `mode: off` adds nothing,
+    // so every earlier command keeps its fingerprint.
+    if let Some(shardiokv) = crate::shardiokv::resolve_shardiokv_intrinsic(
+        input.shardiokv,
+        input.api,
+        input.retention,
+        input.lmcache,
+    )? {
+        semantic["shardiokv"] = json!(shardiokv);
+    }
     // ADR 0014 amendment A1: declared timeouts are part of what the command
     // asks for. Omitted, they add nothing, so older commands keep their
     // fingerprint.
