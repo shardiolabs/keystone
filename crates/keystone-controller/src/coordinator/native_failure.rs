@@ -240,10 +240,19 @@ pub(super) async fn settle_failed_launch(
                 .as_ref()
                 .and_then(|b| b.shardiokv_launch_dir(&incarnation)),
         ) {
-            let _ = tokio::task::spawn_blocking(move || {
+            let inc = incarnation.clone();
+            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
                 keystone_adapters::shardiokv::purge_all_on_launch_dir(&launch_dir, codec, false)
             })
-            .await;
+            .await
+            {
+                keystone_domain::role_log::notice(
+                    keystone_domain::role_log::Level::Warning,
+                    &format!(
+                        "pre-stop ZDR Shardio KV purge failed for failed launch {inc} (continuing to SIGTERM): {err}"
+                    ),
+                );
+            }
         }
         // Spec §5: the signal and its grace period are blocking work; keeping them
         // off the async threads is what lets a slow stop be interrupted.

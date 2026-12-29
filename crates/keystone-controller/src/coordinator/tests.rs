@@ -5182,6 +5182,161 @@ async fn shardiokv_failed_launch_and_adopted_init_apply_durable_grace_and_epheme
         w.shutdown().await.unwrap();
     }
 
+    // 2b. ZDR `terminate_then_prove_gone` issues synchronous UDS `PURGE("all")`
+    //     strictly BEFORE sending `SIGTERM` (`terminate_owned`).
+    {
+        use std::io::{Read as _, Write as _};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let inc = "inc-zdr-order";
+        let launch_dir = tmp.path().join("shardiokv").join(inc);
+        std::fs::create_dir_all(&launch_dir).unwrap();
+        let token_hex = "ab".repeat(32);
+        std::fs::write(launch_dir.join("launch.token"), format!("{token_hex}\n")).unwrap();
+        let sock_path = keystone_adapters::shardiokv::socket_path_for_launch_dir(&launch_dir);
+        if let Some(p) = sock_path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let order_srv = order.clone();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop_srv.clone();
+        let srv = std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                loop {
+                    let mut hdr = [0u8; 4];
+                    if stream.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    let len = u32::from_le_bytes(hdr) as usize;
+                    let mut buf = vec![0u8; len];
+                    if stream.read_exact(&mut buf).is_err() {
+                        break;
+                    }
+                    let req: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+                    let resp = match req["op"].as_str() {
+                        Some("hello") => serde_json::json!({
+                            "status": "hello_ack",
+                            "protocol_version": 1,
+                            "active_codec": "Fp8E4m3",
+                            "l1_capacity_bytes": 67_108_864u64,
+                            "l2_enabled": false,
+                            "retention": "memory_only",
+                            "max_ttl_secs": 1800,
+                        }),
+                        Some("purge") if req["scope"].as_str() == Some("all") => {
+                            order_srv.lock().unwrap().push("purge");
+                            serde_json::json!({"status": "purged", "chunks_removed": 3})
+                        }
+                        _ => {
+                            serde_json::json!({"status": "error", "code": "bad", "message": "bad"})
+                        }
+                    };
+                    let out = serde_json::to_vec(&resp).unwrap();
+                    let _ = stream.write_all(&(out.len() as u32).to_le_bytes());
+                    let _ = stream.write_all(&out);
+                    let _ = stream.flush();
+                }
+            }
+        });
+
+        struct OrderTool(Arc<Mutex<Vec<&'static str>>>);
+        impl OwnedProcessLaunch for OrderTool {
+            fn spawn_durable(
+                &self,
+                _: &str,
+                _: &keystone_adapters::traits::RenderedCommand,
+            ) -> Result<ProcessIdentity, keystone_adapters::traits::RuntimeError> {
+                Err(keystone_adapters::traits::RuntimeError::Unsupported)
+            }
+            fn present(&self, _: &ProcessIdentity) -> Presence {
+                Presence::Gone
+            }
+            fn observe_group(
+                &self,
+                _: &ProcessIdentity,
+            ) -> Result<Vec<ProcessIdentity>, keystone_adapters::traits::RuntimeError> {
+                Ok(Vec::new())
+            }
+            fn terminate_owned(
+                &self,
+                _: &[ProcessIdentity],
+                _: Duration,
+            ) -> Result<(), keystone_adapters::traits::RuntimeError> {
+                self.0.lock().unwrap().push("terminate");
+                Ok(())
+            }
+        }
+        struct DirBinding(std::path::PathBuf);
+        impl EngineBindings for DirBinding {
+            fn spec(
+                &self,
+                _: &InitializeWork,
+            ) -> Result<keystone_adapters::resolve::AdapterSpec, CoordinatorError> {
+                Err(CoordinatorError::Service("unused".into()))
+            }
+            fn shardiokv_launch_dir(&self, incarnation: &str) -> Option<std::path::PathBuf> {
+                Some(self.0.join("shardiokv").join(incarnation))
+            }
+        }
+
+        let cleanup = terminate_then_prove_gone(
+            Arc::new(OrderTool(order.clone())),
+            Arc::new(|| Ok(1900)),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            ShardioKvCleanup {
+                durable: false,
+                ephemeral_l2_base: None,
+                zdr_purge_codec: Some(keystone_config::shardiokv::ShardioKvCodec::Fp8),
+            },
+            Arc::new(DirBinding(tmp.path().to_path_buf())),
+            None,
+        );
+        cleanup(CleanupExecutionContext {
+            operation_id: "op-1".into(),
+            step_id: "step-1".into(),
+            binding_id: "bind-1".into(),
+            incarnation: inc.into(),
+            fence: keystone_store::lifecycle::DeploymentFence {
+                deployment_id: "dep-zdr".into(),
+                revision: 1,
+                generation: 1,
+            },
+            identities: vec![ProcessIdentity {
+                pid: 424242,
+                role: "shardiokv".into(),
+                boot_id: "boot-1".into(),
+                start_ticks: 1,
+            }],
+            issued_at_ms: 1900,
+            deadline_ms: 31_900,
+            mode: keystone_store::ordinary_lifecycle::cleanup::CleanupMode::TerminateOwned,
+        })
+        .await
+        .unwrap();
+        stop_srv.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["purge", "terminate"],
+            "ZDR stop must issue UDS PURGE(\"all\") strictly before SIGTERM"
+        );
+    }
+
     // 3. Adopted interrupted initialization (`spawn_resolved` -> `local_adoption::adopt` ->
     //    `settle_failed_launch`) carries durable grace (23 s) and removes ephemeral external L2
     //    from the persisted SQLite `EffectiveDeployment` after restart.

@@ -913,9 +913,13 @@ ceiling) and a generic deployment `cache:` block mutually exclusive with legacy
 - **Zero Data Retention ([ADR 0059 A3](../design/adr/0059-shardiokv.md)):**
   under `retention: zero` (deployment or host), `cache.mode: on` is admitted
   only on `vllm` (`>= 0.30.0`), `api: chat`, with a measured
-  `supports_memory_only_zdr: true` profile, no L2 disk, no peers, no daemon
-  disk log, bounded `max_ttl_secs` (`60..=3600`), mandatory router HTTP `400
-  cache_salt_required` enforcement, and `shardiokv_zero_v1` host capability.
+  `supports_memory_only_zdr: true` profile, no L2 disk, no peers, in-memory
+  daemon log relay (`memory_logs: true`, zero disk files), bounded
+  `max_ttl_secs` (`60..=3600`), mandatory router HTTP `400 cache_salt_required`
+  enforcement on both streaming and non-streaming chat, and `shardiokv_zero_v1`
+  host capability. When host swap is enabled, `shardiokv --retention
+  memory-only` requires `RLIMIT_MEMLOCK` >= `pool_mib + 64 MiB` (otherwise it
+  refuses to start; disable swap or raise `LimitMEMLOCK`).
 - **Remote hosts:** placements with `cache.mode: on` require `cache_profile_v1`
   (`host_capability_missing:cache_profile_v1`); combining `cache.mode: on` with
   `retention: zero` additionally requires `shardiokv_zero_v1`

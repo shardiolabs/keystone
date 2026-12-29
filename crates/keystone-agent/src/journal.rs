@@ -212,6 +212,18 @@ pub trait LocalExecutionPolicy {
             Err(JournalError::Uncertain)
         }
     }
+    /// ADR 0059 A3: per-launch Shardio KV socket/token directory used for
+    /// best-effort synchronous UDS `PURGE("all")` strictly after fencing and
+    /// immediately before `SIGTERM` under ZDR.
+    fn shardiokv_launch_dir(&self, _incarnation: &str) -> Option<PathBuf> {
+        None
+    }
+    /// ADR 0059 A3: true when the host's currently accepted policy sets
+    /// `retention: zero`, so host-inherited ZDR cache launches also run
+    /// pre-`SIGTERM` purge even if `resolve_retained` cannot reload.
+    fn host_retention_zero(&self) -> bool {
+        false
+    }
 }
 
 /// SPEC §§3.1, 7.3: what a launch this host still claims may be holding now,
@@ -1236,13 +1248,16 @@ impl HostJournal {
                 // tools. A spawn therefore either finished (and journaled its
                 // identity) before this reads the owner, or observes the released
                 // claim afterwards and refuses to start anything.
-                let (identities, durable_shardiokv) = match self
-                    .terminate_target(&command, owned_handle)?
-                {
+                let (identities, durable_shardiokv, zdr_shardiokv) = match self.terminate_target(
+                    &command,
+                    owned_handle,
+                    policy.host_retention_zero(),
+                )? {
                     TerminateTarget::Owned {
                         identities,
                         durable_shardiokv,
-                    } => (identities, durable_shardiokv),
+                        zdr_shardiokv,
+                    } => (identities, durable_shardiokv, zdr_shardiokv),
                     TerminateTarget::Unknown => {
                         // SPEC §13.1 / T34: this host never accepted the launch.
                         // That is authenticated evidence nothing of it runs here,
@@ -1265,6 +1280,28 @@ impl HostJournal {
                 };
                 before_deadline(clock.as_ref(), command.identity.deadline_ms)?;
                 self.check_session(ticket.session)?;
+                // ADR 0059 A3: strictly after fencing and deadline checks,
+                // issue best-effort synchronous UDS `PURGE("all")` before
+                // `SIGTERM` for ZDR Shardio KV launches (works even when the
+                // launch was stranded by a host policy/profile change).
+                if !identities.is_empty() {
+                    if let Some((incarnation, codec)) = zdr_shardiokv {
+                        if let Some(launch_dir) = policy.shardiokv_launch_dir(&incarnation) {
+                            if let Err(err) = keystone_adapters::shardiokv::purge_all_on_launch_dir(
+                                &launch_dir,
+                                codec,
+                                false,
+                            ) {
+                                keystone_domain::role_log::notice(
+                                    keystone_domain::role_log::Level::Warning,
+                                    &format!(
+                                        "pre-stop ZDR Shardio KV purge failed for incarnation {incarnation} (continuing to SIGTERM): {err}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
                 // ADR 0028 §11 / ADR 0059 A1: SIGTERM, a bounded wait, then SIGKILL;
                 // durable Shardio KV launches expand up to 25 s within the command's
                 // remaining deadline so L1→L2 flush completes cleanly.
@@ -1324,6 +1361,7 @@ impl HostJournal {
         &self,
         command: &MemberCommand,
         owned_handle: &str,
+        host_retention_zero: bool,
     ) -> Result<TerminateTarget, JournalError> {
         let db = self.db.lock().map_err(|_| JournalError::Storage)?;
         let body: Option<Option<Vec<u8>>> = db
@@ -1333,7 +1371,7 @@ impl HostJournal {
                 |r| r.get(0),
             )
             .optional()?;
-        let (owner_record, durable_shardiokv) = match body {
+        let (owner_record, durable_shardiokv, zdr_shardiokv) = match body {
             None => return Ok(TerminateTarget::Unknown),
             // Compaction keeps identities and releases nothing; a compacted
             // command never retained a claim. SPEC §13.1 / T34: its owner is
@@ -1354,7 +1392,7 @@ impl HostJournal {
                 if owner_record.claim_retained {
                     return Err(JournalError::Storage);
                 }
-                (owner_record, false)
+                (owner_record, false, None)
             }
             Some(Some(body)) => {
                 let owner = decode(&body)?;
@@ -1369,7 +1407,14 @@ impl HostJournal {
                 let durable_shardiokv = owner.action.launch_plan().is_some_and(|plan| {
                     deployment_config_has_durable_shardiokv(&plan.deployment_config)
                 });
-                (record(&db, owned_handle)?, durable_shardiokv)
+                let zdr_shardiokv = owner.action.launch_plan().and_then(|plan| {
+                    deployment_config_zdr_shardiokv_codec(
+                        &plan.deployment_config,
+                        host_retention_zero,
+                    )
+                    .map(|codec| (plan.incarnation.clone(), codec))
+                });
+                (record(&db, owned_handle)?, durable_shardiokv, zdr_shardiokv)
             }
         };
         // SPEC §13.2: a durable launch releases its gated child only after the
@@ -1390,6 +1435,7 @@ impl HostJournal {
         Ok(TerminateTarget::Owned {
             identities: owner_record.processes,
             durable_shardiokv,
+            zdr_shardiokv,
         })
     }
     fn begin_attempt(
@@ -3147,10 +3193,12 @@ fn sorted(mut identities: Vec<ProcessIdentity>) -> Vec<ProcessIdentity> {
 
 enum TerminateTarget {
     /// The journaled identities of the owned launch, possibly none, plus whether
-    /// it owns a durable Shardio KV L2 daemon requiring extended `SIGTERM` grace.
+    /// it owns a durable Shardio KV L2 daemon requiring extended `SIGTERM` grace,
+    /// and optional `(incarnation, codec)` for pre-`SIGTERM` ZDR UDS `PURGE("all")`.
     Owned {
         identities: Vec<ProcessIdentity>,
         durable_shardiokv: bool,
+        zdr_shardiokv: Option<(String, keystone_config::shardiokv::ShardioKvCodec)>,
     },
     /// The handle names no command this host ever accepted.
     Unknown,
@@ -3180,6 +3228,52 @@ fn deployment_config_has_durable_shardiokv(deployment_config: &str) -> bool {
         }
     }
     false
+}
+
+/// ADR 0059 A3: extract the Shardio KV codec for pre-`SIGTERM` UDS `PURGE("all")`
+/// from a retained launch's journaled `deployment_config` (raw deployment
+/// document or `EffectiveDeployment` snapshot) so termination purges ZDR L1
+/// even when the launch was stranded by a host policy/profile change.
+fn deployment_config_zdr_shardiokv_codec(
+    deployment_config: &str,
+    host_retention_zero: bool,
+) -> Option<keystone_config::shardiokv::ShardioKvCodec> {
+    if let Ok(eff) = keystone_config::effective::decode_effective_snapshot(deployment_config) {
+        return eff
+            .cache
+            .filter(|c| c.is_memory_only_zdr())
+            .map(|c| c.shardiokv().config.codec);
+    }
+    let doc =
+        keystone_config::parse_strict(keystone_config::ConfigKind::Deployment, deployment_config)
+            .ok()
+            .or_else(|| serde_json::from_str::<serde_json::Value>(deployment_config).ok())?;
+    let cache = doc.get("cache")?.as_object()?;
+    let cache_on = cache.get("mode").and_then(serde_json::Value::as_str) == Some("on")
+        || cache.get("kind").and_then(serde_json::Value::as_str) == Some("shardiokv");
+    if !cache_on {
+        return None;
+    }
+    let zdr = host_retention_zero
+        || doc.get("retention").and_then(serde_json::Value::as_str) == Some("zero")
+        || doc
+            .get("host")
+            .and_then(|h| h.get("retention"))
+            .and_then(serde_json::Value::as_str)
+            == Some("zero")
+        || cache
+            .get("memory_only_zdr")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    if !zdr {
+        return None;
+    }
+    let codec = cache
+        .get("codec")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    Some(codec)
 }
 
 /// A retained launch may only be acted on by commands for the same member,

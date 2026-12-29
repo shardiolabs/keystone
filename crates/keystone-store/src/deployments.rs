@@ -861,29 +861,179 @@ impl crate::Store {
         Ok(enabled == Some(1))
     }
 
-    /// ADR 0059 A3: whether the frozen revision combines `retention: zero`
-    /// (deployment or host) with an external KV cache (`cache` or `shardiokv`),
-    /// requiring a non-empty per-request `cache_salt` at the router.
-    pub fn revision_require_cache_salt(
+    /// ADR 0059 A3: whether the exact frozen revision bound to `binding_id`
+    /// (resolved for that binding's placed host and device, matching
+    /// `ordinary_lifecycle::frozen_on_device`) combines `retention: zero`
+    /// (deployment, host, or `memory_only_zdr`) with an external KV cache
+    /// (`cache` or `shardiokv`), requiring a non-empty per-request `cache_salt`
+    /// at the router.
+    ///
+    /// Fails closed with `StoreError::Conflict` if a managed binding's frozen
+    /// snapshot is missing or corrupt rather than silently returning `false`.
+    pub fn binding_require_cache_salt(&self, binding_id: &str) -> Result<bool, StoreError> {
+        struct BindingMeta {
+            deployment_id: String,
+            kind: String,
+            revision: i64,
+            host_id: Option<String>,
+            device: Option<String>,
+        }
+        let meta = self
+            .conn
+            .prepare_cached(
+                "SELECT b.deployment_id, d.kind, b.revision, i.host_id, i.device \
+                 FROM runtime_bindings b \
+                 JOIN deployments d ON d.id = b.deployment_id \
+                 LEFT JOIN deployment_instances i \
+                   ON i.deployment_id = b.deployment_id \
+                  AND i.instance_index = b.instance_index \
+                 WHERE b.id = ?1",
+            )?
+            .query_row([binding_id], |row| {
+                Ok(BindingMeta {
+                    deployment_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    revision: row.get(2)?,
+                    host_id: row.get(3)?,
+                    device: row.get(4)?,
+                })
+            })
+            .optional()?;
+        let Some(meta) = meta else {
+            return Err(StoreError::Conflict);
+        };
+        let effective_json = match self.frozen_effective_json_for_binding(
+            &meta.deployment_id,
+            meta.revision,
+            meta.host_id.as_deref(),
+            meta.device.as_deref(),
+        )? {
+            Some(json) => json,
+            None if meta.kind == "managed" => return Err(StoreError::Conflict),
+            None => return Ok(false),
+        };
+        effective_json_requires_cache_salt(&effective_json)
+    }
+
+    /// ADR 0059 A3: true when the deployment's current revision exists and
+    /// EVERY resolved frozen snapshot across all candidate hosts/devices
+    /// requires a per-request `cache_salt`. Used by the router to refuse
+    /// unsalted requests with HTTP `400 cache_salt_required` before activating
+    /// a cold or parked deployment.
+    pub fn deployment_always_requires_cache_salt(
+        &self,
+        deployment_id: &str,
+    ) -> Result<bool, StoreError> {
+        let current_rev: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT revision FROM deployments WHERE id = ?1")?
+            .query_row([deployment_id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        let Some(revision) = current_rev else {
+            return Ok(false);
+        };
+        let mut snapshots = Vec::new();
+        if let Some(canonical) = self
+            .conn
+            .prepare_cached(
+                "SELECT effective_json FROM effective_revisions \
+                 WHERE deployment_id = ?1 AND revision = ?2",
+            )?
+            .query_row(params![deployment_id, revision], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            snapshots.push(canonical);
+        }
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT effective_json FROM host_effective_revisions \
+                 WHERE deployment_id = ?1 AND revision = ?2 AND outcome = 'resolved'",
+            )?;
+            let rows = stmt.query_map(params![deployment_id, revision], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                snapshots.push(row?);
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT effective_json FROM host_device_effective_revisions \
+                 WHERE deployment_id = ?1 AND revision = ?2",
+            )?;
+            let rows = stmt.query_map(params![deployment_id, revision], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                snapshots.push(row?);
+            }
+        }
+        if snapshots.is_empty() {
+            return Ok(false);
+        }
+        for raw in snapshots {
+            if !effective_json_requires_cache_salt(&raw)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn frozen_effective_json_for_binding(
         &self,
         deployment_id: &str,
         revision: i64,
-    ) -> Result<bool, StoreError> {
-        let required: Option<i64> = self
+        host: Option<&str>,
+        device: Option<&str>,
+    ) -> Result<Option<String>, StoreError> {
+        if let (Some(host), Some(device)) = (host, device) {
+            if let Some(raw) = self
+                .conn
+                .prepare_cached(
+                    "SELECT effective_json FROM host_device_effective_revisions \
+                     WHERE deployment_id = ?1 AND revision = ?2 AND host_id = ?3 AND device = ?4",
+                )?
+                .query_row(params![deployment_id, revision, host, device], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+            {
+                return Ok(Some(raw));
+            }
+        }
+        let canonical: Option<(String, Option<String>)> = self
             .conn
             .prepare_cached(
-                "SELECT CASE WHEN json_valid(effective_json) \
-                   AND (json_extract(effective_json,'$.retention') = 'zero' \
-                        OR json_extract(effective_json,'$.host.retention') = 'zero' \
-                        OR json_extract(effective_json,'$.cache.memory_only_zdr') = 1) \
-                   AND (json_type(effective_json,'$.cache') = 'object' \
-                        OR json_type(effective_json,'$.shardiokv') = 'object') \
-                   THEN 1 ELSE 0 END \
-                 FROM effective_revisions WHERE deployment_id=?1 AND revision=?2",
+                "SELECT effective_json, \
+                   CASE WHEN json_valid(effective_json) \
+                        THEN json_extract(effective_json,'$.host.name') END \
+                 FROM effective_revisions WHERE deployment_id = ?1 AND revision = ?2",
             )?
-            .query_row(params![deployment_id, revision], |row| row.get(0))
+            .query_row(params![deployment_id, revision], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()?;
-        Ok(required == Some(1))
+        let Some((canonical_json, canonical_host)) = canonical else {
+            return Ok(None);
+        };
+        match host {
+            Some(host) if canonical_host.as_deref() != Some(host) => self
+                .conn
+                .prepare_cached(
+                    "SELECT effective_json FROM host_effective_revisions \
+                     WHERE deployment_id = ?1 AND revision = ?2 AND host_id = ?3 AND outcome = 'resolved'",
+                )?
+                .query_row(params![deployment_id, revision, host], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+                .ok_or(StoreError::Conflict)
+                .map(Some),
+            _ => Ok(Some(canonical_json)),
+        }
     }
 
     /// All enabled routes for `/v1/models` (F1 design §5), each with the API
@@ -1533,6 +1683,35 @@ impl crate::Store {
     }
 }
 
+/// Parse a frozen `EffectiveDeployment` JSON snapshot and decide whether it
+/// requires mandatory per-request `cache_salt` at the router (ADR 0059 A3).
+/// Fails closed with `StoreError::Conflict` on invalid JSON.
+fn effective_json_requires_cache_salt(raw: &str) -> Result<bool, StoreError> {
+    let doc: serde_json::Value = serde_json::from_str(raw).map_err(|_| StoreError::Conflict)?;
+    let Some(obj) = doc.as_object() else {
+        return Err(StoreError::Conflict);
+    };
+    let has_cache = obj.get("cache").is_some_and(serde_json::Value::is_object)
+        || obj
+            .get("shardiokv")
+            .is_some_and(serde_json::Value::is_object);
+    if !has_cache {
+        return Ok(false);
+    }
+    let retention_zero = obj.get("retention").and_then(serde_json::Value::as_str) == Some("zero")
+        || obj
+            .get("host")
+            .and_then(|h| h.get("retention"))
+            .and_then(serde_json::Value::as_str)
+            == Some("zero")
+        || obj
+            .get("cache")
+            .and_then(|c| c.get("memory_only_zdr"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    Ok(retention_zero)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2081,34 +2260,103 @@ mod tests {
         assert!(!store.revision_priority_scheduling(&id, 99).unwrap());
     }
 
-    /// ADR 0059 A3: `revision_require_cache_salt` is true only when a frozen
-    /// revision combines `retention: zero` (deployment, host, or `memory_only_zdr`)
-    /// with an active external KV cache (`cache` or `shardiokv`).
+    /// ADR 0059 A3: `binding_require_cache_salt` resolves the binding's placed
+    /// host/device snapshot (not just canonical `effective_revisions`), fails
+    /// closed on missing or corrupt rows, and `deployment_always_requires_cache_salt`
+    /// returns true only when every candidate host requires `cache_salt`.
     #[test]
-    fn revision_require_cache_salt_reads_frozen_zdr_cache_policy() {
+    fn binding_require_cache_salt_resolves_per_host_and_fails_closed() {
         let store = Store::open_in_memory().unwrap();
         let accepted = store
-            .accept_deployment(req("zdr-salt", "zdr-salt"))
+            .accept_deployment(req("zdr-salt-ab", "zdr-salt-ab"))
             .unwrap();
         let id = accepted.deployment_id.to_string();
+
+        // Case 1: Host A (canonical) is standard, Host B is retention: zero.
+        let std_a = r#"{"host":{"name":"host-a"},"cache":{"kind":"shardiokv"}}"#;
+        let zdr_b = r#"{"host":{"name":"host-b","retention":"zero"},"cache":{"kind":"shardiokv","memory_only_zdr":true}}"#;
         store
             .conn
             .execute_batch(&format!(
-                "INSERT INTO effective_revisions VALUES \
-                    ('{id}', 1, '{{\"host\":{{}}}}', 'f1'), \
-                    ('{id}', 2, '{{\"cache\":{{\"kind\":\"shardiokv\"}}}}', 'f2'), \
-                    ('{id}', 3, '{{\"retention\":\"zero\",\"host\":{{}}}}', 'f3'), \
-                    ('{id}', 4, '{{\"retention\":\"zero\",\"cache\":{{\"kind\":\"shardiokv\",\"memory_only_zdr\":true}}}}', 'f4'), \
-                    ('{id}', 5, '{{\"host\":{{\"retention\":\"zero\"}},\"cache\":{{\"kind\":\"shardiokv\",\"memory_only_zdr\":true}}}}', 'f5'), \
-                    ('{id}', 6, 'not json', 'f6');"
+                "UPDATE deployments SET kind = 'managed', revision = 1 WHERE id = '{id}'; \
+                 INSERT INTO effective_revisions VALUES ('{id}', 1, '{std_a}', 'fp-a'); \
+                 INSERT INTO host_effective_revisions(deployment_id,revision,host_id,outcome,effective_json,fingerprint) \
+                   VALUES ('{id}', 1, 'host-b', 'resolved', '{zdr_b}', 'fp-b'); \
+                 INSERT OR REPLACE INTO deployment_instances(deployment_id,instance_index,host_id) VALUES \
+                   ('{id}', 0, 'host-a'), ('{id}', 1, 'host-b'); \
+                 INSERT INTO runtime_bindings(id,deployment_id,revision,incarnation,ownership,binding_json,identities_json,state,instance_index) VALUES \
+                   ('bind-a', '{id}', 1, 'inc-a', 'managed', '{{}}', '[]', 'live', 0), \
+                   ('bind-b', '{id}', 1, 'inc-b', 'managed', '{{}}', '[]', 'live', 1);"
             ))
             .unwrap();
-        assert!(!store.revision_require_cache_salt(&id, 1).unwrap());
-        assert!(!store.revision_require_cache_salt(&id, 2).unwrap());
-        assert!(!store.revision_require_cache_salt(&id, 3).unwrap());
-        assert!(store.revision_require_cache_salt(&id, 4).unwrap());
-        assert!(store.revision_require_cache_salt(&id, 5).unwrap());
-        assert!(!store.revision_require_cache_salt(&id, 6).unwrap());
-        assert!(!store.revision_require_cache_salt(&id, 99).unwrap());
+        assert!(!store.binding_require_cache_salt("bind-a").unwrap());
+        assert!(store.binding_require_cache_salt("bind-b").unwrap());
+        // Mixed-retention deployment does NOT always require cache_salt before placement.
+        assert!(!store.deployment_always_requires_cache_salt(&id).unwrap());
+
+        // Case 2: Reversed order — Host B (canonical) is retention: zero, Host A is standard.
+        let accepted2 = store
+            .accept_deployment(req("zdr-salt-ba", "zdr-salt-ba"))
+            .unwrap();
+        let id2 = accepted2.deployment_id.to_string();
+        store
+            .conn
+            .execute_batch(&format!(
+                "UPDATE deployments SET kind = 'managed', revision = 1 WHERE id = '{id2}'; \
+                 INSERT INTO effective_revisions VALUES ('{id2}', 1, '{zdr_b}', 'fp-b'); \
+                 INSERT INTO host_effective_revisions(deployment_id,revision,host_id,outcome,effective_json,fingerprint) \
+                   VALUES ('{id2}', 1, 'host-a', 'resolved', '{std_a}', 'fp-a'); \
+                 INSERT OR REPLACE INTO deployment_instances(deployment_id,instance_index,host_id) VALUES \
+                   ('{id2}', 0, 'host-a'), ('{id2}', 1, 'host-b'); \
+                 INSERT INTO runtime_bindings(id,deployment_id,revision,incarnation,ownership,binding_json,identities_json,state,instance_index) VALUES \
+                   ('bind-2a', '{id2}', 1, 'inc-2a', 'managed', '{{}}', '[]', 'live', 0), \
+                   ('bind-2b', '{id2}', 1, 'inc-2b', 'managed', '{{}}', '[]', 'live', 1);"
+            ))
+            .unwrap();
+        assert!(!store.binding_require_cache_salt("bind-2a").unwrap());
+        assert!(store.binding_require_cache_salt("bind-2b").unwrap());
+        assert!(!store.deployment_always_requires_cache_salt(&id2).unwrap());
+
+        // Case 3: All candidate hosts require cache_salt -> deployment_always_requires_cache_salt is true.
+        let accepted3 = store
+            .accept_deployment(req("zdr-salt-all", "zdr-salt-all"))
+            .unwrap();
+        let id3 = accepted3.deployment_id.to_string();
+        let zdr_a = r#"{"retention":"zero","host":{"name":"host-a"},"cache":{"kind":"shardiokv","memory_only_zdr":true}}"#;
+        store
+            .conn
+            .execute_batch(&format!(
+                "UPDATE deployments SET kind = 'managed', revision = 1 WHERE id = '{id3}'; \
+                 INSERT INTO effective_revisions VALUES ('{id3}', 1, '{zdr_a}', 'fp-a'); \
+                 INSERT INTO host_effective_revisions(deployment_id,revision,host_id,outcome,effective_json,fingerprint) \
+                   VALUES ('{id3}', 1, 'host-b', 'resolved', '{zdr_b}', 'fp-b');"
+            ))
+            .unwrap();
+        assert!(store.deployment_always_requires_cache_salt(&id3).unwrap());
+
+        // Case 4: Missing binding, missing managed snapshot, or corrupt JSON fails closed with Conflict.
+        assert!(matches!(
+            store.binding_require_cache_salt("missing-binding"),
+            Err(StoreError::Conflict)
+        ));
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO effective_revisions VALUES ('{id}', 9, 'not-json', 'fp-bad'); \
+                 INSERT INTO deployment_instances(deployment_id,instance_index,host_id) VALUES \
+                   ('{id}', 2, 'host-a'), ('{id}', 3, 'host-a'); \
+                 INSERT INTO runtime_bindings(id,deployment_id,revision,incarnation,ownership,binding_json,identities_json,state,instance_index) \
+                   VALUES ('bind-bad', '{id}', 9, 'inc-bad', 'managed', '{{}}', '[]', 'live', 2), \
+                          ('bind-missing-rev', '{id}', 99, 'inc-miss', 'managed', '{{}}', '[]', 'live', 3);"
+            ))
+            .unwrap();
+        assert!(matches!(
+            store.binding_require_cache_salt("bind-bad"),
+            Err(StoreError::Conflict)
+        ));
+        assert!(matches!(
+            store.binding_require_cache_salt("bind-missing-rev"),
+            Err(StoreError::Conflict)
+        ));
     }
 }

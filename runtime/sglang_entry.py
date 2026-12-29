@@ -800,45 +800,75 @@ def _require_capabilities(spec, arguments, launch):
         raise LaunchError(missing.code) from None
 
 
+def _check_connector_ancestors(connector_dir):
+    """ADR 0060 §3: require `connector_dir` to be canonical (no symlinked
+    ancestors) and every directory strictly above it to be a real directory
+    owned by root or euid that is either not group/world-writable or sticky.
+    """
+    if os.path.realpath(connector_dir) != connector_dir:
+        raise LaunchError("cache_connector_invalid")
+    allowed_uids = (0, os.geteuid())
+    current = os.path.dirname(connector_dir)
+    while True:
+        try:
+            info = os.lstat(current)
+        except OSError:
+            raise LaunchError("cache_connector_invalid") from None
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid not in allowed_uids
+                or ((info.st_mode & 0o022) != 0 and (info.st_mode & 0o1000) == 0)):
+            raise LaunchError("cache_connector_invalid")
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+
+
 def _attach_cache_connector(connector_dir):
-    """ADR 0060 §3: validate `connector_dir`, append it at the tail of `sys.path`
-    (never prepending ahead of stdlib or site-packages), and prove that the
-    Shardio KV SGLang connector modules resolve strictly inside `connector_dir`.
+    """ADR 0060 §3: validate `connector_dir` and its ancestor chain, append it
+    at the tail of `sys.path` (never prepending ahead of stdlib or
+    site-packages), and prove that the Shardio KV SGLang connector modules
+    resolve strictly inside `connector_dir`.
 
     CPython `multiprocessing` `spawn` carries `sys.path` in `preparation_data`
     to every spawned scheduler and detokenizer child.
     """
     import importlib.util
 
+    _check_connector_ancestors(connector_dir)
+    allowed_uids = (0, os.geteuid())
     try:
         info = os.lstat(connector_dir)
     except OSError:
         raise LaunchError("cache_connector_invalid") from None
     if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022) != 0):
+            or info.st_uid not in allowed_uids or (info.st_mode & 0o022) != 0):
         raise LaunchError("cache_connector_invalid")
     try:
         entries = os.listdir(connector_dir)
     except OSError:
         raise LaunchError("cache_connector_invalid") from None
+    allowed_top = ("shardiokv_vllm", "shardiokv_sglang")
+    if not entries:
+        raise LaunchError("cache_connector_invalid")
     for name in entries:
-        if (name.endswith(".pth") or name.endswith(".dist-info")
-                or name.endswith(".egg-info") or name == "__pycache__"):
+        if name not in allowed_top:
             raise LaunchError("cache_connector_invalid")
         try:
             entry_info = os.lstat(os.path.join(connector_dir, name))
         except OSError:
             raise LaunchError("cache_connector_invalid") from None
-        if stat.S_ISLNK(entry_info.st_mode):
+        if (not stat.S_ISDIR(entry_info.st_mode) or stat.S_ISLNK(entry_info.st_mode)
+                or entry_info.st_uid not in allowed_uids
+                or (entry_info.st_mode & 0o022) != 0):
             raise LaunchError("cache_connector_invalid")
 
-    real_conn = os.path.realpath(connector_dir)
-    if real_conn not in sys.path:
-        sys.path.append(real_conn)
+    if connector_dir not in sys.path:
+        sys.path.append(connector_dir)
 
     # Check parent packages before submodules so an unverified wheel in
     # site-packages is refused before any submodule import executes.
-    prefix = real_conn.rstrip(os.sep) + os.sep
+    prefix = connector_dir.rstrip(os.sep) + os.sep
     for mod_name in ("shardiokv_sglang", "shardiokv_sglang.hicache",
                      "shardiokv_vllm", "shardiokv_vllm.client"):
         try:
@@ -853,6 +883,8 @@ def _attach_cache_connector(connector_dir):
         except OSError:
             raise LaunchError("cache_connector_origin_mismatch") from None
         if (not stat.S_ISREG(orig_info.st_mode) or stat.S_ISLNK(orig_info.st_mode)
+                or orig_info.st_uid not in allowed_uids
+                or (orig_info.st_mode & 0o022) != 0
                 or not os.path.realpath(origin).startswith(prefix)):
             raise LaunchError("cache_connector_origin_mismatch")
 

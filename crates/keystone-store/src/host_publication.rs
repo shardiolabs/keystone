@@ -51,7 +51,7 @@ impl RepublishRefusal {
             Self::NotRetired(name) => {
                 if let Some(cache_name) = name.strip_prefix("cache:") {
                     format!(
-                        "cache profile {cache_name} is still in use or was not retired; run keystone cache remove"
+                        "cache profile {cache_name} cannot be removed live yet; restart the host role to publish its removal"
                     )
                 } else {
                     format!(

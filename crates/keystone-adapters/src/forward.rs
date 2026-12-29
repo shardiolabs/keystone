@@ -1392,7 +1392,9 @@ impl ChatHttp {
         apply: impl FnOnce(&[(&str, &Value)]) -> Result<T, serde_json::Error>,
     ) -> Result<T, AdapterError> {
         let salt = match (
-            body.get("cache_salt").and_then(Value::as_str),
+            body.get("cache_salt")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
             &self.cache_salt,
         ) {
             (None, CacheSalt::Refused | CacheSalt::Namespaced { .. }) => None,
@@ -1967,6 +1969,26 @@ impl crate::traits::ChatForward for EngineForward {
         body: &InferenceRequest,
         kind: crate::traits::InferenceKind,
     ) -> Result<(), AdapterError> {
+        // ADR 0059 A3: under `retention: zero` with an external KV cache,
+        // refuse missing/null/empty `cache_salt` before response headers are
+        // sent (so streaming chat returns HTTP 400 `cache_salt_required`, not
+        // HTTP 200 SSE) on every lane, not only legacy ingress.
+        if matches!(kind, crate::traits::InferenceKind::Chat)
+            && matches!(
+                (
+                    body.get("cache_salt")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                    &self.0.cache_salt,
+                ),
+                (
+                    None,
+                    CacheSalt::RequiredNamespaced { .. } | CacheSalt::RequiredUnsupported,
+                )
+            )
+        {
+            return Err(AdapterError::CacheSaltRequired);
+        }
         if !matches!(self.0.request_ids, RequestIdLane::LegacyIngress { .. }) {
             return Ok(());
         }

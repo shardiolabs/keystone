@@ -1188,11 +1188,13 @@ impl NativeHostExecution {
                 &effective.host,
                 &effective.selected_devices,
             ) {
+                let restart_park =
+                    effective.residency == keystone_config::effective::Residency::RestartOnly;
                 let charge = skv.host_charge();
                 keystone_config::lmcache::apply_charge(
                     &mut effective.resources,
                     &charge,
-                    false,
+                    restart_park,
                     &domains,
                 );
             }
@@ -3216,40 +3218,10 @@ impl NativeHostExecution {
                         build_terminal_cause = error.build_terminal_cause;
                     }
                 }
-                // Gated before acceptance, above.
-                MemberAction::Terminate { owned_handle, .. } => {
-                    // ADR 0059 A3: under `retention: zero`, best-effort synchronous
-                    // UDS `PURGE("all")` immediately before `SIGTERM` zeroes L1.
-                    if let Ok(owned) = self.journal.retained_command(owned_handle) {
-                        if owned.identity.deployment_id == command.identity.deployment_id
-                            && owned.identity.member == command.identity.member
-                        {
-                            if let (Ok(scope), Ok(eff)) =
-                                (self.scope(&owned), self.resolve_retained(&owned))
-                            {
-                                if let Some(cache) =
-                                    eff.cache.as_ref().filter(|c| c.is_memory_only_zdr())
-                                {
-                                    if !scope.incarnation.is_empty()
-                                        && !scope.incarnation.contains('/')
-                                        && !scope.incarnation.contains("..")
-                                    {
-                                        let launch_dir =
-                                            self.log_dir.join("shardiokv").join(&scope.incarnation);
-                                        let codec = cache.shardiokv().config.codec;
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            keystone_adapters::shardiokv::purge_all_on_launch_dir(
-                                                &launch_dir,
-                                                codec,
-                                                false,
-                                            )
-                                        })
-                                        .await;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                // Gated before acceptance, above. Pre-`SIGTERM` ZDR UDS purge
+                // runs inside `journal.execute` strictly after fencing and
+                // deadline checks via `LocalExecutionPolicy::shardiokv_launch_dir`.
+                MemberAction::Terminate { .. } => {
                     let journal = self.journal.clone();
                     let policy = Arc::new(self.clone());
                     tokio::task::spawn_blocking(move || {
@@ -3719,10 +3691,14 @@ fn ephemeral_shardiokv_l2_base_from_config(deployment_config: &str) -> Option<Pa
     } else {
         return None;
     };
-    let l2_disk = block["l2_disk"].as_bool().unwrap_or(false);
+    let l2_dir = block["l2_dir"].as_str();
     let l2_durable = block["l2_durable"].as_bool().unwrap_or(false);
+    // ADR 0059 A1: setting `l2_dir` implies `l2_disk: true` when omitted.
+    let l2_disk = block["l2_disk"]
+        .as_bool()
+        .unwrap_or(l2_durable || l2_dir.is_some());
     if l2_disk && !l2_durable {
-        block["l2_dir"].as_str().map(PathBuf::from)
+        l2_dir.map(PathBuf::from)
     } else {
         None
     }
@@ -4096,6 +4072,13 @@ impl LocalExecutionPolicy for NativeHostExecution {
             // ADR 0031 §4: a custom engine is restart-only and never parks.
             Engine::Custom => Err(JournalError::Unauthorized),
         }
+    }
+    fn shardiokv_launch_dir(&self, incarnation: &str) -> Option<PathBuf> {
+        (!incarnation.is_empty() && !incarnation.contains('/') && !incarnation.contains(".."))
+            .then(|| self.log_dir.join("shardiokv").join(incarnation))
+    }
+    fn host_retention_zero(&self) -> bool {
+        self.profiles.accepted().config.document["retention"].as_str() == Some("zero")
     }
     fn render_launch(&self, _: &MemberCommand) -> Result<ApprovedLaunch, JournalError> {
         // Rendering belongs to the existing guarded native adapter only.
@@ -10246,6 +10229,38 @@ mod tests {
         assert_ne!(skv1.launch_dir, skv2.launch_dir);
         assert_ne!(skv1.l2_dir(), skv_other_instance.l2_dir());
         assert_ne!(skv1.l2_dir(), skv_other_dep.l2_dir());
+    }
+
+    #[test]
+    fn ephemeral_shardiokv_l2_base_implies_l2_disk_when_l2_dir_is_set() {
+        let implied_shardiokv = serde_json::json!({
+            "shardiokv": { "mode": "on", "l2_dir": "/nvme/skv-ephemeral" }
+        })
+        .to_string();
+        assert_eq!(
+            ephemeral_shardiokv_l2_base_from_config(&implied_shardiokv),
+            Some(PathBuf::from("/nvme/skv-ephemeral"))
+        );
+
+        let implied_cache = serde_json::json!({
+            "cache": { "mode": "on", "kind": "shardiokv", "l2_dir": "/nvme/cache-ephemeral" }
+        })
+        .to_string();
+        assert_eq!(
+            ephemeral_shardiokv_l2_base_from_config(&implied_cache),
+            Some(PathBuf::from("/nvme/cache-ephemeral"))
+        );
+
+        let durable = serde_json::json!({
+            "cache": {
+                "mode": "on",
+                "kind": "shardiokv",
+                "l2_durable": true,
+                "l2_dir": "/nvme/cache-durable"
+            }
+        })
+        .to_string();
+        assert_eq!(ephemeral_shardiokv_l2_base_from_config(&durable), None);
     }
 }
 

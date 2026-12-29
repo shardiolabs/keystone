@@ -495,25 +495,29 @@ class LaunchTests(LaunchFixture, unittest.TestCase):
                 self.rejects(self.argv(p), self.payloads(p))
 
         with tempfile.TemporaryDirectory() as tmp:
-            conn = os.path.join(tmp, "connector")
+            conn = os.path.join(os.path.realpath(tmp), "connector")
             os.makedirs(os.path.join(conn, "shardiokv_sglang"), mode=0o755)
             os.makedirs(os.path.join(conn, "shardiokv_vllm"), mode=0o755)
             os.chmod(conn, 0o755)
+            os.chmod(os.path.join(conn, "shardiokv_sglang"), 0o755)
+            os.chmod(os.path.join(conn, "shardiokv_vllm"), 0o755)
             for rel in ("shardiokv_sglang/__init__.py", "shardiokv_sglang/hicache.py",
                         "shardiokv_vllm/__init__.py", "shardiokv_vllm/client.py"):
-                with open(os.path.join(conn, rel), "w", encoding="utf-8") as fh:
+                full = os.path.join(conn, rel)
+                with open(full, "w", encoding="utf-8") as fh:
                     fh.write("MARKER = 'trusted'\n")
+                os.chmod(full, 0o644)
 
             saved_path = list(sys.path)
             saved_mods = {k: sys.modules.pop(k) for k in list(sys.modules)
                           if k.startswith(("shardiokv_sglang", "shardiokv_vllm"))}
             try:
                 entry._attach_cache_connector(conn)
-                self.assertEqual(sys.path[-1], os.path.realpath(conn))
+                self.assertEqual(sys.path[-1], conn)
                 self.assertEqual(sys.path[:-1], saved_path)
 
                 # Shadowing by an earlier sys.path entry must fail closed.
-                shadow = os.path.join(tmp, "shadow")
+                shadow = os.path.join(os.path.realpath(tmp), "shadow")
                 os.makedirs(os.path.join(shadow, "shardiokv_sglang"), mode=0o755)
                 with open(os.path.join(shadow, "shardiokv_sglang/__init__.py"), "w",
                           encoding="utf-8") as fh:
@@ -535,12 +539,25 @@ class LaunchTests(LaunchFixture, unittest.TestCase):
                         sys.modules.pop(k, None)
                 sys.modules.update(saved_mods)
 
-            # Group-writable dir or .pth file is refused as cache_connector_invalid.
+            # Symlinked ancestor is refused as cache_connector_invalid.
+            alias_parent = os.path.join(os.path.realpath(tmp), "alias")
+            os.symlink(os.path.realpath(tmp), alias_parent)
+            with self.assertRaises(entry.LaunchError) as ctx:
+                entry._attach_cache_connector(os.path.join(alias_parent, "connector"))
+            self.assertEqual(ctx.exception.code, "cache_connector_invalid")
+
+            # Group-writable dir, unexpected top-level entry, or .pth is refused.
             os.chmod(conn, 0o775)
             with self.assertRaises(entry.LaunchError) as ctx:
                 entry._attach_cache_connector(conn)
             self.assertEqual(ctx.exception.code, "cache_connector_invalid")
             os.chmod(conn, 0o755)
+            stray_dir = os.path.join(conn, "unrelated_pkg")
+            os.mkdir(stray_dir, mode=0o755)
+            with self.assertRaises(entry.LaunchError) as ctx:
+                entry._attach_cache_connector(conn)
+            self.assertEqual(ctx.exception.code, "cache_connector_invalid")
+            os.rmdir(stray_dir)
             pth = os.path.join(conn, "evil.pth")
             with open(pth, "w", encoding="utf-8") as fh:
                 fh.write("import os\n")

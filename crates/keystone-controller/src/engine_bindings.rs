@@ -300,15 +300,15 @@ impl ProfileBindings {
         };
         plan.cuda_visible_devices = cuda_visible_devices;
         plan.cuda_device_order = cuda_device_order;
-        // ADR 0059 A3: never create a disk daemon log under `retention: zero`.
-        if !plan.memory_only_zdr {
-            let engine_log = crate::engine_logs::standalone_log_path(
-                &self.log_dir,
-                &work.fence().deployment_id,
-                work.incarnation(),
-            );
-            plan.log = Some(keystone_adapters::shardiokv::daemon_log_path(&engine_log));
-        }
+        // Under `retention: zero`, `SpawnPolicy.memory_logs == true` keeps
+        // `KEYSTONE_ENGINE_LOG` strictly in memory (no file is created on disk)
+        // while preserving early startup failure diagnostics (e.g. swap/memlock).
+        let engine_log = crate::engine_logs::standalone_log_path(
+            &self.log_dir,
+            &work.fence().deployment_id,
+            work.incarnation(),
+        );
+        plan.log = Some(keystone_adapters::shardiokv::daemon_log_path(&engine_log));
         Ok(Some(plan))
     }
 

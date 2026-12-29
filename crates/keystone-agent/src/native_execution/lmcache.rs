@@ -398,12 +398,12 @@ impl NativeHostExecution {
         };
         skv_plan.cuda_visible_devices = find("CUDA_VISIBLE_DEVICES");
         skv_plan.cuda_device_order = find("CUDA_DEVICE_ORDER");
-        // ADR 0059 A3: never create a disk daemon log under `retention: zero`.
-        if !skv_plan.memory_only_zdr {
-            skv_plan.log = Some(keystone_adapters::shardiokv::daemon_log_path(
-                &self.engine_log_path(&plan.incarnation),
-            ));
-        }
+        // Under `retention: zero`, `SpawnPolicy.memory_logs == true` keeps
+        // `KEYSTONE_ENGINE_LOG` strictly in memory (no file is created on disk)
+        // while preserving early startup failure diagnostics (e.g. swap/memlock).
+        skv_plan.log = Some(keystone_adapters::shardiokv::daemon_log_path(
+            &self.engine_log_path(&plan.incarnation),
+        ));
         Some(skv_plan)
     }
 

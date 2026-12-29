@@ -1781,10 +1781,19 @@ fn terminate_then_prove_gone(
                 shardiokv.zdr_purge_codec,
                 bindings.shardiokv_launch_dir(&context.incarnation),
             ) {
-                let _ = tokio::task::spawn_blocking(move || {
+                let inc = context.incarnation.clone();
+                if let Ok(Err(err)) = tokio::task::spawn_blocking(move || {
                     keystone_adapters::shardiokv::purge_all_on_launch_dir(&launch_dir, codec, false)
                 })
-                .await;
+                .await
+                {
+                    keystone_domain::role_log::notice(
+                        keystone_domain::role_log::Level::Warning,
+                        &format!(
+                            "pre-stop ZDR Shardio KV purge failed for incarnation {inc} (continuing to SIGTERM): {err}"
+                        ),
+                    );
+                }
             }
             let effective_grace = if shardiokv.durable {
                 let now = (clock)()?;

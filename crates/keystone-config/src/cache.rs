@@ -1321,6 +1321,75 @@ fn measure_regular_file(
 }
 
 #[cfg(unix)]
+fn check_ancestor_chain(label: &str, path: &Path) -> Result<(), CacheMeasureError> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        measure_err(format!(
+            "{label} {} cannot be canonicalized: {e}",
+            path.display()
+        ))
+    })?;
+    if canonical != path {
+        return Err(measure_err(format!(
+            "{label} {} contains a symlinked ancestor or non-canonical component (resolved to {})",
+            path.display(),
+            canonical.display()
+        )));
+    }
+    let euid = current_euid();
+    for ancestor in path.ancestors().skip(1) {
+        let dir_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(ancestor)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    measure_err(format!(
+                        "{label} ancestor {} must not be a symlink",
+                        ancestor.display()
+                    ))
+                } else {
+                    measure_err(format!(
+                        "{label} ancestor {} cannot be opened: {e}",
+                        ancestor.display()
+                    ))
+                }
+            })?;
+        let meta = dir_fd.metadata().map_err(|e| {
+            measure_err(format!(
+                "{label} ancestor {} cannot be stat'd: {e}",
+                ancestor.display()
+            ))
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(measure_err(format!(
+                "{label} ancestor {} must be a real directory",
+                ancestor.display()
+            )));
+        }
+        if meta.uid() != 0 && meta.uid() != euid {
+            return Err(measure_err(format!(
+                "{label} ancestor {} must be owned by root or current user (uid {euid}), found uid {}",
+                ancestor.display(),
+                meta.uid()
+            )));
+        }
+        let mode = meta.permissions().mode() & 0o7777;
+        // Ancestor directories must not allow third-party renames: either not
+        // group/world-writable, or sticky-bit protected (e.g., `/tmp` `1777`).
+        if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+            return Err(measure_err(format!(
+                "{label} ancestor {} must not be non-sticky group- or world-writable (mode {:04o})",
+                ancestor.display(),
+                mode
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn check_trusted_dir(label: &str, path: &Path) -> Result<(), CacheMeasureError> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
@@ -1492,6 +1561,7 @@ pub fn measure_cache_prefix(
             daemon_bin.display()
         )));
     }
+    check_ancestor_chain("daemon_bin", daemon_bin)?;
     let (daemon_len, daemon_digest) =
         measure_regular_file("daemon_bin", daemon_bin, true, MAX_CACHE_ARTIFACT_BYTES)?;
     if daemon_len == 0 {
@@ -1516,6 +1586,7 @@ pub fn measure_cache_prefix(
                 dir.display()
             )));
         }
+        check_ancestor_chain("connector_dir", dir)?;
         check_trusted_dir("connector_dir", dir)?;
 
         let allowed_top: &[&str] = match kind {
@@ -2085,6 +2156,7 @@ connector_artifact:
         use std::os::unix::fs::{symlink, PermissionsExt as _};
 
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let bin = tmp.path().join("shardiokv");
         std::fs::write(&bin, b"#!/bin/sh\necho ok\n").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -2173,5 +2245,33 @@ connector_artifact:
         // Non-executable daemon_bin is refused.
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).is_err());
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Symlinked ancestor of daemon_bin or connector_dir is refused.
+        let alias_root = tmp.path().join("alias");
+        symlink(tmp.path(), &alias_root).unwrap();
+        assert!(measure_cache_prefix(
+            &alias_root.join("shardiokv"),
+            Some(&conn),
+            CacheBackend::ShardioKv
+        )
+        .is_err());
+        assert!(measure_cache_prefix(
+            &bin,
+            Some(&alias_root.join("connector")),
+            CacheBackend::ShardioKv
+        )
+        .is_err());
+
+        // Non-sticky group-writable parent directory of daemon_bin or connector_dir is refused.
+        let loose_parent = tmp.path().join("loose-parent");
+        let loose_bin = loose_parent.join("shardiokv");
+        std::fs::create_dir(&loose_parent).unwrap();
+        std::fs::write(&loose_bin, b"#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&loose_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&loose_parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(measure_cache_prefix(&loose_bin, Some(&conn), CacheBackend::ShardioKv).is_err());
+        std::fs::set_permissions(&loose_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(measure_cache_prefix(&loose_bin, Some(&conn), CacheBackend::ShardioKv).is_ok());
     }
 }

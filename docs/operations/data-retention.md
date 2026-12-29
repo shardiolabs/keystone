@@ -322,14 +322,19 @@ it:
   `cache_profile` advertising `supports_memory_only_zdr: true`, no L2 disk
   (`l2_disk`, `l2_durable`, `l2_dir`, `l2_max_mib`), no peer networking
   (`peer_listen`, `peers`, `peer_*`), bounded `max_ttl_secs` (`60..=3600` s,
-  default `1800` s), no daemon disk log, and a host advertising
-  `shardiokv_zero_v1`. At launch, Keystone re-measures the cache prefix
-  fingerprint before spawning (`cache_profile_drifted` on drift), starts the
-  daemon with `--retention memory-only --max-ttl-secs <N>`, and verifies
-  `retention: "memory_only"` with `l2_enabled: false` and matching
+  default `1800` s), in-memory daemon log relay (`memory_logs: true`, no disk
+  log file), and a host advertising `shardiokv_zero_v1`. Note that `shardiokv
+  --retention memory-only` refuses to start when host swap is active and
+  `RLIMIT_MEMLOCK` is below `pool_mib + 64 MiB`; disable swap or raise
+  `LimitMEMLOCK` on the host service unit. At launch, Keystone re-measures the
+  cache prefix fingerprint before spawning (`cache_profile_drifted` on drift),
+  starts the daemon with `--retention memory-only --max-ttl-secs <N>`, and
+  verifies `retention: "memory_only"` with `l2_enabled: false` and matching
   `max_ttl_secs` in `hello_ack` (`shardiokv_zdr_unverified` otherwise). At
   request time, the router refuses any request lacking a non-empty `cache_salt`
-  with HTTP `400 cache_salt_required` before sending anything to the engine.
+  with HTTP `400 cache_salt_required` (on both streaming and non-streaming chat,
+  before response headers and before activating cold/parked deployments when all
+  candidate hosts require a salt) before sending anything to the engine.
   Memory-only L1 survives `Park`/`Wake` up to `max_ttl_secs` and receives a
   best-effort synchronous UDS `PURGE("all")` immediately before `SIGTERM` on
   `Stop`. *(CPU and synthetic tests pass; live GPU qualification of memory-only

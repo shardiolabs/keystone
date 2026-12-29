@@ -641,24 +641,40 @@ pub fn cache_profile_required(deployment_config: &str) -> bool {
         == Some("on")
 }
 
-/// ADR 0059 A3 / ADR 0017: true when a deployment JSON enables generic
-/// `cache:` under `retention: zero`.
+/// ADR 0059 A3 / ADR 0017: true when a deployment JSON (or effective snapshot)
+/// enables generic `cache:` under `retention: zero` (deployment-declared,
+/// host-inherited, or frozen `memory_only_zdr: true`).
 pub fn shardiokv_zero_required(deployment_config: &str) -> bool {
-    if !deployment_config.contains("cache") || !deployment_config.contains("retention") {
+    if !deployment_config.contains("cache") {
         return false;
     }
     let Ok(document) = serde_json::from_str::<serde_json::Value>(deployment_config) else {
         return false;
     };
-    let cache_on = document
-        .get("cache")
-        .and_then(|c| c.get("mode"))
-        .and_then(serde_json::Value::as_str)
-        == Some("on");
+    let Some(cache) = document.get("cache").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    if cache
+        .get("memory_only_zdr")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    let cache_on = cache.get("mode").and_then(serde_json::Value::as_str) == Some("on")
+        || cache
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .is_some();
     let retention_zero = document
         .get("retention")
         .and_then(serde_json::Value::as_str)
-        == Some("zero");
+        == Some("zero")
+        || document
+            .get("host")
+            .and_then(|h| h.get("retention"))
+            .and_then(serde_json::Value::as_str)
+            == Some("zero");
     cache_on && retention_zero
 }
 

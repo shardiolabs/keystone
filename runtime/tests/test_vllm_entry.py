@@ -1168,13 +1168,17 @@ class CacheConnectorTests(unittest.TestCase):
         reserved_with_kv = [*RESERVED, "--kv-transfer-config", kv_cfg, entry.MARKER]
 
         with tempfile.TemporaryDirectory() as tmp:
-            conn = os.path.join(tmp, "connector")
+            real_tmp = os.path.realpath(tmp)
+            conn = os.path.join(real_tmp, "connector")
             os.makedirs(os.path.join(conn, "shardiokv_vllm"), mode=0o755)
             os.chmod(conn, 0o755)
+            os.chmod(os.path.join(conn, "shardiokv_vllm"), 0o755)
             for rel in ("shardiokv_vllm/__init__.py", "shardiokv_vllm/connector.py",
                         "shardiokv_vllm/client.py"):
-                with open(os.path.join(conn, rel), "w", encoding="utf-8") as fh:
+                full = os.path.join(conn, rel)
+                with open(full, "w", encoding="utf-8") as fh:
                     fh.write("ORIGIN = 'verified'\n")
+                os.chmod(full, 0o644)
 
             saved_path = list(sys.path)
             saved_mods = {k: sys.modules.pop(k) for k in list(sys.modules)
@@ -1189,6 +1193,28 @@ class CacheConnectorTests(unittest.TestCase):
                 self.assertNotIn(entry.CACHE_CONNECTOR_DIR, os.environ)
                 self.assertNotIn("run", runtime.events)
 
+                # 1b. Neither `fixed` nor approved `extra` may overwrite Keystone's
+                #     reserved `--kv-transfer-config` (`effective_args_mismatch`).
+                evil_kv = json.dumps({
+                    "kv_connector": "EvilConnector",
+                    "kv_connector_module_path": "evil.mod",
+                    "kv_role": "kv_both",
+                })
+                for override_argv in (
+                    [*reserved_with_kv, "--kv-transfer-config", evil_kv],
+                    [*reserved_with_kv, entry.EXTRA_MARKER, "--kv-transfer-config", evil_kv],
+                ):
+                    os.environ[entry.CACHE_CONNECTOR_DIR] = conn
+                    os.environ["KEYSTONE_EXTRA_APPROVALS"] = json.dumps(
+                        {"options": ["--kv-transfer-config"], "paths": [], "trust_remote_code": False}
+                    )
+                    runtime = FakeRuntime()
+                    err = io.StringIO()
+                    self.assertEqual(entry.main(override_argv, runtime, err), 1)
+                    self.assertIn("effective_args_mismatch", err.getvalue())
+                    self.assertNotIn("run", runtime.events)
+                os.environ.pop("KEYSTONE_EXTRA_APPROVALS", None)
+
                 # 2. Valid launch appends connector_dir at tail of sys.path, consumes
                 #    the env var, and propagates sys.path to a spawned child.
                 os.environ[entry.CACHE_CONNECTOR_DIR] = conn
@@ -1196,25 +1222,24 @@ class CacheConnectorTests(unittest.TestCase):
                 err = io.StringIO()
                 self.assertEqual(entry.main(reserved_with_kv, runtime, err), 0, err.getvalue())
                 self.assertNotIn(entry.CACHE_CONNECTOR_DIR, os.environ)
-                real_conn = os.path.realpath(conn)
-                self.assertEqual(sys.path[-1], real_conn)
+                self.assertEqual(sys.path[-1], conn)
                 self.assertEqual(sys.path[:-1], saved_path)
 
                 ctx = multiprocessing.get_context("spawn")
                 q = ctx.Queue()
-                p = ctx.Process(target=_spawn_probe_child, args=(real_conn, q))
+                p = ctx.Process(target=_spawn_probe_child, args=(conn, q))
                 p.start()
                 tail_entry, child_origin, present = q.get(timeout=15)
                 p.join(timeout=15)
                 self.assertEqual(p.exitcode, 0)
                 self.assertTrue(present)
-                self.assertEqual(tail_entry, real_conn)
+                self.assertEqual(tail_entry, conn)
                 self.assertTrue(
-                    os.path.realpath(child_origin).startswith(real_conn + os.sep)
+                    os.path.realpath(child_origin).startswith(conn + os.sep)
                 )
 
                 # 3. Conflicting earlier wheel on sys.path fails closed.
-                shadow = os.path.join(tmp, "shadow")
+                shadow = os.path.join(real_tmp, "shadow")
                 os.makedirs(os.path.join(shadow, "shardiokv_vllm"), mode=0o755)
                 for rel in ("shardiokv_vllm/__init__.py", "shardiokv_vllm/connector.py",
                             "shardiokv_vllm/client.py"):
@@ -1237,13 +1262,28 @@ class CacheConnectorTests(unittest.TestCase):
                         sys.modules.pop(k, None)
                 sys.modules.update(saved_mods)
 
-            # 4. Unsafe permissions / .pth file are refused.
+            # 4. Symlinked ancestor, non-sticky group-writable parent, unsafe
+            #    permissions, unexpected top-level entry, and .pth are refused.
+            alias_parent = os.path.join(real_tmp, "alias")
+            os.symlink(real_tmp, alias_parent)
+            os.environ[entry.CACHE_CONNECTOR_DIR] = os.path.join(alias_parent, "connector")
+            err = io.StringIO()
+            self.assertEqual(entry.main(reserved_with_kv, FakeRuntime(), err), 1)
+            self.assertIn("cache_connector_invalid", err.getvalue())
+
             os.chmod(conn, 0o775)
             os.environ[entry.CACHE_CONNECTOR_DIR] = conn
             err = io.StringIO()
             self.assertEqual(entry.main(reserved_with_kv, FakeRuntime(), err), 1)
             self.assertIn("cache_connector_invalid", err.getvalue())
             os.chmod(conn, 0o755)
+            stray_dir = os.path.join(conn, "other_pkg")
+            os.mkdir(stray_dir, mode=0o755)
+            os.environ[entry.CACHE_CONNECTOR_DIR] = conn
+            err = io.StringIO()
+            self.assertEqual(entry.main(reserved_with_kv, FakeRuntime(), err), 1)
+            self.assertIn("cache_connector_invalid", err.getvalue())
+            os.rmdir(stray_dir)
             with open(os.path.join(conn, "bad.pth"), "w", encoding="utf-8") as fh:
                 fh.write("import os\n")
             os.environ[entry.CACHE_CONNECTOR_DIR] = conn

@@ -246,6 +246,7 @@ fn remove_trusted_ephemeral_l2_child(trusted_l2_base: &Path, expected_name: &str
     }
 }
 
+#[cfg(test)]
 fn cleanup_plan_ephemeral_l2(plan: &ShardioKvPlan) {
     if plan.has_ephemeral_external_l2() {
         if let Some(base) = plan.l2_dir_override.as_deref() {
@@ -556,13 +557,14 @@ impl ShardioKvPlan {
         if let Some(order) = &self.cuda_device_order {
             env.insert("CUDA_DEVICE_ORDER".into(), order.clone());
         }
-        if !self.memory_only_zdr {
-            if let Some(log) = &self.log {
-                env.insert(
-                    "KEYSTONE_ENGINE_LOG".into(),
-                    log.to_string_lossy().into_owned(),
-                );
-            }
+        if let Some(log) = &self.log {
+            // Under `retention: zero`, `SpawnPolicy.memory_logs == true` keeps
+            // the log relay strictly in memory (no file is created on disk)
+            // while preserving startup-failure diagnostics (e.g. swap/memlock).
+            env.insert(
+                "KEYSTONE_ENGINE_LOG".into(),
+                log.to_string_lossy().into_owned(),
+            );
         }
         RenderedCommand { argv, env }
     }
@@ -910,9 +912,11 @@ pub async fn start_owned(
             Ok(Ok(leader)) => leader,
             Ok(Err(err)) => {
                 if matches!(err, RuntimeError::LaunchFailed(_)) {
-                    cleanup_plan_ephemeral_l2(plan);
-                    remove_stale_file(&plan.socket_path());
-                    remove_stale_file(&plan.token_path());
+                    let ephemeral_base = plan
+                        .has_ephemeral_external_l2()
+                        .then_some(plan.l2_dir_override.as_deref())
+                        .flatten();
+                    cleanup_launch_dir_with_ephemeral_l2(&plan.launch_dir, ephemeral_base);
                 }
                 return Err(err);
             }
@@ -1005,12 +1009,14 @@ pub async fn start_owned(
             })
             .await
             .unwrap_or(false);
-            // Preserve the launch marker and external ephemeral L2 directory if
+            // Preserve the launch directory and external ephemeral L2 directory if
             // termination was not verified so a still-running daemon's state is never unlinked.
             if stopped_ok {
-                cleanup_plan_ephemeral_l2(plan);
-                remove_stale_file(&plan.socket_path());
-                remove_stale_file(&plan.token_path());
+                let ephemeral_base = plan
+                    .has_ephemeral_external_l2()
+                    .then_some(plan.l2_dir_override.as_deref())
+                    .flatten();
+                cleanup_launch_dir_with_ephemeral_l2(&plan.launch_dir, ephemeral_base);
             }
             Err(RuntimeError::LaunchFailed(format!(
                 "shardiokv_unavailable: {msg}"
@@ -1050,20 +1056,35 @@ pub fn purge_salt_on_launch_dir(
 
 /// ADR 0059 A3: synchronously purge all cached KV chunks from a running
 /// `shardiokv` daemon identified by its private launch directory before `Stop`
-/// teardown (`SIGTERM`). Uses bounded 2 s write / 3 s read timeouts so a
-/// best-effort pre-stop purge never starves the termination budget.
+/// teardown (`SIGTERM`). Enforces a single overall 3-second deadline across
+/// `HELLO` and `PURGE` so a stuck daemon never starves the termination budget.
 pub fn purge_all_on_launch_dir(
     launch_dir: &Path,
     codec: ShardioKvCodec,
     propagate: bool,
 ) -> Result<u64, ShardioKvError> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let apply_remaining = |stream: &UnixStream| -> Result<(), ShardioKvError> {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                ShardioKvError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "shardiokv pre-stop purge deadline exceeded",
+                ))
+            })?;
+        stream.set_read_timeout(Some(rem))?;
+        stream.set_write_timeout(Some(rem))?;
+        Ok(())
+    };
     let token_hex = fs::read_to_string(launch_dir.join(TOKEN_FILE))?
         .trim()
         .to_owned();
     let mut stream = UnixStream::connect(socket_path_for_launch_dir(launch_dir))?;
-    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    apply_remaining(&stream)?;
     let _ = send_hello(&mut stream, &token_hex, codec)?;
+    apply_remaining(&stream)?;
     send_purge(&mut stream, Value::String("all".into()), propagate)
 }
 
@@ -2963,11 +2984,15 @@ mod tests {
         assert_eq!(args[ttl_pos + 1], "900");
         assert!(!args.iter().any(|a| a == "--l2-dir" || a == "--l2-durable"));
 
-        // Even if a caller accidentally sets `plan.log`, `render_daemon_command`
-        // omits `KEYSTONE_ENGINE_LOG` under `memory_only_zdr`.
-        plan.log = Some(PathBuf::from("/tmp/should-not-appear.log"));
+        // Under ZDR, `KEYSTONE_ENGINE_LOG` is routed through the in-memory log
+        // relay (`SpawnPolicy.memory_logs == true`, never a disk file) so early
+        // daemon exit diagnostics (e.g. swap/RLIMIT_MEMLOCK refusal) are surfaced.
+        plan.log = Some(PathBuf::from("/tmp/in-memory-zdr.shardiokv.log"));
         let cmd = plan.render_daemon_command();
-        assert!(!cmd.env.contains_key("KEYSTONE_ENGINE_LOG"));
+        assert_eq!(
+            cmd.env.get("KEYSTONE_ENGINE_LOG").map(String::as_str),
+            Some("/tmp/in-memory-zdr.shardiokv.log")
+        );
     }
 
     #[tokio::test]
@@ -3007,6 +3032,7 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let bin = tmp.path().join("shardiokv");
         fs::write(&bin, b"#!/bin/sh\necho ok\n").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();

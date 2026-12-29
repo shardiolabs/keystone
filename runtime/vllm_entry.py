@@ -398,6 +398,17 @@ def resolve(argv, parser, approvals=None):
     check_reserved(expected, base, defined)
     check_reserved(expected, actual, defined)
     check_extra(base, actual, approvals, argv[1])
+    # ADR 0060 §3 / ADR 0033 §4: when Keystone rendered `--kv-transfer-config`
+    # in the reserved block, neither `fixed` nor an approved `extra` may alter
+    # its resolved value (preserving `sensitive_option_refused` above for
+    # unapproved extras).
+    expected_kv = getattr(expected, "kv_transfer_config", None)
+    if expected_kv is not None:
+        base_kv = getattr(base, "kv_transfer_config", None)
+        actual_kv = getattr(actual, "kv_transfer_config", None)
+        if (not same_resolution("kv_transfer_config", expected_kv, base_kv)
+                or not same_resolution("kv_transfer_config", expected_kv, actual_kv)):
+            raise LaunchError("effective_args_mismatch")
     # ADR 0014 §8 / T21: trust_remote_code runs checkpoint code; the host's
     # approval is rechecked here, not only at deploy time.
     if getattr(actual, "trust_remote_code", False) is True and not approvals.trust_remote_code:
@@ -602,46 +613,95 @@ def _pop_cache_connector_dir():
     return raw
 
 
+def _check_ancestor_chain(path):
+    """ADR 0060 §3: require `path` to be canonical (no symlinked ancestors) and
+    every directory strictly above `path` to be a real directory owned by root
+    or euid that is either not group/world-writable or sticky-bit protected.
+    """
+    real_path = os.path.realpath(path)
+    if real_path != path:
+        raise LaunchError("cache_connector_invalid")
+    allowed_uids = (0, os.geteuid())
+    current = os.path.dirname(path)
+    while True:
+        try:
+            info = os.lstat(current)
+        except OSError:
+            raise LaunchError("cache_connector_invalid") from None
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid not in allowed_uids
+                or ((info.st_mode & 0o022) != 0 and (info.st_mode & 0o1000) == 0)):
+            raise LaunchError("cache_connector_invalid")
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+
+
+def _kv_transfer_fields(value):
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    if isinstance(value, dict):
+        return value
+    return _config_fields(value)
+
+
 def _attach_cache_connector(connector_dir, args, reserved):
-    """ADR 0060 §3: validate `connector_dir`, append it at the tail of `sys.path`
-    (never prepending ahead of stdlib or site-packages), and prove that the
-    Shardio KV vLLM connector modules resolve strictly inside `connector_dir`.
+    """ADR 0060 §3: validate `connector_dir` and its ancestor chain, verify the
+    reserved `--kv-transfer-config` names `ShardioKVConnector`, append
+    `connector_dir` at the tail of `sys.path` (never prepending ahead of stdlib
+    or site-packages), and prove that the Shardio KV vLLM connector modules
+    resolve strictly inside `connector_dir`.
     """
     has_reserved_kv = any(
         token == "--kv-transfer-config" or token.startswith("--kv-transfer-config=")
         for token in reserved
     )
-    if not has_reserved_kv or getattr(args, "kv_transfer_config", None) is None:
+    kv_fields = _kv_transfer_fields(getattr(args, "kv_transfer_config", None))
+    if (not has_reserved_kv or kv_fields is None
+            or kv_fields.get("kv_connector") != "ShardioKVConnector"
+            or kv_fields.get("kv_connector_module_path") != "shardiokv_vllm.connector"):
         raise LaunchError("cache_connector_invalid")
+    _check_ancestor_chain(connector_dir)
+    allowed_uids = (0, os.geteuid())
     try:
         info = os.lstat(connector_dir)
     except OSError:
         raise LaunchError("cache_connector_invalid") from None
     if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_uid not in (0, os.geteuid()) or (info.st_mode & 0o022) != 0):
+            or info.st_uid not in allowed_uids or (info.st_mode & 0o022) != 0):
         raise LaunchError("cache_connector_invalid")
     try:
         entries = os.listdir(connector_dir)
     except OSError:
         raise LaunchError("cache_connector_invalid") from None
+    allowed_top = ("shardiokv_vllm", "shardiokv_sglang")
+    if not entries:
+        raise LaunchError("cache_connector_invalid")
     for name in entries:
-        if (name.endswith(".pth") or name.endswith(".dist-info")
-                or name.endswith(".egg-info") or name == "__pycache__"):
+        if name not in allowed_top:
             raise LaunchError("cache_connector_invalid")
         try:
             entry_info = os.lstat(os.path.join(connector_dir, name))
         except OSError:
             raise LaunchError("cache_connector_invalid") from None
-        if stat.S_ISLNK(entry_info.st_mode):
+        if (not stat.S_ISDIR(entry_info.st_mode) or stat.S_ISLNK(entry_info.st_mode)
+                or entry_info.st_uid not in allowed_uids
+                or (entry_info.st_mode & 0o022) != 0):
             raise LaunchError("cache_connector_invalid")
 
-    real_conn = os.path.realpath(connector_dir)
-    if real_conn not in sys.path:
-        sys.path.append(real_conn)
+    if connector_dir not in sys.path:
+        sys.path.append(connector_dir)
 
     # Check parent package before submodules so an unverified wheel in
     # site-packages is refused before any submodule import executes.
-    prefix = real_conn.rstrip(os.sep) + os.sep
+    prefix = connector_dir.rstrip(os.sep) + os.sep
     for mod_name in ("shardiokv_vllm", "shardiokv_vllm.connector", "shardiokv_vllm.client"):
         try:
             mod_spec = importlib.util.find_spec(mod_name)
@@ -655,6 +715,8 @@ def _attach_cache_connector(connector_dir, args, reserved):
         except OSError:
             raise LaunchError("cache_connector_origin_mismatch") from None
         if (not stat.S_ISREG(orig_info.st_mode) or stat.S_ISLNK(orig_info.st_mode)
+                or orig_info.st_uid not in allowed_uids
+                or (orig_info.st_mode & 0o022) != 0
                 or not os.path.realpath(origin).startswith(prefix)):
             raise LaunchError("cache_connector_origin_mismatch")
 

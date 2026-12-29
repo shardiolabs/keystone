@@ -141,6 +141,17 @@ pub trait LifecyclePort: Send + Sync {
     /// router refuses the other endpoint for it before any activation.
     fn deployment_api(&self, deployment: &str) -> Result<DeploymentApi, LifecycleFault>;
 
+    /// ADR 0059 A3: true when EVERY resolved candidate target of `deployment`'s
+    /// current revision requires a per-request `cache_salt`, so the router can
+    /// refuse unsalted requests with HTTP 400 `cache_salt_required` before
+    /// activating a cold or parked deployment.
+    fn deployment_always_requires_cache_salt(
+        &self,
+        _deployment: &str,
+    ) -> Result<bool, LifecycleFault> {
+        Ok(false)
+    }
+
     /// SPEC §10, ADR 0014 §2 (#240): the deployment's declared in-flight
     /// bound. `None` keeps the router's default for an undeclared setting or
     /// an authority without managed configuration. This is durable policy,

@@ -862,7 +862,14 @@ pub fn stream_planned_timed_with_priority(
             }
             let retryable = !matches!(
                 code.as_str(),
-                "invalid_request" | "unsupported" | "engine_rejected" | "engine_error"
+                "invalid_request"
+                    | "unsupported"
+                    | "unsupported_parameter"
+                    | "cache_salt_required"
+                    | "cache_salt_unsupported"
+                    | "request_too_large"
+                    | "engine_rejected"
+                    | "engine_error"
             );
             let refusal = serde_json::json!({"error": {
                 "code": code, "message": reason, "retryable": retryable}});
