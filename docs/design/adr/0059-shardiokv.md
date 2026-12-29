@@ -140,3 +140,56 @@ Invariants:
 - `peer_tls_server_name` (and each derived peer host when `peer_tls_server_name` is omitted under outbound TLS) is validated with the exact `rustls-pki-types` `ServerName` DNS/IP rules.
 - Before spawning `shardiokv`, Keystone opens every configured peer token/PEM file once with `O_NOFOLLOW | O_NONBLOCK` and checks `fstat` metadata (non-empty regular file; exact `0600` and current-UID ownership for `peer_token_file`; 1 B..=4 MiB, exact `0o7777`-masked `0600` or `0400`, and current-UID ownership for `peer_tls_key`; 1 B..=4 MiB, owned by root or current UID, and not group- or world-writable for `peer_tls_cert` and `peer_tls_ca`).
 - Enabled `shardiokv` configuration (including A1 and A2 fields) participates in `deployment_command_fingerprint`, `recipe_fingerprint`, and startup `evidence_key` (omitted when off so pre-existing fingerprints stay byte-identical), and remote placement requires host capability `shardiokv_v1` (`host_capability_missing:shardiokv_v1`).
+
+---
+
+## Amendment A3 — Bounded-TTL Memory-Only ZDR (`retention: zero`, `shardiokv v0.8.0+`) (2026-12-29)
+
+**Status:** Accepted (owner decisions 2026-12-29).
+**Depends on:** Companion `shardiokv v0.8.0` `--retention memory-only` daemon/connector release and [ADR 0060](0060-decoupled-cache-components.md).
+**Amends:** `docs/operations/data-retention.md` (documents the narrow memory-only, account-salted, bounded-TTL carve-out under `retention: zero`).
+
+### Context
+
+Under `retention: zero`, Keystone previously blanket-refused `shardiokv.mode: on` (`retention_zero:shardiokv`), mirroring LMCache (ADR 0033). Unlike LMCache (which exposes unauthenticated loopback HTTP ports and `0666` `/dev/shm` sockets), Shardio KV communicates strictly over a private `0700` launch directory (`0600` UDS with `SO_PEERCRED` and a 256-bit launch token) and anonymous Linux `memfd` slabs.
+
+Multi-tenant zero-data-retention deployments that explicitly permit temporary, per-account isolated in-memory caching with no disk persistence can safely benefit from RAM-only external KV caching — **only** when every disk, network, cross-tenant, core-dump, swap, and unbounded-lifetime vector is closed across Keystone, the connector, and the daemon.
+
+### Decision
+
+1. **Companion `shardiokv v0.8.0` `--retention memory-only` mode (required minimum version):**
+   - Existing `shardiokv` `RetentionMode::Zero` stays forbidden for backwards compatibility.
+   - `shardiokv v0.8.0` adds `--retention memory-only` on `shardiokv serve`, enforced inside the daemon itself:
+     - Unconditionally refuses `--l2-dir`, `--l2-durable`, `--l2-max-mib`, `--peer-listen`, and `--peer`.
+     - Rejects empty / zero-length `cache_salt` on `BatchExists`, `StartLoad`, and `StartSave` (and in `ChunkKey::derive`).
+     - Enforces a mandatory bounded TTL (`--max-ttl-secs`, default `1800` s, valid `60..=3600` s) on both lookups and periodic sweeps so idle cached KV cannot live indefinitely in RAM.
+     - Hardens process memory on Linux: sets `RLIMIT_CORE = 0`, `PR_SET_DUMPABLE = 0`, applies `MADV_DONTDUMP` to L1 arena buffers, zeroes L1 payload memory on eviction, purge, and shutdown, and enforces swap protection (`mlock` or startup refusal when host swap is active in `/proc/swaps`).
+   - Keystone records `supports_memory_only_zdr` on the measured cache registration (ADR 0060) and passes `--retention memory-only --max-ttl-secs <N>` whenever deployment or host `retention == zero`.
+
+2. **Fail-closed Keystone admission under `retention: zero`:**
+   - Memory-only external caching under `retention: zero` is permitted **only** when all of the following hold; every other combination is refused explicitly:
+     - **Engine & API:** `engine: vllm` (on a version supporting `cache_salt`, `v0.30.0+`) and `api: chat` only. `sglang` remains refused (`retention_zero:shardiokv_salt_unsupported` — SGLang 1.0.1 hashes `cache_salt` into HiCache keys, but the Shardio KV SGLang shim currently records only a deployment-default salt, so per-salt quota and purge do not isolate tenants). Non-chat APIs (`decisions`, `extractions`, `embeddings`, `videos`), which do not carry per-request `cache_salt`, are refused (`retention_zero:shardiokv_api_unsupported`).
+     - **RAM-only (no disk):** `l2_disk: false`, `l2_durable: false`, `l2_dir: None`, `l2_max_mib: None` (refused `retention_zero:shardiokv_disk`).
+     - **Local host only (no peer network):** `peer_listen: None`, `peers: []`, and all `peer_*` fields unset (refused `retention_zero:shardiokv_peers`).
+     - **Launch-scoped only:** `scope: launch` only (host-shared daemons are refused under `retention: zero`).
+     - **Measured capability & host gate:** Registered cache profile must advertise `supports_memory_only_zdr: true`, and remote placement requires host capability `shardiokv_zero_v1` (`host_capability_missing:shardiokv_zero_v1`).
+     - **No sidecar log files or core dumps:** Production launches run through `OwnedProcessLaunch` (`SpawnPolicy` with `no_core_dumps: true` and `memory_logs: true`); `ShardioKvSupervisor::start()` (which writes a disk log file directly) is restricted to `#[cfg(test)]`.
+
+3. **Defense-in-depth `cache_salt` enforcement (closing the empty-salt bucket):**
+   - **Router (`keystone-router` / `forward.rs`):** When a deployment runs under `retention: zero` with external KV caching enabled, any external inference request omitting a non-empty `cache_salt` is refused with **HTTP 400 `cache_salt_required`**. Internal loopback readiness and wake canary probes either bypass external KV caching or supply an ephemeral random per-probe salt.
+   - **Connector (`shardiokv_vllm`):** Under memory-only ZDR mode, treats missing or empty `cache_salt` as cache bypass (`0` matched tokens, `skip_save`).
+   - **Daemon (`shardiokv`):** Rejects empty salt digests at the wire/arena boundary.
+
+4. **Park / Wake and Stop lifecycle (Owner decision 2026-12-29: Option B — bounded TTL across park):**
+   - While a deployment runs or is **parked**, its RAM-only, salt-partitioned L1 pool may remain resident in non-dumpable, swap-protected host RAM up to its configured `max_ttl_secs` bound so waking from sleep can recover warm tenant prefixes without touching disk.
+   - On **Stop** (operator stop, idle stop, eviction/switch, deletion, or revision replacement), Keystone sends UDS `PURGE("all")`, terminates the daemon, and verifies process exit so all L1 memory is zeroed and released.
+   - `docs/operations/data-retention.md` will be updated alongside implementation to document this exact bounded-TTL, RAM-only, account-salted contract under `retention: zero`.
+
+### Required live GPU qualification before claiming ZDR support
+
+CPU and Fake-engine tests do **not** qualify this amendment. Before claiming live ZDR support, live GPU qualification on idle hardware must verify:
+1. Cross-salt tenant isolation (`0` cross-tenant hits).
+2. Missing-salt refusal (`400 cache_salt_required` at router + connector bypass + daemon refusal).
+3. Bounded TTL expiry and Park → Wake recovery within TTL vs. miss after TTL expiry.
+4. Explicit Stop purge and memory release, plus daemon crash mid-serve behavior.
+5. Zero disk writes and swap/core-dump guard enforcement (`MADV_DONTDUMP`, `PR_SET_DUMPABLE=0`, active swap refusal/mlock check).
