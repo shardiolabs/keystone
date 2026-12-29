@@ -1321,6 +1321,14 @@ fn registry_targets(
             .and_then(|s| s.get("mode"))
             .and_then(Value::as_str)
             == Some("on");
+        let cache_on = config
+            .get("cache")
+            .and_then(|c| c.get("mode"))
+            .and_then(Value::as_str)
+            == Some("on");
+        let cache_zdr = cache_on
+            && (config.get("retention").and_then(Value::as_str) == Some("zero")
+                || original.get("retention").and_then(Value::as_str) == Some("zero"));
         if decisions
             || embeddings
             || extractions
@@ -1329,6 +1337,7 @@ fn registry_targets(
             || native
             || isolation_files
             || shardiokv_on
+            || cache_on
         {
             let declared: std::collections::BTreeSet<String> = store
                 .host_version(&publication.host_id)
@@ -1420,6 +1429,30 @@ fn registry_targets(
                                  upgrade its agent"
                             );
                             (code, "shardiokv", detail)
+                        })
+                })
+                .or_else(|| {
+                    cache_on
+                        .then(|| keystone_protocol::capabilities::cache_profile_refusal(&declared))
+                        .flatten()
+                        .map(|code| {
+                            let detail = format!(
+                                "{code}: host `{selector}` cannot run decoupled cache deployments; \
+                                 upgrade its agent"
+                            );
+                            (code, "cache", detail)
+                        })
+                })
+                .or_else(|| {
+                    cache_zdr
+                        .then(|| keystone_protocol::capabilities::shardiokv_zero_refusal(&declared))
+                        .flatten()
+                        .map(|code| {
+                            let detail = format!(
+                                "{code}: host `{selector}` cannot run memory-only ZDR external KV caching; \
+                                 upgrade its agent"
+                            );
+                            (code, "cache", detail)
                         })
                 });
             if let Some((code, path, detail)) = refusal {

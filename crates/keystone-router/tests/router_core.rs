@@ -312,6 +312,9 @@ struct AbortStub {
     activation_held: std::sync::atomic::AtomicBool,
     activation_permits: tokio::sync::Semaphore,
     activations: std::sync::atomic::AtomicUsize,
+    /// When set, the deployment is reported Stopped with no runtime and
+    /// `deployment_always_requires_cache_salt` returns `true`.
+    cold_zdr: std::sync::atomic::AtomicBool,
 }
 
 impl Default for AbortStub {
@@ -326,6 +329,7 @@ impl Default for AbortStub {
             activation_held: std::sync::atomic::AtomicBool::new(false),
             activation_permits: tokio::sync::Semaphore::new(0),
             activations: std::sync::atomic::AtomicUsize::new(0),
+            cold_zdr: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -365,13 +369,22 @@ impl StubAuthority {
     }
 
     fn row(&self) -> keystone_store::deployments::DeploymentRow {
+        let state = if self
+            .abort
+            .cold_zdr
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            keystone_domain::LifecycleState::Stopped
+        } else {
+            keystone_domain::LifecycleState::Ready
+        };
         keystone_store::deployments::DeploymentRow {
             id: self.deployment.clone(),
             name: "stub".into(),
             kind: "vllm".into(),
             route_model_id: Some(self.route.clone()),
-            desired_state: keystone_domain::LifecycleState::Ready,
-            observed_state: keystone_domain::LifecycleState::Ready,
+            desired_state: state,
+            observed_state: state,
             schema_version: 1,
             current_generation: 1,
         }
@@ -401,6 +414,7 @@ impl StubAuthority {
                 request_abort: false,
                 engine_trace: false,
                 cache_salt_supported: false,
+                require_cache_salt: false,
                 priority_scheduling: false,
             }),
             leases: Mutex::new(Vec::new()),
@@ -449,6 +463,7 @@ impl StubAuthority {
                 request_abort,
                 engine_trace: false,
                 cache_salt_supported: false,
+                require_cache_salt: false,
                 priority_scheduling: false,
             }),
             leases: Mutex::new(Vec::new()),
@@ -581,6 +596,16 @@ impl keystone_controller::LifecyclePort for StubAuthority {
     {
         Ok(keystone_config::effective::DeploymentApi::Chat)
     }
+    fn deployment_always_requires_cache_salt(
+        &self,
+        deployment: &str,
+    ) -> Result<bool, keystone_controller::LifecycleFault> {
+        Ok(deployment == self.deployment
+            && self
+                .abort
+                .cold_zdr
+                .load(std::sync::atomic::Ordering::SeqCst))
+    }
     fn get_deployment(
         &self,
         id: &str,
@@ -610,7 +635,12 @@ impl keystone_controller::LifecyclePort for StubAuthority {
         deployment: &str,
     ) -> Result<Option<keystone_controller::RuntimeEndpoint>, keystone_controller::LifecycleFault>
     {
-        if deployment != self.deployment {
+        if deployment != self.deployment
+            || self
+                .abort
+                .cold_zdr
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
             return Ok(None);
         }
         Ok(Some(self.runtime.lock().unwrap().clone()))
@@ -680,6 +710,9 @@ impl keystone_controller::LifecyclePort for StubAuthority {
         &self,
         _deployment: &str,
     ) -> Result<keystone_controller::OperationHandle, keystone_controller::LifecycleFault> {
+        self.abort
+            .activations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(Self::refuse("activate a deployment"))
     }
     async fn request_transition(
@@ -904,6 +937,7 @@ async fn the_router_forwards_to_the_deployments_live_endpoint_with_its_key() {
             request_abort: false,
             engine_trace: false,
             cache_salt_supported: false,
+            require_cache_salt: false,
             priority_scheduling: false,
         }),
         leases: Mutex::new(Vec::new()),
@@ -1012,6 +1046,7 @@ fn stub_router_serving(
             request_abort: false,
             engine_trace: false,
             cache_salt_supported: false,
+            require_cache_salt: false,
             priority_scheduling: false,
         }),
         leases: Mutex::new(Vec::new()),
@@ -2707,6 +2742,120 @@ async fn llamacpp_cache_salt_requires_verified_launch_capability() {
         assert_eq!(sent["cache_salt"], expected.as_str());
         assert_ne!(sent["cache_salt"], "tenant-a");
     }
+}
+
+// ADR 0059 A3: a `retention: zero` deployment with an external KV cache
+// (`require_cache_salt: true`) refuses any request lacking a non-empty
+// `cache_salt` with HTTP 400 `cache_salt_required` before sending anything to
+// the engine, forwards salted requests with the hashed `effective_cache_salt`,
+// and invalidates `LiveForwarders` when `require_cache_salt` flips.
+#[tokio::test]
+async fn zdr_cache_requires_non_empty_cache_salt_before_forwarding() {
+    use keystone_adapters::forward::effective_cache_salt;
+
+    let (endpoint, seen) = recording_engine().await;
+    let (auth, deps) = stub_router_serving(&endpoint, Some("vllm"), "dep-zdr", 7);
+    auth.runtime.lock().unwrap().require_cache_salt = true;
+    let router = keystone_router::serve_router(deps);
+
+    // 1. Missing or null `cache_salt` is refused with HTTP 400
+    //    `cache_salt_required` before response headers (both non-streaming and
+    //    streaming) and without touching the engine.
+    for (label, extra) in [
+        ("missing-nonstream", serde_json::json!({})),
+        ("null-nonstream", serde_json::json!({"cache_salt": null})),
+        ("missing-stream", serde_json::json!({"stream": true})),
+        (
+            "null-stream",
+            serde_json::json!({"cache_salt": null, "stream": true}),
+        ),
+    ] {
+        let body = chat_body("public-alias", extra);
+        let (status, answer) = post_raw(&router, body, None).await;
+        assert_eq!(status, 400, "{label}: {answer}");
+        assert_eq!(answer["code"], "cache_salt_required", "{label}: {answer}");
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "unsalted ZDR requests must never reach the engine"
+    );
+    assert_eq!(
+        ends(&auth),
+        vec![Some(keystone_controller::LeaseEnd::NotAccepted); 4]
+    );
+
+    // 2. Non-empty `cache_salt` succeeds on both non-streaming and streaming
+    //    and reaches the engine as the hashed `effective_cache_salt`.
+    for stream in [false, true] {
+        let body = chat_body(
+            "public-alias",
+            serde_json::json!({"cache_salt": "acct-42", "stream": stream}),
+        );
+        let (status, answer) = post_raw(&router, body, None).await;
+        assert_eq!(status, 200, "stream={stream}: {answer}");
+    }
+    let forwarded = seen.lock().unwrap().clone();
+    assert_eq!(forwarded.len(), 2);
+    let expected = effective_cache_salt("dep-zdr", 7, "acct-42");
+    for sent in &forwarded {
+        assert_eq!(sent["cache_salt"], expected.as_str());
+        assert_ne!(sent["cache_salt"], "acct-42");
+    }
+
+    // 3. Flipping `require_cache_salt` to false on the same incarnation
+    //    rebuilds the cached forwarder and allows unsalted requests again.
+    auth.runtime.lock().unwrap().require_cache_salt = false;
+    let (status, answer) = post_raw(
+        &router,
+        chat_body("public-alias", serde_json::json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+// ADR 0059 A3: an unsalted request (streaming or non-streaming) to a cold/stopped
+// deployment whose candidate targets all require `cache_salt` is refused with
+// HTTP 400 `cache_salt_required` BEFORE activation, never waking or starting it.
+#[tokio::test]
+async fn zdr_cold_deployment_refuses_unsalted_before_activation() {
+    use std::sync::atomic::Ordering;
+
+    let (auth, deps) = stub_router_serving("http://127.0.0.1:9", Some("vllm"), "dep-zdr-cold", 1);
+    auth.abort.cold_zdr.store(true, Ordering::SeqCst);
+    let router = keystone_router::serve_router(deps);
+
+    for (label, extra, expected_code) in [
+        (
+            "cold-nonstream",
+            serde_json::json!({}),
+            "cache_salt_required",
+        ),
+        (
+            "cold-stream",
+            serde_json::json!({"stream": true}),
+            "cache_salt_required",
+        ),
+        (
+            "cold-null-stream",
+            serde_json::json!({"cache_salt": null, "stream": true}),
+            "cache_salt_required",
+        ),
+        (
+            "cold-empty-stream",
+            serde_json::json!({"cache_salt": "", "stream": true}),
+            "invalid_request",
+        ),
+    ] {
+        let (status, answer) = post_raw(&router, chat_body("public-alias", extra), None).await;
+        assert_eq!(status, 400, "{label}: {answer}");
+        assert_eq!(answer["code"], expected_code, "{label}: {answer}");
+    }
+    assert_eq!(
+        auth.abort.activations.load(Ordering::SeqCst),
+        0,
+        "unsalted ZDR request must never wake or start a cold deployment"
+    );
 }
 
 // T41 TF3 (SPEC §10): a `tensorfold` launch refuses `cache_salt`

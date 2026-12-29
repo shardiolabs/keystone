@@ -164,7 +164,9 @@ impl From<AdapterError> for LifecycleFault {
             // which does not prove it stopped; the work stays to be reconciled.
             AdapterError::EngineError { .. } => Self::Uncertain(text),
             // A request this engine cannot isolate: deterministic, never sent.
-            AdapterError::CacheSaltUnsupported => Self::Blocked(text),
+            AdapterError::CacheSaltUnsupported | AdapterError::CacheSaltRequired => {
+                Self::Blocked(text)
+            }
         }
     }
 }

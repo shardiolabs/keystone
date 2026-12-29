@@ -38,7 +38,7 @@ Extraction deployments have LMCache off.
 | Inference keys | Stable ID, name, SHA-256 fingerprint, creation and revocation times | Server or standalone database; the original default secret also remains in the protected credentials file | Rows are retained after revocation; only active keys authenticate | Revoke a key to stop new requests. Revoke again after restoring a backup taken before revocation. |
 | Video jobs and staged artifacts | Job metadata (job ID, deployment, model, owner key ID, status, artifact size, SHA-256, expiry, and transient `callback_url` while delivery is pending) and completed MP4 files (`0700` directory, `0600` files); no prompts or uploaded inputs | Server or standalone database (`video_jobs`) and `<server state>/video_artifacts/` | Staged MP4 files are deleted on `DELETE /v1/videos/{id}` or when the artifact TTL expires (default 1 hour, max 24 hours; default caps 512 MiB per artifact up to 2 GiB, 4 GiB total; configurable under `video_artifacts`). `callback_url` is cleared once callback delivery reaches a terminal state; remaining job metadata rows stay in SQLite | Delete artifacts after download with `DELETE /v1/videos/{id}`, or lower `video_artifacts` limits |
 | Conversation recall excerpts (opt-in, ADR 0058) | Chunked text excerpts of older chat turns when an authenticated caller supplies `X-Keystone-Conversation`, scoped by deployment, revision, inference key ID, and conversation header (requests without `X-Keystone-Conversation`, including `cache_salt`-only or keyless requests, run statelessly and store nothing); never multimodal image bytes, never in SQLite or logs | Router memory (`store: memory`, default) or `<state dir>/recall/` (`store: files`, `0700` directory, `0600` files, atomic rename) | Evicted on TTL expiry (default 24 hours, max 7 days; dropped immediately on hit and swept every 60s and at startup), per-deployment `max_bytes` LRU bound (default 2 GiB), key revocation, or deployment stop/removal; `store: memory` clears on restart | Off by default (`recall.mode: off`); refused altogether under `retention: zero` (`retention_zero:recall`) |
-| Shardio KV external cache (opt-in, ADR 0059) | Compressed or verbatim KV cache chunks keyed by canonical digests (SHA-256 in Python connectors, BLAKE3 in Rust core/C-ABI) over model, layout, channel, codec, tokens, and `cache_salt` (per-request `cache_salt` on vLLM; deployment-scoped on SGLang 1.0.1); never raw prompt text, never in SQLite or logs | Host RAM of the launch's private `shardiokv` daemon (`0700` launch dir, `0600` UDS and launch token, `SO_PEERCRED`), optional `0600` NVMe L2 spill (`l2_disk: true`, optional `l2_dir` and `l2_durable: true`), and optional authenticated peer TCP pool (`peers` / `peer_listen` with `0600` `peer_token_file` on a private LAN/tunnel when plaintext, or with optional built-in `rustls` TLS/mTLS via `peer_tls_cert`, `peer_tls_key`, `peer_tls_ca`, and `peer_tls_server_name`) | Bounded by `pool_mib` L1 LRU (charged to host RAM admission), optional `l2_max_mib` NVMe cap, and optional `per_salt_mib` quota; purged synchronously on `PURGE` (propagated to peers when configured), or on daemon stop when `l2_durable: false` (`l2_durable: true` persists L2 `.skv` chunks and `manifest.v2.bin` across restarts until purged or evicted) | Off by default (`shardiokv.mode: off`); refused altogether under `retention: zero` (`retention_zero:shardiokv`) and under `engine_isolation: files` |
+| Shardio KV external cache (opt-in, ADR 0059 / ADR 0060) | Compressed or verbatim KV cache chunks keyed by canonical digests (SHA-256 in Python connectors, BLAKE3 in Rust core/C-ABI) over model, layout, channel, codec, tokens, and `cache_salt` (per-request `cache_salt` on vLLM; deployment-scoped on SGLang 1.0.1); never raw prompt text, never in SQLite or logs | Host RAM of the launch's private `shardiokv` daemon (`0700` launch dir, `0600` UDS and launch token, `SO_PEERCRED`), optional `0600` NVMe L2 spill (`l2_disk: true`, optional `l2_dir` and `l2_durable: true`), and optional authenticated peer TCP pool (`peers` / `peer_listen` with `0600` `peer_token_file` on a private LAN/tunnel when plaintext, or with optional built-in `rustls` TLS/mTLS via `peer_tls_cert`, `peer_tls_key`, `peer_tls_ca`, and `peer_tls_server_name`) | Bounded by `pool_mib` L1 LRU (charged to host RAM admission), optional `l2_max_mib` NVMe cap, optional `per_salt_mib` quota, and optional `max_ttl_secs` (mandatory `60..=3600` s, default `1800` s under `retention: zero`); purged synchronously on `PURGE` (propagated to peers when configured), on `Stop` under `retention: zero`, or on daemon stop when `l2_durable: false` (`l2_durable: true` persists L2 `.skv` chunks and `manifest.v2.bin` across restarts until purged or evicted) | Off by default (`cache.mode: off` / `shardiokv.mode: off`); legacy `shardiokv.mode: on` is refused under `retention: zero` (`retention_zero:shardiokv`); decoupled `cache.mode: on` with a measured `supports_memory_only_zdr: true` profile runs memory-only ZDR on `vllm` (`api: chat`, no L2 disk, no peers, no daemon disk log, mandatory per-request `cache_salt`); refused under `engine_isolation: files` |
 
 ## Request records
 
@@ -313,9 +313,32 @@ it:
 - refuses opt-in conversation recall (`recall.mode: prompt`, both `store: memory`
   and `store: files`, with `retention_zero:recall`), so no prompt excerpts are
   retained in router memory or `<state dir>/recall/`.
-- refuses opt-in Shardio KV (`shardiokv.mode: on`, with
-  `retention_zero:shardiokv`), so no compressed KV chunks are held outside the
-  engine process in daemon RAM, L2 disk, or peer pools.
+- refuses legacy opt-in Shardio KV (`shardiokv.mode: on`, with
+  `retention_zero:shardiokv`), so legacy configurations never hold compressed KV
+  chunks outside the engine process.
+- admits decoupled `cache.mode: on` with Shardio KV under `retention: zero`
+  **only** when every [ADR 0059 Amendment A3](../design/adr/0059-shardiokv.md)
+  guard holds: `vllm` (`>= 0.30.0`), `api: chat`, a measured host
+  `cache_profile` advertising `supports_memory_only_zdr: true`, no L2 disk
+  (`l2_disk`, `l2_durable`, `l2_dir`, `l2_max_mib`), no peer networking
+  (`peer_listen`, `peers`, `peer_*`), bounded `max_ttl_secs` (`60..=3600` s,
+  default `1800` s), in-memory daemon log relay (`memory_logs: true`, no disk
+  log file), and a host advertising `shardiokv_zero_v1`. Note that `shardiokv
+  --retention memory-only` refuses to start when host swap is active and
+  `RLIMIT_MEMLOCK` is below `pool_mib + 64 MiB`; disable swap or raise
+  `LimitMEMLOCK` on the host service unit. At launch, Keystone re-measures the
+  cache prefix fingerprint before spawning (`cache_profile_drifted` on drift),
+  starts the daemon with `--retention memory-only --max-ttl-secs <N>`, and
+  verifies `retention: "memory_only"` with `l2_enabled: false` and matching
+  `max_ttl_secs` in `hello_ack` (`shardiokv_zdr_unverified` otherwise). At
+  request time, the router refuses any request lacking a non-empty `cache_salt`
+  with HTTP `400 cache_salt_required` (on both streaming and non-streaming chat,
+  before response headers and before activating cold/parked deployments when all
+  candidate hosts require a salt) before sending anything to the engine.
+  Memory-only L1 survives `Park`/`Wake` up to `max_ttl_secs` and receives a
+  best-effort synchronous UDS `PURGE("all")` immediately before `SIGTERM` on
+  `Stop`. *(CPU and synthetic tests pass; live GPU qualification of memory-only
+  ZDR has not yet been run.)*
 - on TensorFold's native line, refuses a deployment whose own or engine
   arguments carry `--compact-at`, `--compact-keep` or `--compact-memory`
   (`retention_zero:compaction`), or an option that writes request state to

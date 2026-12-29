@@ -990,6 +990,10 @@ export const ROUTER_REFUSALS: Record<string, Refusal> = {
     reason: 'The model’s engine cannot keep this request’s cache separate.',
     action: 'Send it without the cache setting.',
   },
+  cache_salt_required: {
+    reason: 'This zero-retention model requires a per-request cache salt.',
+    action: 'Include a non-empty cache_salt with the request and try again.',
+  },
   api_mismatch: {
     reason: 'This model answers a different kind of request.',
     action: 'Choose a model that supports this kind of request.',

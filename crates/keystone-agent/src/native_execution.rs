@@ -1026,15 +1026,35 @@ impl NativeHostExecution {
         else {
             return Err(JournalError::Conflict);
         };
-        // ADR 0018 §§3–4; ADR 0031 §7: an unrelated profile publication
-        // cannot strand this launch, but its active profile, credentials,
-        // installation and every outside host policy must still be approved.
+        // ADR 0018 §§3–4; ADR 0031 §7; ADR 0060 §1: an unrelated profile
+        // publication cannot strand this launch, but its active engine profile,
+        // active cache profile (if any), credentials, installation and every
+        // outside host policy must still be approved.
         if !keystone_config::registration::only_profiles_differ(
             &saved.config.document,
             &current.config.document,
         ) || current.config.document["runtime_profiles"].get(&plan.profile_name) != Some(profile)
         {
             return Ok(None);
+        }
+        if let Ok(doc) = keystone_config::parse_strict(
+            keystone_config::ConfigKind::Deployment,
+            &plan.deployment_config,
+        ) {
+            if doc["cache"]["mode"].as_str() == Some("on") {
+                if let Some(cache_profile) = doc["cache"]["profile"].as_str() {
+                    let Some(saved_cache) =
+                        saved.config.document["cache_profiles"].get(cache_profile)
+                    else {
+                        return Err(JournalError::Conflict);
+                    };
+                    if current.config.document["cache_profiles"].get(cache_profile)
+                        != Some(saved_cache)
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
         }
         Ok(Some(saved))
     }
@@ -1147,9 +1167,23 @@ impl NativeHostExecution {
         if effective.cache.is_some() && !keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED {
             return Err(JournalError::Unauthorized);
         }
-        // ADR 0059: lay the Shardio KV host-RAM charge over the launch phases
-        // so host admission and co-residence reserve the daemon's L1 pool.
-        if let Some(skv) = &effective.shardiokv {
+        // ADR 0060 §5 / ADR 0059: lay the external cache host-RAM charge over
+        // the launch phases so host admission and co-residence reserve the
+        // daemon's L1 pool (and slab overhead for generic `cache:`).
+        if let Some(cache) = &effective.cache {
+            if let Some(domains) = keystone_config::lmcache::charge_domains(
+                &effective.host,
+                &effective.selected_devices,
+            ) {
+                let charge = cache.host_charge(effective.local_tensor_parallel());
+                keystone_config::lmcache::apply_charge(
+                    &mut effective.resources,
+                    &charge,
+                    false,
+                    &domains,
+                );
+            }
+        } else if let Some(skv) = &effective.shardiokv {
             if let Some(domains) = keystone_config::lmcache::charge_domains(
                 &effective.host,
                 &effective.selected_devices,
@@ -3184,7 +3218,9 @@ impl NativeHostExecution {
                         build_terminal_cause = error.build_terminal_cause;
                     }
                 }
-                // Gated before acceptance, above.
+                // Gated before acceptance, above. Pre-`SIGTERM` ZDR UDS purge
+                // runs inside `journal.execute` strictly after fencing and
+                // deadline checks via `LocalExecutionPolicy::shardiokv_launch_dir`.
                 MemberAction::Terminate { .. } => {
                     let journal = self.journal.clone();
                     let policy = Arc::new(self.clone());
@@ -3380,15 +3416,8 @@ impl NativeHostExecution {
                             .ok()
                             .and_then(|owned| owned.action.launch_plan().cloned())
                             .and_then(|plan| {
-                                keystone_config::effective::decode_effective_snapshot(
-                                    &plan.deployment_config,
-                                )
-                                .ok()
-                            })
-                            .and_then(|eff| eff.shardiokv)
-                            .filter(|s| s.l2_disk && !s.l2_durable)
-                            .and_then(|s| s.l2_dir)
-                            .map(PathBuf::from);
+                                ephemeral_shardiokv_l2_base_from_config(&plan.deployment_config)
+                            });
                         keystone_adapters::shardiokv::cleanup_launch_dir_with_ephemeral_l2(
                             &self.log_dir.join("shardiokv").join(&scope.incarnation),
                             ephemeral_l2_base.as_deref(),
@@ -3630,6 +3659,49 @@ fn group_member(command: &MemberCommand) -> Option<(&GroupPlan, &MemberPlan)> {
         .iter()
         .find(|member| member.member == command.identity.member)?;
     Some((plan, member))
+}
+
+/// ADR 0059 A1 / ADR 0060: extract an explicit non-durable `l2_dir` base path
+/// from a retained launch's `deployment_config` (either a raw deployment
+/// document or an `EffectiveDeployment` snapshot) so ephemeral external L2
+/// child cleanup works across restarts for both generic `cache:` and legacy
+/// `shardiokv:`.
+fn ephemeral_shardiokv_l2_base_from_config(deployment_config: &str) -> Option<PathBuf> {
+    if let Ok(eff) = keystone_config::effective::decode_effective_snapshot(deployment_config) {
+        if let Some(cache) = eff.cache {
+            let cfg = &cache.shardiokv().config;
+            return (cfg.l2_disk && !cfg.l2_durable)
+                .then(|| cfg.l2_dir.as_deref().map(PathBuf::from))
+                .flatten();
+        }
+        return eff
+            .shardiokv
+            .filter(|s| s.l2_disk && !s.l2_durable)
+            .and_then(|s| s.l2_dir)
+            .map(PathBuf::from);
+    }
+    let doc =
+        keystone_config::parse_strict(keystone_config::ConfigKind::Deployment, deployment_config)
+            .ok()
+            .or_else(|| serde_json::from_str::<serde_json::Value>(deployment_config).ok())?;
+    let block = if doc["cache"]["mode"].as_str() == Some("on") {
+        &doc["cache"]
+    } else if doc["shardiokv"]["mode"].as_str() == Some("on") {
+        &doc["shardiokv"]
+    } else {
+        return None;
+    };
+    let l2_dir = block["l2_dir"].as_str();
+    let l2_durable = block["l2_durable"].as_bool().unwrap_or(false);
+    // ADR 0059 A1: setting `l2_dir` implies `l2_disk: true` when omitted.
+    let l2_disk = block["l2_disk"]
+        .as_bool()
+        .unwrap_or(l2_durable || l2_dir.is_some());
+    if l2_disk && !l2_durable {
+        l2_dir.map(PathBuf::from)
+    } else {
+        None
+    }
 }
 
 /// ADR 0035 §§4, 11: a single launch's device list corroborated against what
@@ -4000,6 +4072,13 @@ impl LocalExecutionPolicy for NativeHostExecution {
             // ADR 0031 §4: a custom engine is restart-only and never parks.
             Engine::Custom => Err(JournalError::Unauthorized),
         }
+    }
+    fn shardiokv_launch_dir(&self, incarnation: &str) -> Option<PathBuf> {
+        (!incarnation.is_empty() && !incarnation.contains('/') && !incarnation.contains(".."))
+            .then(|| self.log_dir.join("shardiokv").join(incarnation))
+    }
+    fn host_retention_zero(&self) -> bool {
+        self.profiles.accepted().config.document["retention"].as_str() == Some("zero")
     }
     fn render_launch(&self, _: &MemberCommand) -> Result<ApprovedLaunch, JournalError> {
         // Rendering belongs to the existing guarded native adapter only.
@@ -10150,6 +10229,38 @@ mod tests {
         assert_ne!(skv1.launch_dir, skv2.launch_dir);
         assert_ne!(skv1.l2_dir(), skv_other_instance.l2_dir());
         assert_ne!(skv1.l2_dir(), skv_other_dep.l2_dir());
+    }
+
+    #[test]
+    fn ephemeral_shardiokv_l2_base_implies_l2_disk_when_l2_dir_is_set() {
+        let implied_shardiokv = serde_json::json!({
+            "shardiokv": { "mode": "on", "l2_dir": "/nvme/skv-ephemeral" }
+        })
+        .to_string();
+        assert_eq!(
+            ephemeral_shardiokv_l2_base_from_config(&implied_shardiokv),
+            Some(PathBuf::from("/nvme/skv-ephemeral"))
+        );
+
+        let implied_cache = serde_json::json!({
+            "cache": { "mode": "on", "kind": "shardiokv", "l2_dir": "/nvme/cache-ephemeral" }
+        })
+        .to_string();
+        assert_eq!(
+            ephemeral_shardiokv_l2_base_from_config(&implied_cache),
+            Some(PathBuf::from("/nvme/cache-ephemeral"))
+        );
+
+        let durable = serde_json::json!({
+            "cache": {
+                "mode": "on",
+                "kind": "shardiokv",
+                "l2_durable": true,
+                "l2_dir": "/nvme/cache-durable"
+            }
+        })
+        .to_string();
+        assert_eq!(ephemeral_shardiokv_l2_base_from_config(&durable), None);
     }
 }
 

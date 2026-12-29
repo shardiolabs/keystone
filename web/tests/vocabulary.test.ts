@@ -103,6 +103,7 @@ const ROUTER_CODES = [
   'unknown_model',
   'queue_full',
   'unsupported_parameter',
+  'cache_salt_required',
   'cache_salt_unsupported',
   'api_mismatch',
   'unsupported',

@@ -562,6 +562,10 @@ impl EngineBindings for InstalledBindings {
         self.inner.launch_gone(incarnation)
     }
 
+    fn shardiokv_launch_dir(&self, incarnation: &str) -> Option<PathBuf> {
+        self.inner.shardiokv_launch_dir(incarnation)
+    }
+
     /// ADR 0018 §5: picked by the frozen profile's engine and executable
     /// (and, ADR 0031 §3, §8, a custom engine's manifest root and pinned
     /// digest). One that is not registered is admitted without a drift

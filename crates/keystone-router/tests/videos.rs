@@ -253,6 +253,7 @@ impl LifecyclePort for MockAuthority {
             request_abort: false,
             engine_trace: false,
             cache_salt_supported: false,
+            require_cache_salt: false,
             priority_scheduling: false,
         }))
     }

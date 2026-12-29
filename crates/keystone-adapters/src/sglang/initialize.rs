@@ -187,6 +187,9 @@ async fn launch(
         shardiokv_members = members;
         let cfg = skv_plan.sglang_hicache_config(None, None);
         launch.rendered = launch.rendered.with_shardiokv_hicache_config(&cfg)?;
+        if let Some(conn_dir) = &skv_plan.connector_dir {
+            launch.rendered = launch.rendered.with_cache_connector_dir(conn_dir)?;
+        }
     }
     // ADR 0037 §7: a launch decided traced names its collector in the
     // public descriptor; the entry renders and pins the owned options.

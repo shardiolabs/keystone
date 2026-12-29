@@ -220,6 +220,27 @@ impl SglangLaunch {
         Ok(self)
     }
 
+    /// ADR 0060 §3: sealed connector directory (`cache_connector_dir`) validated
+    /// by `runtime/sglang_entry.py` and appended at the tail of `sys.path`
+    /// under `-BIS` (never `PYTHONPATH`). Requires `shardiokv_hicache_config`
+    /// and is refused on multi-node groups or LMCache launches.
+    pub fn with_cache_connector_dir(mut self, path: &Path) -> Result<Self, RuntimeError> {
+        let path = path
+            .to_str()
+            .filter(|path| absolute_path(path) && !path.split('/').any(|p| p == "." || p == ".."))
+            .ok_or(RuntimeError::Unsupported)?;
+        if self.public["settings"].get("group").is_some()
+            || self.public["settings"].get("lmcache_config_file").is_some()
+            || self.public["settings"]
+                .get("shardiokv_hicache_config")
+                .is_none()
+        {
+            return Err(RuntimeError::Unsupported);
+        }
+        self.public["settings"]["cache_connector_dir"] = json!(path);
+        Ok(self)
+    }
+
     /// ADR 0036 §2: an embeddings deployment's launch, a public setting
     /// (`is_embedding`, always `true`) the entry validates and renders as the
     /// reserved `is_embedding=True`, pinned after SGLang resolved its
@@ -730,4 +751,52 @@ fn absolute_path(value: &str) -> bool {
         && Path::new(value).is_absolute()
         && !value.chars().any(char::is_control)
         && !value.split('/').any(|part| matches!(part, "." | ".."))
+}
+
+#[cfg(test)]
+mod cache_connector_tests {
+    use super::*;
+
+    fn minimal_sglang_launch() -> SglangLaunch {
+        SglangLaunch {
+            executable: "/opt/sglang/bin/python3".into(),
+            public: json!({
+                "schema_version": 2,
+                "kind": "sglang_launch",
+                "engine": "sglang",
+                "settings": {}
+            }),
+            worker: false,
+            worker_observes: false,
+        }
+    }
+
+    #[test]
+    fn with_cache_connector_dir_requires_shardiokv_and_normalized_abs_path() {
+        let valid_cfg = r#"{"backend_name":"shardiokv","module_path":"shardiokv_sglang.hicache","class_name":"ShardioHiCacheStorage","socket_path":"/tmp/s.sock","token_file":"/tmp/t"}"#;
+        // Refused without shardiokv_hicache_config.
+        assert!(minimal_sglang_launch()
+            .with_cache_connector_dir(Path::new("/var/lib/keystone/caches/skv/connector"))
+            .is_err());
+
+        // Accepted when paired with shardiokv_hicache_config.
+        let ok = minimal_sglang_launch()
+            .with_shardiokv_hicache_config(valid_cfg)
+            .unwrap()
+            .with_cache_connector_dir(Path::new("/var/lib/keystone/caches/skv/connector"))
+            .unwrap();
+        assert_eq!(
+            ok.public_metadata()["settings"]["cache_connector_dir"].as_str(),
+            Some("/var/lib/keystone/caches/skv/connector")
+        );
+
+        // Relative or `..` paths are refused.
+        for bad in ["relative/conn", "/var/lib/../conn", "/"] {
+            assert!(minimal_sglang_launch()
+                .with_shardiokv_hicache_config(valid_cfg)
+                .unwrap()
+                .with_cache_connector_dir(Path::new(bad))
+                .is_err());
+        }
+    }
 }

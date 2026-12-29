@@ -30,11 +30,10 @@ pub const CACHE_PROFILE_CAPABILITY_MISSING: &str = "host_capability_missing:cach
 pub const SHARDIOKV_ZERO_CAPABILITY: &str = "shardiokv_zero_v1";
 pub const SHARDIOKV_ZERO_CAPABILITY_MISSING: &str = "host_capability_missing:shardiokv_zero_v1";
 
-/// ADR 0060 / ADR 0059 A3: set to `true` once Slice 2 runtime execution
-/// (sealed connector injection and `--retention memory-only` supervision) lands.
-/// While `false`, agents do not advertise `cache_profile_v1` / `shardiokv_zero_v1`
-/// and embedded/agent launchers refuse `cache.mode: on` fail-closed.
-pub const RUNTIME_EXECUTION_IMPLEMENTED: bool = false;
+/// ADR 0060 / ADR 0059 A3: Slice 2 runtime execution (sealed connector
+/// injection, launch-time prefix fingerprint verification, and `--retention
+/// memory-only` supervision with router `400 cache_salt_required`) is enabled.
+pub const RUNTIME_EXECUTION_IMPLEMENTED: bool = true;
 
 /// ADR 0059 A3: mandatory bounded TTL range (seconds) for memory-only ZDR mode.
 pub const DEFAULT_ZDR_MAX_TTL_SECS: u64 = 1800;
@@ -1190,6 +1189,478 @@ pub fn resolve_cache(
     })))
 }
 
+/// Maximum connector directory tree total size measured (64 MiB).
+pub const MAX_CONNECTOR_TREE_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum number of files allowed inside a measured connector directory.
+pub const MAX_CONNECTOR_TREE_FILES: usize = 1024;
+/// Maximum directory depth allowed inside a measured connector directory.
+pub const MAX_CONNECTOR_TREE_DEPTH: usize = 16;
+
+/// Errors returned while measuring a cache prefix (`daemon_bin` + optional
+/// `connector_dir`) for registration or launch-time drift verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheMeasureError {
+    pub detail: String,
+}
+
+impl std::fmt::Display for CacheMeasureError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for CacheMeasureError {}
+
+fn measure_err(detail: impl Into<String>) -> CacheMeasureError {
+    CacheMeasureError {
+        detail: detail.into(),
+    }
+}
+
+fn is_normalized_abs_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Normal(_)
+            )
+        })
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and never fails.
+    unsafe { libc::geteuid() }
+}
+
+/// Open a regular non-symlink file with `O_NOFOLLOW | O_NONBLOCK`, check ownership
+/// (root or current euid), forbid group/world write (`0o022`), optionally require
+/// executable bits (`0o111`), stream-hash its contents up to `max_bytes`, and
+/// return `(byte_len, sha256_digest)`.
+#[cfg(unix)]
+fn measure_regular_file(
+    label: &str,
+    path: &Path,
+    require_executable: bool,
+    max_bytes: u64,
+) -> Result<(u64, [u8; 32]), CacheMeasureError> {
+    use std::io::Read as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                measure_err(format!("{label} {} must not be a symlink", path.display()))
+            } else {
+                measure_err(format!("{label} {} cannot be opened: {e}", path.display()))
+            }
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| measure_err(format!("{label} {} cannot be stat'd: {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(measure_err(format!(
+            "{label} {} must be a regular non-symlink file",
+            path.display()
+        )));
+    }
+    let euid = current_euid();
+    if meta.uid() != 0 && meta.uid() != euid {
+        return Err(measure_err(format!(
+            "{label} {} must be owned by root or current user (uid {euid}), found uid {}",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if (mode & 0o022) != 0 {
+        return Err(measure_err(format!(
+            "{label} {} must not be group- or world-writable (mode {:04o})",
+            path.display(),
+            mode
+        )));
+    }
+    if require_executable && (mode & 0o111) == 0 {
+        return Err(measure_err(format!(
+            "{label} {} must be executable (mode {:04o})",
+            path.display(),
+            mode
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(measure_err(format!(
+            "{label} {} exceeds maximum size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    let mut reader = file.take(max_bytes.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| measure_err(format!("{label} {} read error: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(measure_err(format!(
+                "{label} {} exceeds maximum size of {max_bytes} bytes",
+                path.display()
+            )));
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((total, digest))
+}
+
+#[cfg(unix)]
+fn check_ancestor_chain(label: &str, path: &Path) -> Result<(), CacheMeasureError> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        measure_err(format!(
+            "{label} {} cannot be canonicalized: {e}",
+            path.display()
+        ))
+    })?;
+    if canonical != path {
+        return Err(measure_err(format!(
+            "{label} {} contains a symlinked ancestor or non-canonical component (resolved to {})",
+            path.display(),
+            canonical.display()
+        )));
+    }
+    let euid = current_euid();
+    for ancestor in path.ancestors().skip(1) {
+        let dir_fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+            .open(ancestor)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    measure_err(format!(
+                        "{label} ancestor {} must not be a symlink",
+                        ancestor.display()
+                    ))
+                } else {
+                    measure_err(format!(
+                        "{label} ancestor {} cannot be opened: {e}",
+                        ancestor.display()
+                    ))
+                }
+            })?;
+        let meta = dir_fd.metadata().map_err(|e| {
+            measure_err(format!(
+                "{label} ancestor {} cannot be stat'd: {e}",
+                ancestor.display()
+            ))
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(measure_err(format!(
+                "{label} ancestor {} must be a real directory",
+                ancestor.display()
+            )));
+        }
+        if meta.uid() != 0 && meta.uid() != euid {
+            return Err(measure_err(format!(
+                "{label} ancestor {} must be owned by root or current user (uid {euid}), found uid {}",
+                ancestor.display(),
+                meta.uid()
+            )));
+        }
+        let mode = meta.permissions().mode() & 0o7777;
+        // Ancestor directories must not allow third-party renames: either not
+        // group/world-writable, or sticky-bit protected (e.g., `/tmp` `1777`).
+        if (mode & 0o022) != 0 && (mode & 0o1000) == 0 {
+            return Err(measure_err(format!(
+                "{label} ancestor {} must not be non-sticky group- or world-writable (mode {:04o})",
+                ancestor.display(),
+                mode
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn check_trusted_dir(label: &str, path: &Path) -> Result<(), CacheMeasureError> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let dir_fd = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                measure_err(format!("{label} {} must not be a symlink", path.display()))
+            } else {
+                measure_err(format!(
+                    "{label} {} cannot be opened as a directory: {e}",
+                    path.display()
+                ))
+            }
+        })?;
+    let meta = dir_fd
+        .metadata()
+        .map_err(|e| measure_err(format!("{label} {} cannot be stat'd: {e}", path.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(measure_err(format!(
+            "{label} {} must be a real directory",
+            path.display()
+        )));
+    }
+    let euid = current_euid();
+    if meta.uid() != 0 && meta.uid() != euid {
+        return Err(measure_err(format!(
+            "{label} {} must be owned by root or current user (uid {euid}), found uid {}",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if (mode & 0o022) != 0 {
+        return Err(measure_err(format!(
+            "{label} {} must not be group- or world-writable (mode {:04o})",
+            path.display(),
+            mode
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn walk_connector_tree(
+    root: &Path,
+    dir: &Path,
+    rel_prefix: &str,
+    depth: usize,
+    files: &mut BTreeMap<String, [u8; 32]>,
+    total_bytes: &mut u64,
+) -> Result<(), CacheMeasureError> {
+    if depth > MAX_CONNECTOR_TREE_DEPTH {
+        return Err(measure_err(format!(
+            "connector_dir {} exceeds maximum nesting depth of {MAX_CONNECTOR_TREE_DEPTH}",
+            root.display()
+        )));
+    }
+    check_trusted_dir("connector directory", dir)?;
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(|e| {
+        measure_err(format!(
+            "connector directory {} cannot be read: {e}",
+            dir.display()
+        ))
+    })? {
+        let entry = entry.map_err(|e| {
+            measure_err(format!(
+                "connector directory {} entry error: {e}",
+                dir.display()
+            ))
+        })?;
+        entries.push(entry);
+    }
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name_os = entry.file_name();
+        let name = name_os.to_str().ok_or_else(|| {
+            measure_err(format!(
+                "connector entry under {} has non-UTF-8 name",
+                dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+            measure_err(format!(
+                "connector entry {} cannot be stat'd: {e}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(measure_err(format!(
+                "connector_dir must not contain symlinks: {}",
+                path.display()
+            )));
+        }
+        let rel = if rel_prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        if meta.file_type().is_dir() {
+            if name == "__pycache__" || name.ends_with(".dist-info") || name.ends_with(".egg-info")
+            {
+                return Err(measure_err(format!(
+                    "connector_dir forbids `{name}` directory: {}",
+                    path.display()
+                )));
+            }
+            walk_connector_tree(root, &path, &rel, depth + 1, files, total_bytes)?;
+        } else if meta.file_type().is_file() {
+            if !name.ends_with(".py") {
+                return Err(measure_err(format!(
+                    "connector_dir allows only `.py` source files (refusing `{name}` at {})",
+                    path.display()
+                )));
+            }
+            if files.len() >= MAX_CONNECTOR_TREE_FILES {
+                return Err(measure_err(format!(
+                    "connector_dir {} exceeds maximum file count of {MAX_CONNECTOR_TREE_FILES}",
+                    root.display()
+                )));
+            }
+            let remaining = MAX_CONNECTOR_TREE_BYTES.saturating_sub(*total_bytes);
+            let (len, digest) = measure_regular_file("connector file", &path, false, remaining)?;
+            *total_bytes = total_bytes.saturating_add(len);
+            if *total_bytes > MAX_CONNECTOR_TREE_BYTES {
+                return Err(measure_err(format!(
+                    "connector_dir {} exceeds maximum total size of {MAX_CONNECTOR_TREE_BYTES} bytes",
+                    root.display()
+                )));
+            }
+            files.insert(rel, digest);
+        } else {
+            return Err(measure_err(format!(
+                "connector_dir must contain only real directories and `.py` files: {}",
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// ADR 0060 §1 / §3: deterministically measure a cache installation prefix
+/// (`daemon_bin` and, when `attachment_mode == connector`, `connector_dir`) into
+/// a canonical `sha256:<64 lowercase hex>` build fingerprint.
+///
+/// Refuses:
+/// - non-absolute or unnormalized paths;
+/// - symlinks anywhere (`daemon_bin`, `connector_dir`, or any descendant);
+/// - files or directories not owned by root or the current user;
+/// - group- or world-writable files or directories (`mode & 0o022 != 0`);
+/// - non-executable `daemon_bin` or empty/oversized binaries;
+/// - `.pth`, `.so`, `.pyd`, `.pyc`, `.pyo`, `__pycache__`, `*.dist-info`,
+///   `*.egg-info`, or any top-level entry outside the backend's package allowlist
+///   (`shardiokv_vllm`, `shardiokv_sglang` for `CacheBackend::ShardioKv`).
+#[cfg(unix)]
+pub fn measure_cache_prefix(
+    daemon_bin: &Path,
+    connector_dir: Option<&Path>,
+    kind: CacheBackend,
+) -> Result<String, CacheMeasureError> {
+    if !is_normalized_abs_path(daemon_bin) {
+        return Err(measure_err(format!(
+            "daemon_bin {} must be an absolute, normalized path",
+            daemon_bin.display()
+        )));
+    }
+    check_ancestor_chain("daemon_bin", daemon_bin)?;
+    let (daemon_len, daemon_digest) =
+        measure_regular_file("daemon_bin", daemon_bin, true, MAX_CACHE_ARTIFACT_BYTES)?;
+    if daemon_len == 0 {
+        return Err(measure_err(format!(
+            "daemon_bin {} must not be empty",
+            daemon_bin.display()
+        )));
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"keystone-cache-prefix-v1\0");
+    hasher.update(kind.as_str().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(b"daemon\0");
+    hasher.update(daemon_len.to_be_bytes());
+    hasher.update(daemon_digest);
+
+    if let Some(dir) = connector_dir {
+        if !is_normalized_abs_path(dir) {
+            return Err(measure_err(format!(
+                "connector_dir {} must be an absolute, normalized path",
+                dir.display()
+            )));
+        }
+        check_ancestor_chain("connector_dir", dir)?;
+        check_trusted_dir("connector_dir", dir)?;
+
+        let allowed_top: &[&str] = match kind {
+            CacheBackend::ShardioKv => &["shardiokv_vllm", "shardiokv_sglang"],
+        };
+        let mut top_entries = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| {
+            measure_err(format!(
+                "connector_dir {} cannot be read: {e}",
+                dir.display()
+            ))
+        })? {
+            let entry = entry.map_err(|e| {
+                measure_err(format!("connector_dir {} entry error: {e}", dir.display()))
+            })?;
+            top_entries.push(entry);
+        }
+        top_entries.sort_by_key(|e| e.file_name());
+
+        let mut files = BTreeMap::new();
+        let mut total_bytes = 0u64;
+        let mut found_package = false;
+        for entry in top_entries {
+            let name_os = entry.file_name();
+            let name = name_os.to_str().ok_or_else(|| {
+                measure_err(format!(
+                    "connector_dir {} contains a non-UTF-8 entry",
+                    dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                measure_err(format!(
+                    "connector_dir entry {} cannot be stat'd: {e}",
+                    path.display()
+                ))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(measure_err(format!(
+                    "connector_dir must not contain symlinks: {}",
+                    path.display()
+                )));
+            }
+            if !meta.file_type().is_dir() || !allowed_top.contains(&name) {
+                return Err(measure_err(format!(
+                    "connector_dir {} contains unexpected top-level entry `{name}` (allowed packages: {})",
+                    dir.display(),
+                    allowed_top.join(", ")
+                )));
+            }
+            found_package = true;
+            walk_connector_tree(dir, &path, name, 1, &mut files, &mut total_bytes)?;
+        }
+        if !found_package || files.is_empty() {
+            return Err(measure_err(format!(
+                "connector_dir {} contains no valid `.py` connector package files",
+                dir.display()
+            )));
+        }
+
+        hasher.update(b"connector\0");
+        for (rel, digest) in files {
+            let rel_bytes = rel.as_bytes();
+            let rel_len = u32::try_from(rel_bytes.len())
+                .map_err(|_| measure_err("connector relative path exceeds u32 length"))?;
+            hasher.update(rel_len.to_be_bytes());
+            hasher.update(rel_bytes);
+            hasher.update(digest);
+        }
+    }
+
+    Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1677,5 +2148,130 @@ connector_artifact:
         .unwrap_err()
         .detail
         .contains("cache_profile_daemon_bin_conflict"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn measure_cache_prefix_hashes_deterministically_and_refuses_tampering_or_unsafe_entries() {
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bin = tmp.path().join("shardiokv");
+        std::fs::write(&bin, b"#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let conn = tmp.path().join("connector");
+        let vllm_pkg = conn.join("shardiokv_vllm");
+        std::fs::create_dir_all(&vllm_pkg).unwrap();
+        std::fs::set_permissions(&conn, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&vllm_pkg, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(vllm_pkg.join("__init__.py"), b"").unwrap();
+        std::fs::write(
+            vllm_pkg.join("connector.py"),
+            b"class ShardioKVConnector: pass\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            vllm_pkg.join("__init__.py"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            vllm_pkg.join("connector.py"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        let fp1 = measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).unwrap();
+        assert!(is_prefixed_sha256(&fp1));
+        let fp2 = measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).unwrap();
+        assert_eq!(fp1, fp2);
+
+        // Modifying a `.py` file changes the digest.
+        std::fs::write(
+            vllm_pkg.join("connector.py"),
+            b"class ShardioKVConnector:\n    x = 1\n",
+        )
+        .unwrap();
+        let fp_edited = measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).unwrap();
+        assert_ne!(fp_edited, fp1);
+
+        // `.so`, `.pth`, `__pycache__`, `*.dist-info`, and unexpected top-level files are refused.
+        let bad_so = vllm_pkg.join("native.so");
+        std::fs::write(&bad_so, b"\x7fELF").unwrap();
+        assert!(measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).is_err());
+        std::fs::remove_file(&bad_so).unwrap();
+
+        let bad_pth = conn.join("evil.pth");
+        std::fs::write(&bad_pth, b"import os\n").unwrap();
+        assert!(measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).is_err());
+        std::fs::remove_file(&bad_pth).unwrap();
+
+        let bad_dist = conn.join("shardiokv-0.8.0.dist-info");
+        std::fs::create_dir(&bad_dist).unwrap();
+        assert!(measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).is_err());
+        std::fs::remove_dir(&bad_dist).unwrap();
+
+        let bad_pycache = vllm_pkg.join("__pycache__");
+        std::fs::create_dir(&bad_pycache).unwrap();
+        assert!(measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).is_err());
+        std::fs::remove_dir(&bad_pycache).unwrap();
+
+        // Symlink inside connector_dir is refused.
+        let link = vllm_pkg.join("link.py");
+        symlink(vllm_pkg.join("connector.py"), &link).unwrap();
+        assert!(measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).is_err());
+        std::fs::remove_file(&link).unwrap();
+
+        // Symlink daemon_bin is refused.
+        let bin_link = tmp.path().join("shardiokv-link");
+        symlink(&bin, &bin_link).unwrap();
+        assert!(measure_cache_prefix(&bin_link, Some(&conn), CacheBackend::ShardioKv).is_err());
+
+        // Group/world-writable file is refused.
+        std::fs::set_permissions(
+            vllm_pkg.join("connector.py"),
+            std::fs::Permissions::from_mode(0o664),
+        )
+        .unwrap();
+        assert!(measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).is_err());
+        std::fs::set_permissions(
+            vllm_pkg.join("connector.py"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        // Non-executable daemon_bin is refused.
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(measure_cache_prefix(&bin, Some(&conn), CacheBackend::ShardioKv).is_err());
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Symlinked ancestor of daemon_bin or connector_dir is refused.
+        let alias_root = tmp.path().join("alias");
+        symlink(tmp.path(), &alias_root).unwrap();
+        assert!(measure_cache_prefix(
+            &alias_root.join("shardiokv"),
+            Some(&conn),
+            CacheBackend::ShardioKv
+        )
+        .is_err());
+        assert!(measure_cache_prefix(
+            &bin,
+            Some(&alias_root.join("connector")),
+            CacheBackend::ShardioKv
+        )
+        .is_err());
+
+        // Non-sticky group-writable parent directory of daemon_bin or connector_dir is refused.
+        let loose_parent = tmp.path().join("loose-parent");
+        let loose_bin = loose_parent.join("shardiokv");
+        std::fs::create_dir(&loose_parent).unwrap();
+        std::fs::write(&loose_bin, b"#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&loose_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&loose_parent, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(measure_cache_prefix(&loose_bin, Some(&conn), CacheBackend::ShardioKv).is_err());
+        std::fs::set_permissions(&loose_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(measure_cache_prefix(&loose_bin, Some(&conn), CacheBackend::ShardioKv).is_ok());
     }
 }

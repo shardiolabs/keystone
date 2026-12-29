@@ -70,6 +70,40 @@ pub async fn resolve_timed(
     .map(|(deployment, _)| deployment)
 }
 
+/// ADR 0059 A3: refuse unsalted chat requests (from `/v1/chat/completions` or
+/// `/v1/batches`) with HTTP 400 `cache_salt_required` before activating a cold
+/// or parked deployment when every candidate target requires `cache_salt`.
+pub(crate) fn check_pre_activation_cache_salt(
+    deps: &RouterDeps,
+    model: &str,
+    body: &keystone_adapters::request::InferenceRequest,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if body
+        .get("cache_salt")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        return Ok(());
+    }
+    if let Some(row) = deps
+        .controller
+        .find_deployment_by_route(model)
+        .map_err(map_controller)?
+    {
+        if deps
+            .controller
+            .deployment_always_requires_cache_salt(&row.id)
+            .map_err(map_controller)?
+        {
+            return Err(adapter_refusal(
+                &keystone_adapters::traits::AdapterError::CacheSaltRequired,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// How [`resolve_held`] found the deployment servable.
 enum Resolution {
     /// At once, on this read of its instances.
@@ -1128,6 +1162,7 @@ pub(crate) fn forward_code(error: &AdapterError) -> &'static str {
         AdapterError::EngineError { .. } => "engine_error",
         AdapterError::PolicyDenied => "invalid_request",
         AdapterError::CacheSaltUnsupported => "cache_salt_unsupported",
+        AdapterError::CacheSaltRequired => "cache_salt_required",
         error if refused_before_sending(error) => "unsupported",
         _ => "engine_error",
     }
@@ -1190,6 +1225,7 @@ pub(crate) fn refused_before_sending(error: &AdapterError) -> bool {
             | AdapterError::UnsupportedCapability
             | AdapterError::UnsupportedCombination
             | AdapterError::CacheSaltUnsupported
+            | AdapterError::CacheSaltRequired
     )
 }
 
@@ -1204,6 +1240,9 @@ pub(crate) fn adapter_refusal(error: &AdapterError) -> (StatusCode, Json<serde_j
         // SPEC §10: the request asks for a prefix-cache partition this
         // deployment's engine would ignore; isolation is never silently absent.
         AdapterError::CacheSaltUnsupported => err("cache_salt_unsupported", &format!("{error}")),
+        // ADR 0059 A3: `retention: zero` with external KV cache requires a
+        // non-empty caller `cache_salt` before anything reaches the engine.
+        AdapterError::CacheSaltRequired => err("cache_salt_required", &format!("{error}")),
         _ => err("unsupported", &format!("{error}")),
     }
 }
@@ -1335,6 +1374,7 @@ fn err(code: &str, message: &str) -> (StatusCode, Json<serde_json::Value>) {
             "invalid_request"
             | "unsupported_parameter"
             | "cache_salt_unsupported"
+            | "cache_salt_required"
             | "api_mismatch" => StatusCode::BAD_REQUEST,
             // SPEC §10 (T19): a full queue is transient; 413 is for body size.
             "queue_full" => StatusCode::TOO_MANY_REQUESTS,

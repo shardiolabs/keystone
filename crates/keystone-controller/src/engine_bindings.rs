@@ -253,25 +253,29 @@ impl ProfileBindings {
         }))))
     }
 
-    /// ADR 0059: build a standalone/embedded launch's private `ShardioKvPlan`
-    /// when `effective.shardiokv` is enabled (`mode: on`).
+    /// ADR 0059 / ADR 0060: build a standalone/embedded launch's private
+    /// `ShardioKvPlan` when either generic `effective.cache` or legacy
+    /// `effective.shardiokv` is enabled (`mode: on`).
     fn shardiokv_plan(
         &self,
         work: &InitializeWork,
         effective: &keystone_config::effective::EffectiveDeployment,
     ) -> Result<Option<keystone_adapters::shardiokv::ShardioKvPlan>, CoordinatorError> {
-        if effective.cache.is_some() && !keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED {
-            return Err(CoordinatorError::Service(format!(
-                "{}: decoupled `cache:` runtime execution is not yet implemented on this host",
-                keystone_config::cache::CACHE_PROFILE_CAPABILITY_MISSING
-            )));
-        }
-        let Some(skv) = &effective.shardiokv else {
+        let launch_dir = self.log_dir.join("shardiokv").join(work.incarnation());
+        let mut plan = if let Some(cache) = &effective.cache {
+            if !keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED {
+                return Err(CoordinatorError::Service(format!(
+                    "{}: decoupled `cache:` runtime execution is not yet implemented on this host",
+                    keystone_config::cache::CACHE_PROFILE_CAPABILITY_MISSING
+                )));
+            }
+            keystone_adapters::shardiokv::ShardioKvPlan::from_effective_cache(cache, launch_dir)
+        } else if let Some(skv) = &effective.shardiokv {
+            keystone_adapters::shardiokv::ShardioKvPlan::from_effective(skv, launch_dir)
+        } else {
             return Ok(None);
         };
-        let launch_dir = self.log_dir.join("shardiokv").join(work.incarnation());
-        let mut plan = keystone_adapters::shardiokv::ShardioKvPlan::from_effective(skv, launch_dir);
-        if skv.l2_durable && plan.l2_dir_override.is_none() {
+        if plan.l2_durable && plan.l2_dir_override.is_none() {
             plan.l2_dir_override = Some(keystone_adapters::shardiokv::durable_l2_dir(
                 &self.log_dir,
                 &work.fence().deployment_id,
@@ -296,6 +300,9 @@ impl ProfileBindings {
         };
         plan.cuda_visible_devices = cuda_visible_devices;
         plan.cuda_device_order = cuda_device_order;
+        // Under `retention: zero`, `SpawnPolicy.memory_logs == true` keeps
+        // `KEYSTONE_ENGINE_LOG` strictly in memory (no file is created on disk)
+        // while preserving early startup failure diagnostics (e.g. swap/memlock).
         let engine_log = crate::engine_logs::standalone_log_path(
             &self.log_dir,
             &work.fence().deployment_id,
@@ -587,6 +594,11 @@ impl EngineBindings for ProfileBindings {
         // ADR 0059: remove the launch's private Shardio KV directory and any short socket dir.
         let skv_dir = self.log_dir.join("shardiokv").join(incarnation);
         keystone_adapters::shardiokv::cleanup_launch_dir(&skv_dir);
+    }
+
+    fn shardiokv_launch_dir(&self, incarnation: &str) -> Option<PathBuf> {
+        (!incarnation.is_empty() && !incarnation.contains('/') && !incarnation.contains(".."))
+            .then(|| self.log_dir.join("shardiokv").join(incarnation))
     }
 
     fn checkpoint_verifier(

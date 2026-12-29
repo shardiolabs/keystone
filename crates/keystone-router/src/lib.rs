@@ -577,6 +577,9 @@ async fn chat_completion(
         owner_key_id,
         conversation: parse_conversation_header(headers),
     };
+    // ADR 0059 A3: refuse unsalted chat requests before activating a cold or
+    // parked deployment when every candidate target requires `cache_salt`.
+    chat::check_pre_activation_cache_salt(deps, &model, &v)?;
     if v["stream"].as_bool() == Some(true) {
         // Streaming path: resolve + activate, then bridge the engine's SSE.
         // SPEC §10 step 1 and T19: a request that must wait holds its body's

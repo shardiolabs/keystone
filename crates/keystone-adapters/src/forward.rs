@@ -606,6 +606,17 @@ pub enum CacheSalt {
         deployment_id: String,
         revision: u64,
     },
+    /// ADR 0059 A3: as [`Self::Namespaced`], AND every request MUST supply a
+    /// non-empty `cache_salt` (missing or `null` is refused before anything is
+    /// sent with [`AdapterError::CacheSaltRequired`]).
+    RequiredNamespaced {
+        deployment_id: String,
+        revision: u64,
+    },
+    /// Fail-closed fallback when `require_cache_salt` is set for an engine that
+    /// does not honour `cache_salt`: missing salt returns `CacheSaltRequired`,
+    /// present salt returns `CacheSaltUnsupported`.
+    RequiredUnsupported,
 }
 
 impl CacheSalt {
@@ -629,15 +640,38 @@ impl CacheSalt {
         deployment_id: &str,
         revision: u64,
     ) -> Self {
-        if engine_honours_cache_salt(engine)
-            || (matches!(engine, Some("llamacpp" | "tensorfold")) && cache_salt_supported)
-        {
-            Self::Namespaced {
+        Self::for_verified_launch_with_requirement(
+            engine,
+            cache_salt_supported,
+            false,
+            deployment_id,
+            revision,
+        )
+    }
+
+    /// ADR 0059 A3: as [`Self::for_verified_launch`], additionally enforcing
+    /// mandatory per-request `cache_salt` when `require_cache_salt` is `true`
+    /// (for `retention: zero` deployments with external KV caching).
+    pub fn for_verified_launch_with_requirement(
+        engine: Option<&str>,
+        cache_salt_supported: bool,
+        require_cache_salt: bool,
+        deployment_id: &str,
+        revision: u64,
+    ) -> Self {
+        let honours = engine_honours_cache_salt(engine)
+            || (matches!(engine, Some("llamacpp" | "tensorfold")) && cache_salt_supported);
+        match (require_cache_salt, honours) {
+            (false, true) => Self::Namespaced {
                 deployment_id: deployment_id.to_owned(),
                 revision,
-            }
-        } else {
-            Self::Refused
+            },
+            (false, false) => Self::Refused,
+            (true, true) => Self::RequiredNamespaced {
+                deployment_id: deployment_id.to_owned(),
+                revision,
+            },
+            (true, false) => Self::RequiredUnsupported,
         }
     }
 }
@@ -1358,14 +1392,25 @@ impl ChatHttp {
         apply: impl FnOnce(&[(&str, &Value)]) -> Result<T, serde_json::Error>,
     ) -> Result<T, AdapterError> {
         let salt = match (
-            body.get("cache_salt").and_then(Value::as_str),
+            body.get("cache_salt")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
             &self.cache_salt,
         ) {
-            (None, _) => None,
-            (Some(_), CacheSalt::Refused) => return Err(AdapterError::CacheSaltUnsupported),
+            (None, CacheSalt::Refused | CacheSalt::Namespaced { .. }) => None,
+            (None, CacheSalt::RequiredNamespaced { .. } | CacheSalt::RequiredUnsupported) => {
+                return Err(AdapterError::CacheSaltRequired);
+            }
+            (Some(_), CacheSalt::Refused | CacheSalt::RequiredUnsupported) => {
+                return Err(AdapterError::CacheSaltUnsupported);
+            }
             (
                 Some(salt),
                 CacheSalt::Namespaced {
+                    deployment_id,
+                    revision,
+                }
+                | CacheSalt::RequiredNamespaced {
                     deployment_id,
                     revision,
                 },
@@ -1924,6 +1969,26 @@ impl crate::traits::ChatForward for EngineForward {
         body: &InferenceRequest,
         kind: crate::traits::InferenceKind,
     ) -> Result<(), AdapterError> {
+        // ADR 0059 A3: under `retention: zero` with an external KV cache,
+        // refuse missing/null/empty `cache_salt` before response headers are
+        // sent (so streaming chat returns HTTP 400 `cache_salt_required`, not
+        // HTTP 200 SSE) on every lane, not only legacy ingress.
+        if matches!(kind, crate::traits::InferenceKind::Chat)
+            && matches!(
+                (
+                    body.get("cache_salt")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty()),
+                    &self.0.cache_salt,
+                ),
+                (
+                    None,
+                    CacheSalt::RequiredNamespaced { .. } | CacheSalt::RequiredUnsupported,
+                )
+            )
+        {
+            return Err(AdapterError::CacheSaltRequired);
+        }
         if !matches!(self.0.request_ids, RequestIdLane::LegacyIngress { .. }) {
             return Ok(());
         }

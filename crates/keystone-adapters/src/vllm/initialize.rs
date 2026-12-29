@@ -154,6 +154,10 @@ fn engine_environment(
             || (plan.engine_tracing.is_some()
                 && crate::engine_tracing::VLLM_ENV.contains(&name.as_str())
                 && rendered.contains_key(name))
+            || (plan.cache_connector_dir.is_some()
+                && plan.kv_transfer_config.is_some()
+                && name == crate::vllm::args::CACHE_CONNECTOR_DIR_ENV
+                && rendered.contains_key(name))
     });
     env
 }
@@ -256,6 +260,7 @@ async fn launch(
                     .await?;
             shardiokv_members = members;
             plan.kv_transfer_config = Some(skv_plan.vllm_kv_transfer_config());
+            plan.cache_connector_dir = skv_plan.connector_dir.clone();
         }
     }
 
@@ -895,5 +900,49 @@ mod tests {
         }
         let env = spawned(&input(None));
         assert!(!env.contains_key(crate::vllm::args::TP_EXPECTED_ENV));
+    }
+
+    // ADR 0060 §3: KEYSTONE_CACHE_CONNECTOR_DIR survives the vLLM environment
+    // allowlist ONLY when both `cache_connector_dir` and `kv_transfer_config`
+    // are rendered by Keystone (never via PYTHONPATH, never from inherited env).
+    #[test]
+    fn cache_connector_dir_env_survives_allowlist_only_with_kv_transfer_config() {
+        let mut plan = input(None);
+        plan.kv_transfer_config = Some(r#"{"kv_connector":"ShardioKVConnector"}"#.into());
+        plan.cache_connector_dir = Some(std::path::PathBuf::from(
+            "/var/lib/keystone/caches/skv/connector",
+        ));
+        let env = spawned(&plan);
+        assert_eq!(
+            env.get(crate::vllm::args::CACHE_CONNECTOR_DIR_ENV)
+                .map(String::as_str),
+            Some("/var/lib/keystone/caches/skv/connector")
+        );
+        assert!(
+            !env.get("PYTHONPATH")
+                .is_some_and(|v| v.contains("/var/lib/keystone/caches/skv/connector")),
+            "connector dir must never be injected via PYTHONPATH"
+        );
+        // Without runtime_dir (vllm_entry.py), cache_connector_dir is refused.
+        plan.sleep_flags.clear();
+        plan.runtime_dir = None;
+        assert!(render_command(&plan).is_err());
+
+        // Without `cache_connector_dir`, even an inherited or rendered env var is dropped.
+        let mut plain = input(None);
+        plain.kv_transfer_config = Some(r#"{"kv_connector":"ShardioKVConnector"}"#.into());
+        let rendered = render_command(&plain).unwrap();
+        let env_without = engine_environment(
+            &rendered.env,
+            &plain,
+            "k",
+            None,
+            &|name| {
+                (name == crate::vllm::args::CACHE_CONNECTOR_DIR_ENV).then(|| "/tmp/injected".into())
+            },
+            &BTreeMap::new(),
+            crate::engine_telemetry::EngineTelemetry::Off,
+        );
+        assert!(!env_without.contains_key(crate::vllm::args::CACHE_CONNECTOR_DIR_ENV));
     }
 }

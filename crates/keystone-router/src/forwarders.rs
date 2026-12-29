@@ -110,7 +110,7 @@ pub struct LiveForwarders {
     cache: Mutex<HashMap<CacheKey, Arc<dyn ChatForward>>>,
 }
 
-type CacheKey = (String, Option<i64>, String, RequestIdLane, bool, bool);
+type CacheKey = (String, Option<i64>, String, RequestIdLane, bool, bool, bool);
 
 /// SPEC §17: the cache is bounded. Past this many entries it is emptied, which
 /// only costs rebuilding a forwarder; every entry is re-validated per request.
@@ -153,6 +153,7 @@ impl LiveForwarders {
             runtime.incarnation.clone(),
             request_ids,
             runtime.cache_salt_supported,
+            runtime.require_cache_salt,
             runtime.priority_scheduling,
         );
         let mut cache = self.cache();
@@ -167,20 +168,21 @@ impl LiveForwarders {
             base,
             runtime.served_model.clone(),
             runtime.engine_key.clone(),
-            // SPEC §10, ADR 0033 §5: a `cache_salt` reaches only an engine that
-            // honours it, as the effective salt of this launch's deployment and
-            // the revision it runs. The router is the one place it is derived;
-            // a remote host's ingress relays the body as sent.
-            keystone_adapters::forward::CacheSalt::for_verified_launch(
+            // SPEC §10, ADR 0033 §5, ADR 0059 A3: a `cache_salt` reaches only
+            // an engine that honours it, as the effective salt of this launch's
+            // deployment and the revision it runs; under `retention: zero` with
+            // external KV caching, missing `cache_salt` is refused before sending.
+            keystone_adapters::forward::CacheSalt::for_verified_launch_with_requirement(
                 runtime.engine.as_deref(),
                 runtime.cache_salt_supported,
+                runtime.require_cache_salt,
                 &runtime.deployment_id,
                 runtime.revision,
             ),
             request_ids,
             runtime.priority_scheduling,
         );
-        cache.retain(|(cached, cached_generation, _, _, _, _), _| {
+        cache.retain(|(cached, cached_generation, _, _, _, _, _), _| {
             cached != deployment || *cached_generation != generation
         });
         if cache.len() >= MAX_CACHED_FORWARDERS {
