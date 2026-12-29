@@ -147,6 +147,12 @@ pub fn validate_config_at(
                 .map_err(|e| named(file, Some(kind), &e))?;
             Value::Null
         }
+        // ADR 0060 §1: `caches.yaml` validates strictly like `engines.yaml`.
+        ConfigKind::Caches => {
+            keystone_config::registration::CachesFile::parse(file, &text)
+                .map_err(|e| named(file, Some(kind), &e))?;
+            Value::Null
+        }
         ConfigKind::Deployment => {
             let deployment = parse_strict(kind, &text).map_err(|e| named(file, Some(kind), &e))?;
             return validate_deployment_value(file, &deployment, hosts);

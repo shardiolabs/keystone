@@ -62,6 +62,21 @@ pub fn custom_engines_beside(engines: &Path) -> PathBuf {
     engines.with_file_name(CUSTOM_ENGINES_FILE)
 }
 
+/// ADR 0060 §1: measured cache profiles live in their own keystone-owned file
+/// beside `engines.yaml`, sharing `engines.yaml.lock` and the 32 KiB combined
+/// host publication ceiling.
+pub const CACHES_FILE: &str = "caches.yaml";
+
+/// ADR 0060 §1: the single caches-file resolver (`<state_dir>/caches.yaml`).
+pub fn caches_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(CACHES_FILE)
+}
+
+/// `dir/engines.yaml` → `dir/caches.yaml`.
+pub fn caches_beside(engines: &Path) -> PathBuf {
+    engines.with_file_name(CACHES_FILE)
+}
+
 /// `$XDG_CONFIG_HOME`, else `$HOME/.config` (absolute paths only).
 pub fn config_home(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env("XDG_CONFIG_HOME")
@@ -519,6 +534,9 @@ pub fn write_engines(
         merge_into_host(&mut merged, file)?;
         // ADR 0031 amendment A1: the publication carries both files.
         merge_into_host(&mut merged, &EnginesFile::load(&file.sibling())?)?;
+        // ADR 0060 §1: `engines.yaml`, `custom-engines.yaml`, and `caches.yaml`
+        // share the 32 KiB combined published `HostConfig` ceiling.
+        merge_caches_into_host(&mut merged, &CachesFile::load(&caches_beside(&file.path))?)?;
         // Refuse an engine-add result the host could not publish, before
         // committing either engine file or attempting a live update.
         if merged["kind"].as_str() == Some("host") {
@@ -568,6 +586,199 @@ pub fn write_engines(
     // rather than following it, so that case still just writes a fresh
     // file) and refused if it is a hard link to something else — otherwise
     // that file's owner would be copied onto the new engines.yaml.
+    let (owner, mode) = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&file.path)
+    {
+        Ok(existing) => {
+            refuse_hardlink(&file.path, &existing, lock.owner)?;
+            use std::os::unix::fs::MetadataExt;
+            let meta = existing.metadata().map_err(|e| io(&file.path, e))?;
+            (Some((meta.uid(), meta.gid())), meta.mode() & 0o777)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (lock.owner, 0o600),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => (lock.owner, 0o600),
+        Err(e) => return Err(io(&file.path, e)),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| io(dir, e))?;
+    tmp.write_all(text.as_bytes())
+        .map_err(|e| io(tmp.path(), e))?;
+    if let Some(owner) = owner {
+        give(tmp.as_file(), owner).map_err(|e| io(tmp.path(), e))?;
+    }
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(mode))
+        .map_err(|e| io(tmp.path(), e))?;
+    tmp.as_file().sync_all().map_err(|e| io(tmp.path(), e))?;
+    tmp.persist(&file.path)
+        .map_err(|e| io(&file.path, e.error))?;
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| io(dir, e))?;
+    Ok(revision)
+}
+
+/// ADR 0060 §1: registered measured cache profiles of one role (`caches.yaml`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachesFile {
+    pub path: PathBuf,
+    /// 0 when the file does not exist yet.
+    pub revision: u64,
+    pub profiles: BTreeMap<String, crate::cache::CacheProfileRegistration>,
+}
+
+impl CachesFile {
+    /// A missing file is an empty one at revision 0.
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        match fs::read_to_string(path) {
+            Ok(text) => Self::parse(path, &text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+                path: path.to_path_buf(),
+                revision: 0,
+                profiles: BTreeMap::new(),
+            }),
+            Err(e) => Err(io(path, e)),
+        }
+    }
+
+    /// Strict parse and validation of a `caches.yaml` document.
+    pub fn parse(path: &Path, text: &str) -> Result<Self, ConfigError> {
+        let value = parse_strict(ConfigKind::Caches, text)?;
+        let raw_profiles = value
+            .get("cache_profiles")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if raw_profiles.len() > MAX_PUBLISHED_ITEMS {
+            return Err(ConfigError::new(
+                ConfigErrorCode::UnsupportedCombination,
+                "cache_profiles",
+                format!("at most {MAX_PUBLISHED_ITEMS} cache profiles may be registered"),
+            ));
+        }
+        let mut profiles = BTreeMap::new();
+        for (name, entry) in raw_profiles {
+            let reg: crate::cache::CacheProfileRegistration = serde_json::from_value(entry)
+                .map_err(|e| {
+                    ConfigError::new(
+                        ConfigErrorCode::InvalidValue,
+                        format!("cache_profiles.{name}"),
+                        format!("invalid cache profile: {e}"),
+                    )
+                })?;
+            reg.validate(&name)?;
+            profiles.insert(name, reg);
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            revision: revision_of(text),
+            profiles,
+        })
+    }
+
+    /// JSON-shaped YAML under the revision header comment.
+    pub fn render(&self, revision: u64) -> String {
+        let body = serde_json::json!({
+            "schema_version": 1,
+            "kind": ConfigKind::Caches.as_str(),
+            "cache_profiles": self.profiles,
+        });
+        format!(
+            "{REVISION_HEADER}{revision}\n# Written by `keystone cache add` and `remove`. The role merges it with its own document.\n{}\n",
+            serde_json::to_string_pretty(&body).expect("cache profiles always encode")
+        )
+    }
+}
+
+/// ADR 0060 §1: merge `caches` into a host document. A profile name already
+/// declared in the host document is refused.
+pub fn merge_caches_into_host(
+    document: &mut Value,
+    caches: &CachesFile,
+) -> Result<(), ConfigError> {
+    if caches.profiles.is_empty() {
+        return Ok(());
+    }
+    let declared = document
+        .as_object_mut()
+        .ok_or_else(|| {
+            ConfigError::new(ConfigErrorCode::UnsupportedCombination, "", "not a mapping")
+        })?
+        .entry("cache_profiles")
+        .or_insert_with(|| Value::Object(Map::new()));
+    let declared = declared.as_object_mut().ok_or_else(|| {
+        ConfigError::new(
+            ConfigErrorCode::UnsupportedCombination,
+            "cache_profiles",
+            "must be a mapping",
+        )
+    })?;
+    for (name, profile) in &caches.profiles {
+        if declared.contains_key(name) {
+            return Err(ConfigError::new(
+                ConfigErrorCode::UnsupportedCombination,
+                format!("cache_profiles.{name}"),
+                format!(
+                    "cache profile {name} is declared in both the role document and {}; remove one",
+                    caches.path.display()
+                ),
+            ));
+        }
+        declared.insert(
+            name.clone(),
+            serde_json::to_value(profile).expect("cache profile always encodes"),
+        );
+    }
+    Ok(())
+}
+
+/// ADR 0060 §1: atomically write `caches.yaml` under the shared `engines.yaml.lock`,
+/// validating combined `HostConfig` validity and the 32 KiB published ceiling across
+/// `engines.yaml`, `custom-engines.yaml`, and `caches.yaml`.
+pub fn write_caches(
+    file: &CachesFile,
+    lock: &EnginesLock,
+    host_document: Option<&Value>,
+) -> Result<u64, ConfigError> {
+    if lock.path != pair_of(&file.path) {
+        return Err(ConfigError::new(
+            ConfigErrorCode::UnsupportedCombination,
+            file.path.display().to_string(),
+            "the lock names another directory",
+        ));
+    }
+    for (name, profile) in &file.profiles {
+        profile.validate(name)?;
+    }
+    if let Some(host) = host_document {
+        let mut merged = host.clone();
+        let engines_file = EnginesFile::load_with_custom(&lock.path)?;
+        merge_into_host(&mut merged, &engines_file)?;
+        merge_caches_into_host(&mut merged, file)?;
+        if merged["kind"].as_str() == Some("host") {
+            crate::remote_roles::HostConfig::parse(&merged.to_string())?;
+        }
+        let published = merged.to_string().len();
+        if published > MAX_PUBLISHED_BYTES {
+            return Err(ConfigError::new(
+                ConfigErrorCode::UnsupportedCombination,
+                file.path.display().to_string(),
+                format!(
+                    "the host document with these engines and caches would be {published} bytes; \
+                     a publication carries at most {MAX_PUBLISHED_BYTES} (32768)"
+                ),
+            ));
+        }
+    }
+    let current = CachesFile::load(&file.path)?;
+    let revision = current.revision + 1;
+    let text = file.render(revision);
+    CachesFile::parse(&file.path, &text)?;
+    let dir = file
+        .path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let (owner, mode) = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
@@ -1077,5 +1288,74 @@ mod tests {
             assert_eq!(EnginesFile::load(&path).unwrap().revision, 1);
             assert!(!custom_engines_beside(&path).exists());
         }
+    }
+
+    #[test]
+    fn caches_yaml_round_trips_merges_and_enforces_combined_32kib_ceiling() {
+        use crate::cache::{
+            CacheAttachmentMode, CacheBackend, CacheDriftState, CacheInstallReceipt,
+            CacheProfileRegistration,
+        };
+        use crate::effective::DeploymentApi;
+
+        let dir = tempfile::tempdir().unwrap();
+        let eng_path = engines_path(dir.path());
+        let cache_path = caches_path(dir.path());
+        let host: Value =
+            serde_json::from_str(&crate::remote_roles::HostConfig::template(dir.path())).unwrap();
+
+        let make_reg = |idx: usize| CacheProfileRegistration {
+            kind: CacheBackend::ShardioKv,
+            version: "0.8.0".into(),
+            attachment_mode: CacheAttachmentMode::Connector,
+            daemon_bin: format!("/var/lib/keystone/caches/skv-{idx}/bin/shardiokv"),
+            connector_dir: Some(format!("/var/lib/keystone/caches/skv-{idx}/connector")),
+            supported_engines: vec![Engine::Vllm, Engine::Sglang],
+            supported_apis: vec![DeploymentApi::Chat],
+            supports_memory_only_zdr: true,
+            build_fingerprint: format!("sha256:{}", "a".repeat(64)),
+            revision: 1,
+            state: CacheDriftState::Measured,
+            install_receipt: Some(CacheInstallReceipt {
+                spec_digest: format!("sha256:{}", "b".repeat(64)),
+            }),
+        };
+
+        let mut caches = CachesFile::load(&cache_path).unwrap();
+        assert_eq!(caches.revision, 0);
+        caches.profiles.insert("skv-080".into(), make_reg(0));
+
+        let lock = lock_engines(&eng_path).unwrap();
+        assert_eq!(write_caches(&caches, &lock, Some(&host)).unwrap(), 1);
+        let reloaded = CachesFile::load(&cache_path).unwrap();
+        assert_eq!(reloaded.revision, 1);
+        assert_eq!(reloaded.profiles, caches.profiles);
+
+        // HostConfig::load_with_engines merges caches.yaml beside engines.yaml.
+        let host_doc_path = dir.path().join("host.yaml");
+        fs::write(&host_doc_path, host.to_string()).unwrap();
+        let loaded_host =
+            crate::remote_roles::HostConfig::load_with_engines(&host_doc_path, &eng_path).unwrap();
+        assert!(loaded_host.document["cache_profiles"]["skv-080"].is_object());
+
+        // Duplicate name in both host document and caches.yaml is refused.
+        let mut dup_host = host.clone();
+        dup_host["cache_profiles"] = serde_json::json!({ "skv-080": make_reg(0) });
+        assert!(merge_caches_into_host(&mut dup_host, &reloaded).is_err());
+
+        // Combined engines.yaml + caches.yaml exceeding 32 KiB is refused atomically.
+        let mut oversized = reloaded.clone();
+        for idx in 1..90 {
+            oversized
+                .profiles
+                .insert(format!("skv-profile-{idx:03}"), make_reg(idx));
+        }
+        let err = write_caches(&oversized, &lock, Some(&host)).unwrap_err();
+        assert!(
+            err.detail.contains("32768") || err.detail.contains("at most 32768"),
+            "expected 32 KiB ceiling error, got: {err}"
+        );
+        // Existing caches.yaml remains intact at revision 1.
+        assert_eq!(CachesFile::load(&cache_path).unwrap().revision, 1);
     }
 }

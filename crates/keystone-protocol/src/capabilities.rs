@@ -258,6 +258,12 @@ pub const HOST_STAGED_TABLES: &str = "host_staged_tables";
 /// TLS/mTLS). Older hosts would reject the deployment after source staging
 /// instead of refusing cleanly at placement.
 pub const SHARDIOKV_V1: &str = keystone_config::shardiokv::HOST_CAPABILITY;
+/// ADR 0060 §5 / ADR 0017: generic `cache:` deployment block, measured host
+/// cache profiles (`caches.yaml`), and sealed entrypoint connector injection.
+pub const CACHE_PROFILE_V1: &str = keystone_config::cache::CACHE_PROFILE_CAPABILITY;
+/// ADR 0059 A3 / ADR 0017: bounded-TTL, account-salted, memory-only Shardio KV
+/// external caching under `retention: zero`.
+pub const SHARDIOKV_ZERO_V1: &str = keystone_config::cache::SHARDIOKV_ZERO_CAPABILITY;
 
 /// ADR 0018: bounds on the new messages' strings and lists.
 pub const MAX_REQUEST_ID: usize = 64;
@@ -372,6 +378,8 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (ENGINE_ISOLATION_V1, Direction::ServerToHost),
     (HOST_STAGED_TABLES, Direction::ServerToHost),
     (SHARDIOKV_V1, Direction::ServerToHost),
+    (CACHE_PROFILE_V1, Direction::ServerToHost),
+    (SHARDIOKV_ZERO_V1, Direction::ServerToHost),
 ];
 
 /// What this build's agent declares: it implements every feature it knows.
@@ -578,6 +586,15 @@ fn launch_feature_needs(plan: &pb::SingleLaunchPlan, needs: &mut Vec<&'static st
     if shardiokv_required(&plan.deployment_config) {
         needs.push(SHARDIOKV_V1);
     }
+    // ADR 0060 §5 / ADR 0017: generic `cache.mode: on` requires `cache_profile_v1`.
+    if cache_profile_required(&plan.deployment_config) {
+        needs.push(CACHE_PROFILE_V1);
+    }
+    // ADR 0059 A3 / ADR 0017: `cache.mode: on` under `retention: zero` also
+    // requires `shardiokv_zero_v1`.
+    if shardiokv_zero_required(&plan.deployment_config) {
+        needs.push(SHARDIOKV_ZERO_V1);
+    }
 }
 
 /// ADR 0059 / ADR 0017: true when a deployment JSON enables Shardio KV
@@ -594,6 +611,43 @@ pub fn shardiokv_required(deployment_config: &str) -> bool {
         .and_then(|s| s.get("mode"))
         .and_then(serde_json::Value::as_str)
         == Some("on")
+}
+
+/// ADR 0060 §5 / ADR 0017: true when a deployment JSON enables the generic
+/// `cache:` block (`cache.mode == "on"`).
+pub fn cache_profile_required(deployment_config: &str) -> bool {
+    if !deployment_config.contains("cache") {
+        return false;
+    }
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(deployment_config) else {
+        return false;
+    };
+    document
+        .get("cache")
+        .and_then(|c| c.get("mode"))
+        .and_then(serde_json::Value::as_str)
+        == Some("on")
+}
+
+/// ADR 0059 A3 / ADR 0017: true when a deployment JSON enables generic
+/// `cache:` under `retention: zero`.
+pub fn shardiokv_zero_required(deployment_config: &str) -> bool {
+    if !deployment_config.contains("cache") || !deployment_config.contains("retention") {
+        return false;
+    }
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(deployment_config) else {
+        return false;
+    };
+    let cache_on = document
+        .get("cache")
+        .and_then(|c| c.get("mode"))
+        .and_then(serde_json::Value::as_str)
+        == Some("on");
+    let retention_zero = document
+        .get("retention")
+        .and_then(serde_json::Value::as_str)
+        == Some("zero");
+    cache_on && retention_zero
 }
 
 /// ADR 0051 §5: true when a deployment JSON explicitly requests
@@ -758,6 +812,20 @@ pub fn engine_isolation_refusal(host_capabilities: &BTreeSet<String>) -> Option<
 /// launch.
 pub fn shardiokv_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
     (!host_capabilities.contains(SHARDIOKV_V1)).then(|| missing(SHARDIOKV_V1))
+}
+
+/// ADR 0060 §5 / ADR 0017: placement of a deployment with `cache.mode: on` on
+/// a host that does not advertise `cache_profile_v1` refuses before any
+/// download or launch.
+pub fn cache_profile_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
+    (!host_capabilities.contains(CACHE_PROFILE_V1)).then(|| missing(CACHE_PROFILE_V1))
+}
+
+/// ADR 0059 A3 / ADR 0017: placement of a deployment combining `retention: zero`
+/// with memory-only external KV caching on a host that does not advertise
+/// `shardiokv_zero_v1` refuses before any download or launch.
+pub fn shardiokv_zero_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
+    (!host_capabilities.contains(SHARDIOKV_ZERO_V1)).then(|| missing(SHARDIOKV_ZERO_V1))
 }
 
 /// ADR 0028 §14: the typed refusal for placing a group member on a host that

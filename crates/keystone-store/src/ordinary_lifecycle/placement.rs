@@ -322,35 +322,64 @@ fn candidate(
     };
     // ADR 0033 §§9, 10, 13: judge LMCache and retention against the host's
     // current publication and declaration, just as a start does.
-    let gate =
-        {
-            use keystone_config::lmcache::{placement_refusal, CAPABILITY, RETENTION_CAPABILITY};
-            let (host_lmcache, host_retention) = host_lmcache_settings(tx, host, e)?;
-            let has_lmcache = declared(CAPABILITY)?;
-            let has_retention = declared(RETENTION_CAPABILITY)?;
-            placement_refusal(
-                e.lmcache,
-                e.retention,
-                host_lmcache,
-                host_retention,
-                |name| match name {
-                    CAPABILITY => has_lmcache,
-                    RETENTION_CAPABILITY => has_retention,
-                    _ => false,
-                },
-            )
-        }
-        .map(|code| (code, None))
-        .or(native_gate)
-        .or(pick.refusal)
-        // ADR 0035 §11: several GPUs need the local-TP capability.
-        .or((pick.tensor_parallel > 1
-            && !declared(keystone_config::topology::LOCAL_TP_CAPABILITY)?)
-        .then_some((keystone_config::topology::LOCAL_TP_CAPABILITY_MISSING, None)))
-        // ADR 0059 / ADR 0017: Shardio KV deployments need `shardiokv_v1`.
-        .or((e.shardiokv.is_some()
-            && !declared(keystone_config::shardiokv::HOST_CAPABILITY)?)
-        .then_some((keystone_config::shardiokv::HOST_CAPABILITY_MISSING, None)));
+    let (host_lmcache, host_retention) = host_lmcache_settings(tx, host, e)?;
+    let gate = {
+        use keystone_config::lmcache::{placement_refusal, CAPABILITY, RETENTION_CAPABILITY};
+        let has_lmcache = declared(CAPABILITY)?;
+        let has_retention = declared(RETENTION_CAPABILITY)?;
+        placement_refusal(
+            e.lmcache,
+            e.retention,
+            host_lmcache,
+            host_retention,
+            |name| match name {
+                CAPABILITY => has_lmcache,
+                RETENTION_CAPABILITY => has_retention,
+                _ => false,
+            },
+        )
+    }
+    .map(|code| (code, None))
+    .or(native_gate)
+    .or(pick.refusal)
+    // ADR 0035 §11: several GPUs need the local-TP capability.
+    .or(
+        (pick.tensor_parallel > 1 && !declared(keystone_config::topology::LOCAL_TP_CAPABILITY)?)
+            .then_some((keystone_config::topology::LOCAL_TP_CAPABILITY_MISSING, None)),
+    )
+    // ADR 0059 / ADR 0017: legacy Shardio KV deployments need `shardiokv_v1`
+    // and cannot be placed onto a host whose retention flipped to `zero`.
+    .or(
+        (e.shardiokv.is_some() && host_retention == keystone_config::lmcache::Retention::Zero)
+            .then_some(("retention_zero:shardiokv", None)),
+    )
+    .or(
+        (e.shardiokv.is_some() && !declared(keystone_config::shardiokv::HOST_CAPABILITY)?)
+            .then_some((keystone_config::shardiokv::HOST_CAPABILITY_MISSING, None)),
+    )
+    // ADR 0060 §5 & ADR 0059 A3 / ADR 0017: generic `cache:` deployments
+    // need `cache_profile_v1`; ZDR memory-only caching also needs
+    // `shardiokv_zero_v1` and refuses placement if host retention flipped
+    // to `zero` on a non-ZDR revision.
+    .or((e.cache.as_ref().is_some_and(|c| !c.is_memory_only_zdr())
+        && host_retention == keystone_config::lmcache::Retention::Zero)
+        .then_some(("retention_zero:shardiokv_zdr_unsupported", None)))
+    .or(
+        (e.cache.is_some() && !declared(keystone_config::cache::CACHE_PROFILE_CAPABILITY)?)
+            .then_some((
+                keystone_config::cache::CACHE_PROFILE_CAPABILITY_MISSING,
+                None,
+            )),
+    )
+    .or((e.cache.as_ref().is_some_and(|c| {
+        c.is_memory_only_zdr()
+            || e.retention == keystone_config::lmcache::Retention::Zero
+            || host_retention == keystone_config::lmcache::Retention::Zero
+    }) && !declared(keystone_config::cache::SHARDIOKV_ZERO_CAPABILITY)?)
+    .then_some((
+        keystone_config::cache::SHARDIOKV_ZERO_CAPABILITY_MISSING,
+        None,
+    )));
     // ADR 0033 §6, ADR 0025 amendment of 2026-10-23: name the same host-KV
     // setting and LMCache pool remedy a start's refusal names.
     let host_kv_remedy = {
@@ -393,8 +422,13 @@ fn candidate(
 /// ADR 0035 §§1a, 11, 13: the placement refusals of a deployment on several
 /// GPUs of one host, reported with their own code like ADR 0033's gates,
 /// never as a generic capacity block.
-pub(super) const PLACEMENT_REFUSALS: [&str; 4] = [
+pub(super) const PLACEMENT_REFUSALS: [&str; 9] = [
     keystone_config::topology::LOCAL_TP_CAPABILITY_MISSING,
+    keystone_config::shardiokv::HOST_CAPABILITY_MISSING,
+    keystone_config::cache::CACHE_PROFILE_CAPABILITY_MISSING,
+    keystone_config::cache::SHARDIOKV_ZERO_CAPABILITY_MISSING,
+    "retention_zero:shardiokv",
+    "retention_zero:shardiokv_zdr_unsupported",
     keystone_scheduler::placement::INSUFFICIENT_GPUS,
     keystone_scheduler::placement::INSUFFICIENT_DEVICE_MEMORY,
     "checkpoint_digest_pending",

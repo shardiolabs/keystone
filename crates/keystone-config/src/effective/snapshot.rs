@@ -200,6 +200,78 @@ pub(super) fn snapshot_inputs(
     if let Some(shardiokv) = value.get("shardiokv") {
         deployment["shardiokv"] = shardiokv.clone();
     }
+    // ADR 0060 §2: restore generic `cache:` block (and its frozen host cache
+    // profile, if bound) so exact-equality snapshot verification passes while
+    // leaving `0.7.0` snapshots untouched.
+    let mut restored_cache_profiles: Option<serde_json::Map<String, Value>> = None;
+    if let Some(cache_val) = value.get("cache") {
+        let cache_obj = cache_val
+            .as_object()
+            .ok_or_else(|| invalid("snapshot.cache", "cache must be a mapping"))?;
+        let kind_val = cache_obj
+            .get("kind")
+            .cloned()
+            .ok_or_else(|| invalid("snapshot.cache.kind", "cache kind required"))?;
+        let config_obj = cache_obj
+            .get("config")
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid("snapshot.cache.config", "cache config required"))?;
+        let mut raw_cache = serde_json::Map::new();
+        raw_cache.insert("mode".into(), json!("on"));
+        raw_cache.insert("kind".into(), kind_val.clone());
+        if let Some(scope) = cache_obj.get("scope") {
+            raw_cache.insert("scope".into(), scope.clone());
+        }
+        if let Some(max_ttl) = cache_obj.get("max_ttl_secs") {
+            raw_cache.insert("max_ttl_secs".into(), max_ttl.clone());
+        }
+        for (k, v) in config_obj {
+            if k != "mode" {
+                raw_cache.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(profile_val) = cache_obj.get("profile") {
+            let prof_obj = profile_val
+                .as_object()
+                .ok_or_else(|| invalid("snapshot.cache.profile", "profile must be a mapping"))?;
+            let prof_name = prof_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid("snapshot.cache.profile.name", "profile name required"))?
+                .to_owned();
+            let prof_rev = prof_obj.get("revision").cloned().ok_or_else(|| {
+                invalid(
+                    "snapshot.cache.profile.revision",
+                    "profile revision required",
+                )
+            })?;
+            raw_cache.insert("profile".into(), Value::String(prof_name.clone()));
+            raw_cache.insert("profile_revision".into(), prof_rev.clone());
+            let mut reg_obj = serde_json::Map::new();
+            reg_obj.insert("kind".into(), kind_val);
+            for key in [
+                "version",
+                "attachment_mode",
+                "daemon_bin",
+                "connector_dir",
+                "supported_engines",
+                "supported_apis",
+                "supports_memory_only_zdr",
+                "build_fingerprint",
+                "revision",
+                "install_receipt",
+            ] {
+                if let Some(v) = prof_obj.get(key) {
+                    reg_obj.insert(key.into(), v.clone());
+                }
+            }
+            reg_obj.insert("state".into(), json!("measured"));
+            let mut map = serde_json::Map::new();
+            map.insert(prof_name, Value::Object(reg_obj));
+            restored_cache_profiles = Some(map);
+        }
+        deployment["cache"] = Value::Object(raw_cache);
+    }
     // ADR 0028 §2.1: the deployment's engine environment is stored with its
     // values in `engine_env`; its deployment entries are restated as declared,
     // and the exact-equality check below proves the claim.
@@ -357,6 +429,9 @@ pub(super) fn snapshot_inputs(
             unit(&mut sources, "max_bytes", "max_bytes", "B")?;
         }
         host["model_sources"] = sources;
+    }
+    if let Some(cache_profiles) = restored_cache_profiles {
+        host["cache_profiles"] = Value::Object(cache_profiles);
     }
     Ok((deployment, host))
 }

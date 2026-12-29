@@ -36,6 +36,11 @@ pub(super) struct NormalizedRecipe {
     /// ADR 0059: resolved opt-in Shardio KV configuration, part of the recipe
     /// identity when enabled (`None` leaves existing fingerprints unchanged).
     pub(super) shardiokv: Option<crate::shardiokv::EffectiveShardioKv>,
+    /// ADR 0060: resolved generic external cache configuration (including frozen
+    /// cache profile revision, daemon/connector paths, and build fingerprint),
+    /// part of the recipe identity when enabled (`None` leaves existing
+    /// fingerprints unchanged).
+    pub(super) cache: Option<crate::cache::EffectiveCache>,
     pub(super) model: ModelIdentity,
     pub(super) recipe: String,
     pub(super) residency: Residency,
@@ -1098,6 +1103,11 @@ pub(super) fn recipe_fingerprint(
         // when off, so every existing fingerprint keeps its identity.
         #[serde(skip_serializing_if = "Option::is_none")]
         shardiokv: Option<&'a crate::shardiokv::EffectiveShardioKv>,
+        // ADR 0060: resolved generic cache configuration (frozen profile
+        // revision, paths, and measured build fingerprint). Absent when off,
+        // so every existing fingerprint keeps its identity.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache: Option<&'a crate::cache::EffectiveCache>,
         recipe: &'a str,
         residency: Residency,
         recovery: Recovery,
@@ -1150,6 +1160,7 @@ pub(super) fn recipe_fingerprint(
         retention: d.retention,
         engine_isolation: d.engine_isolation,
         shardiokv: d.shardiokv.as_ref(),
+        cache: d.cache.as_ref(),
         model: &d.model,
         recipe: &d.recipe,
         residency: d.residency,

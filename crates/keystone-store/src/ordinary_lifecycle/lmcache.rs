@@ -241,7 +241,18 @@ pub(super) fn lay(
     Ok(out)
 }
 
-/// `footprint` of `binding_id`'s launch with its LMCache charge, if any.
+/// ADR 0059 & ADR 0060 §5: host-RAM reservation for an opt-in external cache
+/// (`cache:` uses the slab-aware reservation; legacy `shardiokv:` keeps its
+/// `0.7.0` charge).
+pub(super) fn external_cache_charge(e: &EffectiveDeployment) -> Option<LmcacheCharge> {
+    if let Some(cache) = &e.cache {
+        return Some(cache.host_charge(e.local_tensor_parallel()));
+    }
+    e.shardiokv.as_ref().map(|skv| skv.host_charge())
+}
+
+/// `footprint` of `binding_id`'s launch with its LMCache (or external cache)
+/// charge, if any.
 pub(super) fn charged(
     conn: &rusqlite::Connection,
     binding_id: &str,
@@ -249,6 +260,9 @@ pub(super) fn charged(
     footprint: PhaseFootprint,
     which: Charged,
 ) -> Result<PhaseFootprint, LifecycleError> {
+    if let Some(charge) = external_cache_charge(e) {
+        return lay(e, &footprint, &charge, false, false);
+    }
     match charge_of(conn, binding_id, which)? {
         Some((charge, _)) => lay(e, &footprint, &charge, false, false),
         None => Ok(footprint),
@@ -612,7 +626,8 @@ fn plan_for(
         kv_transfer_config_set: keystone_config::engine_policy::kv_transfer_config_set(
             e.profile.engine,
             e.engine_config.extra_args(),
-        ) || e.shardiokv.is_some(),
+        ) || e.shardiokv.is_some()
+            || e.cache.is_some(),
         radix_cache_disabled: keystone_config::engine_policy::radix_cache_disabled(
             e.profile.engine,
             &e.profile
@@ -814,8 +829,8 @@ pub(super) fn prospective_charge(
     host: &str,
     e: &EffectiveDeployment,
 ) -> Result<Option<LmcacheCharge>, LifecycleError> {
-    if let Some(skv) = &e.shardiokv {
-        return Ok(Some(skv.host_charge()));
+    if let Some(charge) = external_cache_charge(e) {
+        return Ok(Some(charge));
     }
     let sized = sized_plan(tx, deployment_id, revision, instance, host, e)?;
     Ok(plan_charge(tx, &sized.plan, deployment_id, revision, host, e)?.map(|(charge, _)| charge))

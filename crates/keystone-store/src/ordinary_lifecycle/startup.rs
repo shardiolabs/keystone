@@ -148,6 +148,12 @@ fn evidence_key(e: &EffectiveDeployment, model_digest: &str) -> Option<String> {
     if let Some(shardiokv) = &e.shardiokv {
         material["shardiokv"] = serde_json::json!(shardiokv);
     }
+    // ADR 0060 §2: generic `cache:` freezes the resolved cache profile
+    // (revision, daemon_bin, connector_dir, build_fingerprint) and policy;
+    // include it when enabled while leaving non-cache evidence keys byte-identical.
+    if let Some(cache) = &e.cache {
+        material["cache"] = serde_json::json!(cache);
+    }
     // Preserve the versioned encoding even if another dependency enables
     // serde_json's insertion-order feature, including nested manifest values.
     material.sort_all_objects();
@@ -1821,5 +1827,86 @@ mod identity_tests {
         skv.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
         let tls_key = evidence_key(&e, &d).unwrap();
         assert_ne!(plain_key, tls_key);
+    }
+
+    #[test]
+    fn evidence_key_distinguishes_cache_profile_revision_and_fingerprint() {
+        use keystone_config::cache::{
+            CacheAttachmentMode, CacheScope, EffectiveCache, EffectiveShardioKvCache,
+            ResolvedCacheProfile,
+        };
+        use keystone_config::effective::DeploymentApi;
+        use keystone_config::engine_policy::Engine;
+        use keystone_config::shardiokv::{EffectiveShardioKv, ShardioKvCodec, ShardioKvMode};
+
+        let (store, _session, _fence, context) = super::super::tests::armed_ordinary();
+        let tx = store.conn.unchecked_transaction().unwrap();
+        let (_, mut e, _) = load(&tx, &context.token.step_id).unwrap();
+        tx.commit().unwrap();
+        let d = digest('b');
+
+        let base_key = evidence_key(&e, &d).unwrap();
+        assert!(e.cache.is_none());
+
+        e.cache = Some(EffectiveCache::ShardioKv(EffectiveShardioKvCache {
+            profile: Some(ResolvedCacheProfile {
+                name: "skv-080".into(),
+                revision: 1,
+                version: "0.8.0".into(),
+                attachment_mode: CacheAttachmentMode::Connector,
+                daemon_bin: "/var/lib/keystone/caches/skv/bin/shardiokv".into(),
+                connector_dir: Some("/var/lib/keystone/caches/skv/connector".into()),
+                supported_engines: vec![Engine::Vllm],
+                supported_apis: vec![DeploymentApi::Chat],
+                supports_memory_only_zdr: true,
+                build_fingerprint: format!("sha256:{}", "a".repeat(64)),
+                install_receipt: None,
+            }),
+            scope: CacheScope::Launch,
+            max_ttl_secs: Some(1800),
+            memory_only_zdr: true,
+            config: EffectiveShardioKv {
+                mode: ShardioKvMode::On,
+                codec: ShardioKvCodec::Fp8,
+                pool_mib: 2048,
+                per_salt_mib: Some(512),
+                chunk_blocks: 4,
+                l2_disk: false,
+                l2_max_mib: None,
+                l2_durable: false,
+                l2_dir: None,
+                peer_listen: None,
+                peers: Vec::new(),
+                peer_token_file: None,
+                peer_timeout_ms: None,
+                peer_promote: true,
+                peer_tls_cert: None,
+                peer_tls_key: None,
+                peer_tls_ca: None,
+                peer_tls_server_name: None,
+                calib_path: None,
+                daemon_bin: None,
+            },
+        }));
+        let rev1_key = evidence_key(&e, &d).unwrap();
+        assert_ne!(base_key, rev1_key);
+
+        // Slab-aware host charge: 2048 MiB pool + 64 MiB daemon + 128 MiB slab (TP=1).
+        let charge = super::super::lmcache::external_cache_charge(&e).unwrap();
+        assert_eq!(charge.pool_bytes, 2048 * 1024 * 1024);
+        assert_eq!(charge.overhead_bytes, (64 + 128) * 1024 * 1024);
+
+        // Bumping the resolved cache profile revision or fingerprint rotates evidence_key.
+        if let Some(EffectiveCache::ShardioKv(c)) = e.cache.as_mut() {
+            c.profile.as_mut().unwrap().revision = 2;
+        }
+        let rev2_key = evidence_key(&e, &d).unwrap();
+        assert_ne!(rev1_key, rev2_key);
+
+        if let Some(EffectiveCache::ShardioKv(c)) = e.cache.as_mut() {
+            c.profile.as_mut().unwrap().build_fingerprint = format!("sha256:{}", "f".repeat(64));
+        }
+        let fp_key = evidence_key(&e, &d).unwrap();
+        assert_ne!(rev2_key, fp_key);
     }
 }
