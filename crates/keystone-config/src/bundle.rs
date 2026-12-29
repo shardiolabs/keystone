@@ -1574,15 +1574,11 @@ fn check_no_embedded_credentials(value: &Value, path: &str) -> Result<()> {
                     }
                 }
             }
-            if let Some(rest) = s.strip_prefix("hf_") {
-                // Hugging Face access tokens are `hf_` followed by ASCII alphanumeric characters;
-                // filenames such as `hf_quant_config.json` contain underscores/dots and are not tokens.
-                if rest.len() >= 17 && rest.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                    return refuse(
-                        "non_portable_bundle_deployment",
-                        format!("portable bundle deployment appears to embed a Hugging Face token at {path}"),
-                    );
-                }
+            if contains_hf_token(s) {
+                return refuse(
+                    "non_portable_bundle_deployment",
+                    format!("portable bundle deployment appears to embed a Hugging Face token at {path}"),
+                );
             }
             if s.starts_with("Bearer ") || s.starts_with("ghp_") || s.starts_with("github_pat_") {
                 return refuse(
@@ -2133,6 +2129,43 @@ pub fn bind_deployment_for_deploy(
     Ok(doc)
 }
 
+/// Returns `true` when `s` contains a Hugging Face access token (`hf_` followed
+/// by at least 17 ASCII alphanumeric characters, or an OAuth access token
+/// starting with `hf_oauth_` followed by non-whitespace token text) at a
+/// non-identifier boundary. Ordinary checkpoint filenames such as
+/// `hf_quant_config.json` (`quant` is 5 characters before `_`) are not flagged.
+fn contains_hf_token(s: &str) -> bool {
+    const MIN_ALNUM_SUFFIX: usize = 17;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while let Some(found) = s[i..].find("hf_") {
+        let start = i + found;
+        let bounded =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let body = start + 3;
+        if bounded {
+            if let Some(oauth_rest) = s[body..].strip_prefix("oauth_") {
+                if oauth_rest
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| !b.is_ascii_whitespace())
+                {
+                    return true;
+                }
+            }
+            let alnum_len = bytes[body..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric())
+                .count();
+            if alnum_len >= MIN_ALNUM_SUFFIX {
+                return true;
+            }
+        }
+        i = body;
+    }
+    false
+}
+
 #[cfg(test)]
 mod credential_screen_tests {
     use super::*;
@@ -2140,23 +2173,68 @@ mod credential_screen_tests {
 
     #[test]
     fn hf_quant_config_filename_is_allowed_while_hf_tokens_are_refused() {
+        // Standalone and nested `hf_quant_config.json` filenames pass both the
+        // credential screen and `inspect_portable_deployment`.
         let doc = json!({
+            "kind": "deployment",
             "model": {
                 "source": {
                     "type": "huggingface",
                     "repo": "nvidia/MiniMax-M3-NVFP4",
-                    "files": ["config.json", "hf_quant_config.json"]
+                    "revision": "0123456789abcdef0123456789abcdef01234567",
+                    "files": [
+                        "config.json",
+                        "hf_quant_config.json",
+                        "weights/sub/hf_quant_config.json"
+                    ]
                 }
             }
         });
         check_no_embedded_credentials(&doc, "").unwrap();
+        inspect_portable_deployment(&doc, Some("vllm")).unwrap();
 
-        let bad = json!({
-            "engine_config": {
-                "extra_args": ["--token", "hf_AbCdEfGhIjKlMnOpQrStUvWxYz012345"]
-            }
-        });
-        let err = check_no_embedded_credentials(&bad, "").unwrap_err();
+        // Exact 16 vs 17 alphanumeric character boundary after `hf_`.
+        let len_16 = json!({ "note": format!("hf_{}", "a".repeat(16)) });
+        check_no_embedded_credentials(&len_16, "").unwrap();
+
+        let len_17 = json!({ "note": format!("hf_{}", "a".repeat(17)) });
+        let err = check_no_embedded_credentials(&len_17, "").unwrap_err();
+        assert_eq!(err.code, "non_portable_bundle_deployment");
+
+        // Standalone, whitespace/punctuation-wrapped, OAuth, and embedded tokens
+        // must all be refused (including through `inspect_portable_deployment`).
+        let token = "hf_AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        let oauth_token = "hf_oauth_eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig";
+        for bad_val in [
+            token.to_owned(),
+            format!("{token}\n"),
+            format!("{token} "),
+            format!(" {token}"),
+            format!("{token},extra"),
+            format!("--token={token}"),
+            format!("https://example.test/x?token={token}"),
+            format!("Authorization: Bearer {token}"),
+            format!("hf_quant_config.json {token}"),
+            oauth_token.to_owned(),
+            format!("{oauth_token}\n"),
+            format!("--token={oauth_token}"),
+        ] {
+            let bad = json!({
+                "kind": "deployment",
+                "engine_config": {
+                    "extra_args": [bad_val]
+                }
+            });
+            let err = inspect_portable_deployment(&bad, Some("vllm")).unwrap_err();
+            assert_eq!(
+                err.code, "non_portable_bundle_deployment",
+                "expected refusal for {bad}"
+            );
+        }
+
+        // Literal credential-named keys remain unconditionally refused even for short values.
+        let keyed = json!({ "hf_token": "short" });
+        let err = check_no_embedded_credentials(&keyed, "").unwrap_err();
         assert_eq!(err.code, "non_portable_bundle_deployment");
     }
 }
