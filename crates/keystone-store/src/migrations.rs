@@ -158,6 +158,19 @@ pub const MIGRATIONS: &[&str] = &[
        deadline_ms INTEGER NOT NULL CHECK(deadline_ms>=recorded_at_ms),
        PRIMARY KEY(host_id, profile)
      );",
+    // ADR 0060 §1 (Slice 3a): cache profile retirement stop operations and standalone embedded cache publications.
+    "CREATE TABLE IF NOT EXISTS cache_profile_retirement_stops(
+       host_id TEXT NOT NULL CHECK(length(host_id) BETWEEN 1 AND 128),
+       profile TEXT NOT NULL CHECK(length(profile) BETWEEN 1 AND 64),
+       operation_id TEXT NOT NULL REFERENCES operations(id),
+       PRIMARY KEY(host_id, profile, operation_id),
+       FOREIGN KEY(host_id, profile) REFERENCES cache_profile_retirements(host_id, profile) ON DELETE CASCADE
+     );
+     CREATE TABLE IF NOT EXISTS embedded_host_cache_publications(
+       host_id TEXT PRIMARY KEY CHECK(length(host_id) BETWEEN 1 AND 128),
+       profiles_json TEXT NOT NULL CHECK(json_valid(profiles_json)),
+       recorded_at_ms INTEGER NOT NULL CHECK(recorded_at_ms>=0)
+     );",
 ];
 
 /// The newest schema version this binary knows how to read and write.

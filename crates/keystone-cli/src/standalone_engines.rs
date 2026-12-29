@@ -9,7 +9,10 @@ mod admin;
 pub use admin::{install_transport_for, StandaloneAdmin};
 use keystone_agent::control_socket::{ControlHandler, ControlRequest};
 use keystone_config::model_settings::ModelSettings;
-use keystone_config::registration::{check_profile, EnginesFile, ENVIRONMENT_PROFILES};
+use keystone_config::registration::{
+    caches_beside, check_profile, merge_caches_into_host, CachesFile, EnginesFile,
+    ENVIRONMENT_PROFILES,
+};
 use keystone_controller::coordinator::CoordinatorCommands;
 use keystone_controller::engine_provider::{EngineProvider, NamedInstallation, ProviderError};
 use keystone_controller::installation_gate::EmbeddedInstallations;
@@ -81,7 +84,8 @@ impl EmbeddedHost {
         groups: keystone_config::groups_policy::StatedGroups,
         stated_host: Value,
         held_out_profiles: Map<String, Value>,
-    ) -> Arc<Self> {
+        registered_caches: &CachesFile,
+    ) -> Result<Arc<Self>, keystone_config::ConfigError> {
         let named = with_models(named, &models);
         let mut document = crate::standalone_config::host_policy(
             &named,
@@ -97,8 +101,10 @@ impl EmbeddedHost {
             .expect("a generated host document is a mapping");
         crate::standalone_config::apply_stated_memory(&mut document, &stated_host, capacity_bytes)
             .expect("the stated memory limits were checked when the declared host was built");
-        // ADR 0033 §9, §10: the stated `lmcache` and `retention`, published.
+        // ADR 0033 §9, §10 & ADR 0060 §1: the stated `lmcache`, `retention`,
+        // `engine_isolation`, and `cache_profiles`, plus `<state_dir>/caches.yaml`.
         keystone_config::standalone::publish_host_settings(&mut document, &stated_host);
+        merge_caches_into_host(&mut document, registered_caches)?;
         let mut publication = document.clone();
         publication["runtime_profiles"]
             .as_object_mut()
@@ -113,7 +119,7 @@ impl EmbeddedHost {
                 custom_of(n).as_ref(),
             );
         }
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             document: Arc::new(RwLock::new(document)),
             publication: Arc::new(RwLock::new(publication)),
             installations,
@@ -126,7 +132,7 @@ impl EmbeddedHost {
             engine_ports,
             groups,
             stated_host,
-        })
+        }))
     }
 
     /// The published profile names, in publication order.
@@ -134,6 +140,19 @@ impl EmbeddedHost {
         self.named
             .read()
             .map(|n| n.iter().map(|i| i.profile.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// The published cache profile names (`host.cache_profiles` + `caches.yaml`).
+    pub fn cache_profiles(&self) -> Vec<String> {
+        self.document
+            .read()
+            .ok()
+            .and_then(|d| {
+                d.get("cache_profiles")
+                    .and_then(Value::as_object)
+                    .map(|m| m.keys().cloned().collect())
+            })
             .unwrap_or_default()
     }
 
@@ -159,8 +178,12 @@ impl EmbeddedHost {
         self.installations.clone()
     }
 
-    /// The document `named` would publish.
-    fn document_for(&self, named: &[NamedInstallation]) -> Value {
+    /// The document `named` and `caches` would publish.
+    fn document_for(
+        &self,
+        named: &[NamedInstallation],
+        caches: &CachesFile,
+    ) -> Result<Value, keystone_config::ConfigError> {
         let mut document = crate::standalone_config::host_policy(
             named,
             &self.environment_fingerprint,
@@ -180,7 +203,8 @@ impl EmbeddedHost {
         )
         .expect("the stated memory limits were checked when the declared host was built");
         keystone_config::standalone::publish_host_settings(&mut document, &self.stated_host);
-        document
+        merge_caches_into_host(&mut document, caches)?;
+        Ok(document)
     }
 
     /// Swap in `named`: the installation registry first (so a launch on a new
@@ -302,6 +326,7 @@ pub fn publish_at_start(
     commands: &CoordinatorCommands,
     host_id: &str,
     profiles: &[String],
+    cache_profiles: &[String],
 ) -> Result<(), String> {
     let now = keystone_protocol::now_unix_ms();
     commands
@@ -309,6 +334,9 @@ pub fn publish_at_start(
             store.expire_profile_retirements(now)?;
             store
                 .publish_embedded_profiles(host_id, profiles, now, true)
+                .map_err(|_| keystone_store::StoreError::Conflict)?;
+            store
+                .publish_embedded_cache_profiles(host_id, cache_profiles, now, true)
                 .map_err(|_| keystone_store::StoreError::Conflict)
         })
         .map(|_| ())
@@ -334,7 +362,7 @@ pub async fn expire_retirements(
     }
 }
 
-/// Re-read engines.yaml and publish it if it changed. Blocking.
+/// Re-read engines.yaml and caches.yaml and publish if changed. Blocking.
 fn reload(
     engines: &Path,
     provider: &dyn EngineProvider,
@@ -346,11 +374,18 @@ fn reload(
         Ok(file) => file,
         Err(e) => return refused("invalid_config", format!("{}: {}", e.path, e.detail)),
     };
+    let caches = match CachesFile::load(&caches_beside(engines)) {
+        Ok(file) => file,
+        Err(e) => return refused("invalid_config", format!("{}: {}", e.path, e.detail)),
+    };
     let named = match resolve(provider, &registered) {
         Ok(named) => named,
         Err(reply) => return reply,
     };
-    let document = host.document_for(&named);
+    let document = match host.document_for(&named, &caches) {
+        Ok(doc) => doc,
+        Err(e) => return refused("invalid_config", format!("{}: {}", e.path, e.detail)),
+    };
     let mut publication = document.clone();
     publication["runtime_profiles"]
         .as_object_mut()
@@ -363,21 +398,43 @@ fn reload(
     {
         return json!({"ok": true, "published": "unchanged"});
     }
-    // ADR 0018 §4 (review decision I3): the server's rule. A published
-    // profile leaves the embedded host only after its retirement was
-    // confirmed; the previous publication stays otherwise.
+    // ADR 0018 §4 & ADR 0060 §1: a published runtime or cache profile leaves
+    // the embedded host only after its retirement was confirmed; otherwise the
+    // previous publication stays.
     let profiles: Vec<String> = named.iter().map(|n| n.profile.clone()).collect();
+    let cache_profiles: Vec<String> = document
+        .get("cache_profiles")
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
     let now = keystone_protocol::now_unix_ms();
-    match commands.read(|store| Ok(store.publish_embedded_profiles(host_id, &profiles, now, false)))
-    {
+    match commands.read(|store| {
+        if let Err(err) = store.publish_embedded_profiles(host_id, &profiles, now, false) {
+            return Ok(Err(err));
+        }
+        Ok(store.publish_embedded_cache_profiles(host_id, &cache_profiles, now, false))
+    }) {
         Ok(Ok(())) => {}
         Ok(Err(RepublishRefusal::NotRetired(name))) => {
+            if let Some(cache_name) = name.strip_prefix("cache:") {
+                return refused(
+                    "publish_rejected",
+                    format!(
+                        "caches.yaml no longer declares {cache_name}, which is published; only `keystone cache remove {cache_name}` drops a published cache profile"
+                    ),
+                );
+            }
             return refused(
                 "publish_rejected",
                 format!("engines.yaml no longer declares {name}, which is published; only `keystone engine remove {name}` drops a published profile"),
+            );
+        }
+        _ => {
+            return refused(
+                "internal",
+                "the embedded host's profiles could not be recorded",
             )
         }
-        _ => return refused("internal", "the embedded host's profiles could not be recorded"),
     }
     match host.replace(named, document, publication) {
         Ok(()) => {
@@ -512,6 +569,66 @@ impl StandaloneControl {
         }
     }
 
+    /// ADR 0060 §1: phase one and, with `drain`, ordinary stops for a cache profile.
+    async fn retire_cache(&self, profile: &str, key: &str, drain: bool) -> RetirementStep {
+        let (service, host, name, k) = (
+            self.retirements.clone(),
+            self.host_id.clone(),
+            profile.to_owned(),
+            key.to_owned(),
+        );
+        let mut step =
+            tokio::task::spawn_blocking(move || service.begin_cache(&host, &name, &k, drain))
+                .await
+                .unwrap_or_else(|_| RetirementStep::Refused("the retirement failed".into()));
+        while let RetirementStep::Draining(_) = step {
+            tokio::time::sleep(RETIREMENT_POLL).await;
+            let (service, host, name, k) = (
+                self.retirements.clone(),
+                self.host_id.clone(),
+                profile.to_owned(),
+                key.to_owned(),
+            );
+            if let Ok(Some(next)) =
+                tokio::task::spawn_blocking(move || service.poll_cache(&host, &name, &k)).await
+            {
+                step = next;
+            }
+        }
+        step
+    }
+
+    /// ADR 0060 §1, phase one for `keystone cache remove`.
+    async fn retire_cache_for_removal(&self, profile: &str, drain: bool) -> Value {
+        if self
+            .host
+            .stated_host
+            .get("cache_profiles")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(profile))
+        {
+            return refused(
+                "invalid_config",
+                format!(
+                    "cache profile {profile} is declared in the standalone role document; edit that file and restart the role"
+                ),
+            );
+        }
+        if !self.host.cache_profiles().iter().any(|p| p == profile) {
+            return json!({"ok": true, "retired": false});
+        }
+        let key = format!("{}:{}", self.host_id, ulid::Ulid::new());
+        match self.retire_cache(profile, &key, drain).await {
+            RetirementStep::Confirmed => json!({"ok": true, "retired": true}),
+            RetirementStep::InUse(deployments) | RetirementStep::Holding(deployments) => {
+                json!({"ok": false, "code": "profile_in_use", "deployments": deployments,
+                    "message": "deployments on this host use the cache profile; stop them, or use --drain"})
+            }
+            RetirementStep::Refused(reason) => refused("publish_rejected", reason),
+            RetirementStep::Draining(_) => refused("internal", "the retirement did not finish"),
+        }
+    }
+
     fn list(&self) -> Value {
         let mut accepted = Map::new();
         let mut users = Map::new();
@@ -551,9 +668,16 @@ impl StandaloneControl {
         }
         // ADR 0033 §9: the `lmcache` and `retention` this role runs under,
         // which `engine list` shows LMCache off by.
-        let (lmcache, retention) = keystone_config::lmcache::host_settings(&self.host.document());
+        let doc = self.host.document();
+        let (lmcache, retention) = keystone_config::lmcache::host_settings(&doc);
+        let cache_profiles = doc
+            .get("cache_profiles")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         json!({"ok": true, "connected": true, "live_profile_update": true,
+            "cache_profile_v1": true,
             "accepted": accepted, "users": users,
+            "cache_profiles": cache_profiles,
             "host": {"lmcache": lmcache, "retention": retention}})
     }
 }
@@ -569,6 +693,10 @@ impl ControlHandler for StandaloneControl {
             ControlRequest::Remove { profile, drain } => {
                 let _one = self.mutation.lock().await;
                 self.retire_for_removal(&profile, drain).await
+            }
+            ControlRequest::RemoveCache { profile, drain } => {
+                let _one = self.mutation.lock().await;
+                self.retire_cache_for_removal(&profile, drain).await
             }
             ControlRequest::List => self.list(),
             ControlRequest::HoldStatus | ControlRequest::Resume { .. } => {

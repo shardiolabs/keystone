@@ -746,6 +746,16 @@ impl HostControl {
             .is_some_and(|document| document["runtime_profiles"].get(profile).is_some())
     }
 
+    /// Whether host.yaml itself (not caches.yaml) declares cache `profile`.
+    fn declared_cache_by_operator(&self, profile: &str) -> bool {
+        std::fs::read_to_string(&self.document)
+            .ok()
+            .and_then(|text| {
+                keystone_config::parse_strict(keystone_config::ConfigKind::Host, &text).ok()
+            })
+            .is_some_and(|document| document["cache_profiles"].get(profile).is_some())
+    }
+
     /// ADR 0018 §4, phase one for `keystone engine remove`: retire `profile` on
     /// the server if this host publishes it. `{"retired": true}` once the
     /// server confirmed nothing on this host uses it; `{"retired": false}`
@@ -795,6 +805,55 @@ impl HostControl {
             RetireOutcome::SessionEnded => refused(
                 "agent_unreachable",
                 format!("the control session ended, or the server did not answer in time, before the retirement of {profile} was confirmed; the outcome is unknown: run `keystone engine list`, and `keystone engine remove {profile}` again to finish (a retry resumes the same removal)"),
+            ),
+        }
+    }
+
+    /// ADR 0060 §1, phase one for `keystone cache remove`: retire cache
+    /// `profile` on the server if this host publishes it.
+    async fn retire_cache(&self, profile: &str, drain: bool) -> Value {
+        self.hold.invalidate_seal();
+        if self.declared_cache_by_operator(profile) {
+            return refused(
+                "invalid_config",
+                format!(
+                    "{profile} is declared in {}; edit that file and restart the role",
+                    self.document.display()
+                ),
+            );
+        }
+        let published = self
+            .updates
+            .profiles()
+            .accepted()
+            .config
+            .document
+            .get("cache_profiles")
+            .and_then(Value::as_object)
+            .is_some_and(|m| m.contains_key(profile));
+        if !published {
+            return json!({"ok": true, "retired": false});
+        }
+        match self.updates.retire_cache(profile, drain, RETIRE_BOUND).await {
+            RetireOutcome::Confirmed => json!({"ok": true, "retired": true}),
+            RetireOutcome::InUse(deployments) | RetireOutcome::Holding(deployments) => {
+                json!({"ok": false, "code": "profile_in_use", "deployments": deployments,
+                    "message": "deployments on this host use the cache profile; stop them, or use --drain"})
+            }
+            RetireOutcome::Refused(reason) => refused("publish_rejected", reason),
+            RetireOutcome::RestartRequired => refused(
+                "publish_rejected",
+                "the server does not support live cache profile updates; stop the deployments that use it and the role, remove the cache profile, then restart the role",
+            ),
+            RetireOutcome::NotConnected => refused(
+                "agent_unreachable",
+                "the host has no control session; nothing was removed",
+            ),
+            RetireOutcome::SessionEnded => refused(
+                "agent_unreachable",
+                format!(
+                    "the control session ended, or the server did not answer in time, before the retirement of cache profile {profile} was confirmed; run `keystone cache list`, and `keystone cache remove {profile}` again to finish"
+                ),
             ),
         }
     }
@@ -849,9 +908,17 @@ impl HostControl {
         // which `engine list` shows LMCache off by.
         let (lmcache, retention) =
             keystone_config::lmcache::host_settings(&accepted.config.document);
+        let cache_profiles = accepted
+            .config
+            .document
+            .get("cache_profiles")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
         json!({"ok": true, "connected": self.updates.connected(),
             "live_profile_update": self.updates.server_supports(),
+            "cache_profile_v1": self.updates.server_supports_cache_profile(),
             "accepted": profiles, "users": users,
+            "cache_profiles": cache_profiles,
             "host": {"lmcache": lmcache, "retention": retention}})
     }
 }
@@ -867,6 +934,10 @@ impl ControlHandler for HostControl {
             ControlRequest::Remove { profile, drain } => {
                 let _one = self.mutation.lock().await;
                 self.retire(&profile, drain).await
+            }
+            ControlRequest::RemoveCache { profile, drain } => {
+                let _one = self.mutation.lock().await;
+                self.retire_cache(&profile, drain).await
             }
             ControlRequest::List => self.list(),
             ControlRequest::HoldStatus => json!({"ok": true, "hold": self.hold_snapshot()}),

@@ -113,10 +113,14 @@ message ProfilesPublished {
 }
 // ADR 0018 §4: ask the server to retire `profile` on this host, stopping the
 // deployments that use it when `drain` is set.
+// ADR 0060 §1 (capability `cache_profile_v1`, additive): when `is_cache` is
+// true, retires a published cache profile from `cache_profiles` instead of a
+// runtime profile; sent only to servers advertising `cache_profile_v1`.
 message RetireProfile {
   string request_id = 1;
   string profile = 2;
   bool drain = 3;
+  bool is_cache = 4;
 }
 // ADR 0018 §4: `confirmed` (nothing uses the profile any more), `in_use`
 // (refused without drain; `deployments` names them), `draining` (stops

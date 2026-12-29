@@ -65,6 +65,45 @@ pub fn render(command: &Command, value: &Value, context: &Context) -> String {
         }
         Command::EngineAdd { .. } | Command::EngineAddCustom { .. } => engine_add(value),
         Command::EngineRemove { .. } => engine_remove(value),
+        Command::CacheInstall { confirm, .. } => record(
+            if confirm.is_some() {
+                "Cache installed and registered"
+            } else {
+                "Cache installation preview (read-only)"
+            },
+            value,
+        ),
+        Command::CacheAdd { .. } => record("Cache profile registered", value),
+        Command::CacheList => {
+            let caches = value["caches"].as_array().cloned().unwrap_or_default();
+            if caches.is_empty() {
+                "No cache profiles registered.\n".to_owned()
+            } else {
+                let mut out = String::from("Cache profiles:\n");
+                for c in caches {
+                    let name = c["name"].as_str().unwrap_or("-");
+                    let kind = c["kind"].as_str().unwrap_or("-");
+                    let ver = c["version"].as_str().unwrap_or("-");
+                    let source = c["source"].as_str().unwrap_or("-");
+                    let zdr = if c["supports_memory_only_zdr"].as_bool() == Some(true) {
+                        "zdr=yes"
+                    } else {
+                        "zdr=no"
+                    };
+                    let published = if c["published"].as_bool() == Some(true) {
+                        "published"
+                    } else {
+                        "saved"
+                    };
+                    out.push_str(&format!(
+                        "  {name}  {kind} {ver}  [{source}, {zdr}, {published}]\n"
+                    ));
+                }
+                out
+            }
+        }
+        Command::CacheShow { .. } => record("Cache profile", value),
+        Command::CacheRemove { .. } => record("Cache profile removed", value),
         // SPEC §15.3, ADR 0044: enumerate every plan field, including null
         // (unknown) values and nested downloads, invocations and warnings.
         Command::EngineInstall { confirm, .. } => {

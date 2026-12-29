@@ -104,6 +104,9 @@ impl RoleChannel for LockedChannel<'_> {
             ControlRequest::Remove { profile, drain } => {
                 self.0.retire_for_removal(&profile, drain).await
             }
+            ControlRequest::RemoveCache { profile, drain } => {
+                self.0.retire_cache_for_removal(&profile, drain).await
+            }
             ControlRequest::List => self.0.list(),
             ControlRequest::HoldStatus | ControlRequest::Resume { .. } => {
                 json!({"ok": false, "code": "unsupported", "message": "use the management API for standalone hold control"})

@@ -69,4 +69,15 @@ pub trait ProfileRetirements: Send + Sync {
     /// A draining retirement's progress: `None` while stops are unsettled,
     /// otherwise the terminal step (`Confirmed` or `Holding`).
     fn poll(&self, host: &str, profile: &str, key: &str) -> Option<RetirementStep>;
+
+    /// ADR 0060 §1: phase one of retiring a published cache profile on `host`.
+    fn begin_cache(&self, _host: &str, _profile: &str, _key: &str, _drain: bool) -> RetirementStep {
+        RetirementStep::Refused("this server cannot retire cache profiles".into())
+    }
+    /// ADR 0060 §1: poll a draining cache profile retirement on `host`.
+    fn poll_cache(&self, _host: &str, _profile: &str, _key: &str) -> Option<RetirementStep> {
+        Some(RetirementStep::Refused(
+            "this server cannot retire cache profiles".into(),
+        ))
+    }
 }

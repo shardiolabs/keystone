@@ -941,7 +941,9 @@ impl ControlHandler for ByOp {
     async fn handle(&self, request: ControlRequest) -> Value {
         self.seen.lock().unwrap().push(request.clone());
         match request {
-            ControlRequest::Remove { .. } => self.remove.clone(),
+            ControlRequest::Remove { .. } | ControlRequest::RemoveCache { .. } => {
+                self.remove.clone()
+            }
             ControlRequest::Add => self.add.clone(),
             ControlRequest::List | ControlRequest::HoldStatus | ControlRequest::Resume { .. } => {
                 json!({"ok": false, "code": "internal"})

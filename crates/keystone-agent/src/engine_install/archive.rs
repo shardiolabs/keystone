@@ -108,7 +108,7 @@ fn text(bytes: &[u8]) -> Result<&str> {
         .map_err(|_| Error::refuse("unsafe_archive"))
 }
 
-pub(super) fn extract(
+pub(crate) fn extract(
     dir: &Directory,
     input: &Path,
     output: &Path,

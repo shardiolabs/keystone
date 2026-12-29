@@ -5,6 +5,8 @@ pub mod build_info;
 // ADR 0045: local/Git registries and distributable model bundles.
 pub mod bundle_setup;
 pub mod bundles;
+// ADR 0060: artifact-only cache installation and registration (`keystone cache`).
+pub mod cache;
 pub mod client;
 // Owner decision 2026-09-25: the minimal deployment file as the CLI reads it.
 mod client_journal;

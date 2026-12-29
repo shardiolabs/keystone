@@ -2380,7 +2380,7 @@ async fn start_standalone_in(
     )?);
     // ADR 0018 amendment A3: a profile for an engine kind this release does
     // not know (a newer release wrote it) is skipped with a warning.
-    let (registered, held_out_profiles) = match &engines {
+    let (registered, held_out_profiles, registered_caches) = match &engines {
         Some(path) => {
             let file = keystone_config::registration::EnginesFile::load_with_custom(path)?;
             let held_out_profiles = crate::standalone_engines::held_out_profiles(&file);
@@ -2388,9 +2388,20 @@ async fn start_standalone_in(
             for unknown in skipped {
                 role_warning(&unknown.warning(path));
             }
-            (runnable, held_out_profiles)
+            let caches = keystone_config::registration::CachesFile::load(
+                &keystone_config::registration::caches_beside(path),
+            )?;
+            (runnable, held_out_profiles, caches)
         }
-        None => (serde_json::Map::new(), serde_json::Map::new()),
+        None => (
+            serde_json::Map::new(),
+            serde_json::Map::new(),
+            keystone_config::registration::CachesFile {
+                path: keystone_config::registration::caches_path(state_dir),
+                revision: 0,
+                profiles: std::collections::BTreeMap::new(),
+            },
+        ),
     };
     for (name, profile) in &registered {
         keystone_config::registration::check_profile(name, profile)?;
@@ -2443,8 +2454,10 @@ async fn start_standalone_in(
         );
         models.write_into(&mut host);
         crate::standalone_config::apply_stated_queue(&mut host, &stated_host);
-        // ADR 0033 §9, §10: the stated `lmcache` and `retention`, published.
+        // ADR 0033 §9, §10 & ADR 0060 §1: the stated `lmcache`, `retention`,
+        // `engine_isolation`, `cache_profiles`, plus `<state_dir>/caches.yaml`.
         keystone_config::standalone::publish_host_settings(&mut host, &stated_host);
+        keystone_config::registration::merge_caches_into_host(&mut host, &registered_caches)?;
         // ADR 0028 §3: the host's group policy, by the shared writer.
         role.groups.write_into(&mut host)?;
         crate::standalone_config::apply_stated_memory(&mut host, &stated_host, capacity_bytes)
@@ -2551,6 +2564,7 @@ async fn start_standalone_in(
         let engine_ports = role.engine_ports;
         let groups = role.groups.clone();
         let stated = stated_host.clone();
+        let caches_for_embedded = registered_caches.clone();
         tokio::task::spawn_blocking(move || {
             crate::standalone_engines::EmbeddedHost::new(
                 named,
@@ -2563,10 +2577,11 @@ async fn start_standalone_in(
                 groups,
                 stated,
                 held_out_profiles,
+                &caches_for_embedded,
             )
         })
         .await
-        .map_err(|_| StartError::Deploy("installation registration did not finish".into()))?
+        .map_err(|_| StartError::Deploy("installation registration did not finish".into()))??
     };
     let bindings: Arc<dyn EngineBindings> = Arc::new(
         keystone_controller::installation_gate::InstalledBindings::new(
@@ -3140,6 +3155,7 @@ async fn start_standalone_in(
         &coordinator.commands(),
         &declared_host.name,
         &embedded.profiles(),
+        &embedded.cache_profiles(),
     )
     .map_err(StartError::Deploy)?;
     // SPEC §6.5, §10: the embedded host's activation policy
