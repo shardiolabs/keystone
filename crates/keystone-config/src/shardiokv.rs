@@ -284,39 +284,107 @@ fn validate_peer_endpoint(value: &str) -> Result<String, ConfigError> {
     Ok(value.to_owned())
 }
 
-fn validate_peer_tls_server_name(value: &str) -> Result<String, ConfigError> {
-    if value.is_empty()
-        || value.len() > 253
-        || value.contains('\0')
-        || value.starts_with('-')
-        || value
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return Err(invalid(
-            "shardiokv.peer_tls_server_name",
-            format!("invalid TLS server name `{value}`"),
-        ));
-    }
+fn is_valid_rustls_server_name(value: &str) -> bool {
+    // Matches `rustls_pki_types::ServerName::try_from` (v1.16.0, used by `shardiokv`):
+    // either an unbracketed IPv4/IPv6 address or a valid DNS name (1..=253 bytes,
+    // labels 1..=63 bytes of ASCII alphanumeric / `_` / interior `-`, optional
+    // trailing `.`, final label neither all-numeric nor `0x` hex).
     if value.parse::<std::net::IpAddr>().is_ok() {
-        return Ok(value.to_owned());
+        return true;
     }
-    let trimmed = value.strip_suffix('.').unwrap_or(value);
-    if trimmed.is_empty()
-        || !trimmed.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-    {
+
+    #[derive(Clone, Copy)]
+    enum LabelState {
+        Start,
+        NonNumeric,
+        AllNumeric,
+        Zero,
+        HexNumber,
+        EndsInHyphen,
+    }
+
+    const MAX_LABEL_LENGTH: usize = 63;
+    const MAX_NAME_LENGTH: usize = 253;
+
+    let input = value.as_bytes();
+    if input.is_empty() || input.len() > MAX_NAME_LENGTH {
+        return false;
+    }
+
+    let mut start = 0;
+    let mut state = LabelState::Start;
+    let mut idx = 0;
+    loop {
+        let ch = if idx < input.len() {
+            Some(input[idx])
+        } else {
+            None
+        };
+        match ch {
+            Some(c @ (b'a'..=b'z' | b'A'..=b'Z' | b'_')) => {
+                state = match (state, c) {
+                    (LabelState::Zero, b'x' | b'X') => LabelState::HexNumber,
+                    (LabelState::HexNumber, b'a'..=b'f' | b'A'..=b'F') => LabelState::HexNumber,
+                    _ => LabelState::NonNumeric,
+                };
+            }
+            Some(c @ b'0'..=b'9') => {
+                state = match state {
+                    LabelState::Start if c == b'0' => LabelState::Zero,
+                    LabelState::Start | LabelState::AllNumeric | LabelState::Zero => {
+                        LabelState::AllNumeric
+                    }
+                    LabelState::HexNumber => LabelState::HexNumber,
+                    LabelState::NonNumeric | LabelState::EndsInHyphen => LabelState::NonNumeric,
+                };
+            }
+            Some(b'.') | None => {
+                let len = idx - start;
+                if len == 0 || len > MAX_LABEL_LENGTH || matches!(state, LabelState::EndsInHyphen) {
+                    return false;
+                }
+                if idx + 1 >= input.len() {
+                    break;
+                }
+                idx += 1;
+                start = idx;
+                state = LabelState::Start;
+                continue;
+            }
+            Some(b'-') => {
+                if idx == start {
+                    return false;
+                }
+                state = LabelState::EndsInHyphen;
+            }
+            _ => return false,
+        }
+        idx += 1;
+    }
+
+    !matches!(
+        state,
+        LabelState::AllNumeric | LabelState::Zero | LabelState::HexNumber
+    )
+}
+
+fn extract_peer_host(endpoint: &str) -> &str {
+    if let Some(rest) = endpoint.strip_prefix('[') {
+        rest.split_once("]:").map(|(h, _)| h).unwrap_or(endpoint)
+    } else {
+        endpoint
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(endpoint)
+    }
+}
+
+fn validate_peer_tls_server_name(value: &str) -> Result<String, ConfigError> {
+    if !is_valid_rustls_server_name(value) {
         return Err(invalid(
             "shardiokv.peer_tls_server_name",
             format!(
-                "shardiokv.peer_tls_server_name must be a valid DNS name or IP address, got `{value}`"
+                "shardiokv.peer_tls_server_name must be a valid DNS name or IP address accepted by rustls, got `{value}`"
             ),
         ));
     }
@@ -546,13 +614,21 @@ pub fn resolve_shardiokv(
         (false, None) => true,
     };
 
-    let any_peer_tls = raw.peer_tls_cert.is_some()
-        || raw.peer_tls_key.is_some()
-        || raw.peer_tls_ca.is_some()
-        || raw.peer_tls_server_name.is_some();
-    if any_peer_tls && !peer_enabled {
+    let first_peer_tls_field = if raw.peer_tls_cert.is_some() {
+        Some("shardiokv.peer_tls_cert")
+    } else if raw.peer_tls_key.is_some() {
+        Some("shardiokv.peer_tls_key")
+    } else if raw.peer_tls_ca.is_some() {
+        Some("shardiokv.peer_tls_ca")
+    } else if raw.peer_tls_server_name.is_some() {
+        Some("shardiokv.peer_tls_server_name")
+    } else {
+        None
+    };
+    let any_peer_tls = first_peer_tls_field.is_some();
+    if let Some(field) = first_peer_tls_field.filter(|_| !peer_enabled) {
         return Err(invalid(
-            "shardiokv.peer_tls_cert",
+            field,
             "shardiokv.peer_tls_* options are only valid when `peer_listen` or `peers` is configured",
         ));
     }
@@ -577,8 +653,13 @@ pub fn resolve_shardiokv(
         .map(validate_peer_tls_server_name)
         .transpose()?;
     if peer_tls_cert.is_some() != peer_tls_key.is_some() {
+        let field = if peer_tls_cert.is_some() {
+            "shardiokv.peer_tls_key"
+        } else {
+            "shardiokv.peer_tls_cert"
+        };
         return Err(invalid(
-            "shardiokv.peer_tls_cert",
+            field,
             "shardiokv.peer_tls_cert and shardiokv.peer_tls_key must be set together",
         ));
     }
@@ -599,6 +680,22 @@ pub fn resolve_shardiokv(
             "shardiokv.peer_tls_server_name",
             "shardiokv.peer_tls_server_name requires outbound `peers` and `peer_tls_ca`",
         ));
+    }
+    // When outbound peer TLS derives the TLS server name from each peer endpoint,
+    // validate each derived host up front so malformed hosts fail at config time
+    // rather than at peer connection time inside `shardiokv`.
+    if any_peer_tls && peer_tls_server_name.is_none() {
+        for peer in &peers {
+            let host = extract_peer_host(peer);
+            if !is_valid_rustls_server_name(host) {
+                return Err(invalid(
+                    "shardiokv.peers",
+                    format!(
+                        "peer `{peer}` host `{host}` is not a valid TLS DNS name or IP address; fix the host or set `shardiokv.peer_tls_server_name`"
+                    ),
+                ));
+            }
+        }
     }
 
     let calib_path = match (raw.codec, raw.calib_path.as_deref()) {
@@ -1162,24 +1259,39 @@ mod tests {
             )
         };
 
-        // TLS without peer_listen/peers is refused.
+        // TLS without peer_listen/peers is refused with the exact offending field path.
         let mut no_peers = on_config();
         no_peers.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
-        assert!(resolve(no_peers).is_err());
+        assert_eq!(resolve(no_peers).unwrap_err().path, "shardiokv.peer_tls_ca");
 
-        // Cert without key is refused.
+        // Cert without key and key without cert are both refused.
         let mut cert_only = on_config();
         cert_only.peer_listen = Some("127.0.0.1:19850".into());
         cert_only.peer_token_file = Some("/etc/keystone/peer.token".into());
         cert_only.peer_tls_cert = Some("/etc/keystone/node.crt".into());
-        assert!(resolve(cert_only).is_err());
+        assert_eq!(
+            resolve(cert_only).unwrap_err().path,
+            "shardiokv.peer_tls_key"
+        );
+
+        let mut key_only = on_config();
+        key_only.peer_listen = Some("127.0.0.1:19850".into());
+        key_only.peer_token_file = Some("/etc/keystone/peer.token".into());
+        key_only.peer_tls_key = Some("/etc/keystone/node.key".into());
+        assert_eq!(
+            resolve(key_only).unwrap_err().path,
+            "shardiokv.peer_tls_cert"
+        );
 
         // Listener with CA only (no cert/key) is refused.
         let mut listen_ca_only = on_config();
         listen_ca_only.peer_listen = Some("127.0.0.1:19850".into());
         listen_ca_only.peer_token_file = Some("/etc/keystone/peer.token".into());
         listen_ca_only.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
-        assert!(resolve(listen_ca_only).is_err());
+        assert_eq!(
+            resolve(listen_ca_only).unwrap_err().path,
+            "shardiokv.peer_tls_cert"
+        );
 
         // Outbound peers with cert/key but no CA is refused.
         let mut outbound_no_ca = on_config();
@@ -1187,7 +1299,10 @@ mod tests {
         outbound_no_ca.peer_token_file = Some("/etc/keystone/peer.token".into());
         outbound_no_ca.peer_tls_cert = Some("/etc/keystone/node.crt".into());
         outbound_no_ca.peer_tls_key = Some("/etc/keystone/node.key".into());
-        assert!(resolve(outbound_no_ca).is_err());
+        assert_eq!(
+            resolve(outbound_no_ca).unwrap_err().path,
+            "shardiokv.peer_tls_ca"
+        );
 
         // server_name without outbound peers is refused.
         let mut sni_no_peers = on_config();
@@ -1197,30 +1312,85 @@ mod tests {
         sni_no_peers.peer_tls_key = Some("/etc/keystone/node.key".into());
         sni_no_peers.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
         sni_no_peers.peer_tls_server_name = Some("node.internal".into());
-        assert!(resolve(sni_no_peers).is_err());
+        assert_eq!(
+            resolve(sni_no_peers).unwrap_err().path,
+            "shardiokv.peer_tls_server_name"
+        );
 
-        // Malformed server_name is refused.
-        let mut bad_sni = on_config();
-        bad_sni.peers = vec!["10.0.0.2:19850".into()];
-        bad_sni.peer_token_file = Some("/etc/keystone/peer.token".into());
-        bad_sni.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
-        bad_sni.peer_tls_server_name = Some("bad host!".into());
-        assert!(resolve(bad_sni).is_err());
+        // Exact rustls-pki-types ServerName parity table (rejections and acceptances).
+        for rejected_sni in [
+            "10.0.0.256",
+            "010.0.0.1",
+            "999.999.999.999",
+            "10.0.0.2.",
+            "123",
+            "node.1",
+            "peer.123",
+            "0x10",
+            "node.0xab",
+            "[::1]",
+            "bad host!",
+            "-leading.internal",
+            "trailing-.internal",
+        ] {
+            let mut cfg = on_config();
+            cfg.peers = vec!["10.0.0.2:19850".into()];
+            cfg.peer_token_file = Some("/etc/keystone/peer.token".into());
+            cfg.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+            cfg.peer_tls_server_name = Some(rejected_sni.into());
+            assert_eq!(
+                resolve(cfg).unwrap_err().path,
+                "shardiokv.peer_tls_server_name",
+                "expected rustls rejection for server_name `{rejected_sni}`"
+            );
+        }
+        for accepted_sni in [
+            "::1",
+            "10.0.0.2",
+            "peer.internal",
+            "peer.internal.",
+            "skv_node.internal",
+            "_skv.internal",
+        ] {
+            let mut cfg = on_config();
+            cfg.peers = vec!["10.0.0.2:19850".into()];
+            cfg.peer_token_file = Some("/etc/keystone/peer.token".into());
+            cfg.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+            cfg.peer_tls_server_name = Some(accepted_sni.into());
+            assert!(
+                resolve(cfg).is_ok(),
+                "expected rustls acceptance for server_name `{accepted_sni}`"
+            );
+        }
 
-        // Relative path or `..` traversal in TLS paths is refused.
-        let mut rel_ca = on_config();
-        rel_ca.peers = vec!["10.0.0.2:19850".into()];
-        rel_ca.peer_token_file = Some("/etc/keystone/peer.token".into());
-        rel_ca.peer_tls_ca = Some("../ca.crt".into());
-        assert!(resolve(rel_ca).is_err());
+        // Derived peer host validation under TLS when peer_tls_server_name is omitted.
+        let mut bad_derived_peer = on_config();
+        bad_derived_peer.peers = vec!["node.1:19850".into()];
+        bad_derived_peer.peer_token_file = Some("/etc/keystone/peer.token".into());
+        bad_derived_peer.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+        assert_eq!(
+            resolve(bad_derived_peer).unwrap_err().path,
+            "shardiokv.peers"
+        );
 
-        // Valid client-only server-verified TLS (outbound peers + CA + IP/DNS server_name).
-        let mut client_tls = on_config();
-        client_tls.peers = vec!["10.0.0.2:19850".into()];
-        client_tls.peer_token_file = Some("/etc/keystone/peer.token".into());
-        client_tls.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
-        client_tls.peer_tls_server_name = Some("10.0.0.2".into());
-        assert!(resolve(client_tls).is_ok());
+        let mut good_derived_peers = on_config();
+        good_derived_peers.peers = vec![
+            "[::1]:19850".into(),
+            "skv_node.internal:19850".into(),
+            "10.0.0.2:19850".into(),
+        ];
+        good_derived_peers.peer_token_file = Some("/etc/keystone/peer.token".into());
+        good_derived_peers.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+        assert!(resolve(good_derived_peers).is_ok());
+
+        // Relative path and absolute `..` traversal in TLS paths are both refused.
+        for bad_path in ["../ca.crt", "/etc/../ca.crt"] {
+            let mut cfg = on_config();
+            cfg.peers = vec!["10.0.0.2:19850".into()];
+            cfg.peer_token_file = Some("/etc/keystone/peer.token".into());
+            cfg.peer_tls_ca = Some(bad_path.into());
+            assert_eq!(resolve(cfg).unwrap_err().path, "shardiokv.peer_tls_ca");
+        }
 
         // Valid listener-only server TLS (cert + key, no CA).
         let mut server_tls = on_config();
