@@ -932,7 +932,7 @@ cache_profiles:
         )
         .unwrap();
 
-        let out = validate_config(&path, &[], None, &[], &[]).unwrap();
+        let out = validate_config(&path, &[]).unwrap();
         assert_eq!(out["valid"], true);
         assert_eq!(out["kind"], "caches");
 
@@ -958,6 +958,6 @@ cache_profiles:
             ),
         )
         .unwrap();
-        assert!(validate_config(&bad, &[], None, &[], &[]).is_err());
+        assert!(validate_config(&bad, &[]).is_err());
     }
 }
