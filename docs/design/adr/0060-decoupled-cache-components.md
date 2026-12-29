@@ -2,7 +2,7 @@
 
 **Status:** Accepted (owner decisions 2026-12-29).
 **Amends:** [ADR 0018](0018-engine-registration.md) (shared registration lock and published-config ceiling), [ADR 0045](0045-bundles-and-registries.md) (Bundle `schema_version: 2` optional cache spec and confirmation digests), and [ADR 0059](0059-shardiokv.md) (migrates Shardio KV into the generic cache architecture while preserving `0.7.0` compatibility).
-**Related:** [ADR 0008](0008-frozen-launch-recipe.md), [ADR 0017](0017-version-skew.md), [ADR 0044](0044-engine-installation.md), [ADR 0051](0051-engine-isolation.md), [ADR 0059 Amendment A3](0059-shardiokv.md#amendment-a3--bounded-ttl-memory-only-zdr-retention-zero-shardiokv-v080-2026-12-29).
+**Related:** [ADR 0008](0008-engine-installations-and-runtime-types.md), [ADR 0017](0017-version-skew-and-capability-gating.md), [ADR 0044](0044-engine-installation.md), [ADR 0051](0051-engine-isolation.md), [ADR 0059 Amendment A3](0059-shardiokv.md#amendment-a3--bounded-ttl-memory-only-zdr-retention-zero-shardiokv-v080-2026-12-29).
 
 ## Context
 

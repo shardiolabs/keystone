@@ -2,7 +2,7 @@
 
 **Status:** Proposed (2026-12-26).
 **Amends:** `docs/operations/data-retention.md` (adds opt-in Shardio KV external cache and its `retention: zero` refusal).
-**Related:** [ADR 0014](0014-deployment-engine-configuration.md), [ADR 0033](0033-lmcache.md), [ADR 0034](0034-lmcache-through-sleep.md), [ADR 0050](0050-named-inference-keys.md), [ADR 0058](0058-conversation-recall.md).
+**Related:** [ADR 0014](0014-deployment-engine-configuration.md), [ADR 0033](0033-lmcache.md), [ADR 0034](0034-lmcache-by-default.md), [ADR 0050](0050-named-inference-keys.md), [ADR 0058](0058-conversation-recall.md).
 
 ## Context
 
