@@ -846,6 +846,41 @@ Landlock ABI 3+ filesystem confinement for engine processes.
   does not advertise `engine_isolation_v1` is refused before any download or launch
   with `host_capability_missing:engine_isolation_v1`.
 
+## External KV cache (`shardiokv`)
+
+[ADR 0059](../design/adr/0059-shardiokv.md) adds opt-in external KV-cache
+offload backed by a Keystone-supervised `shardiokv` daemon (`vllm` and `sglang`
+on generative APIs: `chat`, `decisions`, `extractions`). Off by default; omitting
+`shardiokv` or setting `mode: off` leaves deployments, fingerprints, and
+snapshots unchanged.
+
+| Setting | YAML | Default |
+|---|---|---|
+| Mode | `shardiokv.mode: off\|on` | `off` |
+| Codec | `shardiokv.codec: turboquant35\|fp8\|turboquant25\|kvtc\|passthrough` | `turboquant35` |
+| L1 RAM pool / per-salt cap | `shardiokv.pool_mib` (`64..=1048576`), `shardiokv.per_salt_mib` | `1024`, unset |
+| Chunk granularity | `shardiokv.chunk_blocks` (`1..=64`) | `4` |
+| L2 disk cache | `shardiokv.l2_disk`, `shardiokv.l2_max_mib`, `shardiokv.l2_durable`, `shardiokv.l2_dir` | `false`, unset |
+| Multi-host peer pool | `shardiokv.peer_listen`, `shardiokv.peers` (max 64), `shardiokv.peer_token_file`, `shardiokv.peer_timeout_ms`, `shardiokv.peer_promote` | unset (`peer_promote: true`) |
+| Peer TLS / mTLS (`shardiokv v0.7.0`) | `shardiokv.peer_tls_cert`, `shardiokv.peer_tls_key`, `shardiokv.peer_tls_ca`, `shardiokv.peer_tls_server_name` | unset |
+| KVTC calibration / binary | `shardiokv.calib_path` (required for `kvtc`), `shardiokv.daemon_bin` | unset (`PATH` lookup: `shardiokv`, then `shardiokv-daemon`) |
+
+- **Conflicts and retention:** `shardiokv.mode: on` refuses `retention: zero`
+  (`retention_zero:shardiokv`), `lmcache: required` (`shardiokv_lmcache_conflict`),
+  explicit `--kv-transfer-config` on vLLM (`shardiokv_kv_transfer_conflict`),
+  and `engine_isolation: files` (`engine_isolation_sidecar_unsupported`).
+- **Peer pool & TLS file checks:** enabling `peer_listen` or `peers` requires
+  `peer_token_file` (non-empty regular non-symlink owned by the service UID with
+  exact mode `0600`). Enabling any `peer_tls_*` field requires `peer_listen` or
+  `peers`, paired `peer_tls_cert` + `peer_tls_key`, cert+key on TLS listeners,
+  and `peer_tls_ca` on outbound TLS peers. Before spawn, Keystone opens each
+  file with `O_NOFOLLOW | O_NONBLOCK` and verifies `peer_tls_key` (current UID,
+  `0o7777`-masked `0600` or `0400`, 1 B..=4 MiB) and `peer_tls_cert`/`peer_tls_ca`
+  (owned by root or current UID, not group- or world-writable, 1 B..=4 MiB).
+- **Remote hosts:** placing a deployment with `shardiokv.mode: on` on an older
+  host that does not advertise `shardiokv_v1` is refused before any download or
+  launch with `host_capability_missing:shardiokv_v1`.
+
 ## Custom engines
 
 A custom engine is a program Keystone has no integration for, registered with

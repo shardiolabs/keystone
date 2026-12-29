@@ -1316,7 +1316,20 @@ fn registry_targets(
             Some("off") => false,
             _ => original.get("engine_isolation").and_then(Value::as_str) == Some("files"),
         };
-        if decisions || embeddings || extractions || videos || custom || native || isolation_files {
+        let shardiokv_on = config
+            .get("shardiokv")
+            .and_then(|s| s.get("mode"))
+            .and_then(Value::as_str)
+            == Some("on");
+        if decisions
+            || embeddings
+            || extractions
+            || videos
+            || custom
+            || native
+            || isolation_files
+            || shardiokv_on
+        {
             let declared: std::collections::BTreeSet<String> = store
                 .host_version(&publication.host_id)
                 .map_err(|_| ConfigurationFailure::Internal)?
@@ -1395,6 +1408,18 @@ fn registry_targets(
                                  upgrade the host before placing this deployment there"
                             );
                             (code, "engine_isolation", detail)
+                        })
+                })
+                .or_else(|| {
+                    shardiokv_on
+                        .then(|| keystone_protocol::capabilities::shardiokv_refusal(&declared))
+                        .flatten()
+                        .map(|code| {
+                            let detail = format!(
+                                "{code}: host `{selector}` cannot run Shardio KV deployments; \
+                                 upgrade its agent"
+                            );
+                            (code, "shardiokv", detail)
                         })
                 });
             if let Some((code, path, detail)) = refusal {

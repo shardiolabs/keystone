@@ -253,6 +253,11 @@ pub const ENGINE_ISOLATION_V1: &str = "engine_isolation_v1";
 /// distinct `system` host RAM domain. Older hosts would charge the full
 /// checkpoint to GPU VRAM and reject or silently diverge from server sizing.
 pub const HOST_STAGED_TABLES: &str = "host_staged_tables";
+/// ADR 0059 / ADR 0017: opt-in Shardio KV external cache sidecar
+/// (`shardiokv.mode: on`, including A1 durable L2 / peer pools and A2 peer
+/// TLS/mTLS). Older hosts would reject the deployment after source staging
+/// instead of refusing cleanly at placement.
+pub const SHARDIOKV_V1: &str = keystone_config::shardiokv::HOST_CAPABILITY;
 
 /// ADR 0018: bounds on the new messages' strings and lists.
 pub const MAX_REQUEST_ID: usize = 64;
@@ -366,6 +371,7 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (KERNEL_BUILD_PHASE_V1, Direction::ServerToHost),
     (ENGINE_ISOLATION_V1, Direction::ServerToHost),
     (HOST_STAGED_TABLES, Direction::ServerToHost),
+    (SHARDIOKV_V1, Direction::ServerToHost),
 ];
 
 /// What this build's agent declares: it implements every feature it knows.
@@ -567,6 +573,27 @@ fn launch_feature_needs(plan: &pb::SingleLaunchPlan, needs: &mut Vec<&'static st
     if engine_isolation_files_required(&plan.deployment_config) {
         needs.push(ENGINE_ISOLATION_V1);
     }
+    // ADR 0059 / ADR 0017: `shardiokv.mode: on` requires `shardiokv_v1`;
+    // older hosts refuse cleanly before any download or launch.
+    if shardiokv_required(&plan.deployment_config) {
+        needs.push(SHARDIOKV_V1);
+    }
+}
+
+/// ADR 0059 / ADR 0017: true when a deployment JSON enables Shardio KV
+/// (`shardiokv.mode == "on"`).
+pub fn shardiokv_required(deployment_config: &str) -> bool {
+    if !deployment_config.contains("shardiokv") {
+        return false;
+    }
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(deployment_config) else {
+        return false;
+    };
+    document
+        .get("shardiokv")
+        .and_then(|s| s.get("mode"))
+        .and_then(serde_json::Value::as_str)
+        == Some("on")
 }
 
 /// ADR 0051 §5: true when a deployment JSON explicitly requests
@@ -724,6 +751,13 @@ pub fn held_start_refusal(host_capabilities: &BTreeSet<String>) -> Option<String
 /// download or launch.
 pub fn engine_isolation_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
     (!host_capabilities.contains(ENGINE_ISOLATION_V1)).then(|| missing(ENGINE_ISOLATION_V1))
+}
+
+/// ADR 0059 / ADR 0017: placement of a deployment with `shardiokv.mode: on` on
+/// a host that does not advertise `shardiokv_v1` refuses before any download or
+/// launch.
+pub fn shardiokv_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
+    (!host_capabilities.contains(SHARDIOKV_V1)).then(|| missing(SHARDIOKV_V1))
 }
 
 /// ADR 0028 §14: the typed refusal for placing a group member on a host that

@@ -313,6 +313,9 @@ it:
 - refuses opt-in conversation recall (`recall.mode: prompt`, both `store: memory`
   and `store: files`, with `retention_zero:recall`), so no prompt excerpts are
   retained in router memory or `<state dir>/recall/`.
+- refuses opt-in Shardio KV (`shardiokv.mode: on`, with
+  `retention_zero:shardiokv`), so no compressed KV chunks are held outside the
+  engine process in daemon RAM, L2 disk, or peer pools.
 - on TensorFold's native line, refuses a deployment whose own or engine
   arguments carry `--compact-at`, `--compact-keep` or `--compact-memory`
   (`retention_zero:compaction`), or an option that writes request state to

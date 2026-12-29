@@ -253,6 +253,8 @@ pub enum ShardioKvError {
     Io(#[from] std::io::Error),
     #[error("shardiokv invalid launch directory: {0}")]
     InvalidLaunchDir(String),
+    #[error("shardiokv invalid peer credential or TLS file: {0}")]
+    InvalidPeerFile(String),
     #[error("failed to spawn shardiokv-daemon: {0}")]
     SpawnFailed(String),
     #[error("shardiokv-daemon exited before readiness (code {0:?})")]
@@ -1086,16 +1088,13 @@ fn open_nofollow_regular_metadata(
             } else {
                 format!("{label} {} cannot be opened: {e}", path.display())
             };
-            ShardioKvError::InvalidLaunchDir(detail)
+            ShardioKvError::InvalidPeerFile(detail)
         })?;
     let meta = file.metadata().map_err(|e| {
-        ShardioKvError::InvalidLaunchDir(format!(
-            "{label} {} cannot be stat'd: {e}",
-            path.display()
-        ))
+        ShardioKvError::InvalidPeerFile(format!("{label} {} cannot be stat'd: {e}", path.display()))
     })?;
     if !meta.file_type().is_file() {
-        return Err(ShardioKvError::InvalidLaunchDir(format!(
+        return Err(ShardioKvError::InvalidPeerFile(format!(
             "{label} {} must be a regular non-symlink file",
             path.display()
         )));
@@ -1106,17 +1105,23 @@ fn open_nofollow_regular_metadata(
 fn verify_owner_only_token_file(path: &Path) -> Result<(), ShardioKvError> {
     let meta = open_nofollow_regular_metadata("peer token file", path)?;
     if meta.uid() != geteuid().as_raw() {
-        return Err(ShardioKvError::InvalidLaunchDir(format!(
+        return Err(ShardioKvError::InvalidPeerFile(format!(
             "peer token file {} must be owned by the current user",
             path.display()
         )));
     }
     let mode = meta.permissions().mode() & 0o7777;
     if mode != 0o600 {
-        return Err(ShardioKvError::InvalidLaunchDir(format!(
+        return Err(ShardioKvError::InvalidPeerFile(format!(
             "peer token file {} must have exact mode 0600 (found {:04o})",
             path.display(),
             mode
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(ShardioKvError::InvalidPeerFile(format!(
+            "peer token file {} must not be empty",
+            path.display()
         )));
     }
     Ok(())
@@ -1127,21 +1132,21 @@ const MAX_TLS_PEM_BYTES: u64 = 4 * 1024 * 1024;
 fn verify_owner_only_key_file(path: &Path) -> Result<(), ShardioKvError> {
     let meta = open_nofollow_regular_metadata("peer TLS private key", path)?;
     if meta.uid() != geteuid().as_raw() {
-        return Err(ShardioKvError::InvalidLaunchDir(format!(
+        return Err(ShardioKvError::InvalidPeerFile(format!(
             "peer TLS private key {} must be owned by the current user",
             path.display()
         )));
     }
     let mode = meta.permissions().mode() & 0o7777;
     if !matches!(mode, 0o600 | 0o400) {
-        return Err(ShardioKvError::InvalidLaunchDir(format!(
+        return Err(ShardioKvError::InvalidPeerFile(format!(
             "peer TLS private key {} must have exact mode 0600 or 0400 (found {:04o})",
             path.display(),
             mode
         )));
     }
     if meta.len() == 0 || meta.len() > MAX_TLS_PEM_BYTES {
-        return Err(ShardioKvError::InvalidLaunchDir(format!(
+        return Err(ShardioKvError::InvalidPeerFile(format!(
             "peer TLS private key {} must be between 1 and {MAX_TLS_PEM_BYTES} bytes",
             path.display()
         )));
@@ -1151,8 +1156,24 @@ fn verify_owner_only_key_file(path: &Path) -> Result<(), ShardioKvError> {
 
 fn verify_regular_pem_file(label: &str, path: &Path) -> Result<(), ShardioKvError> {
     let meta = open_nofollow_regular_metadata(label, path)?;
+    let euid = geteuid().as_raw();
+    if meta.uid() != 0 && meta.uid() != euid {
+        return Err(ShardioKvError::InvalidPeerFile(format!(
+            "{label} {} must be owned by root or the current user (uid {})",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if (mode & 0o022) != 0 {
+        return Err(ShardioKvError::InvalidPeerFile(format!(
+            "{label} {} must not be group- or world-writable (found {:04o})",
+            path.display(),
+            mode
+        )));
+    }
     if meta.len() == 0 || meta.len() > MAX_TLS_PEM_BYTES {
-        return Err(ShardioKvError::InvalidLaunchDir(format!(
+        return Err(ShardioKvError::InvalidPeerFile(format!(
             "{label} {} must be between 1 and {MAX_TLS_PEM_BYTES} bytes",
             path.display()
         )));
@@ -1613,6 +1634,8 @@ mod tests {
         fs::write(&key, b"-----BEGIN PRIVATE KEY-----\n").unwrap();
         fs::write(&cert, b"-----BEGIN CERTIFICATE-----\n").unwrap();
         fs::write(&ca, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        fs::set_permissions(&cert, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&ca, fs::Permissions::from_mode(0o644)).unwrap();
 
         let base_plan = ShardioKvPlan {
             daemon_bin: PathBuf::from(DEFAULT_DAEMON_BIN),
@@ -1694,13 +1717,45 @@ mod tests {
         })
         .is_err());
 
+        // Group-writable or world-writable cert and CA bundles are rejected.
+        for bad_mode in [0o664u32, 0o646u32, 0o666u32] {
+            fs::set_permissions(&ca, fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err = prepare_launch_filesystem(&base_plan).unwrap_err();
+            assert!(
+                matches!(err, ShardioKvError::InvalidPeerFile(_)),
+                "expected InvalidPeerFile for CA mode {bad_mode:04o}, got {err:?}"
+            );
+        }
+        fs::set_permissions(&ca, fs::Permissions::from_mode(0o644)).unwrap();
+
+        for bad_mode in [0o660u32, 0o646u32] {
+            fs::set_permissions(&cert, fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err = prepare_launch_filesystem(&base_plan).unwrap_err();
+            assert!(
+                matches!(err, ShardioKvError::InvalidPeerFile(_)),
+                "expected InvalidPeerFile for cert mode {bad_mode:04o}, got {err:?}"
+            );
+        }
+        fs::set_permissions(&cert, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Standard non-writable modes (0644, 0640, 0444) are accepted for CA and cert.
+        for ok_mode in [0o644u32, 0o640u32, 0o444u32] {
+            fs::set_permissions(&ca, fs::Permissions::from_mode(ok_mode)).unwrap();
+            fs::set_permissions(&cert, fs::Permissions::from_mode(ok_mode)).unwrap();
+            prepare_launch_filesystem(&base_plan).unwrap();
+        }
+        fs::set_permissions(&ca, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&cert, fs::Permissions::from_mode(0o644)).unwrap();
+
         let fifo_path = tmp.path().join("peer.fifo");
         nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
-        assert!(prepare_launch_filesystem(&ShardioKvPlan {
-            peer_tls_ca: Some(fifo_path),
-            ..base_plan
-        })
-        .is_err());
+        assert!(matches!(
+            prepare_launch_filesystem(&ShardioKvPlan {
+                peer_tls_ca: Some(fifo_path),
+                ..base_plan
+            }),
+            Err(ShardioKvError::InvalidPeerFile(_))
+        ));
     }
 
     #[test]
@@ -1712,13 +1767,20 @@ mod tests {
             fs::set_permissions(&tok, fs::Permissions::from_mode(bad_mode)).unwrap();
             let err = verify_owner_only_token_file(&tok).unwrap_err();
             assert!(
-                matches!(err, ShardioKvError::InvalidLaunchDir(_)),
+                matches!(err, ShardioKvError::InvalidPeerFile(_)),
                 "expected refusal for mode {bad_mode:04o}"
             );
         }
 
         fs::set_permissions(&tok, fs::Permissions::from_mode(0o600)).unwrap();
         verify_owner_only_token_file(&tok).unwrap();
+
+        // Empty peer token file is refused pre-spawn.
+        let empty_tok = tmp.path().join("empty.token");
+        fs::write(&empty_tok, b"").unwrap();
+        fs::set_permissions(&empty_tok, fs::Permissions::from_mode(0o600)).unwrap();
+        let err = verify_owner_only_token_file(&empty_tok).unwrap_err();
+        assert!(matches!(err, ShardioKvError::InvalidPeerFile(_)));
     }
 
     #[test]
@@ -2450,5 +2512,199 @@ mod tests {
         assert!(!batch_exists_test(&sup_a2, chunk_key));
 
         sup_a2.stop();
+    }
+
+    #[test]
+    fn live_v070_two_node_peer_mtls_roundtrip() {
+        let Some(daemon_bin) = locate_shardiokv_daemon_bin() else {
+            eprintln!(
+                "skipping live_v070_two_node_peer_mtls_roundtrip: shardiokv binary not found"
+            );
+            return;
+        };
+        let help = Command::new(&daemon_bin)
+            .args(["serve", "--help"])
+            .output()
+            .ok();
+        if !help
+            .as_ref()
+            .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("--peer-tls-cert"))
+        {
+            eprintln!(
+                "skipping live_v070_two_node_peer_mtls_roundtrip: daemon does not support --peer-tls-*"
+            );
+            return;
+        }
+        if !Command::new("openssl")
+            .arg("version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            eprintln!("skipping live_v070_two_node_peer_mtls_roundtrip: openssl CLI not found");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ca_key = tmp.path().join("ca.key");
+        let ca_crt = tmp.path().join("ca.crt");
+        let node_key = tmp.path().join("node.key");
+        let node_csr = tmp.path().join("node.csr");
+        let node_crt = tmp.path().join("node.crt");
+        let ext_cfg = tmp.path().join("node.ext");
+        fs::write(
+            &ext_cfg,
+            "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth,clientAuth\nsubjectAltName=DNS:peer.internal,IP:127.0.0.1\n",
+        )
+        .unwrap();
+
+        let run_openssl = |args: &[&str]| {
+            let out = Command::new("openssl")
+                .args(args)
+                .output()
+                .expect("spawn openssl");
+            assert!(
+                out.status.success(),
+                "openssl {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_openssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=keystone-test-ca",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_crt.to_str().unwrap(),
+        ]);
+        run_openssl(&[
+            "req",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-subj",
+            "/CN=peer.internal",
+            "-keyout",
+            node_key.to_str().unwrap(),
+            "-out",
+            node_csr.to_str().unwrap(),
+        ]);
+        run_openssl(&[
+            "x509",
+            "-req",
+            "-in",
+            node_csr.to_str().unwrap(),
+            "-CA",
+            ca_crt.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            node_crt.to_str().unwrap(),
+            "-days",
+            "2",
+            "-extfile",
+            ext_cfg.to_str().unwrap(),
+        ]);
+        fs::set_permissions(&node_key, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&node_crt, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&ca_crt, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let peer_tok = tmp.path().join("cluster.token");
+        write_owner_only_token(&peer_tok, &"cd".repeat(32)).unwrap();
+
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = l1.local_addr().unwrap().port();
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = l2.local_addr().unwrap().port();
+        drop(l1);
+        drop(l2);
+        let addr_a = format!("127.0.0.1:{port_a}");
+        let addr_b = format!("127.0.0.1:{port_b}");
+
+        let plan_a = ShardioKvPlan {
+            daemon_bin: daemon_bin.clone(),
+            launch_dir: tmp.path().join("mtls-launch-a"),
+            codec: ShardioKvCodec::Fp8,
+            pool_mib: 64,
+            per_salt_mib: None,
+            chunk_blocks: 4,
+            l2_disk: false,
+            l2_max_mib: None,
+            l2_durable: false,
+            l2_dir_override: None,
+            peer_listen: Some(addr_a.clone()),
+            peers: vec![addr_b.clone()],
+            peer_token_file: Some(peer_tok.clone()),
+            peer_timeout_ms: Some(1500),
+            peer_promote: true,
+            peer_tls_cert: Some(node_crt.clone()),
+            peer_tls_key: Some(node_key.clone()),
+            peer_tls_ca: Some(ca_crt.clone()),
+            peer_tls_server_name: Some("peer.internal".into()),
+            calib_path: None,
+            log: Some(tmp.path().join("mtls-a.shardiokv.log")),
+            cuda_visible_devices: None,
+            cuda_device_order: None,
+            kvtc_device: Some("cpu".into()),
+        };
+        let plan_b = ShardioKvPlan {
+            daemon_bin,
+            launch_dir: tmp.path().join("mtls-launch-b"),
+            codec: ShardioKvCodec::Fp8,
+            pool_mib: 64,
+            per_salt_mib: None,
+            chunk_blocks: 4,
+            l2_disk: false,
+            l2_max_mib: None,
+            l2_durable: false,
+            l2_dir_override: None,
+            peer_listen: Some(addr_b),
+            peers: vec![addr_a],
+            peer_token_file: Some(peer_tok),
+            peer_timeout_ms: Some(1500),
+            peer_promote: false,
+            peer_tls_cert: Some(node_crt),
+            peer_tls_key: Some(node_key),
+            peer_tls_ca: Some(ca_crt),
+            peer_tls_server_name: Some("peer.internal".into()),
+            calib_path: None,
+            log: Some(tmp.path().join("mtls-b.shardiokv.log")),
+            cuda_visible_devices: None,
+            cuda_device_order: None,
+            kvtc_device: Some("cpu".into()),
+        };
+
+        let mut sup_a = ShardioKvSupervisor::start(plan_a).expect("start mTLS A failed");
+        let mut sup_b = ShardioKvSupervisor::start(plan_b).expect("start mTLS B failed");
+
+        let chunk_key = [0x99u8; 32];
+        save_test_chunk(&sup_a, chunk_key, b"tenant-mtls");
+        assert!(batch_exists_test(&sup_a, chunk_key));
+        assert!(
+            batch_exists_test(&sup_b, chunk_key),
+            "chunk saved on A must be discoverable from B over mTLS with SNI override"
+        );
+        assert_eq!(
+            sup_b
+                .purge_salt(b"tenant-mtls")
+                .expect("propagated purge over mTLS failed"),
+            1
+        );
+        assert!(!batch_exists_test(&sup_a, chunk_key));
+
+        sup_b.stop();
+        sup_a.stop();
     }
 }

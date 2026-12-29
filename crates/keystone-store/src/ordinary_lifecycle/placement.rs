@@ -322,30 +322,35 @@ fn candidate(
     };
     // ADR 0033 §§9, 10, 13: judge LMCache and retention against the host's
     // current publication and declaration, just as a start does.
-    let gate = {
-        use keystone_config::lmcache::{placement_refusal, CAPABILITY, RETENTION_CAPABILITY};
-        let (host_lmcache, host_retention) = host_lmcache_settings(tx, host, e)?;
-        let has_lmcache = declared(CAPABILITY)?;
-        let has_retention = declared(RETENTION_CAPABILITY)?;
-        placement_refusal(
-            e.lmcache,
-            e.retention,
-            host_lmcache,
-            host_retention,
-            |name| match name {
-                CAPABILITY => has_lmcache,
-                RETENTION_CAPABILITY => has_retention,
-                _ => false,
-            },
-        )
-    }
-    .map(|code| (code, None))
-    .or(native_gate)
-    .or(pick.refusal)
-    // ADR 0035 §11: several GPUs need the local-TP capability.
-    .or((pick.tensor_parallel > 1
-        && !declared(keystone_config::topology::LOCAL_TP_CAPABILITY)?)
-    .then_some((keystone_config::topology::LOCAL_TP_CAPABILITY_MISSING, None)));
+    let gate =
+        {
+            use keystone_config::lmcache::{placement_refusal, CAPABILITY, RETENTION_CAPABILITY};
+            let (host_lmcache, host_retention) = host_lmcache_settings(tx, host, e)?;
+            let has_lmcache = declared(CAPABILITY)?;
+            let has_retention = declared(RETENTION_CAPABILITY)?;
+            placement_refusal(
+                e.lmcache,
+                e.retention,
+                host_lmcache,
+                host_retention,
+                |name| match name {
+                    CAPABILITY => has_lmcache,
+                    RETENTION_CAPABILITY => has_retention,
+                    _ => false,
+                },
+            )
+        }
+        .map(|code| (code, None))
+        .or(native_gate)
+        .or(pick.refusal)
+        // ADR 0035 §11: several GPUs need the local-TP capability.
+        .or((pick.tensor_parallel > 1
+            && !declared(keystone_config::topology::LOCAL_TP_CAPABILITY)?)
+        .then_some((keystone_config::topology::LOCAL_TP_CAPABILITY_MISSING, None)))
+        // ADR 0059 / ADR 0017: Shardio KV deployments need `shardiokv_v1`.
+        .or((e.shardiokv.is_some()
+            && !declared(keystone_config::shardiokv::HOST_CAPABILITY)?)
+        .then_some((keystone_config::shardiokv::HOST_CAPABILITY_MISSING, None)));
     // ADR 0033 §6, ADR 0025 amendment of 2026-10-23: name the same host-KV
     // setting and LMCache pool remedy a start's refusal names.
     let host_kv_remedy = {

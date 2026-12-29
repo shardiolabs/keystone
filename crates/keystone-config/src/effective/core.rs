@@ -33,6 +33,9 @@ pub(super) struct NormalizedRecipe {
     /// ADR 0051 §1: resolved filesystem confinement mode (`off` | `files`),
     /// part of the recipe identity when `files`.
     pub(super) engine_isolation: EngineIsolationMode,
+    /// ADR 0059: resolved opt-in Shardio KV configuration, part of the recipe
+    /// identity when enabled (`None` leaves existing fingerprints unchanged).
+    pub(super) shardiokv: Option<crate::shardiokv::EffectiveShardioKv>,
     pub(super) model: ModelIdentity,
     pub(super) recipe: String,
     pub(super) residency: Residency,
@@ -1091,6 +1094,10 @@ pub(super) fn recipe_fingerprint(
         retention: Retention,
         #[serde(skip_serializing_if = "EngineIsolationMode::is_off")]
         engine_isolation: EngineIsolationMode,
+        // ADR 0059: Shardio KV configuration (including peer TLS/mTLS). Absent
+        // when off, so every existing fingerprint keeps its identity.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        shardiokv: Option<&'a crate::shardiokv::EffectiveShardioKv>,
         recipe: &'a str,
         residency: Residency,
         recovery: Recovery,
@@ -1142,6 +1149,7 @@ pub(super) fn recipe_fingerprint(
         lmcache_pool_bytes: d.lmcache_pool_bytes,
         retention: d.retention,
         engine_isolation: d.engine_isolation,
+        shardiokv: d.shardiokv.as_ref(),
         model: &d.model,
         recipe: &d.recipe,
         residency: d.residency,

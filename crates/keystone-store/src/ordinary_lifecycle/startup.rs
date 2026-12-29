@@ -142,6 +142,12 @@ fn evidence_key(e: &EffectiveDeployment, model_digest: &str) -> Option<String> {
         "settings": settings,
         "ready": allocations,
     });
+    // ADR 0059: Shardio KV runs an in-cgroup sidecar and passes engine KV
+    // offload flags; include it when enabled while leaving non-ShardioKV
+    // evidence keys byte-identical.
+    if let Some(shardiokv) = &e.shardiokv {
+        material["shardiokv"] = serde_json::json!(shardiokv);
+    }
     // Preserve the versioned encoding even if another dependency enables
     // serde_json's insertion-order feature, including nested manifest values.
     material.sort_all_objects();
@@ -1769,5 +1775,51 @@ mod identity_tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn evidence_key_distinguishes_shardiokv_and_peer_tls() {
+        let (store, _session, _fence, context) = super::super::tests::armed_ordinary();
+        let tx = store.conn.unchecked_transaction().unwrap();
+        let (_, mut e, _) = load(&tx, &context.token.step_id).unwrap();
+        tx.commit().unwrap();
+        let d = digest('a');
+
+        let base_key = evidence_key(&e, &d).unwrap();
+        assert!(e.shardiokv.is_none());
+
+        // Enabling shardiokv changes the startup RAM evidence key.
+        e.shardiokv = Some(keystone_config::shardiokv::EffectiveShardioKv {
+            mode: keystone_config::shardiokv::ShardioKvMode::On,
+            codec: keystone_config::shardiokv::ShardioKvCodec::Fp8,
+            pool_mib: 1024,
+            per_salt_mib: None,
+            chunk_blocks: 4,
+            l2_disk: false,
+            l2_max_mib: None,
+            l2_durable: false,
+            l2_dir: None,
+            peer_listen: Some("10.0.0.1:19850".into()),
+            peers: vec!["10.0.0.2:19850".into()],
+            peer_token_file: Some("/etc/keystone/peer.token".into()),
+            peer_timeout_ms: None,
+            peer_promote: true,
+            peer_tls_cert: None,
+            peer_tls_key: None,
+            peer_tls_ca: None,
+            peer_tls_server_name: None,
+            calib_path: None,
+            daemon_bin: None,
+        });
+        let plain_key = evidence_key(&e, &d).unwrap();
+        assert_ne!(base_key, plain_key);
+
+        // Enabling peer TLS further isolates the evidence key.
+        let skv = e.shardiokv.as_mut().unwrap();
+        skv.peer_tls_cert = Some("/etc/keystone/node.crt".into());
+        skv.peer_tls_key = Some("/etc/keystone/node.key".into());
+        skv.peer_tls_ca = Some("/etc/keystone/ca.crt".into());
+        let tls_key = evidence_key(&e, &d).unwrap();
+        assert_ne!(plain_key, tls_key);
     }
 }
