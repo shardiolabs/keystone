@@ -1240,6 +1240,10 @@ mod tests {
             peer_token_file: None,
             peer_timeout_ms: None,
             peer_promote: true,
+            peer_tls_cert: None,
+            peer_tls_key: None,
+            peer_tls_ca: None,
+            peer_tls_server_name: None,
             calib_path: None,
             daemon_bin: None,
         });

@@ -283,6 +283,10 @@ pub struct ShardioKvPlan {
     pub peer_token_file: Option<PathBuf>,
     pub peer_timeout_ms: Option<u64>,
     pub peer_promote: bool,
+    pub peer_tls_cert: Option<PathBuf>,
+    pub peer_tls_key: Option<PathBuf>,
+    pub peer_tls_ca: Option<PathBuf>,
+    pub peer_tls_server_name: Option<String>,
     pub calib_path: Option<PathBuf>,
     /// Private daemon log file beside the engine log (`<stem>.shardiokv.log`).
     pub log: Option<PathBuf>,
@@ -331,6 +335,10 @@ impl ShardioKvPlan {
             peer_token_file: effective.peer_token_file.as_deref().map(PathBuf::from),
             peer_timeout_ms: effective.peer_timeout_ms,
             peer_promote: effective.peer_promote,
+            peer_tls_cert: effective.peer_tls_cert.as_deref().map(PathBuf::from),
+            peer_tls_key: effective.peer_tls_key.as_deref().map(PathBuf::from),
+            peer_tls_ca: effective.peer_tls_ca.as_deref().map(PathBuf::from),
+            peer_tls_server_name: effective.peer_tls_server_name.clone(),
             calib_path: effective.calib_path.as_deref().map(PathBuf::from),
             log: None,
             cuda_visible_devices: None,
@@ -432,6 +440,22 @@ impl ShardioKvPlan {
         }
         if !self.peer_promote && (self.peer_listen.is_some() || !self.peers.is_empty()) {
             args.push("--no-peer-promote".into());
+        }
+        if let Some(cert) = &self.peer_tls_cert {
+            args.push("--peer-tls-cert".into());
+            args.push(cert.to_string_lossy().into_owned());
+        }
+        if let Some(key) = &self.peer_tls_key {
+            args.push("--peer-tls-key".into());
+            args.push(key.to_string_lossy().into_owned());
+        }
+        if let Some(ca) = &self.peer_tls_ca {
+            args.push("--peer-tls-ca".into());
+            args.push(ca.to_string_lossy().into_owned());
+        }
+        if let Some(server_name) = &self.peer_tls_server_name {
+            args.push("--peer-tls-server-name".into());
+            args.push(server_name.clone());
         }
         if let Some(calib) = &self.calib_path {
             args.push("--kvtc-calib".into());
@@ -918,6 +942,15 @@ fn prepare_launch_filesystem(plan: &ShardioKvPlan) -> Result<(), ShardioKvError>
     if let Some(peer_tok) = &plan.peer_token_file {
         verify_owner_only_token_file(peer_tok)?;
     }
+    if let Some(cert) = &plan.peer_tls_cert {
+        verify_regular_pem_file("peer TLS certificate", cert)?;
+    }
+    if let Some(key) = &plan.peer_tls_key {
+        verify_owner_only_key_file(key)?;
+    }
+    if let Some(ca) = &plan.peer_tls_ca {
+        verify_regular_pem_file("peer TLS CA", ca)?;
+    }
     if let Some(l2_dir) = plan.l2_dir() {
         if let Some(base_override) = &plan.l2_dir_override {
             // Never silently chmod an existing user-specified L2 directory, and
@@ -1039,19 +1072,39 @@ fn ensure_strict_owner_only_dir(dir: &Path) -> Result<(), ShardioKvError> {
     Ok(())
 }
 
-fn verify_owner_only_token_file(path: &Path) -> Result<(), ShardioKvError> {
-    let meta = fs::symlink_metadata(path).map_err(|e| {
+fn open_nofollow_regular_metadata(
+    label: &str,
+    path: &Path,
+) -> Result<fs::Metadata, ShardioKvError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlag::O_NOFOLLOW.bits() | OFlag::O_NONBLOCK.bits())
+        .open(path)
+        .map_err(|e| {
+            let detail = if e.raw_os_error() == Some(nix::errno::Errno::ELOOP as i32) {
+                format!("{label} {} must not be a symlink", path.display())
+            } else {
+                format!("{label} {} cannot be opened: {e}", path.display())
+            };
+            ShardioKvError::InvalidLaunchDir(detail)
+        })?;
+    let meta = file.metadata().map_err(|e| {
         ShardioKvError::InvalidLaunchDir(format!(
-            "peer token file {} cannot be read: {e}",
+            "{label} {} cannot be stat'd: {e}",
             path.display()
         ))
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err(ShardioKvError::InvalidLaunchDir(format!(
-            "peer token file {} must be a regular non-symlink file",
+            "{label} {} must be a regular non-symlink file",
             path.display()
         )));
     }
+    Ok(meta)
+}
+
+fn verify_owner_only_token_file(path: &Path) -> Result<(), ShardioKvError> {
+    let meta = open_nofollow_regular_metadata("peer token file", path)?;
     if meta.uid() != geteuid().as_raw() {
         return Err(ShardioKvError::InvalidLaunchDir(format!(
             "peer token file {} must be owned by the current user",
@@ -1064,6 +1117,44 @@ fn verify_owner_only_token_file(path: &Path) -> Result<(), ShardioKvError> {
             "peer token file {} must have exact mode 0600 (found {:04o})",
             path.display(),
             mode
+        )));
+    }
+    Ok(())
+}
+
+const MAX_TLS_PEM_BYTES: u64 = 4 * 1024 * 1024;
+
+fn verify_owner_only_key_file(path: &Path) -> Result<(), ShardioKvError> {
+    let meta = open_nofollow_regular_metadata("peer TLS private key", path)?;
+    if meta.uid() != geteuid().as_raw() {
+        return Err(ShardioKvError::InvalidLaunchDir(format!(
+            "peer TLS private key {} must be owned by the current user",
+            path.display()
+        )));
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if !matches!(mode, 0o600 | 0o400) {
+        return Err(ShardioKvError::InvalidLaunchDir(format!(
+            "peer TLS private key {} must have exact mode 0600 or 0400 (found {:04o})",
+            path.display(),
+            mode
+        )));
+    }
+    if meta.len() == 0 || meta.len() > MAX_TLS_PEM_BYTES {
+        return Err(ShardioKvError::InvalidLaunchDir(format!(
+            "peer TLS private key {} must be between 1 and {MAX_TLS_PEM_BYTES} bytes",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_regular_pem_file(label: &str, path: &Path) -> Result<(), ShardioKvError> {
+    let meta = open_nofollow_regular_metadata(label, path)?;
+    if meta.len() == 0 || meta.len() > MAX_TLS_PEM_BYTES {
+        return Err(ShardioKvError::InvalidLaunchDir(format!(
+            "{label} {} must be between 1 and {MAX_TLS_PEM_BYTES} bytes",
+            path.display()
         )));
     }
     Ok(())
@@ -1436,6 +1527,10 @@ mod tests {
             peer_token_file: Some("/etc/keystone/peer.token".into()),
             peer_timeout_ms: Some(1500),
             peer_promote: false,
+            peer_tls_cert: Some("/etc/keystone/skv-node.crt".into()),
+            peer_tls_key: Some("/etc/keystone/skv-node.key".into()),
+            peer_tls_ca: Some("/etc/keystone/skv-ca.crt".into()),
+            peer_tls_server_name: Some("skv-peer.internal".into()),
             calib_path: Some("/var/lib/keystone/qwen3.skvcalib".into()),
             daemon_bin: Some("/usr/local/bin/shardiokv".into()),
         };
@@ -1456,6 +1551,18 @@ mod tests {
             .windows(2)
             .any(|w| w == ["--peer-listen", "10.0.0.1:19850"]));
         assert!(args.windows(2).any(|w| w == ["--peer", "10.0.0.2:19850"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--peer-tls-cert", "/etc/keystone/skv-node.crt"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--peer-tls-key", "/etc/keystone/skv-node.key"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--peer-tls-ca", "/etc/keystone/skv-ca.crt"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--peer-tls-server-name", "skv-peer.internal"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["--peer-token-file", "/etc/keystone/peer.token"]));
@@ -1492,6 +1599,108 @@ mod tests {
             escaped.parent().and_then(Path::parent),
             Some(log_dir.join(DURABLE_L2_PARENT).as_path())
         );
+    }
+
+    #[test]
+    fn peer_tls_files_enforce_owner_only_key_modes_and_reject_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch_dir = tmp.path().join("launch-tls");
+        let tok = tmp.path().join("peer.token");
+        let key = tmp.path().join("node.key");
+        let cert = tmp.path().join("node.crt");
+        let ca = tmp.path().join("ca.crt");
+        write_owner_only_token(&tok, &"ab".repeat(32)).unwrap();
+        fs::write(&key, b"-----BEGIN PRIVATE KEY-----\n").unwrap();
+        fs::write(&cert, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+        fs::write(&ca, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+
+        let base_plan = ShardioKvPlan {
+            daemon_bin: PathBuf::from(DEFAULT_DAEMON_BIN),
+            launch_dir: launch_dir.clone(),
+            codec: ShardioKvCodec::Fp8,
+            pool_mib: 64,
+            per_salt_mib: None,
+            chunk_blocks: 4,
+            l2_disk: false,
+            l2_max_mib: None,
+            l2_durable: false,
+            l2_dir_override: None,
+            peer_listen: Some("127.0.0.1:19850".into()),
+            peers: vec!["127.0.0.1:19851".into()],
+            peer_token_file: Some(tok),
+            peer_timeout_ms: Some(1500),
+            peer_promote: true,
+            peer_tls_cert: Some(cert.clone()),
+            peer_tls_key: Some(key.clone()),
+            peer_tls_ca: Some(ca.clone()),
+            peer_tls_server_name: Some("skv_node.internal".into()),
+            calib_path: None,
+            log: None,
+            cuda_visible_devices: None,
+            cuda_device_order: None,
+            kvtc_device: Some("cpu".into()),
+        };
+
+        // End-to-end pre-spawn wiring through `prepare_launch_filesystem`:
+        // exact 0600 and 0400 modes are accepted for peer_tls_key.
+        for ok_mode in [0o600u32, 0o400u32] {
+            fs::set_permissions(&key, fs::Permissions::from_mode(ok_mode)).unwrap();
+            prepare_launch_filesystem(&base_plan).unwrap();
+        }
+        // Loose, executable, and special-bit modes are rejected by `prepare_launch_filesystem`.
+        for bad_mode in [0o644u32, 0o700u32, 0o500u32, 0o1600u32] {
+            fs::set_permissions(&key, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                prepare_launch_filesystem(&base_plan).is_err(),
+                "expected mode {bad_mode:04o} to be rejected by prepare_launch_filesystem"
+            );
+        }
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Symlinked key, cert, and CA are rejected through `prepare_launch_filesystem`.
+        let key_link = tmp.path().join("key.link");
+        let cert_link = tmp.path().join("cert.link");
+        let ca_link = tmp.path().join("ca.link");
+        std::os::unix::fs::symlink(&key, &key_link).unwrap();
+        std::os::unix::fs::symlink(&cert, &cert_link).unwrap();
+        std::os::unix::fs::symlink(&ca, &ca_link).unwrap();
+        assert!(prepare_launch_filesystem(&ShardioKvPlan {
+            peer_tls_key: Some(key_link),
+            ..base_plan.clone()
+        })
+        .is_err());
+        assert!(prepare_launch_filesystem(&ShardioKvPlan {
+            peer_tls_cert: Some(cert_link),
+            ..base_plan.clone()
+        })
+        .is_err());
+        assert!(prepare_launch_filesystem(&ShardioKvPlan {
+            peer_tls_ca: Some(ca_link),
+            ..base_plan.clone()
+        })
+        .is_err());
+
+        // Empty PEM, directory, and named FIFO (`O_NONBLOCK` non-blocking check) are rejected.
+        let empty_pem = tmp.path().join("empty.crt");
+        fs::write(&empty_pem, b"").unwrap();
+        assert!(prepare_launch_filesystem(&ShardioKvPlan {
+            peer_tls_cert: Some(empty_pem),
+            ..base_plan.clone()
+        })
+        .is_err());
+        assert!(prepare_launch_filesystem(&ShardioKvPlan {
+            peer_tls_ca: Some(tmp.path().to_path_buf()),
+            ..base_plan.clone()
+        })
+        .is_err());
+
+        let fifo_path = tmp.path().join("peer.fifo");
+        nix::unistd::mkfifo(&fifo_path, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+        assert!(prepare_launch_filesystem(&ShardioKvPlan {
+            peer_tls_ca: Some(fifo_path),
+            ..base_plan
+        })
+        .is_err());
     }
 
     #[test]
@@ -1572,6 +1781,10 @@ mod tests {
             peer_token_file: None,
             peer_timeout_ms: None,
             peer_promote: true,
+            peer_tls_cert: None,
+            peer_tls_key: None,
+            peer_tls_ca: None,
+            peer_tls_server_name: None,
             calib_path: None,
             log: None,
             cuda_visible_devices: None,
@@ -1838,6 +2051,10 @@ mod tests {
             peer_token_file: None,
             peer_timeout_ms: None,
             peer_promote: true,
+            peer_tls_cert: None,
+            peer_tls_key: None,
+            peer_tls_ca: None,
+            peer_tls_server_name: None,
             calib_path: None,
             log: Some(tmp.path().join("daemon.shardiokv.log")),
             cuda_visible_devices: None,
@@ -2125,6 +2342,10 @@ mod tests {
             peer_token_file: Some(peer_tok.clone()),
             peer_timeout_ms: Some(1500),
             peer_promote: true,
+            peer_tls_cert: None,
+            peer_tls_key: None,
+            peer_tls_ca: None,
+            peer_tls_server_name: None,
             calib_path: None,
             log: Some(tmp.path().join("a.shardiokv.log")),
             cuda_visible_devices: None,
@@ -2147,6 +2368,10 @@ mod tests {
             peer_token_file: Some(peer_tok),
             peer_timeout_ms: Some(1500),
             peer_promote: false,
+            peer_tls_cert: None,
+            peer_tls_key: None,
+            peer_tls_ca: None,
+            peer_tls_server_name: None,
             calib_path: None,
             log: Some(tmp.path().join("b.shardiokv.log")),
             cuda_visible_devices: None,
