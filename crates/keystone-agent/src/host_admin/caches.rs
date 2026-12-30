@@ -14,7 +14,7 @@ use super::{
 use crate::cache_install::{
     cache_install_confirmation_digest, cache_prefix_dir, default_profile_name,
     install_cache_with_provider_for_owner, preview_cache_install, read_prefix_receipt,
-    CacheInstallPreview, CACHE_INSTALL_CONFIRM_DOMAIN,
+    CacheInstallPreview, CACHE_INSTALL_CONFIRM_DOMAIN, MAX_CACHE_HTTPS_REDIRECTS,
 };
 use crate::control_socket::{ClientError, ControlRequest};
 use crate::engine_install::{HttpInputs, InputProvider};
@@ -253,7 +253,14 @@ async fn add_cache_tracked(
     };
 
     let default_bin = match add.kind {
-        CacheBackend::ShardioKv => canonical_prefix.join("bin/shardiokv-daemon"),
+        CacheBackend::ShardioKv => {
+            let unified = canonical_prefix.join("bin/shardiokv");
+            if std::fs::symlink_metadata(&unified).is_ok() {
+                unified
+            } else {
+                canonical_prefix.join("bin/shardiokv-daemon")
+            }
+        }
     };
     let default_conn = canonical_prefix.join("connector");
 
@@ -492,7 +499,8 @@ pub async fn install_and_register_cache(
     explicit_name: Option<&str>,
     confirm_digest: Option<&str>,
 ) -> Result<Value, HostAdminError> {
-    let inputs = HttpInputs::new().map_err(|e| error("internal", e.to_string()))?;
+    let inputs = HttpInputs::with_https_redirects(MAX_CACHE_HTTPS_REDIRECTS)
+        .map_err(|e| error("internal", e.to_string()))?;
     install_and_register_cache_with_provider(
         target,
         channel,

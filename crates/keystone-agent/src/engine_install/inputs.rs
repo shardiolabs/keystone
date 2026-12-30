@@ -28,10 +28,22 @@ pub trait InputProvider: Send + Sync {
 }
 pub struct HttpInputs {
     mirror_origins: Vec<String>,
+    max_redirects: usize,
 }
 impl HttpInputs {
     pub fn new() -> Result<Self> {
         Self::with_mirror_origins(Vec::new())
+    }
+
+    /// Bounded per-hop HTTPS redirect following for artifact-only downloads
+    /// (such as GitHub Releases `302` redirects to `release-assets.githubusercontent.com`).
+    /// Every redirect target is re-validated through `client()` (HTTPS-only,
+    /// zero credentials, DNS-pinned public-IP SSRF screening, no proxy).
+    pub fn with_https_redirects(max_redirects: usize) -> Result<Self> {
+        Ok(Self {
+            mirror_origins: Vec::new(),
+            max_redirects,
+        })
     }
 
     /// Host-owned, explicitly confirmed exceptions for private HTTPS mirrors.
@@ -47,16 +59,35 @@ impl HttpInputs {
                 return Err(Error::refuse("invalid_mirror_origin"));
             }
         }
-        Ok(Self { mirror_origins })
+        Ok(Self {
+            mirror_origins,
+            max_redirects: 0,
+        })
     }
 
-    async fn client(&self, origin: &str) -> Result<(reqwest::Client, String)> {
+    async fn client(&self, origin: &str, allow_query: bool) -> Result<(reqwest::Client, String)> {
         use keystone_config::engine_install::{
             remote_origin_allowed_for_mirrors, validate_origin_address_for_mirrors,
         };
-        let origin = remote_origin_allowed_for_mirrors(origin, &self.mirror_origins)?;
-        let url =
-            reqwest::Url::parse(&origin).map_err(|_| Error::refuse("download_origin_refused"))?;
+        let (checked_for_policy, fetch_url) = if allow_query {
+            let parsed = reqwest::Url::parse(origin)
+                .map_err(|_| Error::refuse("download_origin_refused"))?;
+            if parsed.scheme() != "https"
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err(Error::refuse("download_origin_refused"));
+            }
+            let base_origin = parsed.origin().ascii_serialization();
+            let checked = remote_origin_allowed_for_mirrors(&base_origin, &self.mirror_origins)?;
+            (checked, origin.to_owned())
+        } else {
+            let checked = remote_origin_allowed_for_mirrors(origin, &self.mirror_origins)?;
+            (checked.clone(), checked)
+        };
+        let url = reqwest::Url::parse(&fetch_url)
+            .map_err(|_| Error::refuse("download_origin_refused"))?;
         let host = url
             .host_str()
             .ok_or_else(|| Error::refuse("download_origin_refused"))?;
@@ -73,7 +104,11 @@ impl HttpInputs {
             return Err(Error::refuse("download_dns_failed"));
         }
         for address in &addresses {
-            validate_origin_address_for_mirrors(&origin, address.ip(), &self.mirror_origins)?;
+            validate_origin_address_for_mirrors(
+                &checked_for_policy,
+                address.ip(),
+                &self.mirror_origins,
+            )?;
         }
         // ADR 0044 §2: pin exactly the checked DNS results; no rebinding lookup
         // or redirect may move the request to an unconfirmed private endpoint.
@@ -86,7 +121,7 @@ impl HttpInputs {
             .no_proxy()
             .build()
             .map_err(|_| Error::refuse("download_client_failed"))?;
-        Ok((client, origin))
+        Ok((client, fetch_url))
     }
 }
 fn output(path: &Path) -> Result<std::fs::File> {
@@ -103,14 +138,33 @@ fn output(path: &Path) -> Result<std::fs::File> {
 #[async_trait]
 impl InputProvider for HttpInputs {
     async fn artifact(&self, origin: &str, destination: &Path, limit: u64) -> Result<()> {
-        let (client, origin) = self.client(origin).await?;
-        let mut response = client
-            .get(origin)
-            .send()
-            .await
-            .map_err(|_| Error::refuse("download_failed"))?;
-        // ADR 0044 §2: a refused fetch is not a downloaded hash mismatch.
-        require_success(response.status())?;
+        let mut current = origin.to_owned();
+        let mut hops = 0usize;
+        let mut response = loop {
+            let (client, checked_origin) = self.client(&current, hops > 0).await?;
+            let resp = client
+                .get(&checked_origin)
+                .send()
+                .await
+                .map_err(|_| Error::refuse("download_failed"))?;
+            if resp.status().is_redirection() {
+                if hops >= self.max_redirects {
+                    return Err(Error::refuse("download_redirect_refused"));
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| Error::refuse("download_redirect_refused"))?;
+                let next = resolve_https_redirect(&checked_origin, loc)?;
+                current = next;
+                hops += 1;
+                continue;
+            }
+            // ADR 0044 §2: a refused fetch is not a downloaded hash mismatch.
+            require_success(resp.status())?;
+            break resp;
+        };
         if response.content_length().is_some_and(|n| n > limit) {
             return Err(Error::refuse("disk_limit"));
         }
@@ -130,6 +184,22 @@ impl InputProvider for HttpInputs {
         file.sync_all()?;
         Ok(())
     }
+}
+
+pub(crate) fn resolve_https_redirect(current: &str, location: &str) -> Result<String> {
+    let base =
+        reqwest::Url::parse(current).map_err(|_| Error::refuse("download_redirect_refused"))?;
+    let next = base
+        .join(location.trim())
+        .map_err(|_| Error::refuse("download_redirect_refused"))?;
+    if next.scheme() != "https"
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || next.fragment().is_some()
+    {
+        return Err(Error::refuse("download_redirect_refused"));
+    }
+    Ok(next.to_string())
 }
 
 fn require_success(status: reqwest::StatusCode) -> Result<()> {
@@ -356,7 +426,29 @@ mod tests {
             "https://169.254.169.254/private",
             "https://10.0.0.1/private",
         ] {
-            assert!(inputs.client(origin).await.is_err());
+            assert!(inputs.client(origin, false).await.is_err());
+            assert!(inputs.client(origin, true).await.is_err());
         }
+    }
+
+    #[test]
+    fn https_redirect_resolver_enforces_https_and_rejects_credentials() {
+        assert_eq!(
+            resolve_https_redirect(
+                "https://github.com/shardiolabs/shardiokv/releases/download/v0.8.0/a.tar.gz",
+                "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=ok"
+            )
+            .unwrap(),
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=ok"
+        );
+        assert_eq!(
+            resolve_https_redirect("https://example.org/a/b", "/c/d").unwrap(),
+            "https://example.org/c/d"
+        );
+        assert!(resolve_https_redirect("https://github.com/a", "http://example.org/b").is_err());
+        assert!(
+            resolve_https_redirect("https://github.com/a", "https://user:pass@example.org/b")
+                .is_err()
+        );
     }
 }

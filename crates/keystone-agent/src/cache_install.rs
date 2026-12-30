@@ -22,7 +22,7 @@ use keystone_config::engine_policy::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
@@ -38,6 +38,21 @@ pub use keystone_config::bundle::BUNDLE_CACHE_INSTALL_CONFIRM_DOMAIN;
 pub const INSTALL_RECEIPT_FILE: &str = "install_receipt.json";
 
 const ALLOWED_SHARDIOKV_PACKAGES: &[&str] = &["shardiokv_vllm", "shardiokv_sglang"];
+/// Known sibling pure-Python packages shipped inside the official multi-engine
+/// `shardiokv` wheel (`pyproject.toml`). They are validated as pure-Python (no
+/// native extensions, `.pth`, or bytecode) and skipped during extraction so the
+/// installed `connector/` directory exposes only `ALLOWED_SHARDIOKV_PACKAGES`.
+const IGNORED_SHARDIOKV_WHEEL_PACKAGES: &[&str] = &[
+    "shardiokv_calibrate",
+    "shardiokv_llamacpp",
+    "shardiokv_mlx",
+    "shardiokv_tensorfold",
+    "shardiokv_trtllm",
+];
+/// Maximum number of per-hop SSRF-screened HTTPS redirects allowed when
+/// fetching SHA-256-pinned cache artifacts (covers GitHub Releases `302` to
+/// `release-assets.githubusercontent.com`).
+pub(crate) const MAX_CACHE_HTTPS_REDIRECTS: usize = 5;
 const MAX_DAEMON_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONNECTOR_EXTRACTED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CONNECTOR_FILES: usize = 1024;
@@ -303,7 +318,8 @@ pub async fn install_cache(
     state_dir: &Path,
     name: &str,
 ) -> Result<InstalledCache, HostAdminError> {
-    let inputs = HttpInputs::new().map_err(|e| error("internal", e.to_string()))?;
+    let inputs = HttpInputs::with_https_redirects(MAX_CACHE_HTTPS_REDIRECTS)
+        .map_err(|e| error("internal", e.to_string()))?;
     install_cache_with_provider_for_owner(spec, state_dir, name, &inputs, None).await
 }
 
@@ -387,13 +403,13 @@ pub async fn install_cache_with_provider_for_owner(
     create_dir_exact(&prefix_stage, 0o755, owner)?;
     let bin_dir = prefix_stage.join("bin");
     create_dir_exact(&bin_dir, 0o755, owner)?;
-    let daemon_bin_staged = bin_dir.join(daemon_binary_name(spec.cache));
-    extract_daemon_binary(
+    let extracted_bin_name = extract_daemon_binary(
         &daemon_dl,
-        daemon_binary_name(spec.cache),
-        &daemon_bin_staged,
+        daemon_binary_candidates(spec.cache),
+        &bin_dir,
         owner,
     )?;
+    let daemon_bin_staged = bin_dir.join(extracted_bin_name);
 
     let connector_staged = if let Some(conn_dl) = &connector_dl {
         let conn_dir = prefix_stage.join("connector");
@@ -446,7 +462,7 @@ pub async fn install_cache_with_provider_for_owner(
     }
 
     // 7. Re-measure at final canonical path and assert exact fingerprint parity.
-    let daemon_bin = dest.join("bin").join(daemon_binary_name(spec.cache));
+    let daemon_bin = dest.join("bin").join(extracted_bin_name);
     let connector_dir = connector_staged.map(|_| dest.join("connector"));
     let build_fingerprint = match measure_cache_prefix_for_owner(
         &daemon_bin,
@@ -483,9 +499,13 @@ pub async fn install_cache_with_provider_for_owner(
     })
 }
 
-fn daemon_binary_name(kind: CacheBackend) -> &'static str {
+/// Candidate daemon binary names ordered by preference. Official `shardiokv >= 0.3.0`
+/// release tarballs ship the unified ELF at `bin/shardiokv` alongside a 48-byte
+/// `bin/shardiokv-daemon` wrapper script that delegates to `$(dirname "$0")/shardiokv`,
+/// so `shardiokv` must be selected ahead of `shardiokv-daemon`.
+fn daemon_binary_candidates(kind: CacheBackend) -> &'static [&'static str] {
     match kind {
-        CacheBackend::ShardioKv => "shardiokv-daemon",
+        CacheBackend::ShardioKv => &["shardiokv", "shardiokv-daemon"],
     }
 }
 
@@ -807,33 +827,42 @@ fn is_zip_magic(path: &Path) -> Result<bool, HostAdminError> {
 
 fn extract_daemon_binary(
     archive_path: &Path,
-    bin_name: &str,
-    dest_bin: &Path,
+    candidates: &'static [&'static str],
+    dest_bin_dir: &Path,
     owner: Option<(u32, u32)>,
-) -> Result<(), HostAdminError> {
+) -> Result<&'static str, HostAdminError> {
     if is_zip_magic(archive_path)? {
-        let mut found = false;
+        let mut found: BTreeMap<&'static str, Vec<u8>> = BTreeMap::new();
         read_zip_entries(archive_path, MAX_DAEMON_EXTRACTED_BYTES, |name, data| {
             let rel = validate_archive_member_path(name, "unsafe_archive")?;
-            if rel.file_name().and_then(|s| s.to_str()) == Some(bin_name) {
-                if found {
-                    return Err(error(
-                        "unsafe_archive",
-                        format!("daemon archive contains multiple `{bin_name}` entries"),
-                    ));
+            let fname = rel.file_name().and_then(|s| s.to_str());
+            for &cand in candidates {
+                if fname == Some(cand) {
+                    if found.contains_key(cand) {
+                        return Err(error(
+                            "unsafe_archive",
+                            format!("daemon archive contains multiple `{cand}` entries"),
+                        ));
+                    }
+                    found.insert(cand, data);
+                    break;
                 }
-                write_file_mode(dest_bin, &data, 0o755, owner)?;
-                found = true;
             }
             Ok(())
         })?;
-        if !found {
-            return Err(error(
-                "unsafe_archive",
-                format!("daemon archive does not contain `{bin_name}`"),
-            ));
+        for &cand in candidates {
+            if let Some(data) = found.remove(cand) {
+                write_file_mode(&dest_bin_dir.join(cand), &data, 0o755, owner)?;
+                return Ok(cand);
+            }
         }
-        return Ok(());
+        return Err(error(
+            "unsafe_archive",
+            format!(
+                "daemon archive does not contain `{}`",
+                candidates.join("` or `")
+            ),
+        ));
     }
 
     // Tar / gzip-tar via the bounded engine_install extractor.
@@ -860,25 +889,36 @@ fn extract_daemon_binary(
     })?;
 
     let extracted_root = parent.join(out_rel);
-    let mut matches = Vec::new();
-    collect_named_files(&extracted_root, bin_name, &mut matches)?;
-    if matches.len() != 1 {
-        return Err(error(
-            "unsafe_archive",
-            format!(
-                "daemon archive must contain exactly one `{bin_name}` file (found {})",
-                matches.len()
-            ),
-        ));
+    for &cand in candidates {
+        let mut matches = Vec::new();
+        collect_named_files(&extracted_root, cand, &mut matches)?;
+        if matches.len() > 1 {
+            return Err(error(
+                "unsafe_archive",
+                format!(
+                    "daemon archive must contain at most one `{cand}` file (found {})",
+                    matches.len()
+                ),
+            ));
+        }
+        if matches.len() == 1 {
+            copy_file_mode(
+                &matches[0],
+                &dest_bin_dir.join(cand),
+                0o755,
+                owner,
+                MAX_DAEMON_EXTRACTED_BYTES,
+            )?;
+            return Ok(cand);
+        }
     }
-    copy_file_mode(
-        &matches[0],
-        dest_bin,
-        0o755,
-        owner,
-        MAX_DAEMON_EXTRACTED_BYTES,
-    )?;
-    Ok(())
+    Err(error(
+        "unsafe_archive",
+        format!(
+            "daemon archive does not contain `{}`",
+            candidates.join("` or `")
+        ),
+    ))
 }
 
 fn collect_named_files(
@@ -950,16 +990,17 @@ fn extract_pure_python_connector(
         }) else {
             return Err(error("unsafe_connector_artifact", "empty connector entry"));
         };
-        // Standard PyPI wheels carry `<pkg>-<ver>.dist-info/` metadata.
-        // Verify `Version:` parity against `spec.version` (ADR 0060 §1: mixed
-        // binary/connector versions are refused) and strip metadata so zero
-        // `*.dist-info` directory lands in `connector/`.
+        // Standard PyPI wheels carry `<pkg>-<ver>.dist-info/` metadata (including
+        // `entry_points.txt` for console scripts and engine plugins). Verify
+        // `Version:` parity against `spec.version` (ADR 0060 §1: mixed
+        // binary/connector versions are refused), refuse executable code inside
+        // `.dist-info/`, and strip the entire `.dist-info/` directory so zero
+        // metadata or entry-point files ever reach `connector/`.
         if top.ends_with(".dist-info") {
             saw_dist_info = true;
             let file_name = rel.file_name().and_then(|s| s.to_str()).unwrap_or_default();
             let lower = file_name.to_ascii_lowercase();
-            if lower == "entry_points.txt"
-                || lower.ends_with(".pth")
+            if lower.ends_with(".pth")
                 || lower.ends_with(".py")
                 || lower.ends_with(".so")
                 || lower.ends_with(".pyd")
@@ -988,7 +1029,11 @@ fn extract_pure_python_connector(
             }
             return Ok(());
         }
-        if !allowed.contains(&top) {
+        let ignored_siblings: &[&str] = match kind {
+            CacheBackend::ShardioKv => IGNORED_SHARDIOKV_WHEEL_PACKAGES,
+        };
+        let is_ignored_sibling = ignored_siblings.contains(&top);
+        if !allowed.contains(&top) && !is_ignored_sibling {
             return Err(error(
                 "unsafe_connector_artifact",
                 format!(
@@ -1030,6 +1075,9 @@ fn extract_pure_python_connector(
                 "unsafe_connector_artifact",
                 format!("connector archive contains non-`.py` file `{raw_name}`"),
             ));
+        }
+        if is_ignored_sibling {
+            return Ok(());
         }
         written_files += 1;
         if written_files > MAX_CONNECTOR_FILES {
@@ -1742,7 +1790,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn artifact_only_install_refuses_native_so_pth_and_entry_points() {
+    async fn artifact_only_install_refuses_native_so_pth_and_dist_info_code() {
         let tmp = tempfile::tempdir().unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let daemon_zip = build_zip(&[("bin/shardiokv-daemon", b"#!/bin/sh\n", true)]);
@@ -1756,6 +1804,13 @@ mod tests {
                 ]),
             ),
             (
+                "sibling_native_so",
+                build_zip(&[
+                    ("shardiokv_vllm/__init__.py", b"", true),
+                    ("shardiokv_calibrate/_ext.so", b"\x7fELF", true),
+                ]),
+            ),
+            (
                 "pth_hook",
                 build_zip(&[
                     ("shardiokv_vllm/__init__.py", b"", true),
@@ -1763,14 +1818,10 @@ mod tests {
                 ]),
             ),
             (
-                "dist_info_entry_points",
+                "dist_info_py",
                 build_zip(&[
                     ("shardiokv_vllm/__init__.py", b"", true),
-                    (
-                        "shardiokv-0.8.0.dist-info/entry_points.txt",
-                        b"[console_scripts]\n",
-                        true,
-                    ),
+                    ("shardiokv-0.8.0.dist-info/hook.py", b"import os\n", true),
                 ]),
             ),
             (
@@ -1778,6 +1829,17 @@ mod tests {
                 build_zip(&[
                     ("shardiokv_vllm/__init__.py", b"", true),
                     ("sitecustomize.py", b"import os\n", true),
+                ]),
+            ),
+            (
+                "only_ignored_siblings",
+                build_zip(&[
+                    ("shardiokv_calibrate/__init__.py", b"", true),
+                    (
+                        "shardiokv-0.8.0.dist-info/METADATA",
+                        b"Metadata-Version: 2.1\nName: shardiokv\nVersion: 0.8.0\n",
+                        true,
+                    ),
                 ]),
             ),
         ] {
@@ -1794,6 +1856,58 @@ mod tests {
             assert_eq!(err.code, "unsafe_connector_artifact", "{label}: {err}");
             assert!(!tmp.path().join("caches").join(label).exists());
         }
+    }
+
+    #[tokio::test]
+    async fn artifact_only_install_strips_dist_info_entry_points_and_skips_sibling_shardiokv_packages(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon_zip = build_zip(&[(
+            "bin/shardiokv",
+            b"#!/bin/sh\necho \"shardiokv 0.8.0\"\n",
+            true,
+        )]);
+        let wheel_zip = build_zip(&[
+            (
+                "shardiokv_vllm/__init__.py",
+                b"__version__ = '0.8.0'\n",
+                true,
+            ),
+            ("shardiokv_sglang/__init__.py", b"", true),
+            ("shardiokv_calibrate/__init__.py", b"", true),
+            ("shardiokv_llamacpp/__init__.py", b"", true),
+            ("shardiokv_mlx/__init__.py", b"", true),
+            ("shardiokv_tensorfold/__init__.py", b"", true),
+            ("shardiokv_trtllm/__init__.py", b"", true),
+            (
+                "shardiokv-0.8.0.dist-info/METADATA",
+                b"Metadata-Version: 2.1\nName: shardiokv\nVersion: 0.8.0\n",
+                true,
+            ),
+            (
+                "shardiokv-0.8.0.dist-info/entry_points.txt",
+                b"[console_scripts]\nshardiokv-calibrate = shardiokv_calibrate.cli:main\n",
+                true,
+            ),
+        ]);
+        let spec = sample_spec(&daemon_zip, &wheel_zip);
+        let mut map = BTreeMap::new();
+        map.insert(spec.daemon_archive.url.clone(), daemon_zip);
+        map.insert(
+            spec.connector_artifact.as_ref().unwrap().url.clone(),
+            wheel_zip,
+        );
+        let installed = install_cache_with_provider(&spec, &state, "skv-real-whl", &MapInputs(map))
+            .await
+            .unwrap();
+        let conn = installed.connector_dir.unwrap();
+        assert!(conn.join("shardiokv_vllm/__init__.py").is_file());
+        assert!(conn.join("shardiokv_sglang/__init__.py").is_file());
+        assert!(!conn.join("shardiokv_calibrate").exists());
+        assert!(!conn.join("shardiokv_llamacpp").exists());
+        assert!(!conn.join("shardiokv-0.8.0.dist-info").exists());
     }
 
     #[tokio::test]
