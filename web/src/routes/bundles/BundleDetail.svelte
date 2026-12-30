@@ -801,9 +801,18 @@
         {#if plan.variant.management === 'outside_keystone'}
           <p class="muted">Outside-Keystone variants cannot be deployed through Keystone.</p>
         {:else if !plan.deploy_digest}
-          <p class="muted">
-            No registered engine profile is selected for this host yet. Complete Steps 1 and 2, or select an existing profile above and refresh the plan.
-          </p>
+          {#if plan.cache_match && ['missing', 'drifted', 'unmeasured', 'incompatible_engine', 'incompatible_deployment'].includes(plan.cache_match.status)}
+            <p class="muted">
+              Cache requirement not satisfied ({plan.cache_match.status}): {plan.cache_match.warning ?? plan.cache_match.note ?? 'Install and register the bundle cache spec, or deploy via CLI with --cache or --no-cache.'}
+            </p>
+            {#if plan.cache_install_handoff?.command}
+              <code class="cmd">{plan.cache_install_handoff.command}</code>
+            {/if}
+          {:else}
+            <p class="muted">
+              No registered engine profile is selected for this host yet. Complete Steps 1 and 2, or select an existing profile above and refresh the plan.
+            </p>
+          {/if}
         {:else}
           <p>
             Creates an ordinary managed deployment on <code>{plan.host}</code> using engine profile <code>{deployEngineName}</code>.

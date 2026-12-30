@@ -29,13 +29,17 @@ use keystone_agent::bundles::{
     RetainedSnapshot, StagedBundle,
 };
 use keystone_config::bundle::{
-    bind_deployment_for_deploy, bundle_deploy_confirmation_digest, bundle_install_confirm_phrase,
-    bundle_install_confirmation_digest, bundle_plan_digest, bundle_standard_install_disclosure,
-    is_hex_pin, parse_manifest, sha256_hex, validate_bundle_id, validate_display_text,
-    validate_git_ref, validate_git_url, validate_payload_path, validate_registry_name, BundleError,
-    BundleLock, BundleManifest, BundleProvenance, LockedVariant, VariantManagement,
-    MAX_REGISTRY_BUNDLES, PAYLOAD_MAX_FILES,
+    bind_deployment_for_deploy_with_cache, bundle_cache_install_disclosure,
+    bundle_deploy_confirmation_digest_v2, bundle_install_confirm_phrase,
+    bundle_install_confirmation_digest, bundle_plan_digest_v2, bundle_standard_install_disclosure,
+    deployment_has_legacy_shardiokv, deployment_requests_cache, is_hex_pin, parse_manifest,
+    sha256_hex, validate_bundle_id, validate_display_text, validate_git_ref, validate_git_url,
+    validate_payload_path, validate_registry_name, BundleError, BundleLock, BundleManifest,
+    BundleProvenance, CacheBinding, LockedVariant, VariantManagement, MAX_REGISTRY_BUNDLES,
+    PAYLOAD_MAX_FILES,
 };
+use keystone_config::cache::{parse_cache_spec, CacheDriftState, CacheProfileRegistration};
+use keystone_config::effective::Engine as EffectiveEngine;
 use keystone_config::engine_install::normalize_confirmation_digest;
 use keystone_controller::{
     agent_sessions::AgentSessions, installation_gate::EmbeddedInstallations,
@@ -141,6 +145,10 @@ fn build_router(state: Arc<BundleState>) -> Router {
         .route(
             "/management/v1/bundles/{id}/engine-inputs",
             get(bundle_engine_inputs),
+        )
+        .route(
+            "/management/v1/bundles/{id}/cache-inputs",
+            get(bundle_cache_inputs),
         )
         .route(
             "/management/v1/bundles/{id}/install/preview",
@@ -1487,6 +1495,95 @@ async fn bundle_engine_inputs(
 }
 
 // ---------------------------------------------------------------------------
+// Cache-inputs handoff for `cache install --bundle BUNDLE_ID` (ADR 0060 §4)
+// ---------------------------------------------------------------------------
+
+async fn bundle_cache_inputs(
+    State(state): State<Arc<BundleState>>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(err) = validate_bundle_id(&id) {
+        return bundle_err_response(err);
+    }
+    let (_, retained) = match load_verified_imported_bundle(&state.owner, &id).await {
+        Ok(pair) => pair,
+        Err(resp) => return resp,
+    };
+    let Some(cache_ref) = &retained.verified.manifest.cache else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bundle_no_cache_spec",
+            format!("Bundle {id} does not declare a top-level cache spec"),
+        );
+    };
+    let Some(locked_cache) = &retained.verified.lock.cache_spec else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Missing verified cache spec metadata in bundle lock",
+        );
+    };
+    let Some(spec_bytes) = retained.payload_files.get(&cache_ref.spec) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Missing cache spec payload bytes in retained snapshot",
+        );
+    };
+    if sha256_hex(spec_bytes) != locked_cache.sha256 {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Cache spec payload bytes do not match locked SHA-256",
+        );
+    }
+    let Ok(spec_text) = std::str::from_utf8(spec_bytes) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Cache spec payload is not valid UTF-8",
+        );
+    };
+    let Ok(parsed_spec) = parse_cache_spec(spec_text) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Cache spec payload failed validation",
+        );
+    };
+    if parsed_spec.spec_digest().ok().as_deref() != Some(locked_cache.spec_digest.as_str()) {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bundle_snapshot_corrupt",
+            "Cache spec digest does not match verified bundle lock",
+        );
+    }
+    let source_summary = retained.verified.lock.source.summary();
+    let disclosure = bundle_cache_install_disclosure(&id, &source_summary);
+
+    Json(json!({
+        "api_version": "1",
+        "bundle_id": id,
+        "bundle_digest": retained.verified.lock.bundle_digest,
+        "cache_kind": locked_cache.kind,
+        "version": locked_cache.version,
+        "arch": locked_cache.arch,
+        "attachment_mode": locked_cache.attachment_mode,
+        "supports_memory_only_zdr": locked_cache.supports_memory_only_zdr,
+        "spec_path": locked_cache.path,
+        "spec_sha256": locked_cache.sha256,
+        "spec_digest": locked_cache.spec_digest,
+        "spec_hex": hex::encode(spec_bytes),
+        "unsigned": true,
+        "publisher_claim": retained.verified.lock.publisher_claim,
+        "source": retained.verified.lock.source,
+        "source_summary": source_summary,
+        "disclosure": disclosure,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------
 // Server-enforced ADR 0044 §3 bundle engine installation preview & start
 // ---------------------------------------------------------------------------
 
@@ -1906,6 +2003,10 @@ struct PlanBundleBody {
     host: String,
     variant: Option<String>,
     engine: Option<String>,
+    #[serde(default)]
+    cache: Option<String>,
+    #[serde(default)]
+    no_cache: bool,
     deployment_name: Option<String>,
     #[serde(default)]
     activate: bool,
@@ -1928,6 +2029,13 @@ async fn plan_bundle(
             StatusCode::BAD_REQUEST,
             "invalid_request",
             "host is required",
+        );
+    }
+    if body.cache.is_some() && body.no_cache {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "--cache and --no-cache are mutually exclusive",
         );
     }
     let (_, retained) = match load_verified_imported_bundle(&state.owner, &id).await {
@@ -1957,6 +2065,8 @@ async fn plan_bundle(
         locked_variant,
         &host_ctx,
         body.engine.as_deref(),
+        body.cache.as_deref(),
+        body.no_cache,
         body.deployment_name.as_deref(),
         body.activate,
     )
@@ -1970,6 +2080,10 @@ struct DeployBundleBody {
     variant: String,
     host: String,
     engine: String,
+    #[serde(default)]
+    cache: Option<String>,
+    #[serde(default)]
+    no_cache: bool,
     confirm: String,
     deployment_name: Option<String>,
     #[serde(default)]
@@ -1989,6 +2103,13 @@ async fn deploy_bundle(
         Ok(b) => b,
         Err(resp) => return resp,
     };
+    if body.cache.is_some() && body.no_cache {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "--cache and --no-cache are mutually exclusive",
+        );
+    }
     let Some(normalized_confirm) = normalize_confirmation_digest(&body.confirm) else {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -2044,8 +2165,38 @@ async fn deploy_bundle(
         );
     };
 
+    let cache_sel = resolve_cache_selection(
+        &retained,
+        variant,
+        locked_variant,
+        &host_ctx,
+        Some(profile_info.engine.as_str()),
+        body.cache.as_deref(),
+        body.no_cache,
+    );
+    if !cache_sel.ready {
+        let (status, code) = if matches!(
+            cache_sel.match_json["status"].as_str(),
+            Some("incompatible_deployment" | "incompatible_engine")
+        ) {
+            (StatusCode::BAD_REQUEST, "invalid_bundle_deployment")
+        } else {
+            (StatusCode::CONFLICT, "profile_not_published")
+        };
+        return api_error(
+            status,
+            code,
+            cache_sel.missing_reason.unwrap_or_else(|| {
+                format!(
+                    "Required cache profile is not published on host {}; install and register it or pass --no-cache",
+                    host_ctx.host_id
+                )
+            }),
+        );
+    }
+
     let dep_sha = locked_variant.deployment_sha256.as_deref().unwrap_or("");
-    let expected_digest = bundle_deploy_confirmation_digest(
+    let expected_digest = bundle_deploy_confirmation_digest_v2(
         &id,
         &retained.verified.lock.bundle_digest,
         &variant.id,
@@ -2059,6 +2210,12 @@ async fn deploy_bundle(
         &host_ctx.policy_revision,
         &retained.verified.manifest.license.bundle,
         &retained.verified.manifest.license.model,
+        cache_sel.bound_cache.map(|c| c.name.as_str()),
+        cache_sel.bound_cache.and_then(|c| c.revision_i64()),
+        cache_sel
+            .bound_cache
+            .map(|c| c.reg.build_fingerprint.as_str()),
+        body.no_cache,
     );
     if normalized_confirm.as_ref() != expected_digest {
         let fresh_plan = build_bundle_plan(
@@ -2068,6 +2225,8 @@ async fn deploy_bundle(
             locked_variant,
             &host_ctx,
             Some(&body.engine),
+            body.cache.as_deref(),
+            body.no_cache,
             body.deployment_name.as_deref(),
             body.activate,
         )
@@ -2078,7 +2237,7 @@ async fn deploy_bundle(
                 "api_version": "1",
                 "error": {
                     "code": "confirmation_stale",
-                    "message": "Confirmation digest does not match the current snapshot, host policy, or deploy inputs; review the fresh plan and re-confirm",
+                    "message": "Confirmation digest does not match the current snapshot, host policy, cache registration, or deploy inputs; review the fresh plan and re-confirm",
                     "retryable": false,
                 },
                 "expected_digest": expected_digest,
@@ -2109,12 +2268,13 @@ async fn deploy_bundle(
             "Deployment YAML is not valid UTF-8",
         );
     };
-    let bound_doc = match bind_deployment_for_deploy(
+    let bound_doc = match bind_deployment_for_deploy_with_cache(
         dep_text,
         &host_ctx.host_id,
         &body.engine,
         profile_info.revision,
         body.deployment_name.as_deref(),
+        cache_sel.binding,
     ) {
         Ok(doc) => doc,
         Err(err) => return bundle_err_response(err),
@@ -2209,6 +2369,8 @@ async fn deploy_bundle(
             "variant": variant.id,
             "host": host_ctx.host_id,
             "engine": body.engine,
+            "cache": cache_sel.bound_cache.map(|c| c.name.as_str()),
+            "no_cache": body.no_cache,
             "deployment_id": receipt.deployment_id,
             "revision": receipt.revision,
             "activated": body.activate && activation.is_some(),
@@ -2322,10 +2484,119 @@ struct HostProfileInfo {
     allow_remote_code: bool,
 }
 
+struct HostCacheProfileInfo {
+    name: String,
+    reg: CacheProfileRegistration,
+}
+
+impl HostCacheProfileInfo {
+    fn revision_i64(&self) -> Option<i64> {
+        i64::try_from(self.reg.revision).ok()
+    }
+
+    /// ADR 0060 §1: receipt matching requires `install_receipt.spec_digest`
+    /// equality, `state == measured`, and a non-empty `build_fingerprint`.
+    fn matches_spec_digest(&self, spec_digest: &str) -> bool {
+        self.reg.matches_spec_digest(spec_digest) && !self.reg.build_fingerprint.is_empty()
+    }
+}
+
+fn parse_host_caches(doc: &Value) -> BTreeMap<String, HostCacheProfileInfo> {
+    let mut caches = BTreeMap::new();
+    if let Some(map) = doc.get("cache_profiles").and_then(Value::as_object) {
+        for (name, val) in map {
+            if let Ok(reg) = serde_json::from_value::<CacheProfileRegistration>(val.clone()) {
+                if reg.validate(name).is_ok() {
+                    caches.insert(
+                        name.clone(),
+                        HostCacheProfileInfo {
+                            name: name.clone(),
+                            reg,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    caches
+}
+
+fn parse_effective_engine_name(name: &str) -> Option<EffectiveEngine> {
+    serde_json::from_value(Value::String(name.to_owned())).ok()
+}
+
+fn check_cache_profile_usable<'a>(
+    c: &'a HostCacheProfileInfo,
+    selected_engine: Option<&str>,
+    host_id: &str,
+) -> Result<(), ResolvedCacheSelection<'a>> {
+    if c.reg.state != CacheDriftState::Measured || c.reg.build_fingerprint.is_empty() {
+        let state_str = match c.reg.state {
+            CacheDriftState::Drifted => "drifted",
+            CacheDriftState::Unmeasured | CacheDriftState::Measured => "unmeasured",
+        };
+        return Err(ResolvedCacheSelection {
+            match_json: json!({
+                "status": state_str,
+                "provenance": "none",
+                "profile": c.name,
+                "kind": c.reg.kind,
+                "version": c.reg.version,
+                "revision": c.reg.revision,
+                "state": c.reg.state,
+                "build_fingerprint": c.reg.build_fingerprint,
+                "warning": format!(
+                    "Cache profile {} on host {host_id} is {state_str} and cannot be bound; re-measure or reinstall it, or pass --no-cache.",
+                    c.name
+                ),
+            }),
+            bound_cache: None,
+            binding: CacheBinding::Unchanged,
+            ready: false,
+            missing_reason: Some(format!(
+                "Cache profile {} on host {host_id} is {state_str}; re-register or reinstall it, or pass --no-cache",
+                c.name
+            )),
+        });
+    }
+    if let Some(eng_name) = selected_engine {
+        if let Some(eng) = parse_effective_engine_name(eng_name) {
+            if !c.reg.supported_engines.contains(&eng) {
+                return Err(ResolvedCacheSelection {
+                    match_json: json!({
+                        "status": "incompatible_engine",
+                        "provenance": "none",
+                        "profile": c.name,
+                        "kind": c.reg.kind,
+                        "version": c.reg.version,
+                        "revision": c.reg.revision,
+                        "state": c.reg.state,
+                        "supported_engines": c.reg.supported_engines,
+                        "selected_engine": eng_name,
+                        "warning": format!(
+                            "Cache profile {} does not support engine {eng_name}.",
+                            c.name
+                        ),
+                    }),
+                    bound_cache: None,
+                    binding: CacheBinding::Unchanged,
+                    ready: false,
+                    missing_reason: Some(format!(
+                        "Cache profile {} on host {host_id} does not support engine {eng_name}",
+                        c.name
+                    )),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 struct HostContext {
     host_id: String,
     policy_revision: String,
     profiles: BTreeMap<String, HostProfileInfo>,
+    caches: BTreeMap<String, HostCacheProfileInfo>,
 }
 
 #[allow(clippy::result_large_err)]
@@ -2367,10 +2638,12 @@ async fn resolve_host_context(
                     profiles.insert(name.clone(), parse_host_profile(name, prof, fp));
                 }
             }
+            let caches = parse_host_caches(&doc);
             Ok(HostContext {
                 host_id: host_id.clone(),
                 policy_revision,
                 profiles,
+                caches,
             })
         }
         RoleTarget::Server { sessions } => {
@@ -2416,10 +2689,12 @@ async fn resolve_host_context(
                     profiles.insert(name.clone(), parse_host_profile(name, prof, fp));
                 }
             }
+            let caches = parse_host_caches(&doc);
             Ok(HostContext {
                 host_id: pub_doc.host_id,
                 policy_revision: pub_doc.fingerprint,
                 profiles,
+                caches,
             })
         }
     }
@@ -2494,6 +2769,306 @@ fn parse_host_profile(name: &str, prof: &Value, fingerprint: Option<Value>) -> H
     }
 }
 
+struct ResolvedCacheSelection<'a> {
+    match_json: Value,
+    /// Cache profile actually bound into the deployment and hashed into v2
+    /// confirmation digests (may be `None` when the variant does not enable
+    /// caching or when `--no-cache` is set).
+    bound_cache: Option<&'a HostCacheProfileInfo>,
+    binding: CacheBinding<'a>,
+    ready: bool,
+    missing_reason: Option<String>,
+}
+
+fn resolve_cache_selection<'a>(
+    retained: &RetainedSnapshot,
+    variant: &keystone_config::bundle::BundleVariant,
+    locked_variant: &LockedVariant,
+    host_ctx: &'a HostContext,
+    selected_engine: Option<&str>,
+    requested_cache: Option<&str>,
+    no_cache: bool,
+) -> ResolvedCacheSelection<'a> {
+    if variant.management == VariantManagement::OutsideKeystone {
+        return ResolvedCacheSelection {
+            match_json: json!({
+                "status": "not_applicable",
+                "provenance": "none",
+            }),
+            bound_cache: None,
+            binding: CacheBinding::Unchanged,
+            ready: true,
+            missing_reason: None,
+        };
+    }
+
+    let locked_cache_spec = retained.verified.lock.cache_spec.as_ref();
+    let dep_text = locked_variant
+        .deployment_path
+        .as_deref()
+        .and_then(|p| retained.payload_files.get(p))
+        .and_then(|b| std::str::from_utf8(b).ok());
+    let deployment_cache_req = dep_text
+        .and_then(|t| deployment_requests_cache(t).ok())
+        .flatten();
+    let has_legacy_shardiokv = dep_text
+        .and_then(|t| deployment_has_legacy_shardiokv(t).ok())
+        .unwrap_or(false);
+
+    if no_cache {
+        return ResolvedCacheSelection {
+            match_json: json!({
+                "status": "disabled",
+                "provenance": "none",
+                "no_cache": true,
+            }),
+            bound_cache: None,
+            binding: CacheBinding::Disable,
+            ready: true,
+            missing_reason: None,
+        };
+    }
+
+    if let Some(req_name) = requested_cache {
+        if has_legacy_shardiokv {
+            return ResolvedCacheSelection {
+                match_json: json!({
+                    "status": "incompatible_deployment",
+                    "provenance": "none",
+                    "requested_profile": req_name,
+                    "warning": "Cannot bind a registered cache profile to a deployment that declares legacy `shardiokv:`; migrate it to `cache:` or pass `--no-cache`.",
+                }),
+                bound_cache: None,
+                binding: CacheBinding::Unchanged,
+                ready: false,
+                missing_reason: Some(
+                    "Cannot bind a registered cache profile to a deployment that declares legacy `shardiokv:`; migrate it to `cache:` or pass `--no-cache`".to_owned(),
+                ),
+            };
+        }
+        return if let Some(c) = host_ctx.caches.get(req_name) {
+            if let Err(unusable) = check_cache_profile_usable(c, selected_engine, &host_ctx.host_id)
+            {
+                return unusable;
+            }
+            if let Some(spec) = locked_cache_spec.filter(|s| c.matches_spec_digest(&s.spec_digest))
+            {
+                ResolvedCacheSelection {
+                    match_json: json!({
+                        "status": "receipt_matched",
+                        "provenance": "verified_receipt",
+                        "profile": c.name,
+                        "kind": c.reg.kind,
+                        "version": c.reg.version,
+                        "revision": c.reg.revision,
+                        "state": c.reg.state,
+                        "build_fingerprint": c.reg.build_fingerprint,
+                        "spec_digest": spec.spec_digest,
+                    }),
+                    bound_cache: Some(c),
+                    binding: CacheBinding::Bind {
+                        profile: c.name.as_str(),
+                        revision: c.revision_i64(),
+                    },
+                    ready: true,
+                    missing_reason: None,
+                }
+            } else {
+                ResolvedCacheSelection {
+                    match_json: json!({
+                        "status": "manual_binding",
+                        "provenance": "unknown",
+                        "profile": c.name,
+                        "kind": c.reg.kind,
+                        "version": c.reg.version,
+                        "revision": c.reg.revision,
+                        "state": c.reg.state,
+                        "build_fingerprint": c.reg.build_fingerprint,
+                        "warning": "Selected cache profile has no matching bundle install receipt; provenance is unknown.",
+                    }),
+                    bound_cache: Some(c),
+                    binding: CacheBinding::Bind {
+                        profile: c.name.as_str(),
+                        revision: c.revision_i64(),
+                    },
+                    ready: true,
+                    missing_reason: None,
+                }
+            }
+        } else {
+            ResolvedCacheSelection {
+                match_json: json!({
+                    "status": "missing",
+                    "provenance": "none",
+                    "requested_profile": req_name,
+                    "required_spec_digest": locked_cache_spec.map(|s| s.spec_digest.as_str()),
+                }),
+                bound_cache: None,
+                binding: CacheBinding::Unchanged,
+                ready: false,
+                missing_reason: Some(format!(
+                    "Cache profile {req_name} is not published on host {}; install and register it or pass --no-cache",
+                    host_ctx.host_id
+                )),
+            }
+        };
+    }
+
+    if let Some(spec) = locked_cache_spec {
+        if let Some(c) = host_ctx
+            .caches
+            .values()
+            .find(|c| c.matches_spec_digest(&spec.spec_digest))
+        {
+            if deployment_cache_req.is_some() {
+                if let Err(unusable) =
+                    check_cache_profile_usable(c, selected_engine, &host_ctx.host_id)
+                {
+                    return unusable;
+                }
+                return ResolvedCacheSelection {
+                    match_json: json!({
+                        "status": "receipt_matched",
+                        "provenance": "verified_receipt",
+                        "profile": c.name,
+                        "kind": c.reg.kind,
+                        "version": c.reg.version,
+                        "revision": c.reg.revision,
+                        "state": c.reg.state,
+                        "build_fingerprint": c.reg.build_fingerprint,
+                        "spec_digest": spec.spec_digest,
+                    }),
+                    bound_cache: Some(c),
+                    binding: CacheBinding::Bind {
+                        profile: c.name.as_str(),
+                        revision: c.revision_i64(),
+                    },
+                    ready: true,
+                    missing_reason: None,
+                };
+            }
+            let note = if has_legacy_shardiokv {
+                "Variant deployment declares legacy `shardiokv:`; migrate it to `cache:` to bind a registered cache profile, or pass `--no-cache`."
+            } else {
+                "Variant deployment does not enable cache.mode: on; pass --cache NAME to bind this cache profile."
+            };
+            return ResolvedCacheSelection {
+                match_json: json!({
+                    "status": "receipt_matched",
+                    "provenance": "verified_receipt",
+                    "profile": c.name,
+                    "kind": c.reg.kind,
+                    "version": c.reg.version,
+                    "revision": c.reg.revision,
+                    "state": c.reg.state,
+                    "build_fingerprint": c.reg.build_fingerprint,
+                    "spec_digest": spec.spec_digest,
+                    "bound": false,
+                    "note": note,
+                }),
+                bound_cache: None,
+                binding: CacheBinding::Unchanged,
+                ready: true,
+                missing_reason: None,
+            };
+        }
+        let needs_cache = deployment_cache_req.is_some();
+        return ResolvedCacheSelection {
+            match_json: json!({
+                "status": "missing",
+                "provenance": "none",
+                "required_kind": spec.kind,
+                "required_version": spec.version,
+                "required_spec_digest": spec.spec_digest,
+                "note": "No registered cache on this host matches this bundle's cache spec receipt. Install the bundle cache spec, pass --cache NAME, or pass --no-cache.",
+            }),
+            bound_cache: None,
+            binding: CacheBinding::Unchanged,
+            ready: !needs_cache,
+            missing_reason: needs_cache.then(|| {
+                format!(
+                    "No registered cache on host {} matches bundle cache spec ({} {}); install the bundle cache spec, pass --cache NAME, or pass --no-cache",
+                    host_ctx.host_id,
+                    spec.kind.as_str(),
+                    spec.version
+                )
+            }),
+        };
+    }
+
+    if let Some(existing_profile) = deployment_cache_req {
+        return match existing_profile {
+            Some(prof_name) => {
+                if let Some(c) = host_ctx.caches.get(&prof_name) {
+                    if let Err(unusable) =
+                        check_cache_profile_usable(c, selected_engine, &host_ctx.host_id)
+                    {
+                        return unusable;
+                    }
+                    ResolvedCacheSelection {
+                        match_json: json!({
+                            "status": "manual_binding",
+                            "provenance": "unknown",
+                            "profile": c.name,
+                            "kind": c.reg.kind,
+                            "version": c.reg.version,
+                            "revision": c.reg.revision,
+                            "state": c.reg.state,
+                            "build_fingerprint": c.reg.build_fingerprint,
+                        }),
+                        bound_cache: Some(c),
+                        binding: CacheBinding::Bind {
+                            profile: c.name.as_str(),
+                            revision: c.revision_i64(),
+                        },
+                        ready: true,
+                        missing_reason: None,
+                    }
+                } else {
+                    ResolvedCacheSelection {
+                        match_json: json!({
+                            "status": "missing",
+                            "provenance": "none",
+                            "requested_profile": prof_name,
+                        }),
+                        bound_cache: None,
+                        binding: CacheBinding::Unchanged,
+                        ready: false,
+                        missing_reason: Some(format!(
+                            "Deployment references cache profile {prof_name}, which is not published on host {}; register it, pass --cache NAME, or pass --no-cache",
+                            host_ctx.host_id
+                        )),
+                    }
+                }
+            }
+            None => ResolvedCacheSelection {
+                match_json: json!({
+                    "status": "missing",
+                    "provenance": "none",
+                    "note": "Variant deployment enables cache.mode: on without a cache profile; pass --cache NAME or --no-cache.",
+                }),
+                bound_cache: None,
+                binding: CacheBinding::Unchanged,
+                ready: false,
+                missing_reason: Some(
+                    "Variant deployment enables cache.mode: on without a cache profile; pass --cache NAME or --no-cache".to_owned(),
+                ),
+            },
+        };
+    }
+
+    ResolvedCacheSelection {
+        match_json: json!({
+            "status": "not_applicable",
+            "provenance": "none",
+        }),
+        bound_cache: None,
+        binding: CacheBinding::Unchanged,
+        ready: true,
+        missing_reason: None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_bundle_plan(
     state: &BundleState,
@@ -2502,6 +3077,8 @@ async fn build_bundle_plan(
     locked_variant: &LockedVariant,
     host_ctx: &HostContext,
     requested_engine: Option<&str>,
+    requested_cache: Option<&str>,
+    no_cache: bool,
     deployment_name: Option<&str>,
     activate: bool,
 ) -> Value {
@@ -2617,6 +3194,16 @@ async fn build_bundle_plan(
         })
     };
 
+    let cache_sel = resolve_cache_selection(
+        retained,
+        variant,
+        locked_variant,
+        host_ctx,
+        selected_profile.map(|p| p.engine.as_str()),
+        requested_cache,
+        no_cache,
+    );
+
     // Fit verdict reusing ADR 0040 §9 (`fits`, `needs_room`, `does_not_fit`, `unknown`).
     let fit = evaluate_bundle_fit(
         state,
@@ -2625,21 +3212,28 @@ async fn build_bundle_plan(
         locked_variant,
         host_ctx,
         selected_profile,
+        &cache_sel,
         deployment_name,
     )
     .await;
 
-    let plan_digest = bundle_plan_digest(
+    let plan_digest = bundle_plan_digest_v2(
         &manifest.id,
         &lock.bundle_digest,
         &variant.id,
         &host_ctx.host_id,
         selected_profile.map(|p| p.name.as_str()),
         &host_ctx.policy_revision,
+        cache_sel.bound_cache.map(|c| c.name.as_str()),
+        cache_sel.bound_cache.and_then(|c| c.revision_i64()),
+        cache_sel
+            .bound_cache
+            .map(|c| c.reg.build_fingerprint.as_str()),
+        no_cache,
     );
-    let deploy_digest = if variant.management == VariantManagement::Managed {
+    let deploy_digest = if variant.management == VariantManagement::Managed && cache_sel.ready {
         selected_profile.map(|p| {
-            bundle_deploy_confirmation_digest(
+            bundle_deploy_confirmation_digest_v2(
                 &manifest.id,
                 &lock.bundle_digest,
                 &variant.id,
@@ -2653,6 +3247,12 @@ async fn build_bundle_plan(
                 &host_ctx.policy_revision,
                 &manifest.license.bundle,
                 &manifest.license.model,
+                cache_sel.bound_cache.map(|c| c.name.as_str()),
+                cache_sel.bound_cache.and_then(|c| c.revision_i64()),
+                cache_sel
+                    .bound_cache
+                    .map(|c| c.reg.build_fingerprint.as_str()),
+                no_cache,
             )
         })
     } else {
@@ -2678,6 +3278,31 @@ async fn build_bundle_plan(
             ),
         })
     });
+    let is_standalone = matches!(state.role, RoleTarget::Standalone { .. });
+    let cache_install_cmd = if is_standalone {
+        format!("keystone cache install --bundle {}", manifest.id)
+    } else {
+        format!(
+            "Fetch cache.yaml from GET /management/v1/bundles/{}/cache-inputs and run `keystone cache install <cache.yaml>` on host {}",
+            manifest.id, host_ctx.host_id
+        )
+    };
+    let cache_install_handoff = lock.cache_spec.as_ref().map(|spec| {
+        let disclosure = bundle_cache_install_disclosure(&manifest.id, &source_summary);
+        json!({
+            "kind": spec.kind,
+            "version": spec.version,
+            "arch": spec.arch,
+            "attachment_mode": spec.attachment_mode,
+            "supports_memory_only_zdr": spec.supports_memory_only_zdr,
+            "spec_path": spec.path,
+            "spec_digest": spec.spec_digest,
+            "unsigned": true,
+            "source_summary": source_summary,
+            "disclosure": disclosure,
+            "command": cache_install_cmd,
+        })
+    });
 
     let next_steps = if variant.management == VariantManagement::OutsideKeystone {
         json!({
@@ -2687,36 +3312,53 @@ async fn build_bundle_plan(
             "steps": [],
         })
     } else {
+        let cache_flag = if no_cache {
+            " --no-cache".to_owned()
+        } else if let Some(c) = cache_sel.bound_cache {
+            format!(" --cache {}", c.name)
+        } else {
+            String::new()
+        };
         let deploy_cmd = match (&selected_profile, &deploy_digest) {
             (Some(p), Some(digest)) => format!(
-                "keystone bundle deploy {} --variant {} --host {} --engine {} --confirm {}",
-                manifest.id, variant.id, host_ctx.host_id, p.name, digest
+                "keystone bundle deploy {} --variant {} --host {} --engine {}{} --confirm {}",
+                manifest.id, variant.id, host_ctx.host_id, p.name, cache_flag, digest
             ),
             _ => format!(
-                "keystone bundle deploy {} --variant {} --host {} --engine <NAME> --confirm <DIGEST>",
-                manifest.id, variant.id, host_ctx.host_id
+                "keystone bundle deploy {} --variant {} --host {} --engine <NAME>{} --confirm <DIGEST>",
+                manifest.id, variant.id, host_ctx.host_id, cache_flag
             ),
         };
+        let mut steps = vec![
+            json!({
+                "step": "install",
+                "command": format!(
+                    "keystone engine install --bundle {} --variant {} --host {}",
+                    manifest.id, variant.id, host_ctx.host_id
+                ),
+            }),
+            json!({
+                "step": "register_and_approve",
+                "command": "keystone engine add <INSTALLED_PATH> --name <NAME> [--approve-option ...] [--approve-env ...] [--allow-remote-code]",
+            }),
+        ];
+        if lock.cache_spec.is_some()
+            && !no_cache
+            && cache_sel.match_json["status"].as_str() == Some("missing")
+        {
+            steps.push(json!({
+                "step": "cache_install",
+                "command": cache_install_cmd,
+            }));
+        }
+        steps.push(json!({
+            "step": "deploy",
+            "command": deploy_cmd,
+        }));
         json!({
             "deployable": true,
             "separate_confirmations_required": true,
-            "steps": [
-                {
-                    "step": "install",
-                    "command": format!(
-                        "keystone engine install --bundle {} --variant {} --host {}",
-                        manifest.id, variant.id, host_ctx.host_id
-                    ),
-                },
-                {
-                    "step": "register_and_approve",
-                    "command": "keystone engine add <INSTALLED_PATH> --name <NAME> [--approve-option ...] [--approve-env ...] [--allow-remote-code]",
-                },
-                {
-                    "step": "deploy",
-                    "command": deploy_cmd,
-                },
-            ]
+            "steps": steps,
         })
     };
 
@@ -2741,7 +3383,9 @@ async fn build_bundle_plan(
             "normalized_draft_source": locked_variant.normalized_draft_source,
         },
         "engine_match": engine_match_json,
+        "cache_match": cache_sel.match_json,
         "install_handoff": install_handoff,
+        "cache_install_handoff": cache_install_handoff,
         "approvals": {
             "requested": manifest.approvals_requested,
             "derived": locked_variant.derived_approvals,
@@ -2761,6 +3405,7 @@ async fn build_bundle_plan(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn evaluate_bundle_fit(
     state: &BundleState,
     retained: &RetainedSnapshot,
@@ -2768,6 +3413,7 @@ async fn evaluate_bundle_fit(
     locked_variant: &LockedVariant,
     host_ctx: &HostContext,
     selected_profile: Option<&HostProfileInfo>,
+    cache_sel: &ResolvedCacheSelection<'_>,
     deployment_name: Option<&str>,
 ) -> Value {
     if variant.management == VariantManagement::OutsideKeystone {
@@ -2784,6 +3430,13 @@ async fn evaluate_bundle_fit(
             "reason": "engine_not_installed",
         });
     };
+    if !cache_sel.ready {
+        return json!({
+            "verdict": "unknown",
+            "estimated": false,
+            "reason": "cache_not_installed",
+        });
+    }
     let Some(dep_path) = locked_variant.deployment_path.as_deref() else {
         return json!({"verdict": "unknown", "estimated": false, "reason": "missing_deployment"});
     };
@@ -2793,12 +3446,13 @@ async fn evaluate_bundle_fit(
     let Ok(dep_text) = std::str::from_utf8(dep_bytes) else {
         return json!({"verdict": "unknown", "estimated": false, "reason": "invalid_deployment"});
     };
-    let Ok(bound) = bind_deployment_for_deploy(
+    let Ok(bound) = bind_deployment_for_deploy_with_cache(
         dep_text,
         &host_ctx.host_id,
         &profile.name,
         profile.revision,
         deployment_name,
+        cache_sel.binding,
     ) else {
         return json!({"verdict": "unknown", "estimated": false, "reason": "invalid_deployment"});
     };

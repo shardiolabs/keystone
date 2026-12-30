@@ -364,6 +364,14 @@ export const MANAGEMENT_REFUSALS: Record<string, Refusal> = {
     reason: 'This bundle variant does not include a declarative engine specification.',
     action: 'Choose a managed variant that declares an engine specification, or register an engine manually.',
   },
+  bundle_no_cache_spec: {
+    reason: 'This bundle does not declare a top-level cache specification.',
+    action: 'Use a bundle with a cache specification, pass an explicit registered cache profile, or deploy with caching disabled.',
+  },
+  invalid_bundle_cache_spec: {
+    reason: 'The bundle cache specification failed validation.',
+    action: 'Check the cache specification syntax, pinned SHA-256 digests, and platform fields, then repack the bundle.',
+  },
   bundle_not_found: {
     reason: 'No matching bundle was found.',
     action: 'Check the bundle ID and registry name, or import the bundle before planning or deploying it.',

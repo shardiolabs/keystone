@@ -337,9 +337,11 @@ pub enum Command {
         drain: bool,
         yes: bool,
     },
-    /// ADR 0060 §1: artifact-only cache installation preview or confirmed install.
+    /// ADR 0060 §1 / §4: artifact-only cache installation preview or confirmed
+    /// install from a local `cache.yaml` or an imported bundle snapshot.
     CacheInstall {
-        file: PathBuf,
+        file: Option<PathBuf>,
+        bundle: Option<String>,
         name: Option<String>,
         confirm: Option<String>,
     },
@@ -401,6 +403,8 @@ pub enum Command {
         host: Option<String>,
         variant: Option<String>,
         engine: Option<String>,
+        cache: Option<String>,
+        no_cache: bool,
         name: Option<String>,
         activate: bool,
     },
@@ -409,6 +413,8 @@ pub enum Command {
         variant: String,
         host: Option<String>,
         engine: String,
+        cache: Option<String>,
+        no_cache: bool,
         confirm: String,
         name: Option<String>,
         activate: bool,
@@ -420,6 +426,7 @@ pub enum Command {
     BundlePack {
         path: PathBuf,
         check: bool,
+        cache_spec: Option<String>,
     },
     BundleSetup {
         selector: String,
@@ -987,6 +994,12 @@ enum BundleArgs {
         /// Explicit registered engine profile name on the target host.
         #[arg(long)]
         engine: Option<String>,
+        /// Explicit registered cache profile name on the target host.
+        #[arg(long, conflicts_with = "no_cache")]
+        cache: Option<String>,
+        /// Disable external KV caching for this bundle deployment.
+        #[arg(long, conflicts_with = "cache")]
+        no_cache: bool,
         /// Optional deployment name override.
         #[arg(long)]
         name: Option<String>,
@@ -1007,6 +1020,12 @@ enum BundleArgs {
         /// Registered engine profile name on the target host.
         #[arg(long)]
         engine: String,
+        /// Registered cache profile name on the target host.
+        #[arg(long, conflicts_with = "no_cache")]
+        cache: Option<String>,
+        /// Disable external KV caching for this bundle deployment.
+        #[arg(long, conflicts_with = "cache")]
+        no_cache: bool,
         /// Complete `sha256:` confirmation digest from `keystone bundle plan`.
         #[arg(long, value_name = "DIGEST")]
         confirm: String,
@@ -1033,6 +1052,10 @@ enum BundleArgs {
         /// Verify `content.json` and bundle contents without writing any files.
         #[arg(long)]
         check: bool,
+        /// Relative path to an artifact-only `cache.yaml` inside the bundle directory
+        /// (upgrades `bundle.yaml` to `schema_version: 2` when not using `--check`).
+        #[arg(long, value_name = "PATH")]
+        cache_spec: Option<String>,
     },
     /// Interactively guide bundle import, planning, optional engine setup, and deployment.
     Setup {
@@ -1073,8 +1096,21 @@ enum BundleArgs {
 enum CacheArgs {
     /// Preview or confirm an artifact-only `cache.yaml` installation (no build scripts).
     Install {
-        /// Path to the `cache.yaml` specification file.
-        file: PathBuf,
+        /// Path to a local `cache.yaml` specification file (mutually exclusive with `--bundle`).
+        #[arg(
+            value_name = "FILE",
+            required_unless_present = "bundle",
+            conflicts_with = "bundle"
+        )]
+        file: Option<PathBuf>,
+        /// Imported bundle ID whose retained `cache.yaml` spec to install.
+        #[arg(
+            long,
+            value_name = "BUNDLE_ID",
+            required_unless_present = "file",
+            conflicts_with = "file"
+        )]
+        bundle: Option<String>,
         /// Registered cache profile name (defaults to `<kind>-<version>`).
         #[arg(long)]
         name: Option<String>,
@@ -2308,10 +2344,12 @@ impl From<CliCommand> for Command {
             CliCommand::Cache { action } => match action {
                 CacheArgs::Install {
                     file,
+                    bundle,
                     name,
                     confirm,
                 } => Command::CacheInstall {
                     file,
+                    bundle,
                     name,
                     confirm,
                 },
@@ -2371,6 +2409,8 @@ impl From<CliCommand> for Command {
                     host,
                     variant,
                     engine,
+                    cache,
+                    no_cache,
                     name,
                     activate,
                 } => Command::BundlePlan {
@@ -2378,6 +2418,8 @@ impl From<CliCommand> for Command {
                     host,
                     variant,
                     engine,
+                    cache,
+                    no_cache,
                     name,
                     activate,
                 },
@@ -2386,6 +2428,8 @@ impl From<CliCommand> for Command {
                     variant,
                     host,
                     engine,
+                    cache,
+                    no_cache,
                     confirm,
                     name,
                     activate,
@@ -2395,13 +2439,23 @@ impl From<CliCommand> for Command {
                     variant,
                     host,
                     engine,
+                    cache,
+                    no_cache,
                     confirm,
                     name,
                     activate,
                     wait,
                 },
                 BundleArgs::Remove { bundle_id } => Command::BundleRemove { bundle_id },
-                BundleArgs::Pack { path, check } => Command::BundlePack { path, check },
+                BundleArgs::Pack {
+                    path,
+                    check,
+                    cache_spec,
+                } => Command::BundlePack {
+                    path,
+                    check,
+                    cache_spec,
+                },
                 BundleArgs::Setup {
                     selector,
                     reference,

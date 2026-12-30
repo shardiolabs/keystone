@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use keystone_agent::bundles::{
-    pack_local_bundle, read_local_bundle, read_local_bundle_at_subpath, scan_local_registry_at,
-    summarize_scanned_bundle, StagedBundle,
+    pack_local_bundle_with_cache_spec, read_local_bundle, read_local_bundle_at_subpath,
+    scan_local_registry_at, summarize_scanned_bundle, StagedBundle,
 };
 use keystone_config::bundle::{
     parse_bundle_selector, validate_bundle_id, validate_git_ref, validate_git_url,
@@ -447,8 +447,14 @@ pub async fn execute(
     state_dir: &Path,
 ) -> Result<Value, StructuredError> {
     // Pure local authoring command: requires no running Keystone role.
-    if let Command::BundlePack { path, check } = command {
-        let packed = pack_local_bundle(path, *check).map_err(from_bundle_err)?;
+    if let Command::BundlePack {
+        path,
+        check,
+        cache_spec,
+    } = command
+    {
+        let packed = pack_local_bundle_with_cache_spec(path, *check, cache_spec.as_deref())
+            .map_err(from_bundle_err)?;
         let variants: Vec<Value> = packed
             .verified
             .lock
@@ -466,10 +472,12 @@ pub async fn execute(
             .collect();
         return Ok(json!({
             "bundle_id": packed.verified.manifest.id,
+            "schema_version": packed.verified.manifest.schema_version,
             "publisher_claim": packed.verified.manifest.publisher,
             "bundle_digest": packed.verified.lock.bundle_digest,
             "manifest_sha256": packed.verified.lock.manifest_sha256,
             "content_manifest_sha256": packed.verified.lock.content_manifest_sha256,
+            "cache_spec": packed.verified.lock.cache_spec,
             "files": packed.file_count,
             "total_bytes": packed.total_bytes,
             "written": packed.content_manifest_written,
@@ -668,29 +676,38 @@ pub async fn execute(
             host,
             variant,
             engine,
+            cache,
+            no_cache,
             name,
             activate,
         } => {
             validate_bundle_id(bundle_id).map_err(from_bundle_err)?;
             let seg = encode_segment(bundle_id);
-            api.request(
-                Method::POST,
-                &format!("/bundles/{seg}/plan"),
-                Some(json!({
-                    "host": host.as_deref().unwrap_or("standalone"),
-                    "variant": variant,
-                    "engine": engine,
-                    "deployment_name": name,
-                    "activate": activate,
-                })),
-            )
-            .await
+            let mut body = json!({
+                "host": host.as_deref().unwrap_or("standalone"),
+                "variant": variant,
+                "engine": engine,
+                "deployment_name": name,
+                "activate": activate,
+            });
+            // Omit optional cache keys when unset for wire compatibility with
+            // older `deny_unknown_fields` management servers.
+            if let Some(c) = cache {
+                body["cache"] = json!(c);
+            }
+            if *no_cache {
+                body["no_cache"] = json!(true);
+            }
+            api.request(Method::POST, &format!("/bundles/{seg}/plan"), Some(body))
+                .await
         }
         Command::BundleDeploy {
             bundle_id,
             variant,
             host,
             engine,
+            cache,
+            no_cache,
             confirm,
             name,
             activate,
@@ -710,19 +727,22 @@ pub async fn execute(
                 )
             })?;
             let seg = encode_segment(bundle_id);
+            let mut body = json!({
+                "variant": variant,
+                "host": host.as_deref().unwrap_or("standalone"),
+                "engine": engine,
+                "confirm": digest.as_ref(),
+                "deployment_name": name,
+                "activate": activate,
+            });
+            if let Some(c) = cache {
+                body["cache"] = json!(c);
+            }
+            if *no_cache {
+                body["no_cache"] = json!(true);
+            }
             let mut result = api
-                .request(
-                    Method::POST,
-                    &format!("/bundles/{seg}/deploy"),
-                    Some(json!({
-                        "variant": variant,
-                        "host": host.as_deref().unwrap_or("standalone"),
-                        "engine": engine,
-                        "confirm": digest.as_ref(),
-                        "deployment_name": name,
-                        "activate": activate,
-                    })),
-                )
+                .request(Method::POST, &format!("/bundles/{seg}/deploy"), Some(body))
                 .await?;
             if *wait {
                 if let (Some(dep_id), Some(op_id)) = (
@@ -1033,7 +1053,35 @@ pub fn render(command: &Command, value: &Value) -> String {
                         terminal_text(p["engine_match"]["status"].as_str().unwrap_or("-")),
                         terminal_text(p["engine_match"]["provenance"].as_str().unwrap_or("-"))
                     ),
-                )
+                );
+            if let Some(cm) = p.get("cache_match").and_then(Value::as_object) {
+                let status = cm
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("not_applicable");
+                if status != "not_applicable" {
+                    let prov = cm.get("provenance").and_then(Value::as_str).unwrap_or("-");
+                    let prof = cm
+                        .get("profile")
+                        .and_then(Value::as_str)
+                        .map(|n| format!(" [{}]", terminal_text(n)))
+                        .unwrap_or_default();
+                    let unbound = if cm.get("bound").and_then(Value::as_bool) == Some(false) {
+                        " (unbound; pass --cache NAME to enable)"
+                    } else {
+                        ""
+                    };
+                    d = d.row(
+                        "Cache match",
+                        format!(
+                            "{}{prof} (provenance: {}){unbound}",
+                            terminal_text(status),
+                            terminal_text(prov)
+                        ),
+                    );
+                }
+            }
+            d = d
                 .row(
                     "Fit",
                     format!(
@@ -1058,11 +1106,15 @@ pub fn render(command: &Command, value: &Value) -> String {
             if let Some(disc) = p["install_handoff"]["disclosure"].as_str() {
                 d = d.row("Install notice", terminal_text(disc).into_owned());
             }
+            if let Some(disc) = p["cache_install_handoff"]["disclosure"].as_str() {
+                d = d.row("Cache notice", terminal_text(disc).into_owned());
+            }
             if let Some(steps) = p["next_steps"]["steps"].as_array() {
                 for step in steps {
                     let label = match step["step"].as_str().unwrap_or("step") {
                         "install" => "Step 1 (install)",
                         "register_and_approve" => "Step 2 (register)",
+                        "cache_install" => "Step (cache)",
                         "deploy" => "Step 3 (deploy)",
                         _ => "Step",
                     };
@@ -1072,24 +1124,30 @@ pub fn render(command: &Command, value: &Value) -> String {
             }
             d.render()
         }
-        Command::BundleDeploy { .. } => Detail::new("Deployment created from bundle")
-            .row(
-                "Bundle",
-                terminal_text(value["bundle_id"].as_str().unwrap_or("-")).into_owned(),
-            )
-            .row(
-                "Variant",
-                terminal_text(value["variant"].as_str().unwrap_or("-")).into_owned(),
-            )
-            .row(
-                "Host",
-                terminal_text(value["host"].as_str().unwrap_or("-")).into_owned(),
-            )
-            .row(
-                "Engine",
-                terminal_text(value["engine"].as_str().unwrap_or("-")).into_owned(),
-            )
-            .row(
+        Command::BundleDeploy { .. } => {
+            let mut d = Detail::new("Deployment created from bundle")
+                .row(
+                    "Bundle",
+                    terminal_text(value["bundle_id"].as_str().unwrap_or("-")).into_owned(),
+                )
+                .row(
+                    "Variant",
+                    terminal_text(value["variant"].as_str().unwrap_or("-")).into_owned(),
+                )
+                .row(
+                    "Host",
+                    terminal_text(value["host"].as_str().unwrap_or("-")).into_owned(),
+                )
+                .row(
+                    "Engine",
+                    terminal_text(value["engine"].as_str().unwrap_or("-")).into_owned(),
+                );
+            if let Some(cache) = value["cache"].as_str() {
+                d = d.row("Cache", terminal_text(cache).into_owned());
+            } else if value["no_cache"].as_bool() == Some(true) {
+                d = d.row("Cache", "disabled (--no-cache)");
+            }
+            d.row(
                 "Deployment ID",
                 terminal_text(value["deployment_id"].as_str().unwrap_or("-")).into_owned(),
             )
@@ -1098,7 +1156,8 @@ pub fn render(command: &Command, value: &Value) -> String {
                 value["revision"].as_i64().unwrap_or(0).to_string(),
             )
             .row("Activated", render_activated_state(value))
-            .render(),
+            .render()
+        }
         Command::BundleRemove { .. } => Detail::new("Imported bundle removed")
             .row(
                 "Bundle",
@@ -1135,6 +1194,20 @@ pub fn render(command: &Command, value: &Value) -> String {
                     value["total_bytes"].as_u64().unwrap_or(0)
                 ),
             );
+            if let Some(cs) = value.get("cache_spec").and_then(Value::as_object) {
+                let path = cs.get("path").and_then(Value::as_str).unwrap_or("-");
+                let kind = cs.get("kind").and_then(Value::as_str).unwrap_or("-");
+                let ver = cs.get("version").and_then(Value::as_str).unwrap_or("-");
+                d = d.row(
+                    "Cache spec",
+                    format!(
+                        "{} ({} {})",
+                        terminal_text(path),
+                        terminal_text(kind),
+                        terminal_text(ver)
+                    ),
+                );
+            }
             let mismatches: Vec<String> = value["variants"]
                 .as_array()
                 .into_iter()

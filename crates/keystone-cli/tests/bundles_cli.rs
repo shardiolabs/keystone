@@ -96,10 +96,57 @@ fn registry_bundle_and_engine_install_bundle_grammar() {
             host: Some("gpu-box".into()),
             variant: Some("x86-discrete".into()),
             engine: Some("vllm-035".into()),
+            cache: None,
+            no_cache: false,
             name: None,
             activate: true,
         }
     );
+    assert_eq!(
+        parse([
+            "keystone",
+            "bundle",
+            "plan",
+            "example/small",
+            "--cache",
+            "skv-080",
+        ])
+        .unwrap(),
+        Command::BundlePlan {
+            bundle_id: "example/small".into(),
+            host: None,
+            variant: None,
+            engine: None,
+            cache: Some("skv-080".into()),
+            no_cache: false,
+            name: None,
+            activate: false,
+        }
+    );
+    assert_eq!(
+        parse(["keystone", "bundle", "plan", "example/small", "--no-cache"]).unwrap(),
+        Command::BundlePlan {
+            bundle_id: "example/small".into(),
+            host: None,
+            variant: None,
+            engine: None,
+            cache: None,
+            no_cache: true,
+            name: None,
+            activate: false,
+        }
+    );
+    // --cache and --no-cache are mutually exclusive on both plan and deploy.
+    assert!(parse([
+        "keystone",
+        "bundle",
+        "plan",
+        "example/small",
+        "--cache",
+        "skv-080",
+        "--no-cache",
+    ])
+    .is_err());
     assert_eq!(
         parse([
             "keystone",
@@ -123,12 +170,30 @@ fn registry_bundle_and_engine_install_bundle_grammar() {
             variant: "x86-discrete".into(),
             host: Some("gpu-box".into()),
             engine: "vllm-035".into(),
+            cache: None,
+            no_cache: false,
             confirm: "sha256:0123".into(),
             name: None,
             activate: true,
             wait: true,
         }
     );
+    assert!(parse([
+        "keystone",
+        "bundle",
+        "deploy",
+        "example/small",
+        "--variant",
+        "x86-discrete",
+        "--engine",
+        "vllm-035",
+        "--cache",
+        "skv-080",
+        "--no-cache",
+        "--confirm",
+        "sha256:0123",
+    ])
+    .is_err());
     // --wait without --activate is refused by clap.
     assert!(parse([
         "keystone",
@@ -256,6 +321,8 @@ fn bundle_and_registry_views_escape_hostile_controls_and_show_unsigned_and_colli
             host: Some("lab".into()),
             variant: None,
             engine: None,
+            cache: None,
+            no_cache: false,
             name: None,
             activate: false,
         },
@@ -419,6 +486,23 @@ fn deploy_url_stdin_and_bundle_pack_setup_grammar() {
         Command::BundlePack {
             path: std::path::PathBuf::from("./my-recipe"),
             check: true,
+            cache_spec: None,
+        }
+    );
+    assert_eq!(
+        parse([
+            "keystone",
+            "bundle",
+            "pack",
+            "./my-recipe",
+            "--cache-spec",
+            "cache.yaml",
+        ])
+        .unwrap(),
+        Command::BundlePack {
+            path: std::path::PathBuf::from("./my-recipe"),
+            check: false,
+            cache_spec: Some("cache.yaml".into()),
         }
     );
     assert_eq!(
@@ -483,6 +567,7 @@ async fn bundle_pack_generates_and_checks_content_manifest_locally() {
         &Command::BundlePack {
             path: dir.clone(),
             check: true,
+            cache_spec: None,
         },
         None,
         tmp.path(),
@@ -496,6 +581,7 @@ async fn bundle_pack_generates_and_checks_content_manifest_locally() {
         &Command::BundlePack {
             path: dir.clone(),
             check: false,
+            cache_spec: None,
         },
         None,
         tmp.path(),
@@ -512,6 +598,7 @@ async fn bundle_pack_generates_and_checks_content_manifest_locally() {
         &Command::BundlePack {
             path: dir.clone(),
             check: true,
+            cache_spec: None,
         },
         None,
         tmp.path(),
@@ -527,6 +614,7 @@ async fn bundle_pack_generates_and_checks_content_manifest_locally() {
         &Command::BundlePack {
             path: dir.clone(),
             check: true,
+            cache_spec: None,
         },
         None,
         tmp.path(),
@@ -534,4 +622,145 @@ async fn bundle_pack_generates_and_checks_content_manifest_locally() {
     .await
     .unwrap_err();
     assert_eq!(drift.code, "bundle_content_mismatch");
+}
+
+#[tokio::test]
+async fn bundle_pack_with_cache_spec_upgrades_to_v2_and_validates() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("cached-bundle");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("engine.yaml"),
+        "schema_version: 1\nkind: engine_install\nengine: llamacpp\n\
+         platform: {os: linux, arch: x86_64}\n\
+         source:\n  git: https://github.com/ggml-org/llama.cpp.git\n  commit: \"0123456789abcdef0123456789abcdef01234567\"\n\
+         build:\n  backend: cmake\n  limits: {memory: 12GiB, swap: 0GiB, cpus: 2, timeout: 60m, disk: 30GiB}\n\
+         \x20\x20tools: [{name: cmake, version: \"3.28.3\"}]\n  cmake: {build_type: Release, cuda: true}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("deployment.yaml"),
+        "schema_version: 1\nkind: deployment\nname: demo-cached\nengine: vllm\n\
+         model:\n  source:\n    type: huggingface\n    repo: org/demo\n    revision: 0123456789abcdef0123456789abcdef01234567\n\
+         cache:\n  mode: on\n  kind: shardiokv\n  pool_mib: 512\n",
+    )
+    .unwrap();
+    let sha = "a".repeat(64);
+    std::fs::write(
+        dir.join("cache.yaml"),
+        format!(
+            "schema_version: 1\nkind: cache_spec\ncache: shardiokv\nversion: \"0.8.0\"\n\
+             platform: {{os: linux, arch: x86_64}}\nattachment_mode: connector\n\
+             supported_engines: [vllm]\nsupported_apis: [chat]\nsupports_memory_only_zdr: true\n\
+             daemon_archive:\n  url: https://downloads.example.invalid/shardiokv-0.8.0.tar.gz\n  sha256: \"{sha}\"\n  bytes: 1024\n\
+             connector_artifact:\n  url: https://downloads.example.invalid/shardiokv-0.8.0-py3-none-any.whl\n  sha256: \"{sha}\"\n  bytes: 512\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("bundle.yaml"),
+        "schema_version: 1\nkind: bundle\nid: example/demo-cached\npublisher: example\n\
+         description: Cached pack test\nlicense: {bundle: Apache-2.0, model: Apache-2.0, notices: []}\n\
+         content_manifest: content.json\nengine: {spec: engine.yaml}\n\
+         variants:\n  - id: linux-x86_64\n    hardware: {os: linux, arch: x86_64}\n\
+         \x20\x20\x20\x20deployment: deployment.yaml\n    management: managed\n",
+    )
+    .unwrap();
+
+    // --check with --cache-spec fails before bundle.yaml is upgraded to v2.
+    let err = bundles::execute(
+        &Command::BundlePack {
+            path: dir.clone(),
+            check: true,
+            cache_spec: Some("cache.yaml".into()),
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "invalid_bundle");
+
+    // Packing with --cache-spec upgrades bundle.yaml to schema_version: 2 and writes content.json.
+    let packed = bundles::execute(
+        &Command::BundlePack {
+            path: dir.clone(),
+            check: false,
+            cache_spec: Some("cache.yaml".into()),
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(packed["schema_version"], 2);
+    assert_eq!(packed["cache_spec"]["path"], "cache.yaml");
+    assert_eq!(packed["cache_spec"]["kind"], "shardiokv");
+    assert_eq!(packed["cache_spec"]["version"], "0.8.0");
+    assert_eq!(packed["cache_spec"]["supports_memory_only_zdr"], true);
+
+    // Subsequent --check with --cache-spec succeeds.
+    let checked = bundles::execute(
+        &Command::BundlePack {
+            path: dir.clone(),
+            check: true,
+            cache_spec: Some("cache.yaml".into()),
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(checked["bundle_digest"], packed["bundle_digest"]);
+
+    // Leftover `.bundle.yaml.tmp.*` from an interrupted pack is ignored and never
+    // published into `content.json`.
+    std::fs::write(dir.join(".bundle.yaml.tmp.01TEST"), "stale").unwrap();
+    let repacked = bundles::execute(
+        &Command::BundlePack {
+            path: dir.clone(),
+            check: false,
+            cache_spec: Some("cache.yaml".into()),
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repacked["bundle_digest"], packed["bundle_digest"]);
+    let content_text = std::fs::read_to_string(dir.join("content.json")).unwrap();
+    assert!(!content_text.contains(".bundle.yaml.tmp."));
+
+    // Symlinked `content.json` must fail BEFORE mutating `bundle.yaml`.
+    let sym_dir = tmp.path().join("sym-bundle");
+    std::fs::create_dir_all(&sym_dir).unwrap();
+    let orig_manifest = "schema_version: 1\nkind: bundle\nid: example/sym\npublisher: example\n\
+         description: Sym test\nlicense: {bundle: Apache-2.0, model: Apache-2.0, notices: []}\n\
+         content_manifest: content.json\nengine: {spec: engine.yaml}\n\
+         variants:\n  - id: linux-x86_64\n    hardware: {os: linux, arch: x86_64}\n\
+         \x20\x20\x20\x20deployment: deployment.yaml\n    management: managed\n";
+    std::fs::write(sym_dir.join("bundle.yaml"), orig_manifest).unwrap();
+    std::fs::copy(dir.join("engine.yaml"), sym_dir.join("engine.yaml")).unwrap();
+    std::fs::copy(dir.join("deployment.yaml"), sym_dir.join("deployment.yaml")).unwrap();
+    std::fs::copy(dir.join("cache.yaml"), sym_dir.join("cache.yaml")).unwrap();
+    let outside = tmp.path().join("outside.json");
+    std::fs::write(&outside, "[]\n").unwrap();
+    std::os::unix::fs::symlink(&outside, sym_dir.join("content.json")).unwrap();
+    let err = bundles::execute(
+        &Command::BundlePack {
+            path: sym_dir.clone(),
+            check: false,
+            cache_spec: Some("cache.yaml".into()),
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "bundle_symlink_refused");
+    assert_eq!(
+        std::fs::read_to_string(sym_dir.join("bundle.yaml")).unwrap(),
+        orig_manifest,
+        "bundle.yaml must remain untouched when content.json staging fails"
+    );
 }
