@@ -34,8 +34,11 @@ binary against the published `shardiokv v0.8.0` GitHub Release assets:
 
 # Release note: Fixes
 
-- **`keystone cache install` now works with GitHub Release redirects and
-  multi-engine `shardiokv` wheels.** Artifact-only cache installs follow up to
-  5 per-hop DNS-pinned, SSRF-screened HTTPS redirects, strip `.dist-info/`
-  metadata including `entry_points.txt`, and extract only `shardiokv_vllm` and
-  `shardiokv_sglang` from the official `shardiokv` wheel.
+- **`keystone cache install` and `cache add` now work with GitHub Release
+  redirects, unified `bin/shardiokv` tarballs, and multi-engine `shardiokv`
+  wheels.** Artifact-only cache installs follow up to 5 per-hop DNS-pinned,
+  SSRF-screened HTTPS redirects within a shared deadline, prefer `bin/shardiokv`
+  over the `bin/shardiokv-daemon` wrapper (also updating the `cache add`
+  default), strip `.dist-info/` metadata including `entry_points.txt`, and
+  extract only `shardiokv_vllm` and `shardiokv_sglang` from the official
+  `shardiokv` wheel.

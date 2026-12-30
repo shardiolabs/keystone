@@ -69,7 +69,7 @@ impl HttpInputs {
         &self,
         origin: &str,
         allow_query: bool,
-        remaining_timeout: Duration,
+        deadline: std::time::Instant,
     ) -> Result<(reqwest::Client, String)> {
         use keystone_config::engine_install::{
             remote_origin_allowed_for_mirrors, validate_origin_address_for_mirrors,
@@ -97,8 +97,13 @@ impl HttpInputs {
             .host_str()
             .ok_or_else(|| Error::refuse("download_origin_refused"))?;
         let hostname = host.trim_start_matches('[').trim_end_matches(']');
+        let dns_timeout = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| Error::refuse("download_failed"))?
+            .min(Duration::from_secs(20));
         let addresses: Vec<_> = tokio::time::timeout(
-            Duration::from_secs(20),
+            dns_timeout,
             tokio::net::lookup_host((hostname, url.port_or_known_default().unwrap_or(443))),
         )
         .await
@@ -115,6 +120,10 @@ impl HttpInputs {
                 &self.mirror_origins,
             )?;
         }
+        let remaining_timeout = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| Error::refuse("download_failed"))?;
         // ADR 0044 §2: pin exactly the checked DNS results; no rebinding lookup
         // or redirect may move the request to an unconfirmed private endpoint.
         let client = reqwest::Client::builder()
@@ -147,11 +156,7 @@ impl InputProvider for HttpInputs {
         let mut current = origin.to_owned();
         let mut hops = 0usize;
         let mut response = loop {
-            let remaining = deadline
-                .checked_duration_since(std::time::Instant::now())
-                .filter(|d| !d.is_zero())
-                .ok_or_else(|| Error::refuse("download_failed"))?;
-            let (client, checked_origin) = self.client(&current, hops > 0, remaining).await?;
+            let (client, checked_origin) = self.client(&current, hops > 0, deadline).await?;
             let resp = client
                 .get(&checked_origin)
                 .send()
@@ -430,25 +435,39 @@ mod tests {
     #[tokio::test] // T57: deny private endpoints before any network I/O.
     async fn default_transport_refuses_private_and_loopback_origins() {
         let inputs = HttpInputs::new().unwrap();
-        let timeout = Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         for origin in [
             "https://127.0.0.1/private",
             "https://[::1]/private",
             "https://169.254.169.254/private",
             "https://10.0.0.1/private",
         ] {
-            assert!(inputs.client(origin, false, timeout).await.is_err());
-            assert!(inputs.client(origin, true, timeout).await.is_err());
+            assert!(inputs.client(origin, false, deadline).await.is_err());
+            assert!(inputs.client(origin, true, deadline).await.is_err());
         }
-        // Hop 0 still rejects query strings and fragments before any DNS lookup.
-        assert!(inputs
-            .client("https://example.org/a.tar.gz?sig=1", false, timeout)
+        // Hop 0 rejects query strings and fragments before any DNS lookup;
+        // redirect hops (`allow_query = true`) still reject fragments before DNS.
+        let q_err = inputs
+            .client("https://example.org/a.tar.gz?sig=1", false, deadline)
             .await
-            .is_err());
-        assert!(inputs
-            .client("https://example.org/a.tar.gz#frag", true, timeout)
+            .unwrap_err();
+        assert!(q_err.to_string().contains("query"), "unexpected: {q_err}");
+        let f0_err = inputs
+            .client("https://example.org/a.tar.gz#frag", false, deadline)
             .await
-            .is_err());
+            .unwrap_err();
+        assert!(
+            f0_err.to_string().contains("fragment"),
+            "unexpected: {f0_err}"
+        );
+        let f1_err = inputs
+            .client("https://example.org/a.tar.gz#frag", true, deadline)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&f1_err, Error::Refused(code) if code == "download_origin_refused"),
+            "unexpected: {f1_err}"
+        );
     }
 
     #[test]

@@ -1910,6 +1910,11 @@ mod tests {
         let installed = install_cache_with_provider(&spec, &state, "skv-real-whl", &MapInputs(map))
             .await
             .unwrap();
+        assert_eq!(
+            installed.daemon_bin.file_name().and_then(|s| s.to_str()),
+            Some("shardiokv")
+        );
+        assert!(!installed.prefix.join("bin/shardiokv-daemon").exists());
         let conn = installed.connector_dir.unwrap();
         assert!(conn.join("shardiokv_vllm/__init__.py").is_file());
         assert!(conn.join("shardiokv_sglang/__init__.py").is_file());
