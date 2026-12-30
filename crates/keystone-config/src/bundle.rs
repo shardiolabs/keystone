@@ -18,6 +18,7 @@ use crate::engine_install::{self, EngineInstall, StrictLock};
 use crate::engine_policy::{self, Engine as PolicyEngine, Sensitivity};
 
 pub const BUNDLE_SCHEMA_VERSION: u32 = 1;
+pub const BUNDLE_SCHEMA_VERSION_V2: u32 = 2;
 pub const BUNDLE_LOCK_SCHEMA_VERSION: u32 = 1;
 pub const BUNDLE_MANIFEST_MAX_BYTES: u64 = 256 * 1024;
 pub const DEPLOYMENT_MAX_BYTES: u64 = 1024 * 1024;
@@ -519,6 +520,14 @@ pub struct BundleEvidenceRef {
     pub measurements: Vec<String>,
 }
 
+/// ADR 0060 §4: optional top-level `cache: { spec: cache.yaml }` reference
+/// (Bundle `schema_version: 2`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BundleCacheRef {
+    pub spec: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BundleManifest {
@@ -533,6 +542,8 @@ pub struct BundleManifest {
     pub content_manifest: String,
     #[serde(default)]
     pub engine: Option<BundleEngineRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<BundleCacheRef>,
     pub variants: Vec<BundleVariant>,
     #[serde(default)]
     pub approvals_requested: ApprovalsRequested,
@@ -733,6 +744,19 @@ pub struct VerifiedEvidenceSummary {
     pub disclaimer: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LockedCacheSpec {
+    pub path: String,
+    pub sha256: String,
+    pub spec_digest: String,
+    pub kind: crate::cache::CacheBackend,
+    pub version: String,
+    pub arch: String,
+    pub attachment_mode: crate::cache::CacheAttachmentMode,
+    pub supports_memory_only_zdr: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BundleLock {
@@ -746,6 +770,8 @@ pub struct BundleLock {
     pub content_manifest_sha256: String,
     pub bundle_digest: String,
     pub engine_specs: BTreeMap<String, LockedEngineSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_spec: Option<LockedCacheSpec>,
     pub variants: Vec<LockedVariant>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<VerifiedEvidenceSummary>,
@@ -775,10 +801,20 @@ pub fn parse_manifest(text: &str) -> Result<BundleManifest> {
 }
 
 fn validate_manifest(manifest: &BundleManifest) -> Result<()> {
-    if manifest.schema_version != BUNDLE_SCHEMA_VERSION || manifest.kind != "bundle" {
+    if !matches!(
+        manifest.schema_version,
+        BUNDLE_SCHEMA_VERSION | BUNDLE_SCHEMA_VERSION_V2
+    ) || manifest.kind != "bundle"
+    {
         return refuse(
             "invalid_bundle",
-            "expected kind: bundle and schema_version: 1",
+            "expected kind: bundle and schema_version: 1 or 2",
+        );
+    }
+    if manifest.cache.is_some() && manifest.schema_version < BUNDLE_SCHEMA_VERSION_V2 {
+        return refuse(
+            "invalid_bundle",
+            "top-level `cache` requires bundle schema_version: 2",
         );
     }
     validate_bundle_id(&manifest.id)?;
@@ -809,6 +845,9 @@ fn validate_manifest(manifest: &BundleManifest) -> Result<()> {
     }
     if let Some(engine) = &manifest.engine {
         validate_payload_member_path(&engine.spec)?;
+    }
+    if let Some(cache) = &manifest.cache {
+        validate_payload_member_path(&cache.spec)?;
     }
     if manifest.variants.is_empty() || manifest.variants.len() > MAX_VARIANTS {
         return refuse(
@@ -936,7 +975,7 @@ fn validate_manifest(manifest: &BundleManifest) -> Result<()> {
     Ok(())
 }
 
-fn validate_payload_member_path(path: &str) -> Result<()> {
+pub fn validate_payload_member_path(path: &str) -> Result<()> {
     validate_payload_path(path)?;
     if path.eq_ignore_ascii_case("bundle.yaml")
         || path.eq_ignore_ascii_case("content.json")
@@ -1145,6 +1184,16 @@ pub fn verify_bundle_payload(
         engine_specs.insert(spec_path.to_owned(), locked);
     }
 
+    // ADR 0060 §4: verify optional top-level `cache.yaml` (Bundle schema_version 2).
+    let cache_spec = match &manifest.cache {
+        Some(cache_ref) => Some(verify_embedded_cache_spec(
+            &cache_ref.spec,
+            payload_files,
+            &entry_by_path,
+        )?),
+        None => None,
+    };
+
     // Verify each variant's deployment YAML, portable constraints, and approval derivation.
     let mut variant_deployments: BTreeMap<String, Value> = BTreeMap::new();
     let mut locked_variants = Vec::with_capacity(manifest.variants.len());
@@ -1266,6 +1315,7 @@ pub fn verify_bundle_payload(
         content_manifest_sha256,
         bundle_digest,
         engine_specs,
+        cache_spec,
         variants: locked_variants,
         evidence,
     };
@@ -1300,6 +1350,49 @@ fn resolve_relative_to(base_file: &str, relative: &str) -> Result<String> {
     };
     validate_payload_member_path(&joined)?;
     Ok(joined)
+}
+
+fn verify_embedded_cache_spec(
+    spec_path: &str,
+    payload_files: &BTreeMap<String, Vec<u8>>,
+    entries: &BTreeMap<&str, &ContentEntry>,
+) -> Result<LockedCacheSpec> {
+    let spec_entry = require_listed(entries, spec_path, "cache spec")?;
+    let spec_bytes = &payload_files[spec_path];
+    if spec_bytes.len() as u64 > BUNDLE_MANIFEST_MAX_BYTES {
+        return refuse(
+            "invalid_bundle_cache_spec",
+            format!("cache spec {spec_path} exceeds {BUNDLE_MANIFEST_MAX_BYTES} byte limit"),
+        );
+    }
+    let spec_text = std::str::from_utf8(spec_bytes).map_err(|_| {
+        BundleError::new(
+            "invalid_bundle_cache_spec",
+            format!("cache spec {spec_path} must be valid UTF-8"),
+        )
+    })?;
+    let spec = crate::cache::parse_cache_spec(spec_text).map_err(|e| {
+        BundleError::new(
+            "invalid_bundle_cache_spec",
+            format!("cache spec {spec_path}: {}: {}", e.path, e.detail),
+        )
+    })?;
+    let spec_digest = spec.spec_digest().map_err(|e| {
+        BundleError::new(
+            "invalid_bundle_cache_spec",
+            format!("cache spec {spec_path}: {}", e.detail),
+        )
+    })?;
+    Ok(LockedCacheSpec {
+        path: spec_path.to_owned(),
+        sha256: spec_entry.sha256.clone(),
+        spec_digest,
+        kind: spec.cache,
+        version: spec.version,
+        arch: spec.platform.arch,
+        attachment_mode: spec.attachment_mode,
+        supports_memory_only_zdr: spec.supports_memory_only_zdr,
+    })
 }
 
 fn verify_embedded_engine_spec(
@@ -2169,6 +2262,43 @@ that user's files and Keystone's own credentials. Source: {source_summary}. Trus
     )
 }
 
+/// ADR 0060 §4 gate: plain-words disclosure for bundle-sourced artifact-only cache installs.
+pub fn bundle_cache_install_disclosure(bundle_id: &str, source_summary: &str) -> String {
+    format!(
+        "Artifact-only cache install from bundle {bundle_id} downloads SHA-256-verified binaries \
+and pure-Python connector files without running build scripts. Source: {source_summary}. Trust status: unsigned."
+    )
+}
+
+/// Domain-separated confirmation digest for `keystone cache install --bundle`
+/// (ADR 0060 §4): binds bundle identity, snapshot digest, source provenance,
+/// cache spec identity, profile name, and local host preview digest.
+#[allow(clippy::too_many_arguments)]
+pub fn bundle_cache_install_confirmation_digest(
+    bundle_id: &str,
+    bundle_digest: &str,
+    source_summary: &str,
+    cache_kind: &str,
+    cache_version: &str,
+    cache_spec_digest: &str,
+    profile_name: &str,
+    host_plan_digest: &str,
+) -> String {
+    let payload = serde_json::json!({
+        "domain": "keystone-bundle-cache-install-v1",
+        "bundle_id": bundle_id,
+        "bundle_digest": bundle_digest,
+        "source_summary": source_summary,
+        "cache_kind": cache_kind,
+        "cache_version": cache_version,
+        "cache_spec_digest": cache_spec_digest,
+        "profile_name": profile_name,
+        "host_plan_digest": host_plan_digest,
+    });
+    let bytes = serde_json::to_vec(&payload).expect("canonical JSON serialization");
+    sha256_prefixed(&bytes)
+}
+
 /// ADR 0044 §3 gate: typed confirmation phrase for bundle-sourced installs MUST
 /// bind more than the engine's name alone.
 pub fn bundle_install_confirm_phrase(engine: &str, bundle_id: &str) -> String {
@@ -2261,6 +2391,124 @@ pub fn bundle_plan_digest(
     sha256_prefixed(&bytes)
 }
 
+/// Domain-separated v2 read-only plan digest for `keystone bundle plan`
+/// (ADR 0060 §4): additionally binds `(cache_profile, cache_revision,
+/// cache_build_fingerprint, no_cache)` so swapping or reinstalling a cache
+/// profile invalidates stale plans.
+#[allow(clippy::too_many_arguments)]
+pub fn bundle_plan_digest_v2(
+    bundle_id: &str,
+    bundle_digest: &str,
+    variant_id: &str,
+    host_id: &str,
+    engine_profile: Option<&str>,
+    policy_revision: &str,
+    cache_profile: Option<&str>,
+    cache_revision: Option<i64>,
+    cache_build_fingerprint: Option<&str>,
+    no_cache: bool,
+) -> String {
+    let payload = serde_json::json!({
+        "domain": "keystone-bundle-plan-v2",
+        "bundle_id": bundle_id,
+        "bundle_digest": bundle_digest,
+        "variant_id": variant_id,
+        "host_id": host_id,
+        "engine_profile": engine_profile,
+        "policy_revision": policy_revision,
+        "cache_profile": cache_profile,
+        "cache_revision": cache_revision,
+        "cache_build_fingerprint": cache_build_fingerprint,
+        "no_cache": no_cache,
+    });
+    let bytes = serde_json::to_vec(&payload).expect("canonical JSON serialization");
+    sha256_prefixed(&bytes)
+}
+
+/// Domain-separated v2 confirmation digest for `keystone bundle deploy`
+/// (ADR 0060 §4): binds `(cache_profile, cache_revision, cache_build_fingerprint,
+/// no_cache)` alongside all v1 fields so cache upgrades or swaps trigger
+/// `confirmation_stale`.
+#[allow(clippy::too_many_arguments)]
+pub fn bundle_deploy_confirmation_digest_v2(
+    bundle_id: &str,
+    bundle_digest: &str,
+    variant_id: &str,
+    host_id: &str,
+    engine_profile: &str,
+    profile_revision: Option<i64>,
+    profile_fingerprint_digest: Option<&str>,
+    deployment_name: Option<&str>,
+    activate: bool,
+    deployment_sha256: &str,
+    policy_revision: &str,
+    license_bundle: &str,
+    license_model: &str,
+    cache_profile: Option<&str>,
+    cache_revision: Option<i64>,
+    cache_build_fingerprint: Option<&str>,
+    no_cache: bool,
+) -> String {
+    let payload = serde_json::json!({
+        "domain": "keystone-bundle-deploy-v2",
+        "bundle_id": bundle_id,
+        "bundle_digest": bundle_digest,
+        "variant_id": variant_id,
+        "host_id": host_id,
+        "engine_profile": engine_profile,
+        "profile_revision": profile_revision,
+        "profile_fingerprint_digest": profile_fingerprint_digest,
+        "deployment_name": deployment_name,
+        "activate": activate,
+        "deployment_sha256": deployment_sha256,
+        "policy_revision": policy_revision,
+        "license_bundle": license_bundle,
+        "license_model": license_model,
+        "cache_profile": cache_profile,
+        "cache_revision": cache_revision,
+        "cache_build_fingerprint": cache_build_fingerprint,
+        "no_cache": no_cache,
+    });
+    let bytes = serde_json::to_vec(&payload).expect("canonical JSON serialization");
+    sha256_prefixed(&bytes)
+}
+
+/// How `bundle plan` / `bundle deploy` binds external KV caching into a
+/// portable deployment document (ADR 0060 §4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheBinding<'a> {
+    /// Leave the deployment's cache settings untouched.
+    Unchanged,
+    /// Bind a registered cache profile (and optional pinned revision) under `cache:`.
+    Bind {
+        profile: &'a str,
+        revision: Option<i64>,
+    },
+    /// Explicitly disable external KV caching (`--no-cache`).
+    Disable,
+}
+
+/// Inspect whether a portable deployment YAML enables the generic `cache:` block
+/// (`cache.mode == "on"`), returning `Ok(Some(existing_profile))` when enabled
+/// or `Ok(None)` when disabled/absent.
+pub fn deployment_requests_cache(deployment_yaml: &str) -> Result<Option<Option<String>>> {
+    let doc = crate::parse_document(deployment_yaml).map_err(|e| {
+        BundleError::new("invalid_bundle_deployment", format!("deployment YAML: {e}"))
+    })?;
+    let Some(cache) = doc.get("cache").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if cache.get("mode").and_then(Value::as_str) == Some("on") {
+        let existing_profile = cache
+            .get("profile")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        Ok(Some(existing_profile))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Bind a portable deployment document to a chosen host and registered engine
 /// profile for `keystone bundle deploy`. Never injects approvals or host policy.
 pub fn bind_deployment_for_deploy(
@@ -2269,6 +2517,26 @@ pub fn bind_deployment_for_deploy(
     engine_profile: &str,
     profile_revision: Option<i64>,
     deployment_name_override: Option<&str>,
+) -> Result<Value> {
+    bind_deployment_for_deploy_with_cache(
+        deployment_yaml,
+        host_id,
+        engine_profile,
+        profile_revision,
+        deployment_name_override,
+        CacheBinding::Unchanged,
+    )
+}
+
+/// As [`bind_deployment_for_deploy`], additionally applying a [`CacheBinding`]
+/// (`--cache NAME` / receipt-matched cache profile or `--no-cache`).
+pub fn bind_deployment_for_deploy_with_cache(
+    deployment_yaml: &str,
+    host_id: &str,
+    engine_profile: &str,
+    profile_revision: Option<i64>,
+    deployment_name_override: Option<&str>,
+    cache_binding: CacheBinding<'_>,
 ) -> Result<Value> {
     let mut doc = crate::parse_document(deployment_yaml).map_err(|e| {
         BundleError::new("invalid_bundle_deployment", format!("deployment YAML: {e}"))
@@ -2311,6 +2579,44 @@ pub fn bind_deployment_for_deploy(
                 "hosts".to_owned(),
                 Value::Array(vec![Value::String(host_id.to_owned())]),
             );
+        }
+    }
+    // Apply decoupled cache binding without injecting approvals or host paths.
+    match cache_binding {
+        CacheBinding::Unchanged => {}
+        CacheBinding::Disable => {
+            if let Some(cache_obj) = obj.get_mut("cache").and_then(Value::as_object_mut) {
+                cache_obj.insert("mode".to_owned(), Value::String("off".to_owned()));
+                cache_obj.remove("profile");
+                cache_obj.remove("profile_revision");
+            }
+            if let Some(skv_obj) = obj.get_mut("shardiokv").and_then(Value::as_object_mut) {
+                skv_obj.insert("mode".to_owned(), Value::String("off".to_owned()));
+            }
+        }
+        CacheBinding::Bind { profile, revision } => {
+            if obj.get("shardiokv").is_some_and(|v| !v.is_null()) {
+                return refuse(
+                    "invalid_bundle_deployment",
+                    "cannot bind a registered cache profile to a deployment that declares legacy `shardiokv:`; migrate it to `cache:` or pass `--no-cache`",
+                );
+            }
+            let cache_val = obj
+                .entry("cache".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let Some(cache_obj) = cache_val.as_object_mut() else {
+                return refuse(
+                    "invalid_bundle_deployment",
+                    "`cache` must be a YAML mapping",
+                );
+            };
+            cache_obj.insert("mode".to_owned(), Value::String("on".to_owned()));
+            cache_obj.insert("profile".to_owned(), Value::String(profile.to_owned()));
+            if let Some(rev) = revision {
+                cache_obj.insert("profile_revision".to_owned(), Value::from(rev));
+            } else {
+                cache_obj.remove("profile_revision");
+            }
         }
     }
     Ok(doc)

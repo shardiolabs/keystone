@@ -452,9 +452,21 @@ fn walk_local_payload(
 /// Pure local data-only authoring operation: never runs repository code or
 /// contacts the network. When `check_only` is true, nothing is written.
 pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, BundleError> {
+    pack_local_bundle_with_cache_spec(root, check_only, None)
+}
+
+/// As [`pack_local_bundle`], additionally binding an optional top-level
+/// `cache: { spec: <rel_path> }` (upgrading `bundle.yaml` to `schema_version: 2`
+/// when `check_only` is false, or verifying it already matches when `check_only`
+/// is true).
+pub fn pack_local_bundle_with_cache_spec(
+    root: &Path,
+    check_only: bool,
+    cache_spec_rel: Option<&str>,
+) -> Result<PackedBundle, BundleError> {
     let root_dir = open_root_dir(root)?;
     let observed_head = observe_local_git_head(&root_dir);
-    let manifest_bytes = read_regular_file_at(
+    let mut manifest_bytes = read_regular_file_at(
         &root_dir,
         "bundle.yaml",
         "bundle.yaml",
@@ -482,6 +494,54 @@ pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, 
         &mut payload_files,
         &mut total_bytes,
     )?;
+
+    let mut manifest_needs_write = false;
+    if let Some(rel) = cache_spec_rel {
+        keystone_config::bundle::validate_payload_member_path(rel)?;
+        let Some(cache_bytes) = payload_files.get(rel) else {
+            return Err(BundleError::new(
+                "invalid_bundle_cache_spec",
+                format!("cache spec {rel} not found inside bundle directory"),
+            ));
+        };
+        let cache_text = std::str::from_utf8(cache_bytes).map_err(|_| {
+            BundleError::new(
+                "invalid_bundle_cache_spec",
+                format!("cache spec {rel} must be valid UTF-8"),
+            )
+        })?;
+        keystone_config::cache::parse_cache_spec(cache_text).map_err(|e| {
+            BundleError::new(
+                "invalid_bundle_cache_spec",
+                format!("cache spec {rel}: {}: {}", e.path, e.detail),
+            )
+        })?;
+        let manifest_text = std::str::from_utf8(&manifest_bytes)
+            .map_err(|_| BundleError::new("invalid_bundle", "bundle.yaml must be valid UTF-8"))?;
+        let mut manifest = keystone_config::bundle::parse_manifest(manifest_text)?;
+        let already_matches = manifest.schema_version
+            == keystone_config::bundle::BUNDLE_SCHEMA_VERSION_V2
+            && manifest.cache.as_ref().map(|c| c.spec.as_str()) == Some(rel);
+        if !already_matches {
+            if check_only {
+                return Err(BundleError::new(
+                    "invalid_bundle",
+                    format!(
+                        "bundle.yaml does not declare schema_version: 2 with cache.spec = {rel} (run `keystone bundle pack --cache-spec {rel}` without --check to update it)"
+                    ),
+                ));
+            }
+            manifest.schema_version = keystone_config::bundle::BUNDLE_SCHEMA_VERSION_V2;
+            manifest.cache = Some(keystone_config::bundle::BundleCacheRef {
+                spec: rel.to_owned(),
+            });
+            let manifest_val = serde_json::to_value(&manifest)
+                .map_err(|e| BundleError::new("invalid_bundle", e.to_string()))?;
+            let rendered = keystone_config::yaml_emit::to_block_yaml(&manifest_val);
+            manifest_bytes = rendered.into_bytes();
+            manifest_needs_write = true;
+        }
+    }
 
     let entries: Vec<ContentEntry> = payload_files
         .iter()
@@ -553,8 +613,8 @@ pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, 
         });
     }
 
-    // Verify everything BEFORE writing content.json so invalid bundles never
-    // leave a half-packed manifest behind.
+    // Verify everything BEFORE writing bundle.yaml or content.json so invalid
+    // bundles never leave a half-packed manifest behind.
     let verified =
         verify_bundle_payload(&manifest_bytes, generated_bytes, &payload_files, |digest| {
             BundleProvenance::Local {
@@ -565,9 +625,25 @@ pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, 
             }
         })?;
 
-    // Write content.json strictly through the opened root_dir descriptor
-    // (no path re-resolution, no symlink overwrite, preserve existing file mode).
-    let dest_cstr = CString::new("content.json").expect("valid C string");
+    if manifest_needs_write {
+        atomic_write_in_dir(&root_dir, "bundle.yaml", &manifest_bytes)?;
+    }
+    atomic_write_in_dir(&root_dir, "content.json", generated_bytes)?;
+    let _ = root_dir.sync_all();
+
+    Ok(PackedBundle {
+        file_count: payload_files.len(),
+        total_bytes,
+        content_manifest_written: true,
+        verified,
+    })
+}
+
+/// Write `bytes` atomically inside the already-opened directory descriptor
+/// `root_dir` without following symlinks or overwriting non-regular files,
+/// preserving any existing file's mode bits.
+fn atomic_write_in_dir(root_dir: &File, dest_name: &str, bytes: &[u8]) -> Result<(), BundleError> {
+    let dest_cstr = CString::new(dest_name).expect("valid C string");
     let mut existing_st: libc::stat = unsafe { std::mem::zeroed() };
     let preserved_mode: Option<u32> = if unsafe {
         libc::fstatat(
@@ -581,7 +657,7 @@ pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, 
         if (existing_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(BundleError::new(
                 "bundle_symlink_refused",
-                "refusing to overwrite non-regular or symlinked content.json",
+                format!("refusing to overwrite non-regular or symlinked {dest_name}"),
             ));
         }
         Some(existing_st.st_mode & 0o777)
@@ -590,13 +666,13 @@ pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, 
         if err.kind() != io::ErrorKind::NotFound {
             return Err(BundleError::new(
                 "snapshot_io_error",
-                format!("cannot stat content.json: {err}"),
+                format!("cannot stat {dest_name}: {err}"),
             ));
         }
         None
     };
 
-    let tmp_name = format!(".content.json.tmp.{}", ulid::Ulid::new());
+    let tmp_name = format!(".{dest_name}.tmp.{}", ulid::Ulid::new());
     let tmp_cstr = CString::new(tmp_name.as_str()).expect("valid C string");
     let create_mode = preserved_mode.unwrap_or(0o644);
     // SAFETY: `root_dir` is an open directory fd, `tmp_cstr` is NUL-terminated.
@@ -611,7 +687,7 @@ pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, 
     if fd < 0 {
         return Err(BundleError::new(
             "snapshot_io_error",
-            format!("stage content.json: {}", io::Error::last_os_error()),
+            format!("stage {dest_name}: {}", io::Error::last_os_error()),
         ));
     }
     // SAFETY: `fd` is a newly opened descriptor owned by this function.
@@ -626,21 +702,18 @@ pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, 
             }
             return Err(BundleError::new(
                 "snapshot_io_error",
-                format!("preserve content.json mode: {err_io}"),
+                format!("preserve {dest_name} mode: {err_io}"),
             ));
         }
     }
-    if let Err(e) = file
-        .write_all(generated_bytes)
-        .and_then(|()| file.sync_all())
-    {
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
         drop(file);
         unsafe {
             libc::unlinkat(root_dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
         }
         return Err(BundleError::new(
             "snapshot_io_error",
-            format!("write content.json: {e}"),
+            format!("write {dest_name}: {e}"),
         ));
     }
     drop(file);
@@ -660,17 +733,10 @@ pub fn pack_local_bundle(root: &Path, check_only: bool) -> Result<PackedBundle, 
         }
         return Err(BundleError::new(
             "snapshot_io_error",
-            format!("save content.json: {err_io}"),
+            format!("save {dest_name}: {err_io}"),
         ));
     }
-    let _ = root_dir.sync_all();
-
-    Ok(PackedBundle {
-        file_count: payload_files.len(),
-        total_bytes,
-        content_manifest_written: true,
-        verified,
-    })
+    Ok(())
 }
 
 /// Read, bound-check, and verify a local bundle directory under the invoking

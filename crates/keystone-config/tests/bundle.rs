@@ -503,3 +503,244 @@ fn evidence_pin_mismatch_disclosure_and_domain_separated_confirmation() {
     assert_eq!(bound["placement"]["hosts"][0], "gpu-box");
     assert!(bound.get("security").is_none());
 }
+
+#[test]
+fn bundle_v2_cache_spec_lock_v2_digests_and_cache_binding() {
+    use keystone_config::bundle::{
+        bind_deployment_for_deploy_with_cache, bundle_cache_install_confirmation_digest,
+        bundle_deploy_confirmation_digest_v2, bundle_plan_digest_v2, deployment_requests_cache,
+        parse_manifest, verify_bundle_payload, BundleLock, CacheBinding,
+    };
+
+    let sha = "a".repeat(64);
+    let cache_yaml = format!(
+        "schema_version: 1\nkind: cache_spec\ncache: shardiokv\nversion: \"0.8.0\"\n\
+         platform: {{os: linux, arch: x86_64}}\nattachment_mode: connector\n\
+         supported_engines: [vllm]\nsupported_apis: [chat]\nsupports_memory_only_zdr: true\n\
+         daemon_archive:\n  url: https://downloads.example.invalid/shardiokv-0.8.0.tar.gz\n  sha256: \"{sha}\"\n  bytes: 1024\n\
+         connector_artifact:\n  url: https://downloads.example.invalid/shardiokv-0.8.0-py3-none-any.whl\n  sha256: \"{sha}\"\n  bytes: 512\n"
+    );
+
+    // 1. Top-level `cache:` is refused under schema_version: 1.
+    let bad_v1 = "schema_version: 1\nkind: bundle\nid: example/bad\npublisher: example\n\
+        description: bad\nlicense: {bundle: Apache-2.0, model: Apache-2.0, notices: []}\n\
+        content_manifest: content.json\ncache: {spec: cache.yaml}\n\
+        variants:\n  - id: v1\n    hardware: {os: linux, arch: x86_64}\n    deployment: deployment.yaml\n    management: managed\n";
+    assert_eq!(parse_manifest(bad_v1).unwrap_err().code, "invalid_bundle");
+
+    // 2. Valid schema_version: 2 bundle verifies embedded cache.yaml and populates BundleLock.cache_spec.
+    let dep_cached = format!(
+        "{}\ncache:\n  mode: on\n  kind: shardiokv\n  pool_mib: 512\n",
+        sample_deployment_yaml()
+    );
+    let mut files = BTreeMap::new();
+    files.insert(
+        "engine.yaml".to_owned(),
+        sample_engine_yaml().as_bytes().to_vec(),
+    );
+    files.insert(
+        "deployment.yaml".to_owned(),
+        dep_cached.clone().into_bytes(),
+    );
+    files.insert("cache.yaml".to_owned(), cache_yaml.into_bytes());
+    let content_entries: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(p, b)| {
+            serde_json::json!({
+                "path": p,
+                "bytes": b.len() as u64,
+                "sha256": keystone_config::bundle::sha256_hex(b),
+            })
+        })
+        .collect();
+    let content_bytes = serde_json::to_vec_pretty(&content_entries).unwrap();
+    let v2_manifest = "schema_version: 2\nkind: bundle\nid: example/cached\npublisher: example\n\
+        description: v2 bundle\nlicense: {bundle: Apache-2.0, model: Apache-2.0, notices: []}\n\
+        content_manifest: content.json\nengine: {spec: engine.yaml}\ncache: {spec: cache.yaml}\n\
+        variants:\n  - id: v1\n    hardware: {os: linux, arch: x86_64}\n    deployment: deployment.yaml\n    management: managed\n";
+    let verified =
+        verify_bundle_payload(v2_manifest.as_bytes(), &content_bytes, &files, |digest| {
+            keystone_config::bundle::BundleProvenance::Local {
+                content_digest: digest,
+                attribution_repository: None,
+                observed_git_head: None,
+                observed_git_dirty: None,
+            }
+        })
+        .unwrap();
+    let locked_cache = verified
+        .lock
+        .cache_spec
+        .as_ref()
+        .expect("cache_spec locked");
+    assert_eq!(locked_cache.path, "cache.yaml");
+    assert_eq!(locked_cache.version, "0.8.0");
+    assert!(locked_cache.supports_memory_only_zdr);
+    assert!(locked_cache.spec_digest.starts_with("sha256:"));
+
+    // 3. Previously retained schema_version: 1 BundleLock JSON (without `cache_spec` key)
+    //    deserializes cleanly and round-trips without adding `cache_spec`.
+    let mut v1_lock_val = serde_json::to_value(&verified.lock).unwrap();
+    v1_lock_val.as_object_mut().unwrap().remove("cache_spec");
+    let v1_lock_json = serde_json::to_string(&v1_lock_val).unwrap();
+    assert!(!v1_lock_json.contains("cache_spec"));
+    let parsed_v1: BundleLock = serde_json::from_str(&v1_lock_json).unwrap();
+    assert!(parsed_v1.cache_spec.is_none());
+    assert!(!serde_json::to_string(&parsed_v1)
+        .unwrap()
+        .contains("cache_spec"));
+
+    // 4. V2 plan, deploy, and bundle-cache-install confirmation digests are domain-separated
+    //    and sensitive to cache profile, revision, fingerprint, and no_cache.
+    let p1 = bundle_plan_digest_v2(
+        "example/cached",
+        "sha256:aaa",
+        "v1",
+        "host-a",
+        Some("vllm-1"),
+        "pol-1",
+        Some("skv-080"),
+        Some(1),
+        Some("sha256:fp1"),
+        false,
+    );
+    let p2 = bundle_plan_digest_v2(
+        "example/cached",
+        "sha256:aaa",
+        "v1",
+        "host-a",
+        Some("vllm-1"),
+        "pol-1",
+        Some("skv-080"),
+        Some(2),
+        Some("sha256:fp1"),
+        false,
+    );
+    let p3 = bundle_plan_digest_v2(
+        "example/cached",
+        "sha256:aaa",
+        "v1",
+        "host-a",
+        Some("vllm-1"),
+        "pol-1",
+        None,
+        None,
+        None,
+        true,
+    );
+    assert_ne!(p1, p2);
+    assert_ne!(p1, p3);
+
+    let d_base = bundle_deploy_confirmation_digest_v2(
+        "example/cached",
+        "sha256:aaa",
+        "v1",
+        "host-a",
+        "vllm-1",
+        Some(1),
+        Some("sha256:efp"),
+        None,
+        false,
+        "dep-sha",
+        "pol-1",
+        "Apache-2.0",
+        "Apache-2.0",
+        Some("skv-080"),
+        Some(1),
+        Some("sha256:cfp1"),
+        false,
+    );
+    let d_fp_changed = bundle_deploy_confirmation_digest_v2(
+        "example/cached",
+        "sha256:aaa",
+        "v1",
+        "host-a",
+        "vllm-1",
+        Some(1),
+        Some("sha256:efp"),
+        None,
+        false,
+        "dep-sha",
+        "pol-1",
+        "Apache-2.0",
+        "Apache-2.0",
+        Some("skv-080"),
+        Some(1),
+        Some("sha256:cfp2"),
+        false,
+    );
+    assert_ne!(d_base, d_fp_changed);
+
+    let ci1 = bundle_cache_install_confirmation_digest(
+        "example/cached",
+        "sha256:aaa",
+        "local",
+        "shardiokv",
+        "0.8.0",
+        &locked_cache.spec_digest,
+        "skv-080",
+        "sha256:hostplan1",
+    );
+    let ci2 = bundle_cache_install_confirmation_digest(
+        "example/cached",
+        "sha256:aaa",
+        "local",
+        "shardiokv",
+        "0.8.0",
+        &locked_cache.spec_digest,
+        "skv-alt",
+        "sha256:hostplan1",
+    );
+    assert_ne!(ci1, ci2);
+
+    // 5. deployment_requests_cache & bind_deployment_for_deploy_with_cache.
+    assert_eq!(deployment_requests_cache(&dep_cached).unwrap(), Some(None));
+    assert_eq!(
+        deployment_requests_cache(&sample_deployment_yaml()).unwrap(),
+        None
+    );
+
+    let bound_on = bind_deployment_for_deploy_with_cache(
+        &dep_cached,
+        "gpu-box",
+        "vllm-036",
+        Some(1),
+        None,
+        CacheBinding::Bind {
+            profile: "skv-080",
+            revision: Some(2),
+        },
+    )
+    .unwrap();
+    assert_eq!(bound_on["cache"]["mode"], "on");
+    assert_eq!(bound_on["cache"]["profile"], "skv-080");
+    assert_eq!(bound_on["cache"]["profile_revision"], 2);
+
+    let bound_off = bind_deployment_for_deploy_with_cache(
+        &dep_cached,
+        "gpu-box",
+        "vllm-036",
+        Some(1),
+        None,
+        CacheBinding::Disable,
+    )
+    .unwrap();
+    assert_eq!(bound_off["cache"]["mode"], "off");
+    assert!(bound_off["cache"].get("profile").is_none());
+
+    // Binding a registered cache profile onto a legacy `shardiokv:` deployment is refused.
+    let legacy_dep = format!("{}\nshardiokv:\n  mode: on\n", sample_deployment_yaml());
+    let err = bind_deployment_for_deploy_with_cache(
+        &legacy_dep,
+        "gpu-box",
+        "vllm-036",
+        Some(1),
+        None,
+        CacheBinding::Bind {
+            profile: "skv-080",
+            revision: Some(1),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, "invalid_bundle_deployment");
+}

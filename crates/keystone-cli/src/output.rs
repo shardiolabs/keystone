@@ -727,6 +727,8 @@ impl StructuredError {
             | "bundle_payload_too_large"
             | "bundle_manifest_too_large"
             | "invalid_bundle_engine_spec"
+            | "invalid_bundle_cache_spec"
+            | "bundle_no_cache_spec"
             | "invalid_bundle_deployment"
             | "invalid_bundle_evidence"
             | "invalid_git_url"

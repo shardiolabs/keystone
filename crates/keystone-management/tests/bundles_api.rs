@@ -1119,5 +1119,176 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
     assert_eq!(stale["error"]["code"], "confirmation_stale");
     assert_ne!(stale["expected_digest"], old_deploy_digest);
 
+    // 5. ADR 0060 §4: Bundle v2 with top-level `cache: { spec: cache.yaml }`:
+    //    cache-inputs handoff, receipt-matched cache planning, `--no-cache`,
+    //    and `confirmation_stale` when cache profile revision or fingerprint changes.
+    let v2_dir = dir.path().join("v2-cached");
+    std::fs::create_dir_all(&v2_dir).unwrap();
+    let sha_a = "a".repeat(64);
+    let cache_yaml = format!(
+        "schema_version: 1\nkind: cache_spec\ncache: shardiokv\nversion: \"0.8.0\"\n\
+         platform: {{os: linux, arch: x86_64}}\nattachment_mode: connector\n\
+         supported_engines: [vllm]\nsupported_apis: [chat]\nsupports_memory_only_zdr: true\n\
+         daemon_archive:\n  url: https://downloads.example.invalid/shardiokv-0.8.0.tar.gz\n  sha256: \"{sha_a}\"\n  bytes: 1024\n\
+         connector_artifact:\n  url: https://downloads.example.invalid/shardiokv-0.8.0-py3-none-any.whl\n  sha256: \"{sha_a}\"\n  bytes: 512\n"
+    );
+    let parsed_cache_spec = keystone_config::cache::parse_cache_spec(&cache_yaml).unwrap();
+    let cache_spec_digest = parsed_cache_spec.spec_digest().unwrap();
+    let v2_engine_yaml = std::fs::read_to_string(reg_dir.join("small/engine.yaml")).unwrap();
+    let v2_dep_yaml = "schema_version: 1\nkind: deployment\nname: v2-cached-deploy\n\
+        routes: [\"v2-cached-deploy\"]\nruntime_profile: local\nruntime_profile_revision: 1\n\
+        recipe: standard\nresidency: deep\nrecovery: reconcile\n\
+        model:\n  path: coding-small-r1\n  content_fingerprint: \"sha256:coding-small-r1\"\n  revision: r1\n\
+        devices:\n  - id: gpu0\n    sharing: shared\n\
+        engine_config:\n  dtype: bfloat16\n  max_concurrent_requests: 4\n  memory:\n    request: \"4GiB\"\n    kv_cache: \"1GiB\"\n\
+        cache:\n  mode: on\n  kind: shardiokv\n  pool_mib: 512\n";
+    let v2_manifest = "schema_version: 2\nkind: bundle\nid: example-publisher/model-v2-cached\n\
+        publisher: example-publisher\ndescription: V2 cached bundle\n\
+        license: {bundle: Apache-2.0, model: Apache-2.0, notices: []}\n\
+        content_manifest: content.json\nengine: {spec: engine.yaml}\ncache: {spec: cache.yaml}\n\
+        variants:\n  - id: x86-discrete\n    hardware: {os: linux, arch: x86_64, gpu_count: 1, memory_kind: discrete}\n\
+        \x20\x20\x20\x20deployment: deployment.yaml\n    management: managed\n";
+    let mut v2_files: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    v2_files.insert("cache.yaml", cache_yaml.into_bytes());
+    v2_files.insert("deployment.yaml", v2_dep_yaml.as_bytes().to_vec());
+    v2_files.insert("engine.yaml", v2_engine_yaml.into_bytes());
+    let v2_entries: Vec<Value> = v2_files
+        .iter()
+        .map(|(p, b)| json!({"path": p, "bytes": b.len() as u64, "sha256": sha256_hex(b)}))
+        .collect();
+    std::fs::write(v2_dir.join("bundle.yaml"), v2_manifest).unwrap();
+    std::fs::write(
+        v2_dir.join("content.json"),
+        serde_json::to_vec_pretty(&v2_entries).unwrap(),
+    )
+    .unwrap();
+    for (p, b) in v2_files {
+        std::fs::write(v2_dir.join(p), b).unwrap();
+    }
+    let (v2_staged, _) = read_local_bundle(&v2_dir).unwrap();
+    let v2_files_hex: BTreeMap<String, String> = v2_staged
+        .payload_files
+        .iter()
+        .map(|(k, v)| (k.clone(), hex::encode(v)))
+        .collect();
+    let (st, v2_imp) = call_json(
+        &router,
+        Method::POST,
+        "/management/v1/bundles",
+        ADMIN,
+        Some(json!({
+            "staged": {
+                "manifest_hex": hex::encode(&v2_staged.manifest_bytes),
+                "content_manifest_hex": hex::encode(&v2_staged.content_manifest_bytes),
+                "files_hex": v2_files_hex,
+                "registry_name": null,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v2_imp}");
+
+    // 5a. GET /bundles/{id}/cache-inputs returns the locked cache spec & disclosure.
+    let v2_encoded = "example-publisher%2Fmodel-v2-cached";
+    let (st, ci) = call_json(
+        &router,
+        Method::GET,
+        &format!("/management/v1/bundles/{v2_encoded}/cache-inputs"),
+        ADMIN,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ci}");
+    assert_eq!(ci["spec_digest"], cache_spec_digest);
+    assert_eq!(ci["unsigned"], true);
+    assert!(ci["disclosure"].as_str().unwrap().contains("Artifact-only"));
+
+    // 5b. Plan before cache is registered: cache_match is `missing` and deploy_digest is null,
+    //     while `--no-cache` produces a valid deploy_digest.
+    let (st, plan_missing) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{v2_encoded}/plan"),
+        ADMIN,
+        Some(json!({"host": "standalone", "variant": "x86-discrete"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{plan_missing}");
+    assert_eq!(plan_missing["plan"]["cache_match"]["status"], "missing");
+    assert!(plan_missing["plan"]["deploy_digest"].is_null());
+
+    let (st, plan_nocache) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{v2_encoded}/plan"),
+        ADMIN,
+        Some(json!({"host": "standalone", "variant": "x86-discrete", "no_cache": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{plan_nocache}");
+    assert_eq!(plan_nocache["plan"]["cache_match"]["status"], "disabled");
+    assert!(plan_nocache["plan"]["deploy_digest"].is_string());
+
+    // 5c. Register a receipt-matched measured cache profile on the host -> receipt_matched!
+    let fp1 = format!("sha256:{}", "b".repeat(64));
+    let fp2 = format!("sha256:{}", "c".repeat(64));
+    host_doc.write().unwrap()["cache_profiles"] = json!({
+        "shardiokv-0.8.0": {
+            "kind": "shardiokv",
+            "version": "0.8.0",
+            "attachment_mode": "connector",
+            "daemon_bin": "/opt/skv/bin/shardiokv-daemon",
+            "connector_dir": "/opt/skv/connector",
+            "supported_engines": ["vllm"],
+            "supported_apis": ["chat"],
+            "supports_memory_only_zdr": true,
+            "build_fingerprint": fp1,
+            "revision": 1,
+            "state": "measured",
+            "install_receipt": { "spec_digest": cache_spec_digest }
+        }
+    });
+    let (st, plan_matched) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{v2_encoded}/plan"),
+        ADMIN,
+        Some(json!({"host": "standalone", "variant": "x86-discrete"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{plan_matched}");
+    assert_eq!(
+        plan_matched["plan"]["cache_match"]["status"],
+        "receipt_matched"
+    );
+    assert_eq!(
+        plan_matched["plan"]["cache_match"]["profile"],
+        "shardiokv-0.8.0"
+    );
+    let cached_deploy_digest = plan_matched["plan"]["deploy_digest"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 5d. Upgrading the cache profile fingerprint invalidates the old v2 deploy digest (409 confirmation_stale).
+    host_doc.write().unwrap()["cache_profiles"]["shardiokv-0.8.0"]["build_fingerprint"] =
+        json!(fp2);
+    let (st, stale_cache) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{v2_encoded}/deploy"),
+        ADMIN,
+        Some(json!({
+            "variant": "x86-discrete",
+            "host": "standalone",
+            "engine": "local",
+            "confirm": cached_deploy_digest,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_cache}");
+    assert_eq!(stale_cache["error"]["code"], "confirmation_stale");
+    assert_ne!(stale_cache["expected_digest"], cached_deploy_digest);
+
     let _ = worker.shutdown().await;
 }
