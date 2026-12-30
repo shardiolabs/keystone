@@ -381,8 +381,9 @@ fn walk_local_payload(
         if prefix.is_empty() && (name == "bundle.yaml" || name == "content.json") {
             continue;
         }
-        let is_pack_tmp =
-            skip_pack_tmp && prefix.is_empty() && name.starts_with(".content.json.tmp.");
+        let is_pack_tmp = skip_pack_tmp
+            && prefix.is_empty()
+            && (name.starts_with(".content.json.tmp.") || name.starts_with(".bundle.yaml.tmp."));
         if !is_pack_tmp {
             validate_payload_path(&rel)?;
         }
@@ -625,10 +626,32 @@ pub fn pack_local_bundle_with_cache_spec(
             }
         })?;
 
-    if manifest_needs_write {
-        atomic_write_in_dir(&root_dir, "bundle.yaml", &manifest_bytes)?;
+    // Stage both temporary files (and verify destination non-symlink/regular-file
+    // invariants) BEFORE committing any rename. Then commit `content.json` before
+    // `bundle.yaml` so an interruption between renames never leaves a v2 manifest
+    // paired with a stale `content.json`.
+    let staged_content = stage_write_in_dir(&root_dir, "content.json", generated_bytes)?;
+    let staged_manifest = if manifest_needs_write {
+        match stage_write_in_dir(&root_dir, "bundle.yaml", &manifest_bytes) {
+            Ok(staged) => Some(staged),
+            Err(err) => {
+                staged_content.abort(&root_dir);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Err(err) = staged_content.commit(&root_dir) {
+        if let Some(m) = staged_manifest {
+            m.abort(&root_dir);
+        }
+        return Err(err);
     }
-    atomic_write_in_dir(&root_dir, "content.json", generated_bytes)?;
+    if let Some(m) = staged_manifest {
+        m.commit(&root_dir)?;
+    }
     let _ = root_dir.sync_all();
 
     Ok(PackedBundle {
@@ -639,10 +662,55 @@ pub fn pack_local_bundle_with_cache_spec(
     })
 }
 
-/// Write `bytes` atomically inside the already-opened directory descriptor
-/// `root_dir` without following symlinks or overwriting non-regular files,
-/// preserving any existing file's mode bits.
-fn atomic_write_in_dir(root_dir: &File, dest_name: &str, bytes: &[u8]) -> Result<(), BundleError> {
+struct StagedDirWrite {
+    dest_name: String,
+    tmp_name: String,
+}
+
+impl StagedDirWrite {
+    fn commit(self, root_dir: &File) -> Result<(), BundleError> {
+        let dest_cstr = CString::new(self.dest_name.as_str()).expect("valid C string");
+        let tmp_cstr = CString::new(self.tmp_name.as_str()).expect("valid C string");
+        // SAFETY: both descriptors are the open `root_dir` fd; both names are NUL-terminated.
+        if unsafe {
+            libc::renameat(
+                root_dir.as_raw_fd(),
+                tmp_cstr.as_ptr(),
+                root_dir.as_raw_fd(),
+                dest_cstr.as_ptr(),
+            )
+        } != 0
+        {
+            let err_io = io::Error::last_os_error();
+            unsafe {
+                libc::unlinkat(root_dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+            return Err(BundleError::new(
+                "snapshot_io_error",
+                format!("save {}: {err_io}", self.dest_name),
+            ));
+        }
+        Ok(())
+    }
+
+    fn abort(self, root_dir: &File) {
+        if let Ok(tmp_cstr) = CString::new(self.tmp_name.as_str()) {
+            unsafe {
+                libc::unlinkat(root_dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
+            }
+        }
+    }
+}
+
+/// Stage `bytes` into a new `O_EXCL | O_NOFOLLOW` temporary file inside the
+/// already-opened directory descriptor `root_dir`, verifying the destination
+/// is absent or a regular file (never a symlink) and preserving any existing
+/// file mode bits.
+fn stage_write_in_dir(
+    root_dir: &File,
+    dest_name: &str,
+    bytes: &[u8],
+) -> Result<StagedDirWrite, BundleError> {
     let dest_cstr = CString::new(dest_name).expect("valid C string");
     let mut existing_st: libc::stat = unsafe { std::mem::zeroed() };
     let preserved_mode: Option<u32> = if unsafe {
@@ -717,26 +785,10 @@ fn atomic_write_in_dir(root_dir: &File, dest_name: &str, bytes: &[u8]) -> Result
         ));
     }
     drop(file);
-    // SAFETY: both descriptors are the open `root_dir` fd; both names are NUL-terminated.
-    if unsafe {
-        libc::renameat(
-            root_dir.as_raw_fd(),
-            tmp_cstr.as_ptr(),
-            root_dir.as_raw_fd(),
-            dest_cstr.as_ptr(),
-        )
-    } != 0
-    {
-        let err_io = io::Error::last_os_error();
-        unsafe {
-            libc::unlinkat(root_dir.as_raw_fd(), tmp_cstr.as_ptr(), 0);
-        }
-        return Err(BundleError::new(
-            "snapshot_io_error",
-            format!("save {dest_name}: {err_io}"),
-        ));
-    }
-    Ok(())
+    Ok(StagedDirWrite {
+        dest_name: dest_name.to_owned(),
+        tmp_name,
+    })
 }
 
 /// Read, bound-check, and verify a local bundle directory under the invoking

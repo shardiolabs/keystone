@@ -358,10 +358,30 @@ async fn execute_with_client_and_io<R: BufRead, W: Write>(
 
     let plan = &plan_resp["plan"];
     let deploy_digest_raw = plan["deploy_digest"].as_str().ok_or_else(|| {
-        err(
-            "confirmation_required",
-            "Plan did not produce a deploy_digest; verify the engine profile is registered and healthy",
-        )
+        let cache_status = plan
+            .pointer("/cache_match/status")
+            .and_then(Value::as_str)
+            .unwrap_or("not_applicable");
+        let msg = match cache_status {
+            "missing" => {
+                let cmd = plan
+                    .pointer("/cache_install_handoff/command")
+                    .and_then(Value::as_str)
+                    .unwrap_or("keystone cache install --bundle <BUNDLE_ID>");
+                format!(
+                    "Plan did not produce a deploy_digest because a required cache profile is not registered on host {host_name}; run `{cmd}`, or deploy with `keystone bundle plan/deploy --cache <NAME>` or `--no-cache`"
+                )
+            }
+            "drifted" | "unmeasured" | "incompatible_engine" | "incompatible_deployment" => {
+                let warn = plan
+                    .pointer("/cache_match/warning")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cache profile is not usable for this deployment");
+                format!("Plan did not produce a deploy_digest ({cache_status}): {warn}")
+            }
+            _ => "Plan did not produce a deploy_digest; verify the engine profile is registered and healthy".to_owned(),
+        };
+        err("confirmation_required", msg)
     })?;
     let deploy_digest = normalize_confirmation_digest(deploy_digest_raw).ok_or_else(|| {
         err(
@@ -811,6 +831,20 @@ fn print_plan_summary<W: Write>(plan: &Value, output: &mut W) {
     {
         let _ = writeln!(output, "  Draft        {}", terminal_text(draft));
     }
+    if let Some(cm) = plan.get("cache_match").and_then(Value::as_object) {
+        let status = cm
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("not_applicable");
+        if status != "not_applicable" {
+            let prof = cm
+                .get("profile")
+                .and_then(Value::as_str)
+                .map(|p| format!(" [{}]", terminal_text(p)))
+                .unwrap_or_default();
+            let _ = writeln!(output, "  Cache        {}{prof}", terminal_text(status));
+        }
+    }
     let _ = writeln!(
         output,
         "  Engine       {} (provenance: {})",
@@ -931,6 +965,21 @@ fn print_deploy_confirmation_summary<W: Write>(
     let _ = writeln!(output, "  Variant        {}", terminal_text(variant_id));
     let _ = writeln!(output, "  Host           {}", terminal_text(host_name));
     let _ = writeln!(output, "  Engine         {}", terminal_text(engine_name));
+    if let Some(cm) = plan.get("cache_match").and_then(Value::as_object) {
+        let status = cm
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("not_applicable");
+        if status != "not_applicable" && cm.get("bound").and_then(Value::as_bool) != Some(false) {
+            let label = cm.get("profile").and_then(Value::as_str).unwrap_or(status);
+            let _ = writeln!(
+                output,
+                "  Cache          {} ({})",
+                terminal_text(label),
+                terminal_text(status)
+            );
+        }
+    }
     if let Some(name) = deployment_name {
         let _ = writeln!(output, "  Deployment     {}", terminal_text(name));
     }

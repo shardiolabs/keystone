@@ -366,8 +366,20 @@ impl CacheSpec {
 }
 
 /// Strictly parse and validate a YAML/JSON `cache.yaml` specification document.
+/// Bounded by `BUNDLE_MANIFEST_MAX_BYTES` and nesting depth 64 so untrusted
+/// bundle `cache.yaml` documents cannot exhaust memory or stack frames.
 pub fn parse_cache_spec(text: &str) -> Result<CacheSpec, ConfigError> {
-    let value = crate::strict_yaml::build_value(text)?;
+    if text.len() as u64 > crate::bundle::BUNDLE_MANIFEST_MAX_BYTES {
+        return Err(ConfigError::new(
+            ConfigErrorCode::InvalidValue,
+            "cache_spec",
+            format!(
+                "cache spec exceeds {} byte limit",
+                crate::bundle::BUNDLE_MANIFEST_MAX_BYTES
+            ),
+        ));
+    }
+    let value = crate::strict_yaml::build_bounded_value(text, 64)?;
     let spec: CacheSpec = serde_json::from_value(value).map_err(|e| {
         ConfigError::new(
             ConfigErrorCode::InvalidValue,
@@ -1775,6 +1787,12 @@ connector_artifact:
         let d2 = spec.spec_digest().unwrap();
         assert_eq!(d1, d2);
         assert!(is_prefixed_sha256(&d1));
+
+        // Deeply nested or oversized untrusted cache.yaml documents are refused.
+        let nested = format!("a: {}{}", "[".repeat(100), "]".repeat(100));
+        assert!(parse_cache_spec(&nested).is_err());
+        let oversized = "a".repeat((crate::bundle::BUNDLE_MANIFEST_MAX_BYTES as usize) + 1);
+        assert!(parse_cache_spec(&oversized).is_err());
 
         // Non-HTTPS URLs, embedded credentials, and non-hex digests fail closed.
         let http = sample_spec_yaml().replace("https://github.com", "http://github.com");

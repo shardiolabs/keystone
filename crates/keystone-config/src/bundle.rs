@@ -2270,6 +2270,9 @@ and pure-Python connector files without running build scripts. Source: {source_s
     )
 }
 
+/// Domain-separated confirmation tag for `keystone cache install --bundle` (ADR 0060 §4).
+pub const BUNDLE_CACHE_INSTALL_CONFIRM_DOMAIN: &str = "keystone-bundle-cache-install-v1";
+
 /// Domain-separated confirmation digest for `keystone cache install --bundle`
 /// (ADR 0060 §4): binds bundle identity, snapshot digest, source provenance,
 /// cache spec identity, profile name, and local host preview digest.
@@ -2285,7 +2288,7 @@ pub fn bundle_cache_install_confirmation_digest(
     host_plan_digest: &str,
 ) -> String {
     let payload = serde_json::json!({
-        "domain": "keystone-bundle-cache-install-v1",
+        "domain": BUNDLE_CACHE_INSTALL_CONFIRM_DOMAIN,
         "bundle_id": bundle_id,
         "bundle_digest": bundle_digest,
         "source_summary": source_summary,
@@ -2507,6 +2510,16 @@ pub fn deployment_requests_cache(deployment_yaml: &str) -> Result<Option<Option<
     } else {
         Ok(None)
     }
+}
+
+/// Returns `true` when a portable deployment YAML declares a non-null legacy
+/// `shardiokv:` block (mutually exclusive with binding a registered `cache:`
+/// profile).
+pub fn deployment_has_legacy_shardiokv(deployment_yaml: &str) -> Result<bool> {
+    let doc = crate::parse_document(deployment_yaml).map_err(|e| {
+        BundleError::new("invalid_bundle_deployment", format!("deployment YAML: {e}"))
+    })?;
+    Ok(doc.get("shardiokv").is_some_and(|v| !v.is_null()))
 }
 
 /// Bind a portable deployment document to a chosen host and registered engine

@@ -17,7 +17,8 @@ mod pin_and_size;
 
 pub use caches::{
     add_cache, caches_file_path, declared_caches_by_operator, install_and_register_cache,
-    install_and_register_cache_with_provider, list_caches, remove_cache, show_cache, CacheAdd,
+    install_and_register_cache_with_provider, list_caches, refuse_existing_cache,
+    refuse_existing_cache_install, remove_cache, show_cache, CacheAdd,
 };
 pub use config::{effective_config, ConfigLayers};
 pub use custom::{

@@ -80,13 +80,35 @@ pub fn declared_caches_by_operator(
     Ok(out)
 }
 
-fn refuse_existing_cache(target: &Target, name: &str) -> Result<(), HostAdminError> {
+/// Fail closed if `name` is already registered in `caches.yaml` or declared in
+/// the role document.
+pub fn refuse_existing_cache(target: &Target, name: &str) -> Result<(), HostAdminError> {
     let file = CachesFile::load(&caches_file_path(target))
         .map_err(|e| error("invalid_config", e.detail))?;
     if file.profiles.contains_key(name) || declared_caches_by_operator(target)?.contains_key(name) {
         return Err(error(
             "profile_exists",
             format!("cache profile {name} exists; use --name, or remove it first"),
+        ));
+    }
+    Ok(())
+}
+
+/// Fail closed before downloading or previewing a cache installation if `name`
+/// is already registered/declared OR its destination prefix already exists on disk.
+pub fn refuse_existing_cache_install(
+    target: &Target,
+    name: &str,
+    prefix: &Path,
+) -> Result<(), HostAdminError> {
+    refuse_existing_cache(target, name)?;
+    if std::fs::symlink_metadata(prefix).is_ok() {
+        return Err(error(
+            "profile_exists",
+            format!(
+                "cache prefix {} already exists; choose another --name or remove the old prefix first",
+                prefix.display()
+            ),
         ));
     }
     Ok(())
@@ -498,7 +520,7 @@ pub async fn install_and_register_cache_with_provider(
         .unwrap_or_else(|| default_profile_name(spec));
     let preview: CacheInstallPreview =
         preview_cache_install(spec, &target.state_dir, &name, domain)?;
-    refuse_existing_cache(target, &name)?;
+    refuse_existing_cache_install(target, &name, &preview.prefix)?;
 
     let Some(confirm) = confirm_digest else {
         return Ok(json!({

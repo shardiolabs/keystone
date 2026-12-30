@@ -7,10 +7,12 @@ use crate::client::RoleClient;
 use crate::engine::resolve_target;
 use crate::grammar::Command;
 use crate::output::StructuredError;
-use keystone_agent::cache_install::{preview_cache_install, CACHE_INSTALL_CONFIRM_DOMAIN};
+use keystone_agent::cache_install::{
+    default_profile_name, preview_cache_install, CACHE_INSTALL_CONFIRM_DOMAIN,
+};
 use keystone_agent::host_admin::{
-    add_cache, install_and_register_cache, list_caches, remove_cache, show_cache, CacheAdd,
-    ControlSocket,
+    add_cache, install_and_register_cache, list_caches, refuse_existing_cache_install,
+    remove_cache, show_cache, CacheAdd, ControlSocket, RoleKind,
 };
 use keystone_config::bundle::{
     bundle_cache_install_confirmation_digest, sha256_hex, validate_bundle_id,
@@ -103,6 +105,39 @@ pub async fn execute_in(
             confirm,
         } => {
             check_socket(&target)?;
+            // ADR 0060 §4 (Phase 1): `cache install --bundle` writes directly into
+            // a standalone role's local state directory. Refuse both host-only and
+            // server-only machines so a confirmed install can never land on the
+            // wrong host (remote server-dispatched `--host` install is deferred).
+            if target.kind != RoleKind::Standalone {
+                return Err(StructuredError {
+                    code: "unsupported",
+                    message: "keystone cache install --bundle targets a local standalone role; on a remote host in a server+host cluster, fetch the bundle's cache.yaml via GET /management/v1/bundles/<ID>/cache-inputs and run `keystone cache install <cache.yaml>` locally on the host".into(),
+                    retry_after_ms: None,
+                });
+            }
+            let has_standalone_state =
+                std::fs::symlink_metadata(state_dir.join("identity/credentials")).is_ok()
+                    || std::fs::symlink_metadata(state_dir.join("config/standalone.yaml")).is_ok();
+            let has_server_state =
+                std::fs::symlink_metadata(state_dir.join("identity/server-credentials.json"))
+                    .is_ok()
+                    || std::fs::symlink_metadata(state_dir.join("config/server.yaml")).is_ok();
+            if has_server_state && !has_standalone_state {
+                return Err(StructuredError {
+                    code: "unsupported",
+                    message: "keystone cache install --bundle only installs directly into a standalone role; on a server-only machine, fetch the bundle's cache.yaml via GET /management/v1/bundles/<ID>/cache-inputs and run `keystone cache install <cache.yaml>` on the target host".into(),
+                    retry_after_ms: None,
+                });
+            }
+            let api_target = crate::local_role::resolve(state_dir, config)?;
+            if api_target.role != "standalone" {
+                return Err(StructuredError {
+                    code: "unsupported",
+                    message: "keystone cache install --bundle only installs directly into a standalone role; on a server-only machine, fetch the bundle's cache.yaml via GET /management/v1/bundles/<ID>/cache-inputs and run `keystone cache install <cache.yaml>` on the target host".into(),
+                    retry_after_ms: None,
+                });
+            }
             validate_bundle_id(bundle_id).map_err(|e| StructuredError {
                 code: e.code,
                 message: e.message,
@@ -186,9 +221,7 @@ pub async fn execute_in(
                 });
             }
 
-            let profile_name = name
-                .clone()
-                .unwrap_or_else(|| format!("{}-{}", spec.cache.as_str(), spec.version));
+            let profile_name = name.clone().unwrap_or_else(|| default_profile_name(&spec));
             let preview = preview_cache_install(
                 &spec,
                 &target.state_dir,
@@ -196,6 +229,8 @@ pub async fn execute_in(
                 CACHE_INSTALL_CONFIRM_DOMAIN,
             )
             .map_err(StructuredError::from)?;
+            refuse_existing_cache_install(&target, &profile_name, &preview.prefix)
+                .map_err(StructuredError::from)?;
             let bundle_confirm = bundle_cache_install_confirmation_digest(
                 bundle_id,
                 bundle_digest,
@@ -433,5 +468,127 @@ mod tests {
                 drain: true
             }
         );
+    }
+
+    #[tokio::test]
+    async fn cache_install_bundle_uses_sanitized_default_name_and_refuses_existing_prefix() {
+        use axum::{routing::get, Json, Router};
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("st");
+        let cfg_dir = state.join("config");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sha = "a".repeat(64);
+        let cache_yaml = format!(
+            "schema_version: 1\nkind: cache_spec\ncache: shardiokv\nversion: \"0.8.0\"\n\
+             platform: {{os: linux, arch: {}}}\nattachment_mode: connector\n\
+             supported_engines: [vllm]\nsupported_apis: [chat]\nsupports_memory_only_zdr: true\n\
+             daemon_archive:\n  url: https://downloads.example.invalid/skv.tar.gz\n  sha256: \"{sha}\"\n  bytes: 1024\n\
+             connector_artifact:\n  url: https://downloads.example.invalid/skv.whl\n  sha256: \"{sha}\"\n  bytes: 512\n",
+            std::env::consts::ARCH
+        );
+        let spec = parse_cache_spec(&cache_yaml).unwrap();
+        let spec_digest = spec.spec_digest().unwrap();
+        let spec_sha = sha256_hex(cache_yaml.as_bytes());
+        let spec_hex: String = cache_yaml
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let payload = json!({
+            "api_version": "1",
+            "bundle_id": "example/cached",
+            "bundle_digest": format!("sha256:{}", "b".repeat(64)),
+            "cache_kind": "shardiokv",
+            "version": "0.8.0",
+            "arch": std::env::consts::ARCH,
+            "attachment_mode": "connector",
+            "supports_memory_only_zdr": true,
+            "spec_path": "cache.yaml",
+            "spec_sha256": spec_sha,
+            "spec_digest": spec_digest,
+            "spec_hex": spec_hex,
+            "unsigned": true,
+            "publisher_claim": "example",
+            "source": {"kind": "local", "content_digest": format!("sha256:{}", "b".repeat(64))},
+            "source_summary": "local directory",
+            "disclosure": "Artifact-only cache install from bundle example/cached. Trust status: unsigned.",
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/management/v1/bundles/{id}/cache-inputs",
+            get(move || {
+                let body = payload.clone();
+                async move { Json(body) }
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let token = "test-mgmt-token-1234567890";
+        let id_dir = state.join("identity");
+        std::fs::create_dir_all(&id_dir).unwrap();
+        let cred_path = id_dir.join("credentials");
+        std::fs::write(&cred_path, format!("admin_token: {token}\n")).unwrap();
+        std::fs::set_permissions(&cred_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(
+            cfg_dir.join("standalone.yaml"),
+            format!(
+                "schema_version: 1\nkind: standalone\nname: local\n\
+                 server:\n  listeners:\n    management:\n      bind: \"{addr}\"\n"
+            ),
+        )
+        .unwrap();
+
+        let home_str = tmp.path().to_string_lossy().into_owned();
+        let env = |key: &str| match key {
+            "HOME" => Some(home_str.clone()),
+            _ => None,
+        };
+
+        // Preview without `--name` sanitizes `0.8.0` -> `shardiokv-0-8-0` and succeeds.
+        let cmd = Command::CacheInstall {
+            file: None,
+            bundle: Some("example/cached".into()),
+            name: None,
+            confirm: None,
+        };
+        let preview = execute_in(&cmd, None, &state, &env).await.unwrap();
+        assert_eq!(preview["confirmed"], false);
+        assert_eq!(preview["profile"], "shardiokv-0-8-0");
+        assert!(preview["confirmation_digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:"));
+
+        // Pre-existing prefix dir causes preview to fail closed with `profile_exists`.
+        std::fs::create_dir_all(state.join("caches/shardiokv-0-8-0")).unwrap();
+        let err = execute_in(&cmd, None, &state, &env).await.unwrap_err();
+        assert_eq!(err.code, "profile_exists");
+
+        // Server-only state directory is refused (`unsupported`) so installs never
+        // land on a control-plane server.
+        let srv_state = tmp.path().join("srv");
+        let srv_id = srv_state.join("identity");
+        std::fs::create_dir_all(&srv_id).unwrap();
+        std::fs::set_permissions(&srv_state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&srv_id, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let srv_cred = srv_id.join("server-credentials.json");
+        std::fs::write(
+            &srv_cred,
+            format!("{{\"version\":1,\"admin_token\":\"{token}\",\"api_key\":\"k\"}}"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&srv_cred, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let srv_err = execute_in(&cmd, None, &srv_state, &env).await.unwrap_err();
+        assert_eq!(srv_err.code, "unsupported");
+
+        server_task.abort();
     }
 }

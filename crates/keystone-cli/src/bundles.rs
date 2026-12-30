@@ -1066,10 +1066,15 @@ pub fn render(command: &Command, value: &Value) -> String {
                         .and_then(Value::as_str)
                         .map(|n| format!(" [{}]", terminal_text(n)))
                         .unwrap_or_default();
+                    let unbound = if cm.get("bound").and_then(Value::as_bool) == Some(false) {
+                        " (unbound; pass --cache NAME to enable)"
+                    } else {
+                        ""
+                    };
                     d = d.row(
                         "Cache match",
                         format!(
-                            "{}{prof} (provenance: {})",
+                            "{}{prof} (provenance: {}){unbound}",
                             terminal_text(status),
                             terminal_text(prov)
                         ),

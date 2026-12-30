@@ -250,6 +250,37 @@ export interface BundlePlanView {
     warning?: string;
     note?: string;
   };
+  cache_match?: {
+    status:
+      | 'receipt_matched'
+      | 'manual_binding'
+      | 'missing'
+      | 'disabled'
+      | 'drifted'
+      | 'unmeasured'
+      | 'incompatible_engine'
+      | 'incompatible_deployment'
+      | 'not_applicable'
+      | string;
+    provenance: string;
+    profile?: string | null;
+    kind?: string | null;
+    version?: string | null;
+    state?: string | null;
+    bound?: boolean | null;
+    warning?: string | null;
+    note?: string | null;
+  } | null;
+  cache_install_handoff?: {
+    kind: string;
+    version: string;
+    spec_path: string;
+    spec_digest: string;
+    unsigned: boolean;
+    source_summary: string;
+    disclosure: string;
+    command: string;
+  } | null;
   install_handoff: {
     engine: string;
     mode: string;

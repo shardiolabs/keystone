@@ -835,7 +835,7 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
         "operation_id": "op-receipt-1",
         "directory": "/home/me/.local/share/keystone/engine-installs/op-receipt-1",
         "spec_digest": expected_spec_digest,
-        "plan_digest": format!("sha256:{}", "a".repeat(64)),
+        "plan_digest": "a".repeat(64),
         "receipt_sha256": "b".repeat(64),
     });
     let host_doc = Arc::new(std::sync::RwLock::new(host_json["input"]["host"].clone()));
@@ -987,6 +987,7 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
     // (including trailing-`*` env globs like `VLLM_*`) satisfy `approvals_requested`
     // without false missing-approval flags.
     host_doc.write().unwrap()["runtime_profiles"]["local"]["security"] = json!({
+        "credential_ref": "env:KEYSTONE_VLLM_KEY",
         "approved_options": ["--max-num-seqs"],
         "approved_paths": [],
         "approved_env": ["VLLM_*"],
@@ -1118,6 +1119,14 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
     assert_eq!(st, StatusCode::CONFLICT, "{stale}");
     assert_eq!(stale["error"]["code"], "confirmation_stale");
     assert_ne!(stale["expected_digest"], old_deploy_digest);
+    // Remove synthetic unknown key from step 4 so strict host config parsing
+    // succeeds for step 5e's confirmed deployment creation.
+    host_doc
+        .write()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("policy_marker");
 
     // 5. ADR 0060 §4: Bundle v2 with top-level `cache: { spec: cache.yaml }`:
     //    cache-inputs handoff, receipt-matched cache planning, `--no-cache`,
@@ -1229,11 +1238,13 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
     assert_eq!(plan_nocache["plan"]["cache_match"]["status"], "disabled");
     assert!(plan_nocache["plan"]["deploy_digest"].is_string());
 
-    // 5c. Register a receipt-matched measured cache profile on the host -> receipt_matched!
+    // 5c. Register a valid receipt-matched cache profile (`shardiokv-0-8-0`):
+    //     first verify a `drifted` profile fails closed even when passed via `--cache`,
+    //     then verify `measured` yields `receipt_matched` (omitting redundant `cache_install` step).
     let fp1 = format!("sha256:{}", "b".repeat(64));
     let fp2 = format!("sha256:{}", "c".repeat(64));
     host_doc.write().unwrap()["cache_profiles"] = json!({
-        "shardiokv-0.8.0": {
+        "shardiokv-0-8-0": {
             "kind": "shardiokv",
             "version": "0.8.0",
             "attachment_mode": "connector",
@@ -1244,10 +1255,34 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
             "supports_memory_only_zdr": true,
             "build_fingerprint": fp1,
             "revision": 1,
-            "state": "measured",
+            "state": "drifted",
             "install_receipt": { "spec_digest": cache_spec_digest }
         }
     });
+    let (st, plan_drifted_cache) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{v2_encoded}/plan"),
+        ADMIN,
+        Some(json!({
+            "host": "standalone",
+            "variant": "x86-discrete",
+            "cache": "shardiokv-0-8-0",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{plan_drifted_cache}");
+    assert_eq!(
+        plan_drifted_cache["plan"]["cache_match"]["status"],
+        "drifted"
+    );
+    assert_eq!(
+        plan_drifted_cache["plan"]["cache_match"]["state"],
+        "drifted"
+    );
+    assert!(plan_drifted_cache["plan"]["deploy_digest"].is_null());
+
+    host_doc.write().unwrap()["cache_profiles"]["shardiokv-0-8-0"]["state"] = json!("measured");
     let (st, plan_matched) = call_json(
         &router,
         Method::POST,
@@ -1263,7 +1298,16 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
     );
     assert_eq!(
         plan_matched["plan"]["cache_match"]["profile"],
-        "shardiokv-0.8.0"
+        "shardiokv-0-8-0"
+    );
+    assert_eq!(plan_matched["plan"]["cache_match"]["state"], "measured");
+    assert!(
+        !plan_matched["plan"]["next_steps"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["step"] == "cache_install"),
+        "already-matched cache must not emit redundant cache_install step"
     );
     let cached_deploy_digest = plan_matched["plan"]["deploy_digest"]
         .as_str()
@@ -1271,7 +1315,7 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
         .to_owned();
 
     // 5d. Upgrading the cache profile fingerprint invalidates the old v2 deploy digest (409 confirmation_stale).
-    host_doc.write().unwrap()["cache_profiles"]["shardiokv-0.8.0"]["build_fingerprint"] =
+    host_doc.write().unwrap()["cache_profiles"]["shardiokv-0-8-0"]["build_fingerprint"] =
         json!(fp2);
     let (st, stale_cache) = call_json(
         &router,
@@ -1289,6 +1333,102 @@ async fn receipt_matched_engine_registry_refresh_and_policy_change_stale_confirm
     assert_eq!(st, StatusCode::CONFLICT, "{stale_cache}");
     assert_eq!(stale_cache["error"]["code"], "confirmation_stale");
     assert_ne!(stale_cache["expected_digest"], cached_deploy_digest);
+
+    // 5e. Confirming with the fresh v2 deploy digest creates the managed deployment with bound cache.
+    let fresh_digest = stale_cache["expected_digest"].as_str().unwrap().to_owned();
+    let (st, deployed) = call_json(
+        &router,
+        Method::POST,
+        &format!("/management/v1/bundles/{v2_encoded}/deploy"),
+        ADMIN,
+        Some(json!({
+            "variant": "x86-discrete",
+            "host": "standalone",
+            "engine": "local",
+            "confirm": fresh_digest,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{deployed}");
+    assert_eq!(deployed["cache"], "shardiokv-0-8-0");
+    assert_eq!(deployed["no_cache"], false);
+
+    // 5f. Legacy `shardiokv:` deployment with `--cache NAME` withholds deploy_digest in plan
+    //     and refuses with 400 `invalid_bundle_deployment` in deploy.
+    let legacy_dir = dir.path().join("legacy-skv");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_dep = "schema_version: 1\nkind: deployment\nname: legacy-skv-dep\n\
+        routes: [\"legacy-skv-dep\"]\nruntime_profile: local\nruntime_profile_revision: 1\n\
+        recipe: standard\nresidency: deep\nrecovery: reconcile\n\
+        model:\n  path: coding-small-r1\n  content_fingerprint: \"sha256:coding-small-r1\"\n  revision: r1\n\
+        devices:\n  - id: gpu0\n    sharing: shared\n\
+        engine_config:\n  dtype: bfloat16\n  max_concurrent_requests: 4\n  memory:\n    request: \"4GiB\"\n    kv_cache: \"1GiB\"\n\
+        shardiokv:\n  mode: on\n  pool_mib: 512\n";
+    let legacy_manifest = "schema_version: 1\nkind: bundle\nid: example-publisher/legacy-skv\n\
+        publisher: example-publisher\ndescription: Legacy shardiokv bundle\n\
+        license: {bundle: Apache-2.0, model: Apache-2.0, notices: []}\n\
+        content_manifest: content.json\nengine: {spec: engine.yaml}\n\
+        variants:\n  - id: x86-discrete\n    hardware: {os: linux, arch: x86_64, gpu_count: 1, memory_kind: discrete}\n\
+        \x20\x20\x20\x20deployment: deployment.yaml\n    management: managed\n";
+    let mut legacy_files: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    legacy_files.insert("deployment.yaml", legacy_dep.as_bytes().to_vec());
+    legacy_files.insert(
+        "engine.yaml",
+        std::fs::read(reg_dir.join("small/engine.yaml")).unwrap(),
+    );
+    let legacy_entries: Vec<Value> = legacy_files
+        .iter()
+        .map(|(p, b)| json!({"path": p, "bytes": b.len() as u64, "sha256": sha256_hex(b)}))
+        .collect();
+    std::fs::write(legacy_dir.join("bundle.yaml"), legacy_manifest).unwrap();
+    std::fs::write(
+        legacy_dir.join("content.json"),
+        serde_json::to_vec_pretty(&legacy_entries).unwrap(),
+    )
+    .unwrap();
+    for (p, b) in legacy_files {
+        std::fs::write(legacy_dir.join(p), b).unwrap();
+    }
+    let (leg_staged, _) = read_local_bundle(&legacy_dir).unwrap();
+    let leg_hex: BTreeMap<String, String> = leg_staged
+        .payload_files
+        .iter()
+        .map(|(k, v)| (k.clone(), hex::encode(v)))
+        .collect();
+    let (st, leg_imp) = call_json(
+        &router,
+        Method::POST,
+        "/management/v1/bundles",
+        ADMIN,
+        Some(json!({
+            "staged": {
+                "manifest_hex": hex::encode(&leg_staged.manifest_bytes),
+                "content_manifest_hex": hex::encode(&leg_staged.content_manifest_bytes),
+                "files_hex": leg_hex,
+                "registry_name": null,
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{leg_imp}");
+    let (st, leg_plan) = call_json(
+        &router,
+        Method::POST,
+        "/management/v1/bundles/example-publisher%2Flegacy-skv/plan",
+        ADMIN,
+        Some(json!({
+            "host": "standalone",
+            "variant": "x86-discrete",
+            "cache": "shardiokv-0-8-0",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{leg_plan}");
+    assert_eq!(
+        leg_plan["plan"]["cache_match"]["status"],
+        "incompatible_deployment"
+    );
+    assert!(leg_plan["plan"]["deploy_digest"].is_null());
 
     let _ = worker.shutdown().await;
 }

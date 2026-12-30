@@ -32,7 +32,7 @@ use std::path::{Component, Path, PathBuf};
 /// Confirmation domain for standalone `keystone cache install <spec.yaml>`.
 pub const CACHE_INSTALL_CONFIRM_DOMAIN: &str = "keystone-cache-install-v1";
 /// Confirmation domain for `keystone cache install --bundle <id>` (ADR 0060 §4).
-pub const BUNDLE_CACHE_INSTALL_CONFIRM_DOMAIN: &str = "keystone-bundle-cache-install-v1";
+pub use keystone_config::bundle::BUNDLE_CACHE_INSTALL_CONFIRM_DOMAIN;
 
 /// Persisted receipt written to `<prefix>/install_receipt.json` on install.
 pub const INSTALL_RECEIPT_FILE: &str = "install_receipt.json";

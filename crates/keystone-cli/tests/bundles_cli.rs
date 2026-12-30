@@ -712,4 +712,55 @@ async fn bundle_pack_with_cache_spec_upgrades_to_v2_and_validates() {
     .await
     .unwrap();
     assert_eq!(checked["bundle_digest"], packed["bundle_digest"]);
+
+    // Leftover `.bundle.yaml.tmp.*` from an interrupted pack is ignored and never
+    // published into `content.json`.
+    std::fs::write(dir.join(".bundle.yaml.tmp.01TEST"), "stale").unwrap();
+    let repacked = bundles::execute(
+        &Command::BundlePack {
+            path: dir.clone(),
+            check: false,
+            cache_spec: Some("cache.yaml".into()),
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repacked["bundle_digest"], packed["bundle_digest"]);
+    let content_text = std::fs::read_to_string(dir.join("content.json")).unwrap();
+    assert!(!content_text.contains(".bundle.yaml.tmp."));
+
+    // Symlinked `content.json` must fail BEFORE mutating `bundle.yaml`.
+    let sym_dir = tmp.path().join("sym-bundle");
+    std::fs::create_dir_all(&sym_dir).unwrap();
+    let orig_manifest = "schema_version: 1\nkind: bundle\nid: example/sym\npublisher: example\n\
+         description: Sym test\nlicense: {bundle: Apache-2.0, model: Apache-2.0, notices: []}\n\
+         content_manifest: content.json\nengine: {spec: engine.yaml}\n\
+         variants:\n  - id: linux-x86_64\n    hardware: {os: linux, arch: x86_64}\n\
+         \x20\x20\x20\x20deployment: deployment.yaml\n    management: managed\n";
+    std::fs::write(sym_dir.join("bundle.yaml"), orig_manifest).unwrap();
+    std::fs::copy(dir.join("engine.yaml"), sym_dir.join("engine.yaml")).unwrap();
+    std::fs::copy(dir.join("deployment.yaml"), sym_dir.join("deployment.yaml")).unwrap();
+    std::fs::copy(dir.join("cache.yaml"), sym_dir.join("cache.yaml")).unwrap();
+    let outside = tmp.path().join("outside.json");
+    std::fs::write(&outside, "[]\n").unwrap();
+    std::os::unix::fs::symlink(&outside, sym_dir.join("content.json")).unwrap();
+    let err = bundles::execute(
+        &Command::BundlePack {
+            path: sym_dir.clone(),
+            check: false,
+            cache_spec: Some("cache.yaml".into()),
+        },
+        None,
+        tmp.path(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "bundle_symlink_refused");
+    assert_eq!(
+        std::fs::read_to_string(sym_dir.join("bundle.yaml")).unwrap(),
+        orig_manifest,
+        "bundle.yaml must remain untouched when content.json staging fails"
+    );
 }
