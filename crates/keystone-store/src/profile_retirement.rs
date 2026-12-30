@@ -160,25 +160,57 @@ pub(crate) fn profile_placeable(
 /// The cache profile name revision `revision` of deployment `deployment` (SQL
 /// expressions) was resolved with on `host` (`?1`) and `instance` (matching
 /// `frozen_on_device`: per-device snapshot, per-host snapshot, canonical
-/// snapshot, per-host source, then managed configuration source).
+/// snapshot, then raw source ONLY when no effective snapshot exists AND
+/// `$.cache.mode = 'on'`).
+///
+/// Using `CASE WHEN EXISTS(...)` ensures an effective snapshot whose `$.cache`
+/// is `NULL` (e.g., `cache: { mode: off, profile: skv-080 }` or omitted `mode`)
+/// is authoritative and never falls through to the raw source.
 fn cache_profile_of(deployment: &str, revision: &str, instance: &str) -> String {
     format!(
-        "COALESCE(
-    (SELECT json_extract(hd.effective_json,'$.cache.profile.name')
-       FROM host_device_effective_revisions hd
-       JOIN deployment_instances di
-         ON di.deployment_id={deployment} AND di.instance_index={instance}
+        "CASE
+    WHEN EXISTS(
+      SELECT 1 FROM host_device_effective_revisions hd
+      JOIN deployment_instances di
+        ON di.deployment_id={deployment} AND di.instance_index={instance}
       WHERE hd.deployment_id={deployment} AND hd.revision={revision}
         AND hd.host_id=?1
-        AND hd.device=COALESCE(di.device_set, di.device)),
-    (SELECT json_extract(h.effective_json,'$.cache.profile.name') FROM host_effective_revisions h
-      WHERE h.deployment_id={deployment} AND h.revision={revision} AND h.host_id=?1 AND h.effective_json IS NOT NULL),
-    (SELECT json_extract(e.effective_json,'$.cache.profile.name') FROM effective_revisions e
-      WHERE e.deployment_id={deployment} AND e.revision={revision}),
-    (SELECT json_extract(h.source_json,'$.cache.profile') FROM host_effective_revisions h
-      WHERE h.deployment_id={deployment} AND h.revision={revision} AND h.host_id=?1 AND h.source_json IS NOT NULL),
-    (SELECT json_extract(s.config_json,'$.cache.profile') FROM managed_configuration_sources s
-      WHERE s.deployment_id={deployment} AND s.revision={revision}))"
+        AND hd.device=COALESCE(di.device_set, di.device)
+    ) THEN (
+      SELECT json_extract(hd.effective_json,'$.cache.profile.name')
+      FROM host_device_effective_revisions hd
+      JOIN deployment_instances di
+        ON di.deployment_id={deployment} AND di.instance_index={instance}
+      WHERE hd.deployment_id={deployment} AND hd.revision={revision}
+        AND hd.host_id=?1
+        AND hd.device=COALESCE(di.device_set, di.device)
+    )
+    WHEN EXISTS(
+      SELECT 1 FROM host_effective_revisions h
+      WHERE h.deployment_id={deployment} AND h.revision={revision}
+        AND h.host_id=?1 AND h.effective_json IS NOT NULL
+    ) THEN (
+      SELECT json_extract(h.effective_json,'$.cache.profile.name')
+      FROM host_effective_revisions h
+      WHERE h.deployment_id={deployment} AND h.revision={revision}
+        AND h.host_id=?1 AND h.effective_json IS NOT NULL
+    )
+    WHEN EXISTS(
+      SELECT 1 FROM effective_revisions e
+      WHERE e.deployment_id={deployment} AND e.revision={revision}
+    ) THEN (
+      SELECT json_extract(e.effective_json,'$.cache.profile.name')
+      FROM effective_revisions e
+      WHERE e.deployment_id={deployment} AND e.revision={revision}
+    )
+    ELSE COALESCE(
+      (SELECT json_extract(h.source_json,'$.cache.profile') FROM host_effective_revisions h
+        WHERE h.deployment_id={deployment} AND h.revision={revision} AND h.host_id=?1
+          AND h.source_json IS NOT NULL AND json_extract(h.source_json,'$.cache.mode')='on'),
+      (SELECT json_extract(s.config_json,'$.cache.profile') FROM managed_configuration_sources s
+        WHERE s.deployment_id={deployment} AND s.revision={revision}
+          AND json_extract(s.config_json,'$.cache.mode')='on'))
+    END"
     )
 }
 
@@ -472,6 +504,97 @@ impl Store {
                 .collect::<serde_json::Map<_, _>>()
         });
         crate::host_publication::clear_unlisted_confirmed_cache(&tx, host, &document)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// ADR 0018 §4 & ADR 0060 §1: atomically record both runtime profiles and
+    /// cache profiles published by standalone's embedded host in ONE SQLite
+    /// transaction, so an unretired cache drop never commits runtime profile
+    /// changes (or clears runtime retirements) while leaving the in-memory host
+    /// unchanged.
+    pub fn publish_embedded_all_profiles(
+        &self,
+        host: &str,
+        profiles: &[String],
+        cache_profiles: &[String],
+        now_ms: i64,
+        startup: bool,
+    ) -> Result<(), crate::host_publication::RepublishRefusal> {
+        use crate::host_publication::RepublishRefusal;
+        if host.is_empty() || host.len() > 128 || now_ms < 0 {
+            return Err(RepublishRefusal::Invalid);
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if !startup {
+            let prev_runtime: Option<String> = tx
+                .query_row(
+                    "SELECT profiles_json FROM embedded_host_publications WHERE host_id=?1",
+                    [host],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let prev_runtime: Vec<String> = match prev_runtime {
+                Some(json) => serde_json::from_str(&json).map_err(|_| RepublishRefusal::Store)?,
+                None => Vec::new(),
+            };
+            for dropped in prev_runtime.iter().filter(|p| !profiles.contains(p)) {
+                let confirmed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM profile_retirements WHERE host_id=?1 AND profile=?2 AND state='confirmed')",
+                    params![host, dropped],
+                    |r| r.get(0),
+                )?;
+                if !confirmed {
+                    return Err(RepublishRefusal::NotRetired(dropped.clone()));
+                }
+            }
+            let prev_cache: Option<String> = tx
+                .query_row(
+                    "SELECT profiles_json FROM embedded_host_cache_publications WHERE host_id=?1",
+                    [host],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let prev_cache: Vec<String> = match prev_cache {
+                Some(json) => serde_json::from_str(&json).map_err(|_| RepublishRefusal::Store)?,
+                None => Vec::new(),
+            };
+            for dropped in prev_cache.iter().filter(|p| !cache_profiles.contains(p)) {
+                let confirmed: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cache_profile_retirements WHERE host_id=?1 AND profile=?2 AND state='confirmed')",
+                    params![host, dropped],
+                    |r| r.get(0),
+                )?;
+                if !confirmed {
+                    return Err(RepublishRefusal::NotRetired(format!("cache:{dropped}")));
+                }
+            }
+        }
+        let runtime_listed =
+            serde_json::to_string(profiles).map_err(|_| RepublishRefusal::Invalid)?;
+        let cache_listed =
+            serde_json::to_string(cache_profiles).map_err(|_| RepublishRefusal::Invalid)?;
+        tx.execute(
+            "INSERT INTO embedded_host_publications(host_id,profiles_json,recorded_at_ms) VALUES(?1,?2,?3)
+             ON CONFLICT(host_id) DO UPDATE SET profiles_json=excluded.profiles_json,recorded_at_ms=excluded.recorded_at_ms",
+            params![host, runtime_listed, now_ms],
+        )?;
+        tx.execute(
+            "INSERT INTO embedded_host_cache_publications(host_id,profiles_json,recorded_at_ms) VALUES(?1,?2,?3)
+             ON CONFLICT(host_id) DO UPDATE SET profiles_json=excluded.profiles_json,recorded_at_ms=excluded.recorded_at_ms",
+            params![host, cache_listed, now_ms],
+        )?;
+        let document = serde_json::json!({
+            "runtime_profiles": profiles
+                .iter()
+                .map(|p| (p.clone(), serde_json::Value::Bool(true)))
+                .collect::<serde_json::Map<_, _>>(),
+            "cache_profiles": cache_profiles
+                .iter()
+                .map(|p| (p.clone(), serde_json::Value::Bool(true)))
+                .collect::<serde_json::Map<_, _>>()
+        });
+        crate::host_publication::clear_unlisted_confirmed(&tx, host, &document)?;
         tx.commit()?;
         Ok(())
     }
@@ -1040,5 +1163,143 @@ mod cache_retirement_tests {
             .unwrap();
         let ended = store.expire_profile_retirements(600).unwrap();
         assert_eq!(ended, vec![("host-a".into(), "cache:skv-exp".into())]);
+    }
+
+    #[test]
+    fn cache_candidates_ignore_mode_off_and_resolve_device_set_snapshots() {
+        let store = Store::open_in_memory().unwrap();
+        // 1. Deployment with `cache: { mode: off, profile: skv-080 }` and an effective
+        //    snapshot where `$.cache` is absent must NOT be treated as a user of `skv-080`.
+        let dep_off = store
+            .accept_deployment(AcceptDeployment {
+                id: keystone_domain::DeploymentId(ulid::Ulid::new()),
+                name: "chat-off".into(),
+                kind: "model".into(),
+                route_model_id: Some("chat-off".into()),
+                desired_state: LifecycleState::Ready,
+                schema_version: 1,
+                idempotency_key: "chat-off-1".into(),
+                initial_operation_id: keystone_domain::OperationId(ulid::Ulid::new().to_string()),
+            })
+            .unwrap();
+        let off_id = dep_off.deployment_id.to_string();
+        let raw_off = r#"{"cache":{"mode":"off","profile":"skv-080"}}"#;
+        let raw_omitted = r#"{"cache":{"profile":"skv-080"}}"#;
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO effective_revisions VALUES ('{off_id}', 1, '{{}}', 'fp-off');
+                 INSERT INTO managed_configuration_sources(deployment_id,revision,config_json)
+                   VALUES ('{off_id}', 1, '{raw_off}');
+                 INSERT OR REPLACE INTO deployment_instances(deployment_id,instance_index,host_id)
+                   VALUES ('{off_id}', 0, 'host-a');
+                 INSERT INTO runtime_bindings(id,deployment_id,revision,incarnation,ownership,binding_json,identities_json,state,instance_index)
+                   VALUES ('bind-off', '{off_id}', 1, 'inc-off', 'managed', '{{}}', '[]', 'live', 0);"
+            ))
+            .unwrap();
+        assert!(store
+            .cache_profile_candidates("host-a", "skv-080")
+            .unwrap()
+            .is_empty());
+
+        // 2. Omitted mode (defaults to `off`) is also ignored even when source names `profile`.
+        let dep_omitted = store
+            .accept_deployment(AcceptDeployment {
+                id: keystone_domain::DeploymentId(ulid::Ulid::new()),
+                name: "chat-omitted".into(),
+                kind: "model".into(),
+                route_model_id: Some("chat-omitted".into()),
+                desired_state: LifecycleState::Ready,
+                schema_version: 1,
+                idempotency_key: "chat-omitted-1".into(),
+                initial_operation_id: keystone_domain::OperationId(ulid::Ulid::new().to_string()),
+            })
+            .unwrap();
+        let omit_id = dep_omitted.deployment_id.to_string();
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO effective_revisions VALUES ('{omit_id}', 1, '{{}}', 'fp-om');
+                 INSERT INTO managed_configuration_sources(deployment_id,revision,config_json)
+                   VALUES ('{omit_id}', 1, '{raw_omitted}');
+                 INSERT OR REPLACE INTO deployment_instances(deployment_id,instance_index,host_id)
+                   VALUES ('{omit_id}', 0, 'host-a');
+                 INSERT INTO runtime_bindings(id,deployment_id,revision,incarnation,ownership,binding_json,identities_json,state,instance_index)
+                   VALUES ('bind-om', '{omit_id}', 1, 'inc-om', 'managed', '{{}}', '[]', 'live', 0);"
+            ))
+            .unwrap();
+        assert!(store
+            .cache_profile_candidates("host-a", "skv-080")
+            .unwrap()
+            .is_empty());
+
+        // 3. Per-device (`device_set`) snapshot overrides host-level snapshot.
+        let dep_tp = store
+            .accept_deployment(AcceptDeployment {
+                id: keystone_domain::DeploymentId(ulid::Ulid::new()),
+                name: "chat-tp".into(),
+                kind: "model".into(),
+                route_model_id: Some("chat-tp".into()),
+                desired_state: LifecycleState::Ready,
+                schema_version: 1,
+                idempotency_key: "chat-tp-1".into(),
+                initial_operation_id: keystone_domain::OperationId(ulid::Ulid::new().to_string()),
+            })
+            .unwrap();
+        let tp_id = dep_tp.deployment_id.to_string();
+        let host_eff = r#"{"cache":{"kind":"shardiokv","profile":{"name":"skv-other"}}}"#;
+        let dev_eff = r#"{"cache":{"kind":"shardiokv","profile":{"name":"skv-080"}}}"#;
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO effective_revisions VALUES ('{tp_id}', 1, '{host_eff}', 'fp-h');
+                 INSERT INTO host_effective_revisions(deployment_id,revision,host_id,outcome,effective_json,fingerprint)
+                   VALUES ('{tp_id}', 1, 'host-a', 'resolved', '{host_eff}', 'fp-h');
+                 INSERT INTO host_device_effective_revisions(deployment_id,revision,host_id,device,effective_json,fingerprint,source_json)
+                   VALUES ('{tp_id}', 1, 'host-a', 'gpu0,gpu1', '{dev_eff}', 'fp-d', '{{}}');
+                 INSERT OR REPLACE INTO deployment_instances(deployment_id,instance_index,host_id,device,device_set)
+                   VALUES ('{tp_id}', 0, 'host-a', 'gpu0', 'gpu0,gpu1');
+                 INSERT INTO runtime_bindings(id,deployment_id,revision,incarnation,ownership,binding_json,identities_json,state,instance_index)
+                   VALUES ('bind-tp', '{tp_id}', 1, 'inc-tp', 'managed', '{{}}', '[]', 'live', 0);"
+            ))
+            .unwrap();
+        let found = store.cache_profile_candidates("host-a", "skv-080").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "chat-tp");
+        assert!(store
+            .cache_profile_candidates("host-a", "skv-other")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn publish_embedded_all_profiles_is_atomic_when_cache_drop_is_unretired() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .publish_embedded_all_profiles(
+                "local",
+                &["vllm".into()],
+                &["skv-080".into()],
+                100,
+                true,
+            )
+            .unwrap();
+        // Retire runtime `vllm` (confirmed), but do NOT retire cache `skv-080`.
+        store
+            .begin_profile_retirement_keyed("local", "vllm", "k-rt", 150, 500, false)
+            .unwrap();
+        let err = store
+            .publish_embedded_all_profiles("local", &[], &[], 200, false)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            crate::host_publication::RepublishRefusal::NotRetired("cache:skv-080".into())
+        );
+        // Because the transaction rolled back, `vllm` and its confirmed retirement stay intact.
+        assert_eq!(
+            store.embedded_profiles("local").unwrap(),
+            Some(vec!["vllm".to_owned()])
+        );
+        assert!(store.profile_retirement("local", "vllm").unwrap().is_some());
     }
 }

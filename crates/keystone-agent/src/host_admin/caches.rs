@@ -9,17 +9,18 @@
 
 use super::{
     closed, error, host_document, publish, role_document, service_owner, start_command,
-    HostAdminError, RoleChannel, RoleKind, Target, REMOVE_REPLY,
+    HostAdminError, RoleChannel, RoleKind, Target, ADD_REPLY, REMOVE_REPLY,
 };
 use crate::cache_install::{
-    cache_install_confirmation_digest, default_profile_name, install_cache_with_provider,
-    preview_cache_install, read_prefix_receipt, CacheInstallPreview, CACHE_INSTALL_CONFIRM_DOMAIN,
+    cache_install_confirmation_digest, cache_prefix_dir, default_profile_name,
+    install_cache_with_provider_for_owner, preview_cache_install, read_prefix_receipt,
+    CacheInstallPreview, CACHE_INSTALL_CONFIRM_DOMAIN,
 };
 use crate::control_socket::{ClientError, ControlRequest};
 use crate::engine_install::{HttpInputs, InputProvider};
 use keystone_config::cache::{
-    measure_cache_prefix, CacheAttachmentMode, CacheBackend, CacheDriftState, CacheInstallReceipt,
-    CacheProfileRegistration, CacheSpec,
+    measure_cache_prefix_for_owner, CacheAttachmentMode, CacheBackend, CacheDriftState,
+    CacheInstallReceipt, CacheProfileRegistration, CacheSpec,
 };
 use keystone_config::effective::DeploymentApi;
 use keystone_config::engine_policy::Engine;
@@ -30,6 +31,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::io::AsyncReadExt as _;
 
 const LIST_REPLY: Duration = Duration::from_secs(5);
 
@@ -90,44 +92,92 @@ fn refuse_existing_cache(target: &Target, name: &str) -> Result<(), HostAdminErr
     Ok(())
 }
 
-/// Probe `<daemon_bin> --version` with a strict 5-second timeout when
-/// `--version` was not explicitly passed and no `install_receipt.json` exists.
-fn probe_daemon_version(daemon_bin: &Path) -> Option<String> {
-    use std::io::Read as _;
+/// Reject leaf symlinks explicitly before `canonicalize` so a symlinked
+/// `prefix`, `daemon_bin`, or `connector_dir` is never silently dereferenced.
+fn refuse_leaf_symlink(label: &str, path: &Path) -> Result<(), HostAdminError> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| error("invalid_config", format!("{label} {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(error(
+            "invalid_config",
+            format!("{label} {} must not be a symlink", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Extract a strict version token (preferring `digits.digits...` so trailing
+/// commit hashes like `(abc123)` are never chosen).
+fn parse_version_output(stdout: &str) -> Option<String> {
+    let first_line = stdout.lines().next().unwrap_or(stdout);
+    let tokens: Vec<&str> = first_line.split_whitespace().collect();
+    let is_valid =
+        |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_graphic());
+    fn clean(tok: &str) -> &str {
+        tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'))
+            .trim_start_matches('v')
+    }
+    // Prefer a dotted semver-like token starting with an ASCII digit.
+    if let Some(ver) = tokens.iter().map(|t| clean(t)).find(|t| {
+        t.bytes().next().is_some_and(|b| b.is_ascii_digit()) && t.contains('.') && is_valid(t)
+    }) {
+        return Some(ver.to_owned());
+    }
+    tokens
+        .iter()
+        .map(|t| clean(t))
+        .find(|t| t.bytes().next().is_some_and(|b| b.is_ascii_digit()) && is_valid(t))
+        .map(str::to_owned)
+}
+
+/// Probe `<daemon_bin> --version` asynchronously in its own process group with
+/// a strict 5-second timeout covering both process exit and stdout drain
+/// (avoiding pipe deadlocks and descendant stdout hangs).
+async fn probe_daemon_version(daemon_bin: &Path) -> Option<String> {
     use std::process::Stdio;
-    let mut child = std::process::Command::new(daemon_bin)
-        .arg("--version")
+    let mut cmd = tokio::process::Command::new(daemon_bin);
+    cmd.arg("--version")
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait().ok()? {
-            Some(status) => break status,
-            None if std::time::Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let stdout = child.stdout.take()?;
+
+    let work = async {
+        let mut buf = Vec::new();
+        let read_fut = async {
+            let mut limited = stdout.take(4096);
+            let _ = limited.read_to_end(&mut buf).await;
+            buf
+        };
+        let (status, out_buf) = tokio::join!(child.wait(), read_fut);
+        match status {
+            Ok(s) if s.success() => {
+                let text = String::from_utf8_lossy(&out_buf);
+                parse_version_output(&text)
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            _ => None,
         }
     };
-    if !status.success() {
-        return None;
+
+    match tokio::time::timeout(Duration::from_secs(5), work).await {
+        Ok(ver) => ver,
+        Err(_) => {
+            if let Some(p) = pid.filter(|&p| p > 1) {
+                // SAFETY: `p` is the PGID leader of a process group we spawned (`process_group(0)`).
+                unsafe {
+                    libc::kill(-(p as libc::pid_t), libc::SIGKILL);
+                }
+            }
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            None
+        }
     }
-    let mut buf = Vec::new();
-    child.stdout?.take(4096).read_to_end(&mut buf).ok()?;
-    let stdout = String::from_utf8_lossy(&buf);
-    let token = stdout
-        .split_whitespace()
-        .rev()
-        .find(|tok| tok.chars().any(|c| c.is_ascii_digit()))?
-        .trim_start_matches('v');
-    (!token.is_empty() && token.len() <= 64 && token.bytes().all(|b| b.is_ascii_graphic()))
-        .then(|| token.to_owned())
 }
 
 /// Register and measure a cache prefix in `caches.yaml` and publish live to
@@ -137,73 +187,185 @@ pub async fn add_cache(
     channel: &impl RoleChannel,
     add: &CacheAdd,
 ) -> Result<Value, HostAdminError> {
-    if !valid_profile_name(&add.name) {
-        return Err(error(
-            "invalid_config",
-            "cache profile names must be 1..=64 lowercase ASCII letters, digits, `-`, or `_`, starting with a letter or digit",
-        ));
-    }
-    refuse_existing_cache(target, &add.name)?;
+    add_cache_tracked(target, channel, add).await.0
+}
 
-    let canonical_prefix = std::fs::canonicalize(&add.prefix).map_err(|e| {
-        error(
-            "invalid_config",
-            format!("cache prefix {}: {e}", add.prefix.display()),
-        )
-    })?;
-    let receipt = read_prefix_receipt(&canonical_prefix)?;
+/// Internal variant returning `(result, kept_in_caches_yaml)` so
+/// `install_and_register_cache_with_provider` never deletes an installed prefix
+/// while `caches.yaml` still references it.
+async fn add_cache_tracked(
+    target: &Target,
+    channel: &impl RoleChannel,
+    add: &CacheAdd,
+) -> (Result<Value, HostAdminError>, bool) {
+    if !valid_profile_name(&add.name) {
+        return (
+            Err(error(
+                "invalid_config",
+                "cache profile names must be 1..=64 lowercase ASCII letters, digits, `-`, or `_`, starting with a letter or digit",
+            )),
+            false,
+        );
+    }
+    if let Err(err) = refuse_existing_cache(target, &add.name) {
+        return (Err(err), false);
+    }
+    if let Err(err) = refuse_leaf_symlink("cache prefix", &add.prefix) {
+        return (Err(err), false);
+    }
+    let canonical_prefix = match std::fs::canonicalize(&add.prefix) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                Err(error(
+                    "invalid_config",
+                    format!("cache prefix {}: {e}", add.prefix.display()),
+                )),
+                false,
+            )
+        }
+    };
+    let receipt = match read_prefix_receipt(&canonical_prefix) {
+        Ok(r) => r,
+        Err(err) => return (Err(err), false),
+    };
 
     let default_bin = match add.kind {
         CacheBackend::ShardioKv => canonical_prefix.join("bin/shardiokv-daemon"),
     };
-    let raw_daemon = add.daemon_bin.clone().unwrap_or(default_bin);
-    let daemon_bin = std::fs::canonicalize(&raw_daemon).map_err(|e| {
-        error(
-            "invalid_config",
-            format!("daemon binary {}: {e}", raw_daemon.display()),
-        )
-    })?;
+    let default_conn = canonical_prefix.join("connector");
+
+    let raw_daemon = add
+        .daemon_bin
+        .clone()
+        .unwrap_or_else(|| default_bin.clone());
+    if let Err(err) = refuse_leaf_symlink("daemon binary", &raw_daemon) {
+        return (Err(err), false);
+    }
+    let daemon_bin = match std::fs::canonicalize(&raw_daemon) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                Err(error(
+                    "invalid_config",
+                    format!("daemon binary {}: {e}", raw_daemon.display()),
+                )),
+                false,
+            )
+        }
+    };
 
     let raw_conn = add
         .connector_dir
         .clone()
-        .unwrap_or_else(|| canonical_prefix.join("connector"));
-    let connector_dir = std::fs::canonicalize(&raw_conn).map_err(|e| {
-        error(
-            "invalid_config",
-            format!("connector directory {}: {e}", raw_conn.display()),
-        )
-    })?;
-
-    let build_fingerprint = measure_cache_prefix(&daemon_bin, Some(&connector_dir), add.kind)
-        .map_err(|e| error("invalid_config", e.to_string()))?;
-
-    let version = add
-        .version
-        .clone()
-        .or_else(|| receipt.as_ref().map(|r| r.version.clone()))
-        .or_else(|| probe_daemon_version(&daemon_bin))
-        .ok_or_else(|| {
-            error(
-                "invalid_config",
-                "could not determine cache daemon version; pass --version",
+        .unwrap_or_else(|| default_conn.clone());
+    if let Err(err) = refuse_leaf_symlink("connector directory", &raw_conn) {
+        return (Err(err), false);
+    }
+    let connector_dir = match std::fs::canonicalize(&raw_conn) {
+        Ok(p) => p,
+        Err(e) => {
+            return (
+                Err(error(
+                    "invalid_config",
+                    format!("connector directory {}: {e}", raw_conn.display()),
+                )),
+                false,
             )
-        })?;
+        }
+    };
+
+    let extra_uid = service_owner(target).map(|(u, _)| u);
+    let build_fingerprint = match measure_cache_prefix_for_owner(
+        &daemon_bin,
+        Some(&connector_dir),
+        add.kind,
+        extra_uid,
+    ) {
+        Ok(fp) => fp,
+        Err(e) => return (Err(error("invalid_config", e.to_string())), false),
+    };
+
+    let paths_match_prefix = daemon_bin == default_bin && connector_dir == default_conn;
+
+    let version = match add.version.clone().or_else(|| {
+        paths_match_prefix
+            .then(|| receipt.as_ref().map(|r| r.version.clone()))
+            .flatten()
+    }) {
+        Some(v) => v,
+        None => match probe_daemon_version(&daemon_bin).await {
+            Some(v) => v,
+            None => {
+                return (
+                    Err(error(
+                        "invalid_config",
+                        "could not determine cache daemon version; pass --version",
+                    )),
+                    false,
+                )
+            }
+        },
+    };
 
     let supported_engines = add
         .supported_engines
         .clone()
-        .or_else(|| receipt.as_ref().map(|r| r.supported_engines.clone()))
+        .or_else(|| {
+            paths_match_prefix
+                .then(|| receipt.as_ref().map(|r| r.supported_engines.clone()))
+                .flatten()
+        })
         .unwrap_or_else(|| vec![Engine::Vllm, Engine::Sglang]);
     let supported_apis = add
         .supported_apis
         .clone()
-        .or_else(|| receipt.as_ref().map(|r| r.supported_apis.clone()))
+        .or_else(|| {
+            paths_match_prefix
+                .then(|| receipt.as_ref().map(|r| r.supported_apis.clone()))
+                .flatten()
+        })
         .unwrap_or_else(|| vec![DeploymentApi::Chat]);
     let supports_memory_only_zdr = add
         .supports_memory_only_zdr
-        .or_else(|| receipt.as_ref().map(|r| r.supports_memory_only_zdr))
+        .or_else(|| {
+            paths_match_prefix
+                .then(|| receipt.as_ref().map(|r| r.supports_memory_only_zdr))
+                .flatten()
+        })
         .unwrap_or(false);
+
+    // ADR 0060 §1: attach `install_receipt.spec_digest` ONLY when the paths
+    // point to the installed prefix AND every receipt field plus the measured
+    // `build_fingerprint` matches identically. If `install_receipt.json` is
+    // present in the prefix and paths point to it, a mismatch fails closed.
+    let verified_receipt = if paths_match_prefix {
+        if let Some(r) = receipt {
+            if r.kind != add.kind
+                || r.attachment_mode != CacheAttachmentMode::Connector
+                || r.version != version
+                || r.build_fingerprint != build_fingerprint
+                || r.supports_memory_only_zdr != supports_memory_only_zdr
+                || r.supported_engines != supported_engines
+                || r.supported_apis != supported_apis
+            {
+                return (
+                    Err(error(
+                        "invalid_install_receipt",
+                        "prefix contents or flags do not match install_receipt.json; reinstall or remove the stale receipt",
+                    )),
+                    false,
+                );
+            }
+            Some(CacheInstallReceipt {
+                spec_digest: r.spec_digest,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let registration = CacheProfileRegistration {
         kind: add.kind,
@@ -217,35 +379,48 @@ pub async fn add_cache(
         build_fingerprint: build_fingerprint.clone(),
         revision: 1,
         state: CacheDriftState::Measured,
-        install_receipt: receipt.map(|r| CacheInstallReceipt {
-            spec_digest: r.spec_digest,
-        }),
+        install_receipt: verified_receipt,
     };
-    registration
-        .validate(&add.name)
-        .map_err(|e| error("invalid_config", format!("{}: {}", e.path, e.detail)))?;
+    if let Err(e) = registration.validate(&add.name) {
+        return (
+            Err(error("invalid_config", format!("{}: {}", e.path, e.detail))),
+            false,
+        );
+    }
 
     let caches_path = caches_file_path(target);
-    let host_doc = host_document(target)?;
+    let host_doc = match host_document(target) {
+        Ok(h) => h,
+        Err(err) => return (Err(err), false),
+    };
     let revision = {
-        let lock = lock_engines_for(&target.engines, service_owner(target))
-            .map_err(|e| error("invalid_config", e.detail))?;
-        let mut caches =
-            CachesFile::load(&caches_path).map_err(|e| error("invalid_config", e.detail))?;
+        let lock = match lock_engines_for(&target.engines, service_owner(target)) {
+            Ok(l) => l,
+            Err(e) => return (Err(error("invalid_config", e.detail)), false),
+        };
+        let mut caches = match CachesFile::load(&caches_path) {
+            Ok(c) => c,
+            Err(e) => return (Err(error("invalid_config", e.detail)), false),
+        };
         if caches.profiles.contains_key(&add.name) {
-            return Err(error(
-                "profile_exists",
-                format!(
-                    "cache profile {} exists; use --name, or remove it first",
-                    add.name
-                ),
-            ));
+            return (
+                Err(error(
+                    "profile_exists",
+                    format!(
+                        "cache profile {} exists; use --name, or remove it first",
+                        add.name
+                    ),
+                )),
+                false,
+            );
         }
         caches
             .profiles
             .insert(add.name.clone(), registration.clone());
-        write_caches(&caches, &lock, host_doc.as_ref())
-            .map_err(|e| error("invalid_config", e.detail))?
+        match write_caches(&caches, &lock, host_doc.as_ref()) {
+            Ok(rev) => rev,
+            Err(e) => return (Err(error("invalid_config", e.detail)), false),
+        }
     };
 
     let out = json!({
@@ -262,13 +437,28 @@ pub async fn add_cache(
         "file": caches_path.display().to_string(),
     });
     match publish(channel, target, out, revision, &caches_path).await {
-        Ok(res) => Ok(res),
+        Ok(res) => (Ok(res), true),
         Err(err) if err.code == "publish_rejected" => {
             // Roll back caches.yaml if the running role refused publication.
-            let _ = write_caches_without(target, &add.name);
-            Err(err)
+            match write_caches_without(target, &add.name) {
+                Ok(_) => (
+                    Err(error(
+                        "publish_rejected",
+                        format!(
+                            "{} (rolled back {})",
+                            err.message
+                                .split(" (the profile is written")
+                                .next()
+                                .unwrap_or(&err.message),
+                            caches_path.display()
+                        ),
+                    )),
+                    false,
+                ),
+                Err(_) => (Err(err), true),
+            }
         }
-        Err(err) => Err(err),
+        Err(err) => (Err(err), true),
     }
 }
 
@@ -347,7 +537,10 @@ pub async fn install_and_register_cache_with_provider(
         ));
     }
 
-    let installed = install_cache_with_provider(spec, &target.state_dir, &name, provider).await?;
+    let owner = service_owner(target);
+    let installed =
+        install_cache_with_provider_for_owner(spec, &target.state_dir, &name, provider, owner)
+            .await?;
     let add_req = CacheAdd {
         name: name.clone(),
         prefix: installed.prefix.clone(),
@@ -359,17 +552,23 @@ pub async fn install_and_register_cache_with_provider(
         supported_apis: Some(installed.supported_apis.clone()),
         supports_memory_only_zdr: Some(installed.supports_memory_only_zdr),
     };
-    let mut res = match add_cache(target, channel, &add_req).await {
+    let (res, kept_in_caches_yaml) = add_cache_tracked(target, channel, &add_req).await;
+    let mut val = match res {
         Ok(val) => val,
         Err(err) => {
-            let _ = std::fs::remove_dir_all(&installed.prefix);
+            // Only delete the installed prefix if registration was never written
+            // or was cleanly rolled back; never leave `caches.yaml` pointing to a
+            // deleted directory.
+            if !kept_in_caches_yaml {
+                let _ = std::fs::remove_dir_all(&installed.prefix);
+            }
             return Err(err);
         }
     };
-    res["confirmed"] = json!(true);
-    res["prefix"] = json!(installed.prefix.display().to_string());
-    res["spec_digest"] = json!(installed.spec_digest);
-    Ok(res)
+    val["confirmed"] = json!(true);
+    val["prefix"] = json!(installed.prefix.display().to_string());
+    val["spec_digest"] = json!(installed.spec_digest);
+    Ok(val)
 }
 
 /// List all registered (`caches.yaml`) and declared (`role_document`) cache
@@ -435,10 +634,12 @@ pub fn show_cache(target: &Target, name: &str) -> Result<Value, HostAdminError> 
         ));
     };
 
-    let live_check = measure_cache_prefix(
+    let extra_uid = service_owner(target).map(|(u, _)| u);
+    let live_check = measure_cache_prefix_for_owner(
         Path::new(&reg.daemon_bin),
         reg.connector_dir.as_deref().map(Path::new),
         reg.kind,
+        extra_uid,
     );
     let (live_state, live_fingerprint, drift_detail) = match live_check {
         Ok(fp) if fp == reg.build_fingerprint => ("measured", Some(fp), None),
@@ -481,9 +682,11 @@ fn write_caches_without(target: &Target, name: &str) -> Result<u64, keystone_con
 }
 
 /// Two-phase removal of a registered cache profile (`keystone cache remove`).
-/// Refuses operator-declared profiles in the role document, retires on the
-/// running role first (draining active deployments when `drain` is true), then
-/// rewrites `caches.yaml` and publishes the removal.
+/// Mirrors `engines::remove`: refuses operator-declared profiles in the role
+/// document, contacts the running role even if `caches.yaml` already dropped
+/// the entry (so interrupted Phase-2 removals are cleanly resumable), handles
+/// `ClientError::Unanswered` as `outcome_unknown`, and notes any retained
+/// installed prefix directory on disk.
 pub async fn remove_cache(
     target: &Target,
     channel: &impl RoleChannel,
@@ -504,18 +707,21 @@ pub async fn remove_cache(
     }
     let caches_path = caches_file_path(target);
     let current = CachesFile::load(&caches_path).map_err(|e| error("invalid_config", e.detail))?;
-    if !current.profiles.contains_key(name) {
-        return Err(error(
+    let registered = current.profiles.contains_key(name);
+    let file_revision = current.revision;
+    let not_registered = || {
+        error(
             "not_found",
             format!(
                 "cache profile `{name}` is not registered in {}",
                 caches_path.display()
             ),
-        ));
-    }
+        )
+    };
 
-    // Phase 1: retire on the running role (if running).
-    let role_running = match channel
+    // Phase 1: retire on the running role (if running), even if `caches.yaml`
+    // no longer lists `name`, so a previously interrupted Phase-2 publish can finish.
+    let (role_running, retired) = match channel
         .ask(
             ControlRequest::RemoveCache {
                 profile: name.to_owned(),
@@ -525,7 +731,7 @@ pub async fn remove_cache(
         )
         .await
     {
-        Ok(reply) if reply["ok"] == true => true,
+        Ok(reply) if reply["ok"] == true => (true, reply["retired"] == true),
         Ok(reply) => {
             let code = closed(reply["code"].as_str().unwrap_or(""));
             let mut msg = reply["message"]
@@ -540,18 +746,55 @@ pub async fn remove_cache(
             }
             return Err(error(code, msg));
         }
-        Err(ClientError::NotRunning(_)) => false,
+        Err(ClientError::Unanswered(e)) => {
+            return Err(error(
+                "outcome_unknown",
+                format!(
+                    "{e}; the role received the removal request for cache profile `{name}` but did not answer in time: run `keystone cache list`, and rerun `keystone cache remove {name}` to finish"
+                ),
+            ));
+        }
+        Err(_) if !registered => return Err(not_registered()),
+        Err(ClientError::NotRunning(_)) => (false, false),
         Err(e) => {
             return Err(error(
                 "agent_unreachable",
-                format!("could not contact running role to retire cache profile {name}: {e}"),
+                format!(
+                    "could not contact running role to retire cache profile {name}: {e}; nothing was removed"
+                ),
             ));
         }
     };
 
-    // Phase 2: remove from `caches.yaml` under the shared lock.
-    let revision =
-        write_caches_without(target, name).map_err(|e| error("invalid_config", e.detail))?;
+    if !registered && !retired {
+        return Err(not_registered());
+    }
+
+    // Phase 2: remove from `caches.yaml` under the shared lock (if still present).
+    let revision = if registered {
+        write_caches_without(target, name).map_err(|e| {
+            error(
+                "internal",
+                format!(
+                    "{}: {}; {}. Run `keystone cache remove {name}` again to finish",
+                    e.path,
+                    e.detail,
+                    if retired {
+                        format!("{name} is retired, so nothing new is placed on it")
+                    } else {
+                        "nothing was removed".into()
+                    }
+                ),
+            )
+        })?
+    } else {
+        file_revision
+    };
+
+    let installed_prefix = cache_prefix_dir(&target.state_dir, name);
+    let retained_prefix = installed_prefix
+        .exists()
+        .then(|| installed_prefix.display().to_string());
 
     let mut out = json!({
         "name": name,
@@ -559,15 +802,51 @@ pub async fn remove_cache(
         "revision": revision,
         "file": caches_path.display().to_string(),
     });
+    if let Some(ref prefix) = retained_prefix {
+        out["retained_prefix"] = json!(prefix);
+    }
+
     if role_running {
-        publish(channel, target, out, revision, &caches_path).await
+        match channel.ask(ControlRequest::Add, ADD_REPLY).await {
+            Ok(reply) if reply["ok"] == true => {
+                out["published"] = reply["published"].clone();
+                if let Some(prefix) = retained_prefix {
+                    out["notice"] = json!(format!(
+                        "removed cache profile `{name}` from {}; installed files remain at {prefix} (delete that directory manually before reinstalling under the same name)",
+                        caches_path.display()
+                    ));
+                }
+                Ok(out)
+            }
+            Ok(reply) => Err(error(
+                closed(reply["code"].as_str().unwrap_or("")),
+                format!(
+                    "{}; cache profile `{name}` is out of {} (revision {revision}) but the role has not published its removal; run `keystone cache remove {name}` again to finish",
+                    reply["message"].as_str().unwrap_or("refused"),
+                    caches_path.display()
+                ),
+            )),
+            Err(e) => Err(error(
+                "agent_unreachable",
+                format!(
+                    "{e}; cache profile `{name}` is out of {} (revision {revision}) but its removal may not be published; run `keystone cache list`, and `keystone cache remove {name}` again to finish",
+                    caches_path.display()
+                ),
+            )),
+        }
     } else {
         out["published"] = json!("role_not_running");
-        out["notice"] = json!(format!(
+        let mut notice = format!(
             "removed from {} (revision {revision}); start keystone (`{}`) to publish",
             caches_path.display(),
             start_command(target),
-        ));
+        );
+        if let Some(prefix) = retained_prefix {
+            notice.push_str(&format!(
+                "\ninstalled files remain at {prefix} (delete that directory manually before reinstalling under the same name)"
+            ));
+        }
+        out["notice"] = json!(notice);
         Ok(out)
     }
 }
@@ -575,6 +854,8 @@ pub async fn remove_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache_install::{PrefixInstallReceipt, INSTALL_RECEIPT_FILE};
+    use async_trait::async_trait;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::Mutex;
@@ -604,6 +885,28 @@ mod tests {
         }
     }
 
+    struct MapInputs(BTreeMap<String, Vec<u8>>);
+
+    #[async_trait]
+    impl InputProvider for MapInputs {
+        async fn artifact(
+            &self,
+            origin: &str,
+            destination: &Path,
+            limit: u64,
+        ) -> crate::engine_install::Result<()> {
+            let data = self
+                .0
+                .get(origin)
+                .ok_or_else(|| crate::engine_install::Error::Refused("not_found".into()))?;
+            if data.len() as u64 > limit {
+                return Err(crate::engine_install::Error::Refused("disk_limit".into()));
+            }
+            fs::write(destination, data)?;
+            Ok(())
+        }
+    }
+
     fn make_prefix(root: &Path) -> PathBuf {
         let prefix = root.join("skv-prefix");
         let bin = prefix.join("bin");
@@ -614,7 +917,11 @@ mod tests {
             fs::set_permissions(d, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let daemon = bin.join("shardiokv-daemon");
-        fs::write(&daemon, "#!/bin/sh\necho shardiokv-daemon 0.8.0\n").unwrap();
+        fs::write(
+            &daemon,
+            "#!/bin/sh\necho 'shardiokv-daemon 0.8.0 (abc123)'\n",
+        )
+        .unwrap();
         fs::set_permissions(&daemon, fs::Permissions::from_mode(0o755)).unwrap();
         let init_py = vllm.join("__init__.py");
         fs::write(&init_py, "# ok\n").unwrap();
@@ -635,14 +942,67 @@ mod tests {
         }
     }
 
+    fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let local_offset = out.len() as u32;
+            let mut crc = flate2::Crc::new();
+            crc.update(data);
+            let crc_val = crc.sum();
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&crc_val.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(b"PK\x01\x02");
+            cd.extend_from_slice(&((3u16 << 8) | 20).to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&crc_val.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&((0o100644u32) << 16).to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
     #[tokio::test]
-    async fn cache_add_list_show_drift_and_two_phase_remove_roundtrip() {
+    async fn cache_add_list_show_drift_and_resumable_remove_roundtrip() {
         let tmp = tempfile::tempdir().unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let prefix = make_prefix(tmp.path());
         let target = make_target(tmp.path());
 
-        // 1. Add cache (live role accepts publication).
+        // 1. Add cache: probes version strictly ("0.8.0", ignoring "(abc123)").
         let ch = MockChannel::new(vec![Ok(json!({"ok": true, "published": "published"}))]);
         let added = add_cache(
             &target,
@@ -723,18 +1083,32 @@ mod tests {
             .profiles
             .contains_key("skv-080"));
 
-        // 5. Remove confirmed -> RemoveCache then Add sent, caches.yaml cleared.
-        let ch_ok = MockChannel::new(vec![
+        // 5. Phase-2 publish fails after caches.yaml was rewritten -> rerun resumes cleanly!
+        let ch_interrupted = MockChannel::new(vec![
+            Ok(json!({"ok": true, "retired": true})),
+            Ok(json!({"ok": false, "code": "publish_rejected", "message": "busy"})),
+        ]);
+        let err = remove_cache(&target, &ch_interrupted, "skv-080", true)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "publish_rejected");
+        assert!(CachesFile::load(&caches_file_path(&target))
+            .unwrap()
+            .profiles
+            .is_empty());
+
+        // Rerun `remove_cache` even though `caches.yaml` already dropped `skv-080`.
+        let ch_resume = MockChannel::new(vec![
             Ok(json!({"ok": true, "retired": true})),
             Ok(json!({"ok": true, "published": "published"})),
         ]);
-        let removed = remove_cache(&target, &ch_ok, "skv-080", true)
+        let resumed = remove_cache(&target, &ch_resume, "skv-080", true)
             .await
             .unwrap();
-        assert_eq!(removed["removed"], true);
-        assert_eq!(removed["published"], "published");
+        assert_eq!(resumed["removed"], true);
+        assert_eq!(resumed["published"], "published");
         assert_eq!(
-            *ch_ok.seen.lock().unwrap(),
+            *ch_resume.seen.lock().unwrap(),
             vec![
                 ControlRequest::RemoveCache {
                     profile: "skv-080".into(),
@@ -743,9 +1117,183 @@ mod tests {
                 ControlRequest::Add,
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn add_cache_refuses_tampered_install_receipt_and_leaf_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let prefix = make_prefix(tmp.path());
+        let target = make_target(tmp.path());
+
+        // Write a receipt whose `build_fingerprint` does not match the prefix files.
+        let fake_receipt = PrefixInstallReceipt {
+            schema_version: 1,
+            spec_digest: format!("sha256:{}", "a".repeat(64)),
+            build_fingerprint: format!("sha256:{}", "b".repeat(64)),
+            kind: CacheBackend::ShardioKv,
+            version: "0.8.0".into(),
+            attachment_mode: CacheAttachmentMode::Connector,
+            supported_engines: vec![Engine::Vllm, Engine::Sglang],
+            supported_apis: vec![DeploymentApi::Chat],
+            supports_memory_only_zdr: true,
+            daemon_sha256: "c".repeat(64),
+            connector_sha256: Some("d".repeat(64)),
+            installed_at_ms: 1,
+        };
+        fs::write(
+            prefix.join(INSTALL_RECEIPT_FILE),
+            serde_json::to_vec(&fake_receipt).unwrap(),
+        )
+        .unwrap();
+
+        let ch = MockChannel::new(vec![]);
+        let err = add_cache(
+            &target,
+            &ch,
+            &CacheAdd {
+                name: "skv-forged".into(),
+                prefix: prefix.clone(),
+                kind: CacheBackend::ShardioKv,
+                version: Some("0.8.0".into()),
+                daemon_bin: None,
+                connector_dir: None,
+                supported_engines: None,
+                supported_apis: None,
+                supports_memory_only_zdr: Some(true),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_install_receipt");
+
+        // Leaf symlinked prefix is refused before canonicalize.
+        let link = tmp.path().join("link-prefix");
+        std::os::unix::fs::symlink(&prefix, &link).unwrap();
+        let err = add_cache(
+            &target,
+            &ch,
+            &CacheAdd {
+                name: "skv-link".into(),
+                prefix: link,
+                kind: CacheBackend::ShardioKv,
+                version: Some("0.8.0".into()),
+                daemon_bin: None,
+                connector_dir: None,
+                supported_engines: None,
+                supported_apis: None,
+                supports_memory_only_zdr: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "invalid_config");
+        assert!(err.message.contains("symlink"));
+    }
+
+    #[tokio::test]
+    async fn install_rollback_removes_prefix_only_when_caches_yaml_was_rolled_back() {
+        use sha2::{Digest, Sha256};
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let target = make_target(tmp.path());
+
+        let daemon_zip = build_stored_zip(&[("bin/shardiokv-daemon", b"#!/bin/sh\necho 0.8.0\n")]);
+        let wheel_zip = build_stored_zip(&[
+            ("shardiokv_vllm/__init__.py", b"# ok\n"),
+            (
+                "shardiokv-0.8.0.dist-info/METADATA",
+                b"Name: shardiokv\nVersion: 0.8.0\n",
+            ),
+        ]);
+        let spec = CacheSpec {
+            schema_version: 1,
+            kind: "cache_spec".into(),
+            cache: CacheBackend::ShardioKv,
+            version: "0.8.0".into(),
+            platform: keystone_config::cache::CachePlatform {
+                os: "linux".into(),
+                arch: crate::cache_install::current_arch().into(),
+            },
+            attachment_mode: CacheAttachmentMode::Connector,
+            supported_engines: vec![Engine::Vllm, Engine::Sglang],
+            supported_apis: vec![DeploymentApi::Chat],
+            supports_memory_only_zdr: true,
+            daemon_archive: keystone_config::cache::CacheArtifact {
+                url: "https://downloads.example.com/daemon.zip".into(),
+                sha256: hex::encode(Sha256::digest(&daemon_zip)),
+                bytes: Some(daemon_zip.len() as u64),
+            },
+            connector_artifact: Some(keystone_config::cache::CacheArtifact {
+                url: "https://downloads.example.com/skv.whl".into(),
+                sha256: hex::encode(Sha256::digest(&wheel_zip)),
+                bytes: Some(wheel_zip.len() as u64),
+            }),
+        };
+        let mut map = BTreeMap::new();
+        map.insert(spec.daemon_archive.url.clone(), daemon_zip);
+        map.insert(
+            spec.connector_artifact.as_ref().unwrap().url.clone(),
+            wheel_zip,
+        );
+        let inputs = MapInputs(map);
+
+        // Case 1: `publish_rejected` rolls back `caches.yaml` AND removes prefix.
+        let prev1 = preview_cache_install(
+            &spec,
+            &target.state_dir,
+            "skv-rej",
+            CACHE_INSTALL_CONFIRM_DOMAIN,
+        )
+        .unwrap();
+        let ch_rej = MockChannel::new(vec![Ok(
+            json!({"ok": false, "code": "publish_rejected", "message": "denied"}),
+        )]);
+        let err = install_and_register_cache_with_provider(
+            &target,
+            &ch_rej,
+            &spec,
+            Some("skv-rej"),
+            Some(&prev1.confirmation_digest),
+            CACHE_INSTALL_CONFIRM_DOMAIN,
+            &inputs,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "publish_rejected");
+        assert!(err.message.contains("rolled back"));
+        assert!(!prev1.prefix.exists());
+        assert!(!CachesFile::load(&caches_file_path(&target))
+            .unwrap()
+            .profiles
+            .contains_key("skv-rej"));
+
+        // Case 2: `agent_unreachable` keeps BOTH `caches.yaml` AND prefix (no dangling entry).
+        let prev2 = preview_cache_install(
+            &spec,
+            &target.state_dir,
+            "skv-unreach",
+            CACHE_INSTALL_CONFIRM_DOMAIN,
+        )
+        .unwrap();
+        let ch_unreach = MockChannel::new(vec![Err(ClientError::Unanswered("timeout".into()))]);
+        let err = install_and_register_cache_with_provider(
+            &target,
+            &ch_unreach,
+            &spec,
+            Some("skv-unreach"),
+            Some(&prev2.confirmation_digest),
+            CACHE_INSTALL_CONFIRM_DOMAIN,
+            &inputs,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "agent_unreachable");
+        assert!(prev2.prefix.exists());
         assert!(CachesFile::load(&caches_file_path(&target))
             .unwrap()
             .profiles
-            .is_empty());
+            .contains_key("skv-unreach"));
     }
 }

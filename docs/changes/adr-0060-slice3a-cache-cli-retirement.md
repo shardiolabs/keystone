@@ -3,29 +3,40 @@
 Implemented Slice 3a of [ADR 0060](../design/adr/0060-decoupled-cache-components.md)
 (first-class decoupled cache component lifecycle and CLI):
 
-- **Artifact-only cache installer (`keystone-agent/src/cache_install.rs`):**
+- **Artifact-only cache installer (`keystone-agent/src/cache_install.rs`, ADR 0060 §1 amendment):**
   added `preview_cache_install`, `cache_install_confirmation_digest`
   (`keystone-cache-install-v1`), `install_cache`, and `read_prefix_receipt`.
   Reuses `engine_install::HttpInputs` (DNS-pinned, HTTPS-only, no-redirect,
   private-IP-refusing transport) and `engine_install::archive::extract` plus a
-  bounded CRC-32-verified ZIP/wheel reader with zero build execution. Verifies
-  exact artifact sizes and SHA-256 digests before extraction, strips standard
-  `*.dist-info/` metadata while refusing `entry_points.txt`, `.so`, `.pyd`,
-  `.pth`, `.pyc`, `__pycache__`, symlinks, and unexpected top-level modules,
-  writes `install_receipt.json`, and verifies the final prefix via
-  `measure_cache_prefix`.
+  hardened, bounded CRC-32-verified ZIP/wheel reader (single-disk EOCD, exact
+  LFH/CD parity, non-overlapping slices, Unix/macOS symlink refusal) with zero
+  build execution. Verifies exact artifact sizes, SHA-256 digests, and wheel
+  `*.dist-info/METADATA` `Version:` parity before extraction, strips standard
+  `*.dist-info/` metadata (refusing `entry_points.txt`, `.so`, `.pyd`, `.pth`,
+  `.pyc`, `__pycache__`, symlinks, and unexpected top-level modules), uses
+  `O_NOFOLLOW` descriptor-pinned directory creation (mode `0700` for fresh
+  `state_dir`), and embeds the measured `build_fingerprint` in
+  `install_receipt.json` before re-verifying the final prefix.
 - **Host-local cache administration (`keystone-agent/src/host_admin/caches.rs`):**
   added `add_cache`, `install_and_register_cache`, `list_caches`, `show_cache`
-  (with live drift inspection), and `remove_cache` sharing `engines.yaml.lock`
-  and the 32 KiB combined host publication ceiling with `engines.yaml` and
-  `custom-engines.yaml`, rolling back `caches.yaml` on `publish_rejected`.
+  (with live drift inspection), and resumable `remove_cache` sharing
+  `engines.yaml.lock` and the 32 KiB combined host publication ceiling with
+  `engines.yaml` and `custom-engines.yaml`. Refuses leaf symlinks before
+  canonicalization, validates `install_receipt.json` path/metadata/fingerprint
+  binding, probes daemon versions asynchronously with a bounded 5 s
+  process-group timeout, preserves `caches.yaml` + prefix on uncertain/offline
+  publish while rolling back on `publish_rejected`, and maps unanswered
+  control-socket replies to `outcome_unknown`.
 - **Two-phase live cache profile retirement (`management.proto`, `capabilities.rs`, `migrations.rs`, `profile_retirement.rs`, `host_publication.rs`, `placement.rs`, `agent_sessions.rs`, `engines.rs`, `control_socket.rs`, `session.rs`, `host_control.rs`):**
   added additive `RetireProfile.is_cache = 4` gated on `cache_profile_v1` in
   `SessionReady.capabilities`, added `cache_profile_retirement_stops` and
-  `embedded_host_cache_publications` tables, wired `cache_profile_placeable`
-  into placement, routed `ControlRequest::RemoveCache` through `HostControl`
-  and `StandaloneControl` into `StoreRetirements::{begin_cache, poll_cache}`,
-  and expired abandoned cache retirements alongside runtime retirements.
+  `embedded_host_cache_publications` tables, atomic
+  `publish_embedded_all_profiles` for standalone reload/start, exact snapshot
+  vs `mode: on` source matching in `cache_profile_of`, wired
+  `cache_profile_placeable` into placement, routed `ControlRequest::RemoveCache`
+  through `HostControl` and `StandaloneControl` into
+  `StoreRetirements::{begin_cache, poll_cache}`, and expired abandoned cache
+  retirements alongside runtime retirements.
 - **Standalone `caches.yaml` merge & `keystone cache` CLI (`roles.rs`, `standalone_engines.rs`, `cache.rs`, `grammar.rs`, `views.rs`, `main.rs`):**
   standalone now loads and merges `<state_dir>/caches.yaml` with
   `host.cache_profiles` at startup and on live reload, records embedded cache

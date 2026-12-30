@@ -73,6 +73,9 @@ impl StoreRetirements {
         let now = (self.clock)();
         let window = i64::try_from(self.window.as_millis()).unwrap_or(i64::MAX);
         let deadline = now.saturating_add(window);
+        // review decision I1: a retirement already standing for (host,
+        // profile) is resumed under the key it was first written with, so a
+        // retried remove never conflicts and its stops replay their receipts.
         let (key, started) = match commands.read(|store| {
             if is_cache {
                 store.begin_cache_profile_retirement_keyed(
@@ -105,6 +108,9 @@ impl StoreRetirements {
             }
             RetirementStart::Draining(named) => named,
         };
+        // A retried retirement reuses its row, and with it the time and
+        // deadline first written: each stop's request (and so its receipt)
+        // stays identical.
         let (recorded, deadline) = match commands.read(|store| {
             if is_cache {
                 store.cache_profile_retirement_span(host, profile, key)
@@ -142,7 +148,16 @@ impl StoreRetirements {
                     .map(|found| found.iter().map(|c| c.drain()).collect())
                     .map_err(|_| store_failure()),
             },
+            // One key per instance under the retirement's key: a retried
+            // retirement replays each stop's receipt instead of issuing another.
+            // The stop is the ordinary one (drain, then terminate; cleanup only
+            // on gone evidence).
             &mut |candidate| {
+                // The ordinary stop refuses a deadline further than the
+                // launch's request deadline from its acceptance; bound it by
+                // that span from the retirement's start, which a retry reads
+                // back unchanged. The retirement itself still waits to its own
+                // bound.
                 let span = commands.owner_for_read().ok().and_then(|owner| {
                     owner
                         .store()
@@ -177,6 +192,7 @@ impl StoreRetirements {
         );
         match rounds {
             Ok(rounds) if rounds.issued.is_empty() && !rounds.refused.is_empty() => {
+                // Nothing could be stopped: end the retirement unconfirmed.
                 let _ = commands.read(|store| {
                     if is_cache {
                         store.cancel_cache_profile_retirement(host, profile, key)
@@ -186,8 +202,13 @@ impl StoreRetirements {
                 });
                 RetirementStep::Holding(names)
             }
+            // A stop refused beside others issued keeps its instance named, so
+            // the retirement waits and ends holding at its bound, never
+            // confirmed on a guess.
             Ok(_) => RetirementStep::Draining(names),
             Err(_) => {
+                // Stops already issued stay durable and complete through the
+                // ordinary cleanup path; only the retirement is withdrawn.
                 let _ = commands.read(|store| {
                     if is_cache {
                         store.cancel_cache_profile_retirement(host, profile, key)
@@ -221,6 +242,9 @@ impl StoreRetirements {
             .ok()
             .and_then(|standing| standing.get(&request_entry).cloned());
         let key = resumed.as_deref().unwrap_or(request);
+        // ADR 0018 §4: past the retirement's bound an unsettled retirement ends
+        // unconfirmed (`Expired`), so this poll answers `Holding` rather than
+        // waiting without end.
         let now = (self.clock)();
         let progress = self.source.commands().read(|store| {
             if is_cache {
@@ -244,6 +268,8 @@ impl StoreRetirements {
             Ok(RetirementProgress::Gone) => Some(RetirementStep::Refused(
                 "the retirement ended before it was confirmed".into(),
             )),
+            // A store that cannot be read confirms nothing: try again while
+            // the bound stands, then end holding, unconfirmed.
             Err(_) => {
                 let bound = self
                     .deadlines

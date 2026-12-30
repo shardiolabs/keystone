@@ -470,6 +470,17 @@ const GROUP_CODES: &[(&str, Named, Option<ExitCode>)] = &[
         Named::Bare,
         Some(ExitCode::UNSUPPORTED),
     ),
+    // ADR 0060 / ADR 0059 A3: decoupled cache profiles and RAM-only ZDR cache.
+    (
+        "host_capability_missing:cache_profile_v1",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
+    (
+        "host_capability_missing:shardiokv_zero_v1",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
     (
         "engine_isolation_landlock_unavailable",
         Named::Bare,
@@ -684,6 +695,8 @@ impl StructuredError {
         match code {
             "preflight_unavailable" => ExitCode::PREFLIGHT_UNAVAILABLE,
             "internal"
+            | "io"
+            | "download_failed"
             | "management_unavailable"
             | "operation_failed"
             | "deployment_fetch_failed"
@@ -692,6 +705,10 @@ impl StructuredError {
             | "completion_record_unavailable"
             | "snapshot_io_error" => ExitCode::INTERNAL,
             "invalid_config"
+            | "artifact_hash_mismatch"
+            | "unsafe_archive"
+            | "unsafe_connector_artifact"
+            | "invalid_install_receipt"
             | "command_rejected"
             | "not_found"
             | "deployment_already_running"

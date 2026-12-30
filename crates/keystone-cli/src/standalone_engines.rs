@@ -333,10 +333,7 @@ pub fn publish_at_start(
         .read(|store| {
             store.expire_profile_retirements(now)?;
             store
-                .publish_embedded_profiles(host_id, profiles, now, true)
-                .map_err(|_| keystone_store::StoreError::Conflict)?;
-            store
-                .publish_embedded_cache_profiles(host_id, cache_profiles, now, true)
+                .publish_embedded_all_profiles(host_id, profiles, cache_profiles, now, true)
                 .map_err(|_| keystone_store::StoreError::Conflict)
         })
         .map(|_| ())
@@ -409,10 +406,7 @@ fn reload(
         .unwrap_or_default();
     let now = keystone_protocol::now_unix_ms();
     match commands.read(|store| {
-        if let Err(err) = store.publish_embedded_profiles(host_id, &profiles, now, false) {
-            return Ok(Err(err));
-        }
-        Ok(store.publish_embedded_cache_profiles(host_id, &cache_profiles, now, false))
+        Ok(store.publish_embedded_all_profiles(host_id, &profiles, &cache_profiles, now, false))
     }) {
         Ok(Ok(())) => {}
         Ok(Err(RepublishRefusal::NotRetired(name))) => {

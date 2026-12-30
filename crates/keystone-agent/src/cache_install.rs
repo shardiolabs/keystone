@@ -4,20 +4,19 @@
 //! zero `cmake`, zero patches. Downloads SHA-256-pinned daemon and pure-Python
 //! connector artifacts over HTTPS (reusing `engine_install::HttpInputs`
 //! DNS-pinned private-IP/SSRF refusal), verifies exact byte size and SHA-256
-//! before unpacking, strips standard wheel metadata while rejecting entry-point
-//! hooks, native extensions (`.so`/`.pyd`), `.pth`, symlinks, and unexpected
-//! top-level modules, writes an `install_receipt.json`, and verifies the
-//! resulting prefix with `keystone_config::cache::measure_cache_prefix`.
+//! before unpacking, validates wheel `Version:` metadata against `spec.version`
+//! and strips `*.dist-info/` metadata while rejecting entry-point hooks, native
+//! extensions (`.so`/`.pyd`), `.pth`, symlinks, and unexpected top-level
+//! modules, writes an `install_receipt.json` bound to `build_fingerprint`, and
+//! verifies the resulting prefix with `keystone_config::cache::measure_cache_prefix_for_owner`.
 
 use crate::engine_install::{archive, safe_fs::Directory, HttpInputs, InputProvider};
 use crate::host_admin::{confirmation_digest, error, HostAdminError};
 use flate2::read::DeflateDecoder;
 use keystone_config::cache::{
-    measure_cache_prefix, CacheArtifact, CacheAttachmentMode, CacheBackend, CacheInstallReceipt,
-    CacheSpec, MAX_CACHE_ARTIFACT_BYTES,
+    measure_cache_prefix_for_owner, CacheArtifact, CacheAttachmentMode, CacheBackend,
+    CacheInstallReceipt, CacheSpec, MAX_CACHE_ARTIFACT_BYTES,
 };
-
-const ALLOWED_SHARDIOKV_PACKAGES: &[&str] = &["shardiokv_vllm", "shardiokv_sglang"];
 use keystone_config::effective::DeploymentApi;
 use keystone_config::engine_policy::Engine;
 use serde::{Deserialize, Serialize};
@@ -26,7 +25,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// Confirmation domain for standalone `keystone cache install <spec.yaml>`.
@@ -37,6 +37,7 @@ pub const BUNDLE_CACHE_INSTALL_CONFIRM_DOMAIN: &str = "keystone-bundle-cache-ins
 /// Persisted receipt written to `<prefix>/install_receipt.json` on install.
 pub const INSTALL_RECEIPT_FILE: &str = "install_receipt.json";
 
+const ALLOWED_SHARDIOKV_PACKAGES: &[&str] = &["shardiokv_vllm", "shardiokv_sglang"];
 const MAX_DAEMON_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CONNECTOR_EXTRACTED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_CONNECTOR_FILES: usize = 1024;
@@ -45,12 +46,13 @@ const MAX_ZIP_DECOMPRESSION_RATIO: u64 = 64;
 const ZIP_RATIO_FLOOR_BYTES: u64 = 1024 * 1024;
 
 /// On-disk receipt stored inside an installed cache prefix so `keystone cache add`
-/// can bind `install_receipt.spec_digest` and capabilities without guessing.
+/// can verify provenance against the measured `build_fingerprint`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrefixInstallReceipt {
     pub schema_version: u32,
     pub spec_digest: String,
+    pub build_fingerprint: String,
     pub kind: CacheBackend,
     pub version: String,
     pub attachment_mode: CacheAttachmentMode,
@@ -93,10 +95,35 @@ pub fn current_arch() -> &'static str {
     std::env::consts::ARCH
 }
 
+/// Canonicalize the deepest existing ancestor of `path` and re-append any
+/// non-existent tail components so preview and confirm always compute the exact
+/// same canonical prefix path even before `state_dir` exists on disk.
+fn canonicalize_existing_ancestor(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
 /// Default prefix directory for a named cache installation under `state_dir`.
 pub fn cache_prefix_dir(state_dir: &Path, name: &str) -> PathBuf {
-    let base = fs::canonicalize(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
-    base.join("caches").join(name)
+    canonicalize_existing_ancestor(state_dir)
+        .join("caches")
+        .join(name)
 }
 
 /// Default profile name derived from a `CacheSpec` when `--name` is omitted.
@@ -202,6 +229,15 @@ pub fn preview_cache_install(
     })
 }
 
+fn is_prefixed_sha256(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
 /// Read an optional `<prefix>/install_receipt.json` if present, rejecting
 /// symlinks or malformed receipts.
 pub fn read_prefix_receipt(prefix: &Path) -> Result<Option<PrefixInstallReceipt>, HostAdminError> {
@@ -248,10 +284,13 @@ pub fn read_prefix_receipt(prefix: &Path) -> Result<Option<PrefixInstallReceipt>
     let check = CacheInstallReceipt {
         spec_digest: receipt.spec_digest.clone(),
     };
-    if receipt.schema_version != 1 || !check.valid() {
+    if receipt.schema_version != 1
+        || !check.valid()
+        || !is_prefixed_sha256(&receipt.build_fingerprint)
+    {
         return Err(error(
             "invalid_install_receipt",
-            "install_receipt.json has unsupported schema_version or invalid spec_digest",
+            "install_receipt.json has unsupported schema_version or invalid digest",
         ));
     }
     Ok(Some(receipt))
@@ -265,7 +304,7 @@ pub async fn install_cache(
     name: &str,
 ) -> Result<InstalledCache, HostAdminError> {
     let inputs = HttpInputs::new().map_err(|e| error("internal", e.to_string()))?;
-    install_cache_with_provider(spec, state_dir, name, &inputs).await
+    install_cache_with_provider_for_owner(spec, state_dir, name, &inputs, None).await
 }
 
 /// As [`install_cache`], accepting an explicit [`InputProvider`] (for tests).
@@ -275,13 +314,30 @@ pub async fn install_cache_with_provider(
     name: &str,
     provider: &dyn InputProvider,
 ) -> Result<InstalledCache, HostAdminError> {
+    install_cache_with_provider_for_owner(spec, state_dir, name, provider, None).await
+}
+
+/// As [`install_cache_with_provider`], honoring an explicit `(uid, gid)` service
+/// owner when invoked via `sudo` so `<state_dir>` keeps `0700` owned by the
+/// service user and every created directory/file is opened with `O_NOFOLLOW`
+/// and `fchmod`/`fchown`ed on the opened descriptor.
+pub async fn install_cache_with_provider_for_owner(
+    spec: &CacheSpec,
+    state_dir: &Path,
+    name: &str,
+    provider: &dyn InputProvider,
+    owner: Option<(u32, u32)>,
+) -> Result<InstalledCache, HostAdminError> {
     let preview = preview_cache_install(spec, state_dir, name, CACHE_INSTALL_CONFIRM_DOMAIN)?;
-    let caches_root = ensure_dir_0755(
-        preview
-            .prefix
-            .parent()
-            .ok_or_else(|| error("invalid_config", "invalid cache prefix path"))?,
-    )?;
+    let extra_uid = owner.map(|(u, _)| u);
+
+    // Ensure `<state_dir>` exists with strict `0700` permissions (never `0755`,
+    // which would break `ControlServer::bind` on a first-run machine).
+    let canonical_state = ensure_state_dir_0700(state_dir, owner)?;
+    // Open/create `<state_dir>/caches` strictly with O_NOFOLLOW | O_DIRECTORY
+    // and check ownership before chmod/write so a symlink planted under
+    // `<state_dir>` can never redirect root's chmod or writes.
+    let caches_root = ensure_trusted_dir_fd(&canonical_state.join("caches"), 0o755, owner)?;
     let dest = caches_root.join(name);
     if fs::symlink_metadata(&dest).is_ok() {
         return Err(error(
@@ -295,16 +351,7 @@ pub async fn install_cache_with_provider(
 
     let staging_name = format!(".staging-{}", ulid::Ulid::new());
     let staging = caches_root.join(&staging_name);
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&staging)
-        .map_err(|e| {
-            error(
-                "io",
-                format!("create staging dir {}: {e}", staging.display()),
-            )
-        })?;
-    // Ensure cleanup on any error before atomic rename.
+    create_dir_exact(&staging, 0o700, owner)?;
     struct CleanupOnDrop(Option<PathBuf>);
     impl Drop for CleanupOnDrop {
         fn drop(&mut self) {
@@ -316,10 +363,7 @@ pub async fn install_cache_with_provider(
     let mut guard = CleanupOnDrop(Some(staging.clone()));
 
     let downloads = staging.join("_downloads");
-    fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&downloads)
-        .map_err(|e| error("io", format!("create downloads dir: {e}")))?;
+    create_dir_exact(&downloads, 0o700, owner)?;
 
     // 1. Download and verify daemon archive.
     let daemon_dl = downloads.join("daemon.archive");
@@ -336,27 +380,41 @@ pub async fn install_cache_with_provider(
 
     // 3. Unpack daemon binary & strict connector tree inside staging.
     let prefix_stage = staging.join("prefix");
-    ensure_dir_0755(&prefix_stage)?;
-    let bin_dir = ensure_dir_0755(&prefix_stage.join("bin"))?;
+    create_dir_exact(&prefix_stage, 0o755, owner)?;
+    let bin_dir = prefix_stage.join("bin");
+    create_dir_exact(&bin_dir, 0o755, owner)?;
     let daemon_bin_staged = bin_dir.join(daemon_binary_name(spec.cache));
     extract_daemon_binary(
         &daemon_dl,
         daemon_binary_name(spec.cache),
         &daemon_bin_staged,
+        owner,
     )?;
 
     let connector_staged = if let Some(conn_dl) = &connector_dl {
-        let conn_dir = ensure_dir_0755(&prefix_stage.join("connector"))?;
-        extract_pure_python_connector(spec.cache, conn_dl, &conn_dir)?;
+        let conn_dir = prefix_stage.join("connector");
+        create_dir_exact(&conn_dir, 0o755, owner)?;
+        extract_pure_python_connector(spec.cache, &spec.version, conn_dl, &conn_dir, owner)?;
         Some(conn_dir)
     } else {
         None
     };
 
-    // 4. Write install_receipt.json (mode 0644).
+    // 4. Measure staged prefix FIRST so `install_receipt.json` cryptographically
+    //    binds the exact installed `build_fingerprint`.
+    let staged_fp = measure_cache_prefix_for_owner(
+        &daemon_bin_staged,
+        connector_staged.as_deref(),
+        spec.cache,
+        extra_uid,
+    )
+    .map_err(|e| error("invalid_config", e.to_string()))?;
+
+    // 5. Write `install_receipt.json` (mode 0644, owned by service owner if root).
     let receipt = PrefixInstallReceipt {
         schema_version: 1,
         spec_digest: preview.spec_digest.clone(),
+        build_fingerprint: staged_fp.clone(),
         kind: spec.cache,
         version: spec.version.clone(),
         attachment_mode: spec.attachment_mode,
@@ -373,29 +431,38 @@ pub async fn install_cache_with_provider(
         &prefix_stage.join(INSTALL_RECEIPT_FILE),
         &receipt_bytes,
         0o644,
+        owner,
     )?;
 
-    // 5. Move verified prefix atomically into `<state_dir>/caches/<name>` and clean staging.
-    fs::set_permissions(&prefix_stage, fs::Permissions::from_mode(0o755))
-        .map_err(|e| error("io", format!("chmod prefix: {e}")))?;
+    // 6. Atomically move verified prefix into `<state_dir>/caches/<name>` and clean staging.
     fs::rename(&prefix_stage, &dest)
         .map_err(|e| error("io", format!("install prefix into {}: {e}", dest.display())))?;
-    // Staging wrapper (downloads + temp unpack) can now be removed safely.
     if let Some(dir) = guard.0.take() {
         let _ = fs::remove_dir_all(dir);
     }
 
-    // 6. Measure final installed prefix using the authoritative launch-time measurer.
+    // 7. Re-measure at final canonical path and assert exact fingerprint parity.
     let daemon_bin = dest.join("bin").join(daemon_binary_name(spec.cache));
     let connector_dir = connector_staged.map(|_| dest.join("connector"));
-    let build_fingerprint =
-        match measure_cache_prefix(&daemon_bin, connector_dir.as_deref(), spec.cache) {
-            Ok(fp) => fp,
-            Err(e) => {
-                let _ = fs::remove_dir_all(&dest);
-                return Err(error("invalid_config", e.to_string()));
-            }
-        };
+    let build_fingerprint = match measure_cache_prefix_for_owner(
+        &daemon_bin,
+        connector_dir.as_deref(),
+        spec.cache,
+        extra_uid,
+    ) {
+        Ok(fp) if fp == staged_fp => fp,
+        Ok(_) => {
+            let _ = fs::remove_dir_all(&dest);
+            return Err(error(
+                "invalid_config",
+                "installed cache prefix fingerprint changed after rename",
+            ));
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dest);
+            return Err(error("invalid_config", e.to_string()));
+        }
+    };
 
     Ok(InstalledCache {
         prefix: dest,
@@ -418,24 +485,184 @@ fn daemon_binary_name(kind: CacheBackend) -> &'static str {
     }
 }
 
-fn ensure_dir_0755(path: &Path) -> Result<PathBuf, HostAdminError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::create_dir_all(parent)
-                .map_err(|e| error("io", format!("create {}: {e}", parent.display())))?;
+fn fchown_if_root(file: &File, owner: Option<(u32, u32)>) -> Result<(), HostAdminError> {
+    if let Some((uid, gid)) = owner {
+        // SAFETY: `file.as_raw_fd()` is an open descriptor owned by `file`.
+        let rc = unsafe { libc::fchown(file.as_raw_fd(), uid, gid) };
+        if rc != 0 {
+            return Err(error(
+                "io",
+                format!("fchown failed: {}", io::Error::last_os_error()),
+            ));
         }
     }
-    match fs::DirBuilder::new().mode(0o755).create(path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(error("io", format!("create {}: {e}", path.display()))),
+    Ok(())
+}
+
+/// Create `<state_dir>` with mode `0700` if absent; if it already exists, verify
+/// via `O_NOFOLLOW | O_DIRECTORY` that it is a real directory owned by root,
+/// current euid, or `owner`.
+fn ensure_state_dir_0700(
+    state_dir: &Path,
+    owner: Option<(u32, u32)>,
+) -> Result<PathBuf, HostAdminError> {
+    let abs = std::path::absolute(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    let created = match fs::symlink_metadata(&abs) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = abs.parent() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
+                    fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o755)
+                        .create(parent)
+                        .map_err(|e| error("io", format!("create {}: {e}", parent.display())))?;
+                }
+            }
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&abs)
+                .map_err(|e| error("io", format!("create {}: {e}", abs.display())))?;
+            true
+        }
+        Ok(_) => false,
+        Err(e) => return Err(error("io", format!("stat {}: {e}", abs.display()))),
+    };
+    let fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(&abs)
+        .map_err(|e| {
+            if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                let is_symlink = fs::symlink_metadata(&abs)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(e.raw_os_error() == Some(libc::ELOOP));
+                if is_symlink {
+                    error(
+                        "invalid_config",
+                        format!("state_dir {} must not be a symlink", abs.display()),
+                    )
+                } else {
+                    error(
+                        "invalid_config",
+                        format!("state_dir {} must be a directory", abs.display()),
+                    )
+                }
+            } else {
+                error("io", format!("open state_dir {}: {e}", abs.display()))
+            }
+        })?;
+    let meta = fd
+        .metadata()
+        .map_err(|e| error("io", format!("stat state_dir {}: {e}", abs.display())))?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let allowed =
+        meta.uid() == 0 || meta.uid() == euid || owner.is_some_and(|(u, _)| meta.uid() == u);
+    if !allowed {
+        return Err(error(
+            "invalid_config",
+            format!(
+                "state_dir {} has untrusted owner uid {}",
+                abs.display(),
+                meta.uid()
+            ),
+        ));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-        .map_err(|e| error("io", format!("chmod {}: {e}", path.display())))?;
+    if created {
+        fd.set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|e| error("io", format!("chmod state_dir {}: {e}", abs.display())))?;
+        fchown_if_root(&fd, owner)?;
+    }
+    fs::canonicalize(&abs).map_err(|e| error("io", format!("canonicalize {}: {e}", abs.display())))
+}
+
+/// Open or create a single directory with `O_NOFOLLOW | O_DIRECTORY`, verifying
+/// ownership and setting mode via `fchmod`/`fchown` on the descriptor (never
+/// following symlinks).
+fn ensure_trusted_dir_fd(
+    path: &Path,
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> Result<PathBuf, HostAdminError> {
+    let created = match fs::DirBuilder::new().mode(mode).create(path) {
+        Ok(()) => true,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(e) => return Err(error("io", format!("create {}: {e}", path.display()))),
+    };
+    let fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| {
+            if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                let is_symlink = fs::symlink_metadata(path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(e.raw_os_error() == Some(libc::ELOOP));
+                if is_symlink {
+                    error(
+                        "invalid_config",
+                        format!("{} must not be a symlink", path.display()),
+                    )
+                } else {
+                    error(
+                        "invalid_config",
+                        format!("{} must be a directory", path.display()),
+                    )
+                }
+            } else {
+                error("io", format!("open {}: {e}", path.display()))
+            }
+        })?;
+    let meta = fd
+        .metadata()
+        .map_err(|e| error("io", format!("stat {}: {e}", path.display())))?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    let allowed =
+        meta.uid() == 0 || meta.uid() == euid || owner.is_some_and(|(u, _)| meta.uid() == u);
+    if !allowed {
+        return Err(error(
+            "invalid_config",
+            format!("{} has untrusted owner uid {}", path.display(), meta.uid()),
+        ));
+    }
+    if created || (meta.permissions().mode() & 0o022) != 0 {
+        fd.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| error("io", format!("chmod {}: {e}", path.display())))?;
+    }
+    if created {
+        fchown_if_root(&fd, owner)?;
+    }
     fs::canonicalize(path).map_err(|e| error("io", format!("canonicalize {}: {e}", path.display())))
 }
 
-fn write_file_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), HostAdminError> {
+/// Create a brand-new directory exclusively and `fchmod`/`fchown` via `O_NOFOLLOW`.
+fn create_dir_exact(
+    path: &Path,
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> Result<(), HostAdminError> {
+    fs::DirBuilder::new()
+        .mode(mode)
+        .create(path)
+        .map_err(|e| error("io", format!("create {}: {e}", path.display())))?;
+    let fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| error("io", format!("open {}: {e}", path.display())))?;
+    fd.set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|e| error("io", format!("chmod {}: {e}", path.display())))?;
+    fchown_if_root(&fd, owner)?;
+    Ok(())
+}
+
+fn write_file_mode(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> Result<(), HostAdminError> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -445,10 +672,61 @@ fn write_file_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), HostAdmin
         .map_err(|e| error("io", format!("create {}: {e}", path.display())))?;
     f.set_permissions(fs::Permissions::from_mode(mode))
         .map_err(|e| error("io", format!("chmod {}: {e}", path.display())))?;
+    fchown_if_root(&f, owner)?;
     f.write_all(bytes)
         .map_err(|e| error("io", format!("write {}: {e}", path.display())))?;
     f.sync_all()
         .map_err(|e| error("io", format!("sync {}: {e}", path.display())))?;
+    Ok(())
+}
+
+fn copy_file_mode(
+    src: &Path,
+    dest: &Path,
+    mode: u32,
+    owner: Option<(u32, u32)>,
+    max_bytes: u64,
+) -> Result<(), HostAdminError> {
+    let src_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(src)
+        .map_err(|e| error("io", format!("open {}: {e}", src.display())))?;
+    let meta = src_file
+        .metadata()
+        .map_err(|e| error("io", format!("stat {}: {e}", src.display())))?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return Err(error(
+            "unsafe_archive",
+            format!(
+                "extracted file {} exceeds size bound or is not a regular file",
+                src.display()
+            ),
+        ));
+    }
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dest)
+        .map_err(|e| error("io", format!("create {}: {e}", dest.display())))?;
+    dst_file
+        .set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|e| error("io", format!("chmod {}: {e}", dest.display())))?;
+    fchown_if_root(&dst_file, owner)?;
+    let mut reader = src_file.take(max_bytes.saturating_add(1));
+    let copied = io::copy(&mut reader, &mut dst_file)
+        .map_err(|e| error("io", format!("copy to {}: {e}", dest.display())))?;
+    if copied > max_bytes {
+        return Err(error(
+            "unsafe_archive",
+            "extracted daemon exceeded size bound",
+        ));
+    }
+    dst_file
+        .sync_all()
+        .map_err(|e| error("io", format!("sync {}: {e}", dest.display())))?;
     Ok(())
 }
 
@@ -511,7 +789,11 @@ async fn download_and_verify(
 }
 
 fn is_zip_magic(path: &Path) -> Result<bool, HostAdminError> {
-    let mut f = File::open(path).map_err(|e| error("io", format!("open archive: {e}")))?;
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| error("io", format!("open archive: {e}")))?;
     let mut magic = [0u8; 4];
     let n = f
         .read(&mut magic)
@@ -523,29 +805,30 @@ fn extract_daemon_binary(
     archive_path: &Path,
     bin_name: &str,
     dest_bin: &Path,
+    owner: Option<(u32, u32)>,
 ) -> Result<(), HostAdminError> {
     if is_zip_magic(archive_path)? {
-        let mut found: Option<Vec<u8>> = None;
+        let mut found = false;
         read_zip_entries(archive_path, MAX_DAEMON_EXTRACTED_BYTES, |name, data| {
-            let p = Path::new(name);
-            if p.file_name().and_then(|s| s.to_str()) == Some(bin_name) {
-                if found.is_some() {
+            let rel = validate_archive_member_path(name, "unsafe_archive")?;
+            if rel.file_name().and_then(|s| s.to_str()) == Some(bin_name) {
+                if found {
                     return Err(error(
                         "unsafe_archive",
                         format!("daemon archive contains multiple `{bin_name}` entries"),
                     ));
                 }
-                found = Some(data);
+                write_file_mode(dest_bin, &data, 0o755, owner)?;
+                found = true;
             }
             Ok(())
         })?;
-        let bytes = found.ok_or_else(|| {
-            error(
+        if !found {
+            return Err(error(
                 "unsafe_archive",
                 format!("daemon archive does not contain `{bin_name}`"),
-            )
-        })?;
-        write_file_mode(dest_bin, &bytes, 0o755)?;
+            ));
+        }
         return Ok(());
     }
 
@@ -584,9 +867,13 @@ fn extract_daemon_binary(
             ),
         ));
     }
-    let bytes = fs::read(&matches[0])
-        .map_err(|e| error("io", format!("read extracted {bin_name}: {e}")))?;
-    write_file_mode(dest_bin, &bytes, 0o755)?;
+    copy_file_mode(
+        &matches[0],
+        dest_bin,
+        0o755,
+        owner,
+        MAX_DAEMON_EXTRACTED_BYTES,
+    )?;
     Ok(())
 }
 
@@ -617,10 +904,30 @@ fn collect_named_files(
     Ok(())
 }
 
+/// Extract the `Version:` header from RFC 822 wheel `METADATA` bytes.
+fn parse_wheel_metadata_version(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if let Some(rest) = line
+            .strip_prefix("Version:")
+            .or_else(|| line.strip_prefix("version:"))
+        {
+            return Some(rest.trim().to_owned());
+        }
+    }
+    None
+}
+
 fn extract_pure_python_connector(
     kind: CacheBackend,
+    expected_version: &str,
     archive_path: &Path,
     connector_dir: &Path,
+    owner: Option<(u32, u32)>,
 ) -> Result<(), HostAdminError> {
     let allowed: &[&str] = match kind {
         CacheBackend::ShardioKv => ALLOWED_SHARDIOKV_PACKAGES,
@@ -628,9 +935,11 @@ fn extract_pure_python_connector(
     let mut written_files = 0usize;
     let mut written_bytes = 0u64;
     let mut seen_packages: BTreeSet<String> = BTreeSet::new();
+    let mut saw_dist_info = false;
+    let mut wheel_version: Option<String> = None;
 
     let mut handle_entry = |raw_name: &str, data: Vec<u8>| -> Result<(), HostAdminError> {
-        let rel = validate_connector_member_path(raw_name)?;
+        let rel = validate_archive_member_path(raw_name, "unsafe_connector_artifact")?;
         let Some(top) = rel.components().next().and_then(|c| match c {
             Component::Normal(os) => os.to_str(),
             _ => None,
@@ -638,19 +947,18 @@ fn extract_pure_python_connector(
             return Err(error("unsafe_connector_artifact", "empty connector entry"));
         };
         // Standard PyPI wheels carry `<pkg>-<ver>.dist-info/` metadata.
-        // Strip metadata cleanly so zero `*.dist-info` directory lands in
-        // `connector/`, while explicitly refusing entry-point hooks or code.
+        // Verify `Version:` parity against `spec.version` (ADR 0060 §1: mixed
+        // binary/connector versions are refused) and strip metadata so zero
+        // `*.dist-info` directory lands in `connector/`.
         if top.ends_with(".dist-info") {
-            let file_name = rel
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if file_name == "entry_points.txt"
-                || file_name.ends_with(".pth")
-                || file_name.ends_with(".py")
-                || file_name.ends_with(".so")
-                || file_name.ends_with(".pyd")
+            saw_dist_info = true;
+            let file_name = rel.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+            let lower = file_name.to_ascii_lowercase();
+            if lower == "entry_points.txt"
+                || lower.ends_with(".pth")
+                || lower.ends_with(".py")
+                || lower.ends_with(".so")
+                || lower.ends_with(".pyd")
             {
                 return Err(error(
                     "unsafe_connector_artifact",
@@ -658,6 +966,21 @@ fn extract_pure_python_connector(
                         "connector wheel carries forbidden dist-info hook or code `{raw_name}`"
                     ),
                 ));
+            }
+            if rel.components().count() == 2 && file_name == "METADATA" {
+                let parsed = parse_wheel_metadata_version(&data).ok_or_else(|| {
+                    error(
+                        "unsafe_connector_artifact",
+                        format!("connector wheel `{raw_name}` is missing a valid Version header"),
+                    )
+                })?;
+                if wheel_version.is_some() {
+                    return Err(error(
+                        "unsafe_connector_artifact",
+                        "connector wheel contains multiple dist-info METADATA files",
+                    ));
+                }
+                wheel_version = Some(parsed);
             }
             return Ok(());
         }
@@ -720,9 +1043,9 @@ fn extract_pure_python_connector(
         }
         let dest = connector_dir.join(&rel);
         if let Some(parent) = dest.parent() {
-            ensure_dir_tree_0755(connector_dir, parent)?;
+            ensure_dir_tree_0755(connector_dir, parent, owner)?;
         }
-        write_file_mode(&dest, &data, 0o644)?;
+        write_file_mode(&dest, &data, 0o644, owner)?;
         seen_packages.insert(top.to_owned());
         Ok(())
     };
@@ -730,7 +1053,6 @@ fn extract_pure_python_connector(
     if is_zip_magic(archive_path)? {
         read_zip_entries(archive_path, MAX_CONNECTOR_EXTRACTED_BYTES, handle_entry)?;
     } else {
-        // Bounded tar / gzip-tar extraction into temporary directory, then strict filter.
         let parent = archive_path
             .parent()
             .ok_or_else(|| error("io", "connector archive has no parent"))?;
@@ -756,6 +1078,23 @@ fn extract_pure_python_connector(
         walk_unpacked_connector(&unpacked, &unpacked, &mut handle_entry)?;
     }
 
+    if saw_dist_info {
+        let got = wheel_version.ok_or_else(|| {
+            error(
+                "unsafe_connector_artifact",
+                "connector wheel dist-info is missing METADATA Version",
+            )
+        })?;
+        if got != expected_version {
+            return Err(error(
+                "unsafe_connector_artifact",
+                format!(
+                    "connector wheel version `{got}` does not match cache spec version `{expected_version}`"
+                ),
+            ));
+        }
+    }
+
     if written_files == 0 || !seen_packages.contains("shardiokv_vllm") {
         return Err(error(
             "unsafe_connector_artifact",
@@ -765,7 +1104,11 @@ fn extract_pure_python_connector(
     Ok(())
 }
 
-fn ensure_dir_tree_0755(root: &Path, target: &Path) -> Result<(), HostAdminError> {
+fn ensure_dir_tree_0755(
+    root: &Path,
+    target: &Path,
+    owner: Option<(u32, u32)>,
+) -> Result<(), HostAdminError> {
     let rel = target
         .strip_prefix(root)
         .map_err(|_| error("unsafe_connector_artifact", "path escapes connector root"))?;
@@ -778,13 +1121,7 @@ fn ensure_dir_tree_0755(root: &Path, target: &Path) -> Result<(), HostAdminError
             ));
         };
         cur.push(seg);
-        match fs::DirBuilder::new().mode(0o755).create(&cur) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(error("io", format!("create {}: {e}", cur.display()))),
-        }
-        fs::set_permissions(&cur, fs::Permissions::from_mode(0o755))
-            .map_err(|e| error("io", format!("chmod {}: {e}", cur.display())))?;
+        let _ = ensure_trusted_dir_fd(&cur, 0o755, owner)?;
     }
     Ok(())
 }
@@ -833,12 +1170,9 @@ fn walk_unpacked_connector(
     Ok(())
 }
 
-fn validate_connector_member_path(name: &str) -> Result<PathBuf, HostAdminError> {
+fn validate_archive_member_path(name: &str, code: &'static str) -> Result<PathBuf, HostAdminError> {
     if name.is_empty() || name.contains('\0') || name.contains('\\') || name.starts_with('/') {
-        return Err(error(
-            "unsafe_connector_artifact",
-            format!("invalid archive member path `{name}`"),
-        ));
+        return Err(error(code, format!("invalid archive member path `{name}`")));
     }
     let path = Path::new(name);
     let mut out = PathBuf::new();
@@ -849,7 +1183,7 @@ fn validate_connector_member_path(name: &str) -> Result<PathBuf, HostAdminError>
                 depth += 1;
                 if depth > 32 {
                     return Err(error(
-                        "unsafe_connector_artifact",
+                        code,
                         format!("archive member `{name}` exceeds directory depth limit"),
                     ));
                 }
@@ -857,7 +1191,7 @@ fn validate_connector_member_path(name: &str) -> Result<PathBuf, HostAdminError>
             }
             _ => {
                 return Err(error(
-                    "unsafe_connector_artifact",
+                    code,
                     format!("archive member `{name}` contains non-normal path component"),
                 ));
             }
@@ -867,8 +1201,9 @@ fn validate_connector_member_path(name: &str) -> Result<PathBuf, HostAdminError>
 }
 
 /// Minimal, strictly bounded ZIP reader (stored method 0 + deflate method 8)
-/// for `.whl` and `.zip` artifacts with CRC-32 verification, no symlinks,
-/// no encryption, no ZIP64, and bounded decompression ratio.
+/// for `.whl` and `.zip` artifacts with CRC-32 verification, LFH/CD parity,
+/// disjoint entry ranges, no symlinks (Unix or macOS), no encryption,
+/// no multi-disk or ZIP64, and bounded decompression ratio.
 fn read_zip_entries<F>(
     path: &Path,
     max_total_bytes: u64,
@@ -877,13 +1212,38 @@ fn read_zip_entries<F>(
 where
     F: FnMut(&str, Vec<u8>) -> Result<(), HostAdminError>,
 {
-    let raw = fs::read(path).map_err(|e| error("io", format!("read zip archive: {e}")))?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| error("io", format!("open zip archive: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| error("io", format!("stat zip archive: {e}")))?;
+    if !meta.file_type().is_file() || meta.len() > MAX_CACHE_ARTIFACT_BYTES {
+        return Err(error(
+            "unsafe_archive",
+            "zip archive is not a regular file or exceeds maximum size",
+        ));
+    }
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    (&mut file)
+        .take(MAX_CACHE_ARTIFACT_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|e| error("io", format!("read zip archive: {e}")))?;
+    if raw.len() as u64 > MAX_CACHE_ARTIFACT_BYTES {
+        return Err(error("unsafe_archive", "zip archive exceeds maximum size"));
+    }
+
     let eocd_pos = find_eocd(&raw).ok_or_else(|| {
         error(
             "unsafe_archive",
             "zip archive is missing an End of Central Directory record",
         )
     })?;
+    let disk_num = u16::from_le_bytes([raw[eocd_pos + 4], raw[eocd_pos + 5]]);
+    let cd_start_disk = u16::from_le_bytes([raw[eocd_pos + 6], raw[eocd_pos + 7]]);
+    let disk_entries = u16::from_le_bytes([raw[eocd_pos + 8], raw[eocd_pos + 9]]) as usize;
     let total_entries = u16::from_le_bytes([raw[eocd_pos + 10], raw[eocd_pos + 11]]) as usize;
     let cd_size = u32::from_le_bytes([
         raw[eocd_pos + 12],
@@ -897,6 +1257,12 @@ where
         raw[eocd_pos + 18],
         raw[eocd_pos + 19],
     ]) as usize;
+    if disk_num != 0 || cd_start_disk != 0 || disk_entries != total_entries {
+        return Err(error(
+            "unsafe_archive",
+            "multi-disk zip archives are not supported",
+        ));
+    }
     if total_entries == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF {
         return Err(error("unsafe_archive", "ZIP64 archives are not supported"));
     }
@@ -914,6 +1280,7 @@ where
     let mut pos = cd_offset;
     let mut total_uncompressed = 0u64;
     let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(total_entries);
 
     for _ in 0..total_entries {
         if pos + 46 > cd_end || &raw[pos..pos + 4] != b"PK\x01\x02" {
@@ -961,8 +1328,8 @@ where
             ));
         }
 
-        // Reject Unix symlinks or special files encoded in external attributes.
-        if (version_made_by >> 8) == 3 {
+        // Reject Unix (3) or macOS/Darwin (19) symlinks or special files.
+        if matches!(version_made_by >> 8, 3 | 19) {
             let unix_mode = (ext_attr >> 16) & 0o170000;
             if unix_mode != 0 && unix_mode != 0o100000 && unix_mode != 0o040000 {
                 return Err(error(
@@ -972,6 +1339,71 @@ where
             }
         }
         pos = next_pos;
+
+        // Validate Local File Header consistency against Central Directory.
+        if local_offset + 30 > cd_offset || &raw[local_offset..local_offset + 4] != b"PK\x03\x04" {
+            return Err(error("unsafe_archive", "corrupt zip local header"));
+        }
+        let local_flags = u16::from_le_bytes([raw[local_offset + 6], raw[local_offset + 7]]);
+        let local_method = u16::from_le_bytes([raw[local_offset + 8], raw[local_offset + 9]]);
+        let local_crc = u32::from_le_bytes([
+            raw[local_offset + 14],
+            raw[local_offset + 15],
+            raw[local_offset + 16],
+            raw[local_offset + 17],
+        ]);
+        let local_comp_size = u32::from_le_bytes([
+            raw[local_offset + 18],
+            raw[local_offset + 19],
+            raw[local_offset + 20],
+            raw[local_offset + 21],
+        ]) as u64;
+        let local_uncomp_size = u32::from_le_bytes([
+            raw[local_offset + 22],
+            raw[local_offset + 23],
+            raw[local_offset + 24],
+            raw[local_offset + 25],
+        ]) as u64;
+        let local_name_len =
+            u16::from_le_bytes([raw[local_offset + 26], raw[local_offset + 27]]) as usize;
+        let local_extra_len =
+            u16::from_le_bytes([raw[local_offset + 28], raw[local_offset + 29]]) as usize;
+        if (local_flags & 0x0001) != 0 || local_flags != flags || local_method != method {
+            return Err(error(
+                "unsafe_archive",
+                format!("zip entry `{name}` local header disagrees with central directory"),
+            ));
+        }
+        if (local_flags & 0x0008) == 0
+            && (local_crc != expected_crc
+                || local_comp_size != comp_size
+                || local_uncomp_size != uncomp_size)
+        {
+            return Err(error(
+                "unsafe_archive",
+                format!("zip entry `{name}` local sizes/CRC disagree with central directory"),
+            ));
+        }
+        let local_name_start = local_offset + 30;
+        let local_name_end = local_name_start
+            .checked_add(local_name_len)
+            .filter(|&e| e <= cd_offset)
+            .ok_or_else(|| error("unsafe_archive", "zip local filename out of bounds"))?;
+        if &raw[local_name_start..local_name_end] != name.as_bytes() {
+            return Err(error(
+                "unsafe_archive",
+                format!("zip entry `{name}` local filename disagrees with central directory"),
+            ));
+        }
+        let data_start = local_name_end
+            .checked_add(local_extra_len)
+            .filter(|&e| e <= cd_offset)
+            .ok_or_else(|| error("unsafe_archive", "zip local extra out of bounds"))?;
+        let data_end = data_start
+            .checked_add(comp_size as usize)
+            .filter(|&end| end <= cd_offset)
+            .ok_or_else(|| error("unsafe_archive", "zip entry data out of bounds"))?;
+        ranges.push((local_offset, data_end));
 
         if name.ends_with('/') {
             continue;
@@ -992,20 +1424,7 @@ where
             ));
         }
 
-        if local_offset + 30 > raw.len() || &raw[local_offset..local_offset + 4] != b"PK\x03\x04" {
-            return Err(error("unsafe_archive", "corrupt zip local header"));
-        }
-        let local_name_len =
-            u16::from_le_bytes([raw[local_offset + 26], raw[local_offset + 27]]) as usize;
-        let local_extra_len =
-            u16::from_le_bytes([raw[local_offset + 28], raw[local_offset + 29]]) as usize;
-        let data_start = local_offset + 30 + local_name_len + local_extra_len;
-        let data_end = data_start
-            .checked_add(comp_size as usize)
-            .filter(|&end| end <= raw.len())
-            .ok_or_else(|| error("unsafe_archive", "zip entry data out of bounds"))?;
         let compressed = &raw[data_start..data_end];
-
         let data = match method {
             0 => {
                 if compressed.len() as u64 != uncomp_size {
@@ -1044,6 +1463,22 @@ where
             ));
         }
         on_file(name, data)?;
+    }
+
+    if pos != cd_end {
+        return Err(error(
+            "unsafe_archive",
+            "zip central directory contains trailing bytes",
+        ));
+    }
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(error(
+                "unsafe_archive",
+                "zip archive contains overlapping local entry ranges",
+            ));
+        }
     }
     Ok(())
 }
@@ -1192,9 +1627,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn artifact_only_install_verifies_sha256_strips_dist_info_and_measures_prefix() {
+    async fn artifact_only_install_verifies_sha256_strips_dist_info_keeps_state_0700_and_measures_prefix(
+    ) {
         let tmp = tempfile::tempdir().unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let fresh_state = tmp.path().join("fresh-state");
 
         let daemon_zip = build_zip(&[("bin/shardiokv-daemon", b"#!/bin/sh\necho 0.8.0\n", true)]);
         let wheel_zip = build_zip(&[
@@ -1207,7 +1644,7 @@ mod tests {
             ("shardiokv_sglang/__init__.py", b"# sg\n", true),
             (
                 "shardiokv-0.8.0.dist-info/METADATA",
-                b"Name: shardiokv\n",
+                b"Metadata-Version: 2.1\nName: shardiokv\nVersion: 0.8.0\n",
                 true,
             ),
             (
@@ -1217,15 +1654,29 @@ mod tests {
             ),
         ]);
         let spec = sample_spec(&daemon_zip, &wheel_zip);
+        // Preview before `fresh_state` exists must match prefix after creation.
+        let preview =
+            preview_cache_install(&spec, &fresh_state, "skv-080", CACHE_INSTALL_CONFIRM_DOMAIN)
+                .unwrap();
+
         let mut map = BTreeMap::new();
         map.insert(spec.daemon_archive.url.clone(), daemon_zip);
         map.insert(
             spec.connector_artifact.as_ref().unwrap().url.clone(),
             wheel_zip,
         );
-        let installed = install_cache_with_provider(&spec, tmp.path(), "skv-080", &MapInputs(map))
-            .await
-            .unwrap();
+        let installed =
+            install_cache_with_provider(&spec, &fresh_state, "skv-080", &MapInputs(map))
+                .await
+                .unwrap();
+        assert_eq!(installed.prefix, preview.prefix);
+        // Fresh `<state_dir>` MUST be created with strict 0700 mode for ControlServer::bind.
+        let state_mode = fs::symlink_metadata(&fresh_state)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(state_mode, 0o700);
         assert!(installed.daemon_bin.is_file());
         let conn = installed.connector_dir.as_ref().unwrap();
         assert!(conn.join("shardiokv_vllm/connector.py").is_file());
@@ -1234,7 +1685,56 @@ mod tests {
         assert!(installed.build_fingerprint.starts_with("sha256:"));
         let receipt = read_prefix_receipt(&installed.prefix).unwrap().unwrap();
         assert_eq!(receipt.spec_digest, installed.spec_digest);
+        assert_eq!(receipt.build_fingerprint, installed.build_fingerprint);
         assert!(receipt.supports_memory_only_zdr);
+    }
+
+    #[tokio::test]
+    async fn artifact_only_install_refuses_mixed_wheel_version_and_symlinked_caches_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon_zip = build_zip(&[("bin/shardiokv-daemon", b"#!/bin/sh\n", true)]);
+        let wrong_ver_wheel = build_zip(&[
+            ("shardiokv_vllm/__init__.py", b"", true),
+            (
+                "shardiokv-0.7.0.dist-info/METADATA",
+                b"Name: shardiokv\nVersion: 0.7.0\n",
+                true,
+            ),
+        ]);
+        let spec = sample_spec(&daemon_zip, &wrong_ver_wheel);
+        let mut map = BTreeMap::new();
+        map.insert(spec.daemon_archive.url.clone(), daemon_zip.clone());
+        map.insert(
+            spec.connector_artifact.as_ref().unwrap().url.clone(),
+            wrong_ver_wheel,
+        );
+        let err = install_cache_with_provider(&spec, tmp.path(), "mixed-ver", &MapInputs(map))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "unsafe_connector_artifact");
+        assert!(err.message.contains("0.7.0"));
+
+        // Symlinked `<state_dir>/caches` must be refused via O_NOFOLLOW before any chmod/write.
+        let state = tmp.path().join("state-sym");
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, state.join("caches")).unwrap();
+        let good_wheel = build_zip(&[("shardiokv_vllm/__init__.py", b"", true)]);
+        let spec2 = sample_spec(&daemon_zip, &good_wheel);
+        let mut map2 = BTreeMap::new();
+        map2.insert(spec2.daemon_archive.url.clone(), daemon_zip);
+        map2.insert(
+            spec2.connector_artifact.as_ref().unwrap().url.clone(),
+            good_wheel,
+        );
+        let err = install_cache_with_provider(&spec2, &state, "sym", &MapInputs(map2))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_config");
+        assert!(err.message.contains("symlink"));
     }
 
     #[tokio::test]
@@ -1293,7 +1793,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn artifact_only_install_refuses_sha256_mismatch() {
+    async fn artifact_only_install_refuses_sha256_mismatch_and_malformed_zip() {
         let tmp = tempfile::tempdir().unwrap();
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let daemon_zip = build_zip(&[("bin/shardiokv-daemon", b"#!/bin/sh\n", true)]);
@@ -1311,5 +1811,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, "artifact_hash_mismatch");
         assert!(!tmp.path().join("caches/bad-sha").exists());
+
+        // Malformed ZIP: LFH method differs from CD method -> refused as unsafe_archive.
+        let mut tampered_zip = build_zip(&[("shardiokv_vllm/__init__.py", b"x=1\n", false)]);
+        tampered_zip[8] = 8; // flip LFH compression method 0 -> 8 while CD keeps 0
+        let zpath = tmp.path().join("bad-lfh.zip");
+        fs::write(&zpath, &tampered_zip).unwrap();
+        let err = read_zip_entries(&zpath, 1024 * 1024, |_, _| Ok(())).unwrap_err();
+        assert_eq!(err.code, "unsafe_archive");
     }
 }

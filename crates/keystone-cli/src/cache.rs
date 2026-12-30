@@ -24,6 +24,21 @@ pub fn is_cache_command(command: &Command) -> bool {
     )
 }
 
+fn check_socket(target: &keystone_agent::host_admin::Target) -> Result<(), StructuredError> {
+    if target.socket.as_os_str().len() > keystone_agent::control_socket::MAX_PATH {
+        return Err(StructuredError {
+            code: "invalid_config",
+            message: format!(
+                "{} is longer than the {}-byte socket path limit, so keystone cannot run with this state directory; use a shorter --state-dir (or KEYSTONE_STATE_DIR); nothing was written",
+                target.socket.display(),
+                keystone_agent::control_socket::MAX_PATH
+            ),
+            retry_after_ms: None,
+        });
+    }
+    Ok(())
+}
+
 pub async fn execute_in(
     command: &Command,
     config: Option<&Path>,
@@ -38,6 +53,7 @@ pub async fn execute_in(
             name,
             confirm,
         } => {
+            check_socket(&target)?;
             let text = std::fs::read_to_string(file).map_err(|e| StructuredError {
                 code: "invalid_config",
                 message: format!("{}: {e}", file.display()),
@@ -61,6 +77,7 @@ pub async fn execute_in(
             connector_dir,
             supports_memory_only_zdr,
         } => {
+            check_socket(&target)?;
             let backend = match kind.as_str() {
                 "shardiokv" => CacheBackend::ShardioKv,
                 other => {
@@ -90,9 +107,12 @@ pub async fn execute_in(
             .await
             .map_err(StructuredError::from),
         Command::CacheShow { name } => show_cache(&target, name).map_err(StructuredError::from),
-        Command::CacheRemove { name, drain } => remove_cache(&target, &socket, name, *drain)
-            .await
-            .map_err(StructuredError::from),
+        Command::CacheRemove { name, drain } => {
+            check_socket(&target)?;
+            remove_cache(&target, &socket, name, *drain)
+                .await
+                .map_err(StructuredError::from)
+        }
         _ => Err(StructuredError {
             code: "internal",
             message: "not a cache command".into(),
