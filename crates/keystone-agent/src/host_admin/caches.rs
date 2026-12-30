@@ -557,9 +557,13 @@ pub async fn install_and_register_cache_with_provider(
         Ok(val) => val,
         Err(err) => {
             // Only delete the installed prefix if registration was never written
-            // or was cleanly rolled back; never leave `caches.yaml` pointing to a
-            // deleted directory.
-            if !kept_in_caches_yaml {
+            // or was cleanly rolled back; re-read `caches.yaml` defensively in
+            // case atomic rename persisted before a late fsync error, so we
+            // never leave `caches.yaml` pointing to a deleted directory.
+            let still_present = CachesFile::load(&caches_file_path(target))
+                .map(|file| file.profiles.contains_key(&name))
+                .unwrap_or(true);
+            if !kept_in_caches_yaml && !still_present {
                 let _ = std::fs::remove_dir_all(&installed.prefix);
             }
             return Err(err);

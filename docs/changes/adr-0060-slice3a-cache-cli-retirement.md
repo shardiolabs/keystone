@@ -14,8 +14,9 @@ Implemented Slice 3a of [ADR 0060](../design/adr/0060-decoupled-cache-components
   `*.dist-info/METADATA` `Version:` parity before extraction, strips standard
   `*.dist-info/` metadata (refusing `entry_points.txt`, `.so`, `.pyd`, `.pth`,
   `.pyc`, `__pycache__`, symlinks, and unexpected top-level modules), uses
-  `O_NOFOLLOW` descriptor-pinned directory creation (mode `0700` for fresh
-  `state_dir`), and embeds the measured `build_fingerprint` in
+  `O_NOFOLLOW | O_DIRECTORY` leaf directory creation with `fchmod`/`fchown`
+  (mode `0700` for fresh `state_dir`, effective-user-owned `0700` staging and
+  download scratch directories), and embeds the measured `build_fingerprint` in
   `install_receipt.json` before re-verifying the final prefix.
 - **Host-local cache administration (`keystone-agent/src/host_admin/caches.rs`):**
   added `add_cache`, `install_and_register_cache`, `list_caches`, `show_cache`

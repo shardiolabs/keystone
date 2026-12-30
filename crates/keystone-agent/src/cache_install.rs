@@ -351,7 +351,11 @@ pub async fn install_cache_with_provider_for_owner(
 
     let staging_name = format!(".staging-{}", ulid::Ulid::new());
     let staging = caches_root.join(&staging_name);
-    create_dir_exact(&staging, 0o700, owner)?;
+    // Keep temporary staging and `_downloads` owned by `euid` (mode 0700) so
+    // `engine_install::safe_fs::Directory::open` (`st_uid == geteuid()`) works
+    // for `.tar.gz` archives even under `sudo`, and so a service user cannot
+    // tamper with paths inside staging before atomic promotion of `prefix/`.
+    create_dir_exact(&staging, 0o700, None)?;
     struct CleanupOnDrop(Option<PathBuf>);
     impl Drop for CleanupOnDrop {
         fn drop(&mut self) {
@@ -363,7 +367,7 @@ pub async fn install_cache_with_provider_for_owner(
     let mut guard = CleanupOnDrop(Some(staging.clone()));
 
     let downloads = staging.join("_downloads");
-    create_dir_exact(&downloads, 0o700, owner)?;
+    create_dir_exact(&downloads, 0o700, None)?;
 
     // 1. Download and verify daemon archive.
     let daemon_dl = downloads.join("daemon.archive");
@@ -1819,5 +1823,89 @@ mod tests {
         fs::write(&zpath, &tampered_zip).unwrap();
         let err = read_zip_entries(&zpath, 1024 * 1024, |_, _| Ok(())).unwrap_err();
         assert_eq!(err.code, "unsafe_archive");
+    }
+
+    /// Build a minimal valid POSIX ustar `.tar.gz` archive containing regular files.
+    fn build_tar_gz(entries: &[(&str, &[u8], u32)]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let mut tar_bytes = Vec::new();
+        for (name, body, mode) in entries {
+            let mut hdr = [0u8; 512];
+            let nb = name.as_bytes();
+            hdr[..nb.len()].copy_from_slice(nb);
+            let mode_s = format!("{mode:07o}\0");
+            hdr[100..108].copy_from_slice(mode_s.as_bytes());
+            hdr[108..116].copy_from_slice(b"0000000\0");
+            hdr[116..124].copy_from_slice(b"0000000\0");
+            let size_s = format!("{:011o}\0", body.len());
+            hdr[124..136].copy_from_slice(size_s.as_bytes());
+            hdr[136..148].copy_from_slice(b"00000000000\0");
+            hdr[148..156].fill(b' ');
+            hdr[156] = b'0'; // regular file
+            hdr[257..263].copy_from_slice(b"ustar\0");
+            hdr[263..265].copy_from_slice(b"00");
+            let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+            let csum_s = format!("{csum:06o}\0 ");
+            hdr[148..156].copy_from_slice(csum_s.as_bytes());
+            tar_bytes.extend_from_slice(&hdr);
+            tar_bytes.extend_from_slice(body);
+            let pad = (512 - (body.len() % 512)) % 512;
+            tar_bytes.resize(tar_bytes.len() + pad, 0);
+        }
+        // Two 512-byte zero blocks terminate a tar stream.
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&tar_bytes).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn artifact_only_install_extracts_tar_gz_daemon_via_private_downloads() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let state_dir = tmp.path().join("state-targz");
+
+        let daemon_tgz = build_tar_gz(&[(
+            "shardiokv-0.8.0/bin/shardiokv-daemon",
+            b"#!/bin/sh\necho 'shardiokv-daemon 0.8.0'\n",
+            0o755,
+        )]);
+        let wheel_zip = build_zip(&[
+            ("shardiokv_vllm/__init__.py", b"VERSION = '0.8.0'\n", true),
+            (
+                "shardiokv-0.8.0.dist-info/METADATA",
+                b"Name: shardiokv\nVersion: 0.8.0\n",
+                true,
+            ),
+        ]);
+        let mut spec = sample_spec(&daemon_tgz, &wheel_zip);
+        spec.daemon_archive.url =
+            "https://downloads.example.invalid/shardiokv-0.8.0-linux-x86_64.tar.gz".into();
+        let mut map = BTreeMap::new();
+        map.insert(spec.daemon_archive.url.clone(), daemon_tgz);
+        map.insert(
+            spec.connector_artifact.as_ref().unwrap().url.clone(),
+            wheel_zip,
+        );
+
+        let installed = install_cache_with_provider(&spec, &state_dir, "skv-tgz", &MapInputs(map))
+            .await
+            .unwrap();
+        assert!(installed.daemon_bin.is_file());
+        assert_eq!(
+            fs::read_to_string(&installed.daemon_bin).unwrap(),
+            "#!/bin/sh\necho 'shardiokv-daemon 0.8.0'\n"
+        );
+        let receipt = read_prefix_receipt(&installed.prefix).unwrap().unwrap();
+        assert_eq!(receipt.build_fingerprint, installed.build_fingerprint);
+        // Temporary staging directory must be cleaned up.
+        let leftover_staging = fs::read_dir(state_dir.join("caches"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().starts_with(".staging-"));
+        assert!(!leftover_staging);
     }
 }

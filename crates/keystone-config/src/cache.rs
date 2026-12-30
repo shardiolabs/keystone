@@ -1233,15 +1233,15 @@ fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-/// Open a regular non-symlink file with `O_NOFOLLOW | O_NONBLOCK`, check ownership
-/// (root or current euid), forbid group/world write (`0o022`), optionally require
-/// executable bits (`0o111`), stream-hash its contents up to `max_bytes`, and
-/// return `(byte_len, sha256_digest)`.
 #[cfg(unix)]
 fn uid_allowed(uid: u32, euid: u32, extra_allowed_uid: Option<u32>) -> bool {
     uid == 0 || uid == euid || extra_allowed_uid == Some(uid)
 }
 
+/// Open a regular non-symlink file with `O_NOFOLLOW | O_NONBLOCK`, check ownership
+/// (root, current euid, or `extra_allowed_uid`), forbid group/world write
+/// (`0o022`), optionally require executable bits (`0o111`), stream-hash its
+/// contents up to `max_bytes`, and return `(byte_len, sha256_digest)`.
 #[cfg(unix)]
 fn measure_regular_file(
     label: &str,
