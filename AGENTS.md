@@ -4,7 +4,18 @@ Rust controller for managing inference-engine deployments on hardware that canno
 keep all model weights resident. The primary audience is home users and prosumers
 running models on GPU machines they own.
 
-Current phase: 0.8.0-dev is under development on `main`. 0.7.0 was the previous
+Current phase: 0.8.0 is ready for release on `main` (shipping decoupled cache
+components and three-part Model + Engine + Cache composition ADR 0060 across
+`cache.yaml`, `caches.yaml` / `cache_profiles:`, generic `cache:` deployment
+blocks, sealed `sys.path` connector injection, launch-time prefix drift guards,
+`keystone cache install|add|list|show|remove`, live two-phase cache retirement
+`--drain`, Bundle `schema_version: 2` with `bundle pack --cache-spec` and
+`cache install --bundle`; bounded-TTL RAM-only Shardio KV under `retention:
+zero` ADR 0059 A3 with `cache_profile_v1` / `shardiokv_zero_v1`, `hello_ack`
+attestation, pre-`SIGTERM` UDS `PURGE("all")`, and per-binding router
+`cache_salt_required` enforcement; and portable-bundle `shardiokv` hardening
+first shipped in `0.7.1`). 0.7.1 was the previous patch on `release/0.7`
+(hardening portable bundle `shardiokv` inspection). 0.7.0 was the prior minor
 release, cut from `release/0.7` (shipping direct `--url`/`--file -` deployment,
 subdirectory-scoped registries `--path` in CLI and Web UI, `keystone bundle
 pack`, interactive `keystone bundle setup` ADR 0045, opt-in Shardio KV external

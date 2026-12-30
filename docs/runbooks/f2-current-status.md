@@ -1,5 +1,266 @@
 # Current implementation and launch status
 
+## ADR 0060 Slice 3b: Bundle `schema_version: 2`, cache-bound v2 confirmation digests, `bundle pack --cache-spec`, and `keystone cache install --bundle` — 2026-12-29 (branch `feat/adr-0060-slice3b-bundle-v2-cache`)
+
+Implemented Slice 3b of [ADR 0060](../design/adr/0060-decoupled-cache-components.md)
+(three-part Model + Engine + Cache bundle composition, extending
+[ADR 0045](../design/adr/0045-bundles-and-registries.md)):
+
+- **Bundle `schema_version: 2` & backward-compatible `BundleLock` (`crates/keystone-config/src/bundle.rs`):**
+  - Added optional top-level `cache: { spec: cache.yaml }` (`BundleCacheRef`)
+    requiring `schema_version: 2` (refused under `schema_version: 1`) and
+    verified embedded `cache.yaml` validation (`LockedCacheSpec` on
+    `BundleLock` with `#[serde(default, skip_serializing_if = "Option::is_none")]`
+    so retained `schema_version: 1` locks round-trip identically).
+  - Added domain-separated confirmation digests:
+    `bundle_cache_install_confirmation_digest` (`keystone-bundle-cache-install-v1`),
+    `bundle_plan_digest_v2` (`keystone-bundle-plan-v2`), and
+    `bundle_deploy_confirmation_digest_v2` (`keystone-bundle-deploy-v2`),
+    binding `(cache_profile, cache_revision, cache_build_fingerprint, no_cache)`
+    so swapping or upgrading a host cache invalidates stale confirmations.
+  - Added `CacheBinding` (`Unchanged`, `Bind`, `Disable`),
+    `deployment_requests_cache`, and `bind_deployment_for_deploy_with_cache`
+    (refusing attempts to bind a registered cache profile onto legacy
+    `shardiokv:` deployments).
+- **Management cache-inputs & cache-aware plan/deploy (`crates/keystone-management/src/bundles.rs`):**
+  - Added `GET /management/v1/bundles/{id}/cache-inputs` reading only the
+    verified immutable snapshot and returning SHA-256-checked `cache.yaml`
+    bytes, `spec_digest`, source provenance, and unsigned artifact-only
+    disclosure.
+  - Extended `HostContext` (standalone and server) to validate and parse
+    published `cache_profiles`, match bundle cache specs strictly by
+    `install_receipt.spec_digest` + `state == measured`, fail closed on
+    `drifted`/`unmeasured` profiles, engine mismatches, or legacy `shardiokv:`
+    binding conflicts, support mutually exclusive `cache` / `no_cache`
+    overrides in `POST /plan` and `POST /deploy`, evaluate fit with the bound
+    cache RAM charge, emit `cache_match` and `cache_install_handoff` in plans,
+    and enforce v2 confirmation digests.
+- **CLI, authoring & Web UI (`crates/keystone-agent/src/bundles.rs`, `crates/keystone-cli/src/{grammar,cache,bundles,bundle_setup,output}.rs`, `web/src/{lib/bundles.ts,lib/vocabulary.ts,routes/bundles/BundleDetail.svelte}`):**
+  - Added `keystone cache install --bundle BUNDLE_ID [--name NAME] [--confirm DIGEST]`
+    for standalone roles (refusing server-only and host-only targets so installs
+    never land on the wrong machine; remote server-dispatched `--host` install
+    is deferred to Phase 2 in ADR 0060 §4, with remote hosts running
+    `keystone cache install <cache.yaml>` locally from `cache-inputs`),
+    sanitizing default names via `default_profile_name`, checking
+    `refuse_existing_cache` during preview, verifying `cache-inputs` SHA-256 +
+    `spec_digest`, and confirming against `keystone-bundle-cache-install-v1`.
+  - Added `--cache NAME | --no-cache` to `keystone bundle plan` and
+    `keystone bundle deploy`, updated `bundle setup` and `BundleDetail.svelte`
+    to report cache readiness/status accurately, and added `--cache-spec PATH`
+    to `keystone bundle pack` (staging both `content.json` and re-rendered
+    `bundle.yaml` before committing `content.json` then `bundle.yaml` via
+    `openat`/`renameat`, ignoring leftover `.bundle.yaml.tmp.*` files, and
+    verifying parity under `--check`). Note: upgrading `bundle.yaml` from v1 to
+    v2 re-renders the manifest without comments.
+  - Hardened `parse_cache_spec` with the 256 KiB manifest byte cap and
+    `build_bounded_value(..., 64)` nesting bound.
+- **Verification:** added config, CLI, pack, and management API tests covering
+  Bundle v2 validation, bounded `cache.yaml` nesting, v1 lock compatibility,
+  `cache-inputs`, receipt-matched vs missing vs drifted vs legacy `shardiokv:`
+  vs `--no-cache` plans, confirmed v2 cached deploy, cache fingerprint
+  staleness (`confirmation_stale`), `bundle pack --cache-spec` (including
+  symlinked `content.json` rollback safety and `.bundle.yaml.tmp.*` cleanup),
+  and `--bundle` standalone role safety + default profile naming; verified with
+  `./scripts/assemble-changes.sh 0.8.0 --dry-run`, `./scripts/check-name.sh`,
+  and `./scripts/ci-local.sh --deep`. **CPU and Fake-engine tests are not live
+  GPU qualification.**
+
+## ADR 0060 Slice 3a: `keystone cache` CLI, artifact-only installer, standalone `caches.yaml` merge, and live two-phase cache retirement — 2026-12-29 (branch `feat/adr-0060-slice3a-cache-cli-retirement`)
+
+Implemented Slice 3a of [ADR 0060](../design/adr/0060-decoupled-cache-components.md)
+(first-class decoupled cache component lifecycle and CLI):
+
+- **Artifact-only cache installer (`keystone-agent/src/cache_install.rs`, ADR 0060 §1 amendment):**
+  added `preview_cache_install`, `cache_install_confirmation_digest`
+  (`keystone-cache-install-v1`), `install_cache`, and `read_prefix_receipt`.
+  Reuses `engine_install::HttpInputs` (DNS-pinned, HTTPS-only, no-redirect,
+  private-IP-refusing transport) and `engine_install::archive::extract` plus a
+  hardened, bounded CRC-32-verified ZIP/wheel reader (single-disk EOCD, exact
+  LFH/CD parity, non-overlapping slices, Unix/macOS symlink refusal) with zero
+  build execution. Verifies exact artifact sizes, SHA-256 digests, and wheel
+  `*.dist-info/METADATA` `Version:` parity before extraction, strips standard
+  `*.dist-info/` metadata (refusing `entry_points.txt`, `.so`, `.pyd`, `.pth`,
+  `.pyc`, `__pycache__`, symlinks, and unexpected top-level modules), uses
+  `O_NOFOLLOW | O_DIRECTORY` leaf directory creation with `fchmod`/`fchown`
+  (mode `0700` for fresh `state_dir`, effective-user-owned `0700` staging and
+  download scratch directories), and embeds the measured `build_fingerprint` in
+  `install_receipt.json` before re-verifying the final prefix.
+- **Host-local cache administration (`keystone-agent/src/host_admin/caches.rs`):**
+  added `add_cache`, `install_and_register_cache`, `list_caches`, `show_cache`
+  (with live drift inspection), and resumable `remove_cache` sharing
+  `engines.yaml.lock` and the 32 KiB combined host publication ceiling with
+  `engines.yaml` and `custom-engines.yaml`. Refuses leaf symlinks before
+  canonicalization, validates `install_receipt.json` path/metadata/fingerprint
+  binding, probes daemon versions asynchronously with a bounded 5 s
+  process-group timeout, preserves `caches.yaml` + prefix on uncertain/offline
+  publish while rolling back on `publish_rejected`, and maps unanswered
+  control-socket replies to `outcome_unknown`.
+- **Two-phase live cache profile retirement (`management.proto`, `capabilities.rs`, `migrations.rs`, `profile_retirement.rs`, `host_publication.rs`, `placement.rs`, `agent_sessions.rs`, `engines.rs`, `control_socket.rs`, `session.rs`, `host_control.rs`):**
+  added additive `RetireProfile.is_cache = 4` gated on `cache_profile_v1` in
+  `SessionReady.capabilities`, added `cache_profile_retirement_stops` and
+  `embedded_host_cache_publications` tables, atomic
+  `publish_embedded_all_profiles` for standalone reload/start, exact snapshot
+  vs `mode: on` source matching in `cache_profile_of`, wired
+  `cache_profile_placeable` into placement, routed `ControlRequest::RemoveCache`
+  through `HostControl` and `StandaloneControl` into
+  `StoreRetirements::{begin_cache, poll_cache}`, and expired abandoned cache
+  retirements alongside runtime retirements.
+- **Standalone `caches.yaml` merge & `keystone cache` CLI (`roles.rs`, `standalone_engines.rs`, `cache.rs`, `grammar.rs`, `views.rs`, `main.rs`):**
+  standalone now loads and merges `<state_dir>/caches.yaml` with
+  `host.cache_profiles` at startup and on live reload, records embedded cache
+  publications, and exposes `keystone cache install|add|list|show|remove` with
+  both human-readable text (default, ADR 0021) and `--json` output.
+- **Verification:** added unit tests for artifact-only cache installation
+  (verified wheel stripping, native `.so`/`.pth`/`entry_points.txt`/SHA-256
+  refusals), cache profile administration and drift detection, two-phase cache
+  profile retirement and placement gating, and `keystone cache` CLI grammar;
+  verified with `./scripts/assemble-changes.sh 0.8.0 --dry-run`,
+  `./scripts/check-name.sh`, and `./scripts/ci-local.sh --deep`. **CPU and
+  Fake-engine tests are not live GPU qualification.**
+
+## ADR 0060 / 0059 A3 Slice 2: sealed connector injection, ZDR daemon supervision, and router `cache_salt_required` — 2026-12-29 (branch `feat/adr-0060-slice2-runtime-zdr`)
+
+Implemented Slice 2 of ADR 0060 (decoupled cache components) and ADR 0059
+Amendment A3 (bounded-TTL memory-only ZDR external KV caching) across
+`keystone-config`, `keystone-store`, `keystone-adapters`, `keystone-protocol`,
+`keystone-management`, `keystone-controller`, `keystone-agent`,
+`keystone-router`, `web`, and the protected Python entrypoints
+(`runtime/sglang_entry.py`, `runtime/vllm_entry.py`):
+
+- **Deterministic prefix measurement & drift check (`keystone-config/src/cache.rs`, `keystone-adapters/src/shardiokv.rs`):**
+  added `measure_cache_prefix` (`O_NOFOLLOW | O_NONBLOCK`, canonical ancestor
+  chain verification refusing symlinked ancestors and non-sticky
+  group/world-writable parents, root/euid ownership, no group/world write,
+  executable `daemon_bin`, strictly allowlisted `.py` connector packages,
+  refusing symlinks, `.so`, `.pyd`, `.pth`, `.pyc`, `__pycache__`, and
+  `*.dist-info`). `shardiokv::start_owned` re-verifies `expected_build_fingerprint`
+  before spawning (`cache_profile_drifted` on mismatch), passes `--retention
+  memory-only` and `--max-ttl-secs <N>` under ZDR, keeps daemon output strictly
+  in memory via `SpawnPolicy.memory_logs: true` (zero disk file while preserving
+  startup-failure diagnostics such as swap/`RLIMIT_MEMLOCK` refusals), requires
+  `hello_ack` to attest `retention: "memory_only"`, `l2_enabled: false`, and
+  matching `max_ttl_secs` (`shardiokv_zdr_unverified` otherwise), and cleans up
+  the launch directory on early failure. Gated test-only `ShardioKvSupervisor`
+  under `#[cfg(test)]`.
+- **Sealed entrypoint connector injection (`runtime/sglang_entry.py`, `runtime/vllm_entry.py`, `vllm/{args,initialize}.rs`, `sglang/{args,initialize}.rs`):**
+  SGLang receives `cache_connector_dir` inside the protected descriptor; vLLM
+  receives `KEYSTONE_CACHE_CONNECTOR_DIR` (never `PYTHONPATH`, popped before
+  serving, gated on a Keystone-rendered reserved `--kv-transfer-config` naming
+  `ShardioKVConnector` that neither `fixed` nor approved `extra` arguments may
+  overwrite). Both entrypoints verify the canonical ancestor chain, root/euid
+  ownership, mode, and top-level package allowlist, append `connector_dir` at
+  the tail of `sys.path` (inheritable by spawned multiprocessing children), and
+  verify connector module origins strictly inside `connector_dir`
+  (`cache_connector_origin_mismatch` on shadowing by an engine-venv wheel).
+- **Host republication guard, retained launches, capability gating, and stop-purge wiring (`registration.rs`, `migrations.rs`, `host_publication.rs`, `host_control.rs`, `capabilities.rs`, `configuration.rs`, `engine_bindings.rs`, `worker.rs`, `native_failure.rs`, `native_execution.rs`, `journal.rs`):**
+  added `cache_profile_retirements` and refused dropping a published cache
+  profile during live republication or offline reload (full two-phase live
+  retirement via `RetireCacheProfile` / `keystone cache remove` lands in Slice
+  3; restart the host role to drop a cache profile in the meantime); verified
+  active `cache.profile` in `retained_profile`; wired `cache_profile_v1` and
+  `shardiokv_zero_v1` into `keystone-management` deploy-time target resolution
+  and host-inherited ZDR into `shardiokv_zero_required`; wired both
+  `effective.cache` and `effective.shardiokv` into embedded/remote
+  `shardiokv_plan`, host-RAM charge, durable shutdown grace, ephemeral L2
+  cleanup (fixing raw `deployment_config` parsing and `l2_dir`-implies-`l2_disk`
+  on remote hosts), and bounded 3-second best-effort synchronous UDS
+  `PURGE("all")` strictly after fencing and immediately before `SIGTERM` under
+  ZDR; flipped `RUNTIME_EXECUTION_IMPLEMENTED = true` so agents advertise
+  `cache_profile_v1` and `shardiokv_zero_v1`.
+- **Router HTTP `400 cache_salt_required` (`forward.rs`, `traits.rs`, `deployments.rs`, `port.rs`, `coordinator_port.rs`, `forwarders.rs`, `chat.rs`, `stream.rs`, `lib.rs`, `web/src/lib/vocabulary.ts`):**
+  added per-binding host/device-aware `binding_require_cache_salt` (failing
+  closed on missing/corrupt managed snapshots), pre-activation
+  `deployment_always_requires_cache_salt` (refusing unsalted requests before
+  waking cold/parked all-ZDR deployments), pre-SSE-header `check_request_body`
+  enforcement returning HTTP `400 cache_salt_required` on both streaming and
+  non-streaming chat, non-retryable SSE error classification, empty-salt guard,
+  and Web UI error vocabulary for `cache_salt_required`.
+- **Docs:** updated `docs/operations/data-retention.md` and
+  `docs/operations/configuration.md` (including swap/`RLIMIT_MEMLOCK`
+  requirements).
+
+Verified with focused Python runtime tests, Rust crate tests, and
+`scripts/ci-local.sh --deep`. **CPU and Fake-engine tests are not live GPU
+qualification**; live GPU qualification of decoupled `cache_profiles` and
+memory-only ZDR remains required before claiming live support.
+
+## Implement ADR 0060 / ADR 0059 A3 Slice 1 (cache config, `caches.yaml`, protocol capabilities, and store accounting) — 2026-12-29 (branch `feat/adr-0060-cache-config-protocol`)
+
+Implements the config, schema, registration, bundle portability, protocol capability, and store placement/accounting foundation for decoupled external KV caches (ADR 0060) and bounded-TTL memory-only ZDR (ADR 0059 Amendment A3):
+
+- **`keystone-config` (`cache.rs`, `shardiokv.rs`, `registration.rs`, `schema.rs`, `effective*`, `remote_roles.rs`, `standalone.rs`, `bundle.rs`):**
+  - Added artifact-only `CacheSpec` (`cache.yaml`, `schema_version: 1`, `kind: cache_spec`), `CacheInstallReceipt`, `CacheProfileRegistration`, and `CachesFile` (`caches.yaml`, `ConfigKind::Caches`, detected by `keystone validate`) sharing `engines.yaml.lock` and enforcing the combined 32 KiB `MAX_PUBLISHED_BYTES` host publication ceiling across `engines.yaml`, `custom-engines.yaml`, and `caches.yaml`.
+  - Added declarative `cache_profiles:` support on host and standalone role documents (standalone `caches.yaml` merge and CLI commands land in Slices 2–3).
+  - Added the generic, tagged `EffectiveDeployment.cache: Option<EffectiveCache>` field (`skip_serializing_if = "Option::is_none"`) beside untouched `EffectiveDeployment.shardiokv` so persisted `0.7.0` snapshots and fingerprints stay byte-identical; refused setting both `cache:` and `shardiokv:` (`cache_shardiokv_conflict`), host-scope in Phase 1 (`cache_scope_unsupported`), and `profile` + `daemon_bin` conflicts.
+  - Implemented fail-closed ADR 0059 A3 admission under `retention: zero` (`vllm >= 0.30.0` + `api: chat` only, no disk/peers, measured `supports_memory_only_zdr: true` profile, bounded `max_ttl_secs` in `60..=3600` defaulting to `1800` s).
+  - Wired `cache:` into host-free `deployment_command_fingerprint`, resolved `recipe_fingerprint`, and exact-equality `decode_effective_snapshot`.
+  - Extended `inspect_portable_deployment` in `bundle.rs` to inspect `cache:` with full host-path/profile/peer/TLS refusals and require an explicit positive integer `l2_max_mib` whenever `l2_durable: true` (for both `cache:` and legacy `shardiokv:`).
+- **`keystone-protocol` (`capabilities.rs`, `tests/version_skew.rs`):**
+  - Defined `cache_profile_v1` and `shardiokv_zero_v1` gates without overloading `0.7.0`'s `shardiokv_v1`; agents do not advertise either capability and launchers refuse `cache.mode: on` fail-closed until Slice 2 runtime execution lands.
+- **`keystone-store` (`ordinary_lifecycle.rs`, `placement.rs`, `startup.rs`, `lmcache.rs`, `park.rs`), `keystone-adapters` (`isolation_manifest.rs`), `keystone-controller` (`engine_bindings.rs`), and `keystone-agent` (`native_execution.rs`, `native_execution/lmcache.rs`):**
+  - Gated placement on `cache_profile_v1` / `shardiokv_zero_v1` (with `CACHE_PLACEMENT_REFUSALS` separate from `PLACEMENT_REFUSALS` so parked wakes never clear retention or capability gates) and refused host retention drift to `zero` on non-ZDR revisions.
+  - Hashed resolved `e.cache` into `startup::evidence_key`, suppressed LMCache when `e.cache.is_some()`, applied slab-aware host RAM reservations (`pool_mib + 64 MiB + local_tp * 128 MiB`) across `prospective_charge`, `accept_start_in_transaction`, `charged`, and `park::charged_footprints` (with `restart_park = false`, while keeping legacy `0.7.0` `shardiokv: on` armed/Ready footprint equality intact across upgrades), and kept `engine_isolation: files` refused for `e.cache.is_some()`.
+- **Verification:** Focused unit/integration suites across `keystone-config`, `keystone-protocol`, `keystone-store`, and `keystone-cli`, `./scripts/assemble-changes.sh 0.8.0 --dry-run`, `./scripts/check-name.sh`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `scripts/ci-local.sh --deep` (exact summary recorded on PR #548 before merge). **CPU and Fake-engine tests are not qualification.** Live GPU qualification of decoupled connector loading and ZDR memory-only caching will follow once Slice 2 runtime execution lands.
+
+## Accept ADR 0060 (decoupled cache components, generic `cache:` block, Bundle v2) and ADR 0059 A3 (bounded-TTL memory-only ZDR) — 2026-12-29 (branch `docs/adr-0060-decoupled-cache-and-zdr`)
+
+Records the accepted architecture decisions from the 2026-12-29 design review:
+
+- [ADR 0060](../design/adr/0060-decoupled-cache-components.md): First-class,
+  artifact-only measured Cache component (`cache.yaml`, `caches.yaml`,
+  `keystone cache install|add|list|show|remove`), generic `cache:` deployment
+  policy block (preserving byte-identical `0.7.0` `EffectiveDeployment.shardiokv`
+  snapshots), sealed entrypoint `sys.path.append` connector injection (replacing
+  `PYTHONPATH`), Bundle `schema_version: 2` top-level `cache:`, slab-aware RAM
+  admission, and `cache_profile_v1` capability gating.
+- [ADR 0059 Amendment A3](../design/adr/0059-shardiokv.md#amendment-a3--bounded-ttl-memory-only-zdr-retention-zero-shardiokv-v080-2026-12-29):
+  Bounded-TTL, RAM-only, account-salted external KV caching under
+  `retention: zero` (`vllm` + `api: chat` only, companion `shardiokv v0.8.0`
+  `--retention memory-only`, `400 cache_salt_required`, `shardiokv_zero_v1`,
+  Option B bounded-TTL survival across park and purge on stop).
+- **Verification:** `./scripts/check-name.sh`,
+  `./scripts/assemble-changes.sh 0.8.0 --dry-run`, and `git diff --check`.
+  Documentation-only design record; **CPU and Fake-engine tests are not
+  qualification.** Live GPU qualification is defined in ADR 0060 and ADR 0059
+  A3 and will run against the upcoming implementation PRs.
+
+## Refuse host-specific `shardiokv` fields in portable bundle deployments — 2026-12-29 (branch `fix/bundle-shardiokv-portability`)
+
+Hardens [ADR 0045](../design/adr/0045-bundles-and-registries.md) portable
+bundle deployment inspection (`inspect_portable_deployment` in
+`crates/keystone-config/src/bundle.rs`) so untrusted bundles cannot embed
+host-local executables, filesystem paths, or peer/TLS network bindings under
+`shardiokv`:
+
+- Refuses `shardiokv.daemon_bin`, `l2_dir`, `calib_path`, `peer_listen`,
+  non-empty/non-array `peers`, `peer_token_file`, `peer_timeout_ms`,
+  `peer_promote`, `peer_tls_cert`, `peer_tls_key`, `peer_tls_ca`,
+  `peer_tls_server_name`, and `codec: kvtc` with
+  `non_portable_bundle_deployment`.
+- Fails closed with `invalid_bundle_deployment` on non-mapping `shardiokv`
+  values or unknown `shardiokv` keys.
+- Continues to allow portable `shardiokv` policy fields (`mode`, `codec` other
+  than `kvtc`, `pool_mib`, `per_salt_mib`, `chunk_blocks`, `l2_disk`,
+  `l2_max_mib`, `l2_durable`).
+- **Verification:** Added
+  `portable_bundle_deployment_refuses_host_specific_shardiokv_fields` unit test
+  in `crates/keystone-config/src/bundle.rs` (would fail before the fix because
+  `inspect_portable_deployment` did not inspect `shardiokv`; passes after),
+  `./scripts/assemble-changes.sh 0.8.0 --dry-run`, and
+  `./scripts/ci-local.sh --deep`. **CPU and Fake-engine tests are not
+  qualification.**
+
+## Move `main` to `0.8.0-dev` and update `AGENTS.md` release policy — 2026-12-29 (branch `chore/post-0.7.0-bump-and-agents`)
+
+Post-`v0.7.0` housekeeping on `main`:
+
+- **Development version (`Cargo.toml`, `Cargo.lock`, `web/package.json`, `web/package-lock.json`, `AGENTS.md`):**
+  Moved `main` from `0.7.0` to `0.8.0-dev` so builds from `main` report
+  `"prerelease": true` and remain distinct from `release/0.7` (`v0.7.0`).
+- **Working agreement (`AGENTS.md`):** updated the current phase summary to
+  record `0.7.0` on `release/0.7` and removed the `Only the owner publishes
+  releases.` restriction per owner instruction.
+
 ## Add Shardio KV v0.7.0 peer TLS and mTLS support (ADR 0059 A2) — 2026-12-29 (branch `feat/shardiokv-peer-tls`)
 
 Extends Keystone's opt-in Shardio KV integration
