@@ -28,10 +28,22 @@ pub trait InputProvider: Send + Sync {
 }
 pub struct HttpInputs {
     mirror_origins: Vec<String>,
+    max_redirects: usize,
 }
 impl HttpInputs {
     pub fn new() -> Result<Self> {
         Self::with_mirror_origins(Vec::new())
+    }
+
+    /// Bounded per-hop HTTPS redirect following for artifact-only downloads
+    /// (such as GitHub Releases `302` redirects to `release-assets.githubusercontent.com`).
+    /// Every redirect target is re-validated through `client()` (HTTPS-only,
+    /// zero credentials, DNS-pinned public-IP SSRF screening, no proxy).
+    pub fn with_https_redirects(max_redirects: usize) -> Result<Self> {
+        Ok(Self {
+            mirror_origins: Vec::new(),
+            max_redirects,
+        })
     }
 
     /// Host-owned, explicitly confirmed exceptions for private HTTPS mirrors.
@@ -47,22 +59,51 @@ impl HttpInputs {
                 return Err(Error::refuse("invalid_mirror_origin"));
             }
         }
-        Ok(Self { mirror_origins })
+        Ok(Self {
+            mirror_origins,
+            max_redirects: 0,
+        })
     }
 
-    async fn client(&self, origin: &str) -> Result<(reqwest::Client, String)> {
+    async fn client(
+        &self,
+        origin: &str,
+        allow_query: bool,
+        deadline: std::time::Instant,
+    ) -> Result<(reqwest::Client, String)> {
         use keystone_config::engine_install::{
             remote_origin_allowed_for_mirrors, validate_origin_address_for_mirrors,
         };
-        let origin = remote_origin_allowed_for_mirrors(origin, &self.mirror_origins)?;
-        let url =
-            reqwest::Url::parse(&origin).map_err(|_| Error::refuse("download_origin_refused"))?;
+        let (checked_for_policy, fetch_url) = if allow_query {
+            let parsed = reqwest::Url::parse(origin)
+                .map_err(|_| Error::refuse("download_origin_refused"))?;
+            if parsed.scheme() != "https"
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.fragment().is_some()
+            {
+                return Err(Error::refuse("download_origin_refused"));
+            }
+            let base_origin = parsed.origin().ascii_serialization();
+            let checked = remote_origin_allowed_for_mirrors(&base_origin, &self.mirror_origins)?;
+            (checked, origin.to_owned())
+        } else {
+            let checked = remote_origin_allowed_for_mirrors(origin, &self.mirror_origins)?;
+            (checked.clone(), checked)
+        };
+        let url = reqwest::Url::parse(&fetch_url)
+            .map_err(|_| Error::refuse("download_origin_refused"))?;
         let host = url
             .host_str()
             .ok_or_else(|| Error::refuse("download_origin_refused"))?;
         let hostname = host.trim_start_matches('[').trim_end_matches(']');
+        let dns_timeout = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| Error::refuse("download_failed"))?
+            .min(Duration::from_secs(20));
         let addresses: Vec<_> = tokio::time::timeout(
-            Duration::from_secs(20),
+            dns_timeout,
             tokio::net::lookup_host((hostname, url.port_or_known_default().unwrap_or(443))),
         )
         .await
@@ -73,20 +114,28 @@ impl HttpInputs {
             return Err(Error::refuse("download_dns_failed"));
         }
         for address in &addresses {
-            validate_origin_address_for_mirrors(&origin, address.ip(), &self.mirror_origins)?;
+            validate_origin_address_for_mirrors(
+                &checked_for_policy,
+                address.ip(),
+                &self.mirror_origins,
+            )?;
         }
+        let remaining_timeout = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| Error::refuse("download_failed"))?;
         // ADR 0044 §2: pin exactly the checked DNS results; no rebinding lookup
         // or redirect may move the request to an unconfirmed private endpoint.
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(3600))
+            .connect_timeout(Duration::from_secs(20).min(remaining_timeout))
+            .timeout(remaining_timeout)
             .resolve_to_addrs(hostname, &addresses)
             .no_proxy()
             .build()
             .map_err(|_| Error::refuse("download_client_failed"))?;
-        Ok((client, origin))
+        Ok((client, fetch_url))
     }
 }
 fn output(path: &Path) -> Result<std::fs::File> {
@@ -103,14 +152,34 @@ fn output(path: &Path) -> Result<std::fs::File> {
 #[async_trait]
 impl InputProvider for HttpInputs {
     async fn artifact(&self, origin: &str, destination: &Path, limit: u64) -> Result<()> {
-        let (client, origin) = self.client(origin).await?;
-        let mut response = client
-            .get(origin)
-            .send()
-            .await
-            .map_err(|_| Error::refuse("download_failed"))?;
-        // ADR 0044 §2: a refused fetch is not a downloaded hash mismatch.
-        require_success(response.status())?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(3600);
+        let mut current = origin.to_owned();
+        let mut hops = 0usize;
+        let mut response = loop {
+            let (client, checked_origin) = self.client(&current, hops > 0, deadline).await?;
+            let resp = client
+                .get(&checked_origin)
+                .send()
+                .await
+                .map_err(|_| Error::refuse("download_failed"))?;
+            if resp.status().is_redirection() {
+                if hops >= self.max_redirects {
+                    return Err(Error::refuse("download_redirect_refused"));
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| Error::refuse("download_redirect_refused"))?;
+                let next = resolve_https_redirect(&checked_origin, loc)?;
+                current = next;
+                hops += 1;
+                continue;
+            }
+            // ADR 0044 §2: a refused fetch is not a downloaded hash mismatch.
+            require_success(resp.status())?;
+            break resp;
+        };
         if response.content_length().is_some_and(|n| n > limit) {
             return Err(Error::refuse("disk_limit"));
         }
@@ -130,6 +199,22 @@ impl InputProvider for HttpInputs {
         file.sync_all()?;
         Ok(())
     }
+}
+
+pub(crate) fn resolve_https_redirect(current: &str, location: &str) -> Result<String> {
+    let base =
+        reqwest::Url::parse(current).map_err(|_| Error::refuse("download_redirect_refused"))?;
+    let next = base
+        .join(location.trim())
+        .map_err(|_| Error::refuse("download_redirect_refused"))?;
+    if next.scheme() != "https"
+        || !next.username().is_empty()
+        || next.password().is_some()
+        || next.fragment().is_some()
+    {
+        return Err(Error::refuse("download_redirect_refused"));
+    }
+    Ok(next.to_string())
 }
 
 fn require_success(status: reqwest::StatusCode) -> Result<()> {
@@ -350,13 +435,62 @@ mod tests {
     #[tokio::test] // T57: deny private endpoints before any network I/O.
     async fn default_transport_refuses_private_and_loopback_origins() {
         let inputs = HttpInputs::new().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         for origin in [
             "https://127.0.0.1/private",
             "https://[::1]/private",
             "https://169.254.169.254/private",
             "https://10.0.0.1/private",
         ] {
-            assert!(inputs.client(origin).await.is_err());
+            assert!(inputs.client(origin, false, deadline).await.is_err());
+            assert!(inputs.client(origin, true, deadline).await.is_err());
         }
+        // Hop 0 rejects query strings and fragments before any DNS lookup;
+        // redirect hops (`allow_query = true`) still reject fragments before DNS.
+        let q_err = inputs
+            .client("https://example.org/a.tar.gz?sig=1", false, deadline)
+            .await
+            .unwrap_err();
+        assert!(q_err.to_string().contains("query"), "unexpected: {q_err}");
+        let f0_err = inputs
+            .client("https://example.org/a.tar.gz#frag", false, deadline)
+            .await
+            .unwrap_err();
+        assert!(
+            f0_err.to_string().contains("fragment"),
+            "unexpected: {f0_err}"
+        );
+        let f1_err = inputs
+            .client("https://example.org/a.tar.gz#frag", true, deadline)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&f1_err, Error::Refused(code) if code == "download_origin_refused"),
+            "unexpected: {f1_err}"
+        );
+    }
+
+    #[test]
+    fn https_redirect_resolver_enforces_https_and_rejects_credentials() {
+        assert_eq!(
+            resolve_https_redirect(
+                "https://github.com/shardiolabs/shardiokv/releases/download/v0.8.0/a.tar.gz",
+                "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=ok"
+            )
+            .unwrap(),
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1?sig=ok"
+        );
+        assert_eq!(
+            resolve_https_redirect("https://example.org/a/b", "/c/d").unwrap(),
+            "https://example.org/c/d"
+        );
+        assert!(resolve_https_redirect("https://github.com/a", "http://example.org/b").is_err());
+        assert!(
+            resolve_https_redirect("https://github.com/a", "https://user:pass@example.org/b")
+                .is_err()
+        );
+        assert!(
+            resolve_https_redirect("https://github.com/a", "https://example.org/b#frag").is_err()
+        );
     }
 }
