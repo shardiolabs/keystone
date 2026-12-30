@@ -1330,4 +1330,33 @@ mod tests {
             .profiles
             .contains_key("skv-unreach"));
     }
+
+    #[tokio::test]
+    async fn add_cache_prefers_unified_shardiokv_over_wrapper_when_both_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let prefix = make_prefix(tmp.path());
+        let unified = prefix.join("bin/shardiokv");
+        fs::write(&unified, "#!/bin/sh\necho 'shardiokv 0.8.0'\n").unwrap();
+        fs::set_permissions(&unified, fs::Permissions::from_mode(0o755)).unwrap();
+        let target = make_target(tmp.path());
+        let ch = MockChannel::new(vec![Ok(json!({"ok": true, "published": "published"}))]);
+        let req = CacheAdd {
+            name: "skv-both".into(),
+            kind: CacheBackend::ShardioKv,
+            prefix: prefix.clone(),
+            version: None,
+            daemon_bin: None,
+            connector_dir: None,
+            supported_engines: None,
+            supported_apis: None,
+            supports_memory_only_zdr: Some(true),
+        };
+        let out = add_cache(&target, &ch, &req).await.unwrap();
+        let daemon_str = out["daemon_bin"].as_str().unwrap();
+        assert!(
+            daemon_str.ends_with("/bin/shardiokv"),
+            "expected unified shardiokv binary, got {daemon_str}"
+        );
+    }
 }

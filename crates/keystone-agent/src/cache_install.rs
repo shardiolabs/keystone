@@ -5,9 +5,10 @@
 //! connector artifacts over HTTPS (reusing `engine_install::HttpInputs`
 //! DNS-pinned private-IP/SSRF refusal), verifies exact byte size and SHA-256
 //! before unpacking, validates wheel `Version:` metadata against `spec.version`
-//! and strips `*.dist-info/` metadata while rejecting entry-point hooks, native
-//! extensions (`.so`/`.pyd`), `.pth`, symlinks, and unexpected top-level
-//! modules, writes an `install_receipt.json` bound to `build_fingerprint`, and
+//! and strips `*.dist-info/` metadata (including `entry_points.txt`) while
+//! rejecting executable code in `*.dist-info/`, native extensions
+//! (`.so`/`.pyd`), `.pth`, symlinks, and unexpected top-level modules (skipping
+//! validated pure-Python non-connector `shardiokv` sibling packages), writes an `install_receipt.json` bound to `build_fingerprint`, and
 //! verifies the resulting prefix with `keystone_config::cache::measure_cache_prefix_for_owner`.
 
 use crate::engine_install::{archive, safe_fs::Directory, HttpInputs, InputProvider};
@@ -1864,11 +1865,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let state = tmp.path().join("state");
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        let daemon_zip = build_zip(&[(
-            "bin/shardiokv",
-            b"#!/bin/sh\necho \"shardiokv 0.8.0\"\n",
-            true,
-        )]);
+        let daemon_zip = build_zip(&[
+            (
+                "bin/shardiokv",
+                b"#!/bin/sh\necho \"shardiokv 0.8.0\"\n",
+                true,
+            ),
+            (
+                "bin/shardiokv-daemon",
+                b"#!/bin/sh\nexec \"$(dirname \"$0\")/shardiokv\" \"$@\"\n",
+                true,
+            ),
+        ]);
         let wheel_zip = build_zip(&[
             (
                 "shardiokv_vllm/__init__.py",
@@ -1982,11 +1990,18 @@ mod tests {
         fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let state_dir = tmp.path().join("state-targz");
 
-        let daemon_tgz = build_tar_gz(&[(
-            "shardiokv-0.8.0/bin/shardiokv-daemon",
-            b"#!/bin/sh\necho 'shardiokv-daemon 0.8.0'\n",
-            0o755,
-        )]);
+        let daemon_tgz = build_tar_gz(&[
+            (
+                "shardiokv-0.8.0/bin/shardiokv",
+                b"#!/bin/sh\necho 'shardiokv 0.8.0'\n",
+                0o755,
+            ),
+            (
+                "shardiokv-0.8.0/bin/shardiokv-daemon",
+                b"#!/bin/sh\nexec \"$(dirname \"$0\")/shardiokv\" \"$@\"\n",
+                0o755,
+            ),
+        ]);
         let wheel_zip = build_zip(&[
             ("shardiokv_vllm/__init__.py", b"VERSION = '0.8.0'\n", true),
             (
@@ -2010,9 +2025,14 @@ mod tests {
             .unwrap();
         assert!(installed.daemon_bin.is_file());
         assert_eq!(
-            fs::read_to_string(&installed.daemon_bin).unwrap(),
-            "#!/bin/sh\necho 'shardiokv-daemon 0.8.0'\n"
+            installed.daemon_bin.file_name().and_then(|s| s.to_str()),
+            Some("shardiokv")
         );
+        assert_eq!(
+            fs::read_to_string(&installed.daemon_bin).unwrap(),
+            "#!/bin/sh\necho 'shardiokv 0.8.0'\n"
+        );
+        assert!(!installed.prefix.join("bin/shardiokv-daemon").exists());
         let receipt = read_prefix_receipt(&installed.prefix).unwrap().unwrap();
         assert_eq!(receipt.build_fingerprint, installed.build_fingerprint);
         // Temporary staging directory must be cleaned up.

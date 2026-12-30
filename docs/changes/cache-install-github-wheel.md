@@ -25,9 +25,12 @@ binary against the published `shardiokv v0.8.0` GitHub Release assets:
   `bin/shardiokv-daemon` only when `bin/shardiokv` is absent.
 - **Verification:** added unit tests covering real-shape `shardiokv` wheel
   extraction (`.dist-info/entry_points.txt` stripped, sibling packages skipped,
-  native `.so` in sibling and `.dist-info/*.py` refused) and HTTPS redirect
-  resolution; verified with `./scripts/ci-local.sh` and `./scripts/ci-local.sh
-  --deep`. **CPU and Fake-engine tests are not live GPU qualification.**
+  native `.so` in sibling and `.dist-info/*.py` refused), dual-binary
+  (`shardiokv` vs `shardiokv-daemon`) preference in zip/tar.gz/`cache add`,
+  and HTTPS redirect validation (fragment/credential/HTTP/hop-0 query refusal);
+  verified with `./scripts/ci-local.sh` and live end-to-end `keystone cache
+  install` against the published `shardiokv v0.8.0` GitHub Release. **CPU and
+  Fake-engine tests are not live GPU qualification.**
 
 # Release note: Fixes
 

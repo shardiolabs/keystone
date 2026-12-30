@@ -65,7 +65,12 @@ impl HttpInputs {
         })
     }
 
-    async fn client(&self, origin: &str, allow_query: bool) -> Result<(reqwest::Client, String)> {
+    async fn client(
+        &self,
+        origin: &str,
+        allow_query: bool,
+        remaining_timeout: Duration,
+    ) -> Result<(reqwest::Client, String)> {
         use keystone_config::engine_install::{
             remote_origin_allowed_for_mirrors, validate_origin_address_for_mirrors,
         };
@@ -115,8 +120,8 @@ impl HttpInputs {
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(3600))
+            .connect_timeout(Duration::from_secs(20).min(remaining_timeout))
+            .timeout(remaining_timeout)
             .resolve_to_addrs(hostname, &addresses)
             .no_proxy()
             .build()
@@ -138,10 +143,15 @@ fn output(path: &Path) -> Result<std::fs::File> {
 #[async_trait]
 impl InputProvider for HttpInputs {
     async fn artifact(&self, origin: &str, destination: &Path, limit: u64) -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3600);
         let mut current = origin.to_owned();
         let mut hops = 0usize;
         let mut response = loop {
-            let (client, checked_origin) = self.client(&current, hops > 0).await?;
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| Error::refuse("download_failed"))?;
+            let (client, checked_origin) = self.client(&current, hops > 0, remaining).await?;
             let resp = client
                 .get(&checked_origin)
                 .send()
@@ -420,15 +430,25 @@ mod tests {
     #[tokio::test] // T57: deny private endpoints before any network I/O.
     async fn default_transport_refuses_private_and_loopback_origins() {
         let inputs = HttpInputs::new().unwrap();
+        let timeout = Duration::from_secs(30);
         for origin in [
             "https://127.0.0.1/private",
             "https://[::1]/private",
             "https://169.254.169.254/private",
             "https://10.0.0.1/private",
         ] {
-            assert!(inputs.client(origin, false).await.is_err());
-            assert!(inputs.client(origin, true).await.is_err());
+            assert!(inputs.client(origin, false, timeout).await.is_err());
+            assert!(inputs.client(origin, true, timeout).await.is_err());
         }
+        // Hop 0 still rejects query strings and fragments before any DNS lookup.
+        assert!(inputs
+            .client("https://example.org/a.tar.gz?sig=1", false, timeout)
+            .await
+            .is_err());
+        assert!(inputs
+            .client("https://example.org/a.tar.gz#frag", true, timeout)
+            .await
+            .is_err());
     }
 
     #[test]
@@ -449,6 +469,9 @@ mod tests {
         assert!(
             resolve_https_redirect("https://github.com/a", "https://user:pass@example.org/b")
                 .is_err()
+        );
+        assert!(
+            resolve_https_redirect("https://github.com/a", "https://example.org/b#frag").is_err()
         );
     }
 }

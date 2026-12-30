@@ -1131,7 +1131,7 @@ enum CacheArgs {
         /// Explicit cache version string (inferred from install receipt or `--version` if omitted).
         #[arg(long)]
         version: Option<String>,
-        /// Override path to the daemon binary (defaults to `<prefix>/bin/shardiokv-daemon`).
+        /// Override path to the daemon binary (defaults to `<prefix>/bin/shardiokv`, falling back to `shardiokv-daemon`).
         #[arg(long)]
         daemon_bin: Option<PathBuf>,
         /// Override path to the pure-Python connector directory (defaults to `<prefix>/connector`).
