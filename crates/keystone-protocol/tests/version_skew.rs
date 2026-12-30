@@ -620,6 +620,7 @@ fn live_profile_update_is_declared_both_ways() {
             HELD_START_V1.to_owned(),
             KERNEL_BUILD_PHASE_V1.to_owned(),
             ENGINE_ISOLATION_V1.to_owned(),
+            CACHE_PROFILE_V1.to_owned(),
         ]
     );
     let before = pb::SessionReady {

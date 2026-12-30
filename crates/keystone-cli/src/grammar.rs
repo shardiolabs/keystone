@@ -811,7 +811,7 @@ enum CliCommand {
         action: EngineArgs,
     },
     /// Install, register, inspect, and remove decoupled external KV caches
-    /// (`caches.yaml`, ADR 0060).
+    /// (`caches.yaml`).
     Cache {
         #[command(subcommand)]
         action: CacheArgs,
