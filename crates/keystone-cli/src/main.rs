@@ -268,6 +268,39 @@ fn main() -> ExitCode {
             }
         };
     }
+    // ADR 0060 §1: local cache installation, registration, inspection, and removal.
+    if keystone_cli::cache::is_cache_command(&invocation.command) {
+        let runtime = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime,
+            Err(_) => return ExitCode::from(output::ExitCode::INTERNAL.0 as u8),
+        };
+        return match runtime.block_on(keystone_cli::cache::execute_in(
+            &invocation.command,
+            invocation.config.as_deref(),
+            &state_root,
+            &|key| {
+                if key == "KEYSTONE_STATE_DIR" {
+                    invocation
+                        .state_dir
+                        .as_ref()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .or_else(|| std::env::var(key).ok().filter(|value| !value.is_empty()))
+                } else {
+                    std::env::var(key).ok().filter(|value| !value.is_empty())
+                }
+            },
+        )) {
+            Ok(value) => {
+                emit(&invocation.command, &value, format, &context);
+                notice_on_stderr(&value, format);
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                output::print_error(&err, format);
+                ExitCode::from(err.exit_code().0 as u8)
+            }
+        };
+    }
     // ADR 0018 / ADR 0044: local registration or read-only installation preview.
     if keystone_cli::engine::is_engine_command(&invocation.command) {
         let runtime = match tokio::runtime::Runtime::new() {

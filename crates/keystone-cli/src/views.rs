@@ -65,6 +65,56 @@ pub fn render(command: &Command, value: &Value, context: &Context) -> String {
         }
         Command::EngineAdd { .. } | Command::EngineAddCustom { .. } => engine_add(value),
         Command::EngineRemove { .. } => engine_remove(value),
+        Command::CacheInstall { confirm, .. } => {
+            if confirm.is_none() {
+                let mut detail = Detail::new("Cache installation preview (read-only)");
+                if let Some(fields) = value.as_object() {
+                    for (key, val) in fields {
+                        if key == "notice" {
+                            continue;
+                        }
+                        detail = detail.row(
+                            crate::output::terminal_text(key.as_str()).as_ref(),
+                            crate::output::terminal_text(val.to_string()).into_owned(),
+                        );
+                    }
+                }
+                detail.render()
+            } else {
+                record("Cache installed and registered", &without_notice(value))
+            }
+        }
+        Command::CacheAdd { .. } => record("Cache profile registered", &without_notice(value)),
+        Command::CacheList => {
+            let caches = value["caches"].as_array().cloned().unwrap_or_default();
+            if caches.is_empty() {
+                "No cache profiles registered.\n".to_owned()
+            } else {
+                let mut out = String::from("Cache profiles:\n");
+                for c in caches {
+                    let name = crate::output::terminal_text(c["name"].as_str().unwrap_or("-"));
+                    let kind = crate::output::terminal_text(c["kind"].as_str().unwrap_or("-"));
+                    let ver = crate::output::terminal_text(c["version"].as_str().unwrap_or("-"));
+                    let source = crate::output::terminal_text(c["source"].as_str().unwrap_or("-"));
+                    let zdr = if c["supports_memory_only_zdr"].as_bool() == Some(true) {
+                        "zdr=yes"
+                    } else {
+                        "zdr=no"
+                    };
+                    let published = if c["published"].as_bool() == Some(true) {
+                        "published"
+                    } else {
+                        "saved"
+                    };
+                    out.push_str(&format!(
+                        "  {name}  {kind} {ver}  [{source}, {zdr}, {published}]\n"
+                    ));
+                }
+                out
+            }
+        }
+        Command::CacheShow { .. } => record("Cache profile", value),
+        Command::CacheRemove { .. } => record("Cache profile removed", &without_notice(value)),
         // SPEC §15.3, ADR 0044: enumerate every plan field, including null
         // (unknown) values and nested downloads, invocations and warnings.
         Command::EngineInstall { confirm, .. } => {
@@ -1017,6 +1067,19 @@ fn engine_remove(value: &Value) -> String {
         .row("Engines file", engines_file(value))
         .row("Published", published(value))
         .render()
+}
+
+/// Remove the top-level `"notice"` field from text views because `main.rs`
+/// prints it once on stderr via `notice_on_stderr`.
+fn without_notice(value: &Value) -> Value {
+    match value {
+        Value::Object(map) if map.contains_key("notice") => {
+            let mut copy = map.clone();
+            copy.remove("notice");
+            Value::Object(copy)
+        }
+        other => other.clone(),
+    }
 }
 
 fn drain(host: Option<&str>, value: &Value) -> String {

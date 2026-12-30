@@ -337,6 +337,33 @@ pub enum Command {
         drain: bool,
         yes: bool,
     },
+    /// ADR 0060 §1: artifact-only cache installation preview or confirmed install.
+    CacheInstall {
+        file: PathBuf,
+        name: Option<String>,
+        confirm: Option<String>,
+    },
+    /// ADR 0060 §1: measure and register an existing cache prefix in `caches.yaml`.
+    CacheAdd {
+        prefix: PathBuf,
+        name: String,
+        kind: String,
+        version: Option<String>,
+        daemon_bin: Option<PathBuf>,
+        connector_dir: Option<PathBuf>,
+        supports_memory_only_zdr: Option<bool>,
+    },
+    /// ADR 0060 §1: list registered and declared cache profiles on this machine.
+    CacheList,
+    /// ADR 0060 §1: show one cache profile with live drift inspection.
+    CacheShow {
+        name: String,
+    },
+    /// ADR 0060 §1: two-phase retirement and removal of a registered cache profile.
+    CacheRemove {
+        name: String,
+        drain: bool,
+    },
     /// ADR 0021, ADR 0014 §3, §8: the option and environment ownership table
     /// for an engine family, from the tables the checks read; executes
     /// nothing and reads no state.
@@ -525,6 +552,11 @@ impl Command {
             Command::EngineAdd { .. } | Command::EngineAddCustom { .. } => "engine add".into(),
             Command::EngineList => "engine list".into(),
             Command::EngineRemove { name, .. } => format!("engine remove {name}"),
+            Command::CacheInstall { .. } => "cache install".into(),
+            Command::CacheAdd { name, .. } => format!("cache add {name}"),
+            Command::CacheList => "cache list".into(),
+            Command::CacheShow { name } => format!("cache show {name}"),
+            Command::CacheRemove { name, .. } => format!("cache remove {name}"),
             Command::EngineFlags { engine, .. } => format!("engine flags {}", engine.name()),
             Command::RegistryAdd { name, .. } => format!("registry add {name}"),
             Command::RegistryRefresh { name } => format!("registry refresh {name}"),
@@ -778,6 +810,12 @@ enum CliCommand {
         #[command(subcommand)]
         action: EngineArgs,
     },
+    /// Install, register, inspect, and remove decoupled external KV caches
+    /// (`caches.yaml`).
+    Cache {
+        #[command(subcommand)]
+        action: CacheArgs,
+    },
     /// Manage local or Git bundle registries.
     Registry {
         #[command(subcommand)]
@@ -1028,6 +1066,59 @@ enum BundleArgs {
         /// Wait for activation to settle (requires `--activate`).
         #[arg(long, requires = "activate")]
         wait: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Subcommand)]
+enum CacheArgs {
+    /// Preview or confirm an artifact-only `cache.yaml` installation (no build scripts).
+    Install {
+        /// Path to the `cache.yaml` specification file.
+        file: PathBuf,
+        /// Registered cache profile name (defaults to `<kind>-<version>`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Confirmation digest printed by the read-only preview (`sha256:...`).
+        #[arg(long)]
+        confirm: Option<String>,
+    },
+    /// Measure and register an existing cache prefix in `caches.yaml`.
+    Add {
+        /// Path to the cache prefix directory (containing `bin/` and `connector/`).
+        prefix: PathBuf,
+        /// Profile name deployments reference under `cache.profile`.
+        #[arg(long)]
+        name: String,
+        /// Cache backend kind (currently `shardiokv`).
+        #[arg(long, default_value = "shardiokv")]
+        kind: String,
+        /// Explicit cache version string (inferred from install receipt or `--version` if omitted).
+        #[arg(long)]
+        version: Option<String>,
+        /// Override path to the daemon binary (defaults to `<prefix>/bin/shardiokv-daemon`).
+        #[arg(long)]
+        daemon_bin: Option<PathBuf>,
+        /// Override path to the pure-Python connector directory (defaults to `<prefix>/connector`).
+        #[arg(long)]
+        connector_dir: Option<PathBuf>,
+        /// Attest whether this installation supports `--retention memory-only` ZDR mode.
+        #[arg(long)]
+        supports_memory_only_zdr: Option<bool>,
+    },
+    /// List registered and declared cache profiles on this machine.
+    List,
+    /// Show one cache profile and verify its live fingerprint against the registered one.
+    Show {
+        /// The cache profile name.
+        name: String,
+    },
+    /// Remove a registered cache profile (two-phase retirement when the role is running).
+    Remove {
+        /// The cache profile name.
+        name: String,
+        /// Stop deployments on this machine that use the cache profile first.
+        #[arg(long)]
+        drain: bool,
     },
 }
 
@@ -2213,6 +2304,37 @@ impl From<CliCommand> for Command {
                     engine: family,
                     version,
                 },
+            },
+            CliCommand::Cache { action } => match action {
+                CacheArgs::Install {
+                    file,
+                    name,
+                    confirm,
+                } => Command::CacheInstall {
+                    file,
+                    name,
+                    confirm,
+                },
+                CacheArgs::Add {
+                    prefix,
+                    name,
+                    kind,
+                    version,
+                    daemon_bin,
+                    connector_dir,
+                    supports_memory_only_zdr,
+                } => Command::CacheAdd {
+                    prefix,
+                    name,
+                    kind,
+                    version,
+                    daemon_bin,
+                    connector_dir,
+                    supports_memory_only_zdr,
+                },
+                CacheArgs::List => Command::CacheList,
+                CacheArgs::Show { name } => Command::CacheShow { name },
+                CacheArgs::Remove { name, drain } => Command::CacheRemove { name, drain },
             },
             CliCommand::Registry { action } => match action {
                 RegistryArgs::Add {

@@ -51,7 +51,7 @@ impl RepublishRefusal {
             Self::NotRetired(name) => {
                 if let Some(cache_name) = name.strip_prefix("cache:") {
                     format!(
-                        "cache profile {cache_name} cannot be removed live yet; restart the host role to publish its removal"
+                        "cache profile {cache_name} is still in use or was not retired; run keystone cache remove"
                     )
                 } else {
                     format!(
@@ -70,9 +70,9 @@ impl From<rusqlite::Error> for RepublishRefusal {
     }
 }
 
-/// ADR 0018 §4: delete `host`'s confirmed retirements of profiles `document`
-/// does not list. A retirement still in progress is left to its deadline.
-pub(crate) fn clear_unlisted_confirmed(
+/// ADR 0018 §4: delete `host`'s confirmed runtime-profile retirements not listed
+/// in `document["runtime_profiles"]`.
+pub(crate) fn clear_unlisted_confirmed_runtime(
     tx: &rusqlite::Transaction<'_>,
     host: &str,
     document: &serde_json::Value,
@@ -89,6 +89,16 @@ pub(crate) fn clear_unlisted_confirmed(
             )?;
         }
     }
+    Ok(())
+}
+
+/// ADR 0060 §1: delete `host`'s confirmed cache-profile retirements not listed
+/// in `document["cache_profiles"]`.
+pub(crate) fn clear_unlisted_confirmed_cache(
+    tx: &rusqlite::Transaction<'_>,
+    host: &str,
+    document: &serde_json::Value,
+) -> Result<(), rusqlite::Error> {
     let confirmed_caches: Vec<String> = tx
         .prepare(
             "SELECT profile FROM cache_profile_retirements WHERE host_id=?1 AND state='confirmed'",
@@ -103,6 +113,19 @@ pub(crate) fn clear_unlisted_confirmed(
             )?;
         }
     }
+    Ok(())
+}
+
+/// ADR 0018 §4 & ADR 0060 §1: delete `host`'s confirmed runtime and cache
+/// retirements of profiles `document` does not list. A retirement still in
+/// progress is left to its deadline.
+pub(crate) fn clear_unlisted_confirmed(
+    tx: &rusqlite::Transaction<'_>,
+    host: &str,
+    document: &serde_json::Value,
+) -> Result<(), rusqlite::Error> {
+    clear_unlisted_confirmed_runtime(tx, host, document)?;
+    clear_unlisted_confirmed_cache(tx, host, document)?;
     Ok(())
 }
 

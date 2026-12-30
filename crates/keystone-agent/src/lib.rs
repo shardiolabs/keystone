@@ -38,6 +38,10 @@ pub mod installation;
 // SPEC §4.2 / ADR 0044: owner-confirmed user-local installation, not registration.
 #[cfg(target_os = "linux")]
 pub mod engine_install;
+// ADR 0060 §1: artifact-only cache installation (SHA-256 verified downloads,
+// strict pure-Python connector extraction, zero build execution).
+#[cfg(target_os = "linux")]
+pub mod cache_install;
 // ADR 0033 §1: LMCache in an engine environment, measured for `engine add`
 // and checked by shape at launch, executing nothing.
 pub mod lmcache_install;

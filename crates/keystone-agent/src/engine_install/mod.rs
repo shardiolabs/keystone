@@ -1,5 +1,5 @@
 //! SPEC §§4.2, 15.3 / ADR 0044: confirmed user-local builds, never registration.
-mod archive;
+pub(crate) mod archive;
 mod inputs;
 mod limits;
 mod process;

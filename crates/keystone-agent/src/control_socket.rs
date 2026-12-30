@@ -31,6 +31,9 @@ pub enum ControlRequest {
     /// this is confirmed and then sends `Add` to publish the removal
     /// (review decision C1).
     Remove { profile: String, drain: bool },
+    /// ADR 0060 §1: retire a published cache profile on the server (phase one
+    /// of `keystone cache remove`).
+    RemoveCache { profile: String, drain: bool },
     /// Report what the role has published and what uses it.
     List,
     /// ADR 0047: inspect this host boot's hold state, waiting effects,
@@ -53,6 +56,9 @@ impl ControlRequest {
             Self::Add => json!({"v": 1, "op": "add"}),
             Self::Remove { profile, drain } => {
                 json!({"v": 1, "op": "remove", "profile": profile, "drain": drain})
+            }
+            Self::RemoveCache { profile, drain } => {
+                json!({"v": 1, "op": "remove_cache", "profile": profile, "drain": drain})
             }
             Self::List => json!({"v": 1, "op": "list"}),
             Self::HoldStatus => json!({"v": 1, "op": "hold_status"}),
@@ -151,6 +157,23 @@ impl ControlRequest {
                     return Err("invalid profile name".into());
                 }
                 Ok(Self::Remove {
+                    profile: profile.into(),
+                    drain,
+                })
+            }
+            Some("remove_cache") if known(&["v", "op", "profile", "drain"]) => {
+                let profile = object
+                    .get("profile")
+                    .and_then(Value::as_str)
+                    .ok_or("remove_cache needs a profile")?;
+                let drain = object
+                    .get("drain")
+                    .and_then(Value::as_bool)
+                    .ok_or("remove_cache needs drain")?;
+                if profile.is_empty() || profile.len() > MAX_PROFILE {
+                    return Err("invalid profile name".into());
+                }
+                Ok(Self::RemoveCache {
                     profile: profile.into(),
                     drain,
                 })

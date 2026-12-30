@@ -2445,10 +2445,14 @@ impl AgentSessions {
                                     after = After::Republish(request.request_id, Box::new(inventory), Box::new(previous));
                                     false
                                 }
-                                // ADR 0018 §4: first phase of removing a published profile,
-                                // only from a host that declared `live_profile_update`.
+                                // ADR 0018 §4 & ADR 0060 §1: first phase of removing a published
+                                // runtime or cache profile, only from a host that declared
+                                // `live_profile_update` (and `cache_profile_v1` for caches).
                                 Some(agent_to_server::Msg::RetireProfile(request))
-                                    if s.view.reconciled && s.capabilities.contains(capabilities::LIVE_PROFILE_UPDATE) =>
+                                    if s.view.reconciled
+                                        && s.capabilities.contains(capabilities::LIVE_PROFILE_UPDATE)
+                                        && (!request.is_cache
+                                            || s.capabilities.contains(capabilities::CACHE_PROFILE_V1)) =>
                                 {
                                     if request.request_id.is_empty() || request.request_id.len() > capabilities::MAX_REQUEST_ID {
                                         return Err(denied());
@@ -2751,9 +2755,14 @@ impl AgentSessions {
                                 // key it was first written under until it is cleared, so any
                                 // retry (a new request id after a reconnect, a rerun `engine
                                 // remove`) resumes it; the service maps this key onto it.
+                                let is_cache = request.is_cache;
                                 let key = format!("{host}:{}", request.request_id);
                                 let step = match service.clone() {
-                                    None => RetirementStep::Refused("this server cannot retire runtime profiles".into()),
+                                    None => RetirementStep::Refused(if is_cache {
+                                        "this server cannot retire cache profiles".into()
+                                    } else {
+                                        "this server cannot retire runtime profiles".into()
+                                    }),
                                     Some(_) if !keystone_config::registration::valid_profile_name(&request.profile) => {
                                         RetirementStep::Refused("not a valid profile name".into())
                                     }
@@ -2761,7 +2770,13 @@ impl AgentSessions {
                                         let (named, profile, key, drain) =
                                             (host.clone(), request.profile.clone(), key.clone(), request.drain);
                                         // Store work is blocking; off this session's task.
-                                        tokio::task::spawn_blocking(move || service.begin(&named, &profile, &key, drain))
+                                        tokio::task::spawn_blocking(move || {
+                                            if is_cache {
+                                                service.begin_cache(&named, &profile, &key, drain)
+                                            } else {
+                                                service.begin(&named, &profile, &key, drain)
+                                            }
+                                        })
                                             .await
                                             .map_err(|_| Status::internal("profile retirement failed"))?
                                     }
@@ -2783,7 +2798,13 @@ impl AgentSessions {
                                         loop {
                                             tokio::time::sleep(RETIREMENT_POLL).await;
                                             let (service, named, profile, key) = (service.clone(), named.clone(), profile.clone(), key.clone());
-                                            let Ok(polled) = tokio::task::spawn_blocking(move || service.poll(&named, &profile, &key)).await else { return };
+                                            let Ok(polled) = tokio::task::spawn_blocking(move || {
+                                                if is_cache {
+                                                    service.poll_cache(&named, &profile, &key)
+                                                } else {
+                                                    service.poll(&named, &profile, &key)
+                                                }
+                                            }).await else { return };
                                             if let Some(terminal) = polled {
                                                 changed();
                                                 let _ = send_reply(&outgoing, pb::ServerToAgent { msg: Some(server_to_agent::Msg::ProfileRetirement(terminal.to_wire(&request_id))) }).await;

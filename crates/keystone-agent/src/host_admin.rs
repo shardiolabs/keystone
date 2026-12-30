@@ -8,12 +8,17 @@
 //! C1); the running role is asked to publish what was written through a
 //! [`RoleChannel`]: the control socket for the CLI, the role's own control
 //! handler in-process.
+mod caches;
 mod config;
 mod custom;
 mod engines;
 mod model_store;
 mod pin_and_size;
 
+pub use caches::{
+    add_cache, caches_file_path, declared_caches_by_operator, install_and_register_cache,
+    install_and_register_cache_with_provider, list_caches, remove_cache, show_cache, CacheAdd,
+};
 pub use config::{effective_config, ConfigLayers};
 pub use custom::{
     confirm_custom, preview_custom, CustomEngine, CustomOperation, CustomPreview, ManifestInput,

@@ -22,11 +22,12 @@ pub struct StoreRetirements {
     window: Duration,
     clock: Clock,
     /// Each retirement's bound as its `begin` read it, so a poll whose store
-    /// read fails still ends holding once the bound passes.
-    deadlines: std::sync::Mutex<std::collections::HashMap<(String, String, String), i64>>,
+    /// read fails still ends holding once the bound passes. Keyed by
+    /// `(is_cache, host, profile, key)` so runtime and cache profiles never collide.
+    deadlines: std::sync::Mutex<std::collections::HashMap<(bool, String, String, String), i64>>,
     /// review decision I1: the key each request's retirement stands under,
     /// when the request resumed one first written under another key.
-    standing: std::sync::Mutex<std::collections::HashMap<(String, String, String), String>>,
+    standing: std::sync::Mutex<std::collections::HashMap<(bool, String, String, String), String>>,
 }
 
 fn now_ms() -> i64 {
@@ -59,10 +60,15 @@ impl StoreRetirements {
         self.clock = clock;
         self
     }
-}
 
-impl ProfileRetirements for StoreRetirements {
-    fn begin(&self, host: &str, profile: &str, request: &str, drain: bool) -> RetirementStep {
+    fn begin_inner(
+        &self,
+        is_cache: bool,
+        host: &str,
+        profile: &str,
+        request: &str,
+        drain: bool,
+    ) -> RetirementStep {
         let commands = self.source.commands();
         let now = (self.clock)();
         let window = i64::try_from(self.window.as_millis()).unwrap_or(i64::MAX);
@@ -71,7 +77,13 @@ impl ProfileRetirements for StoreRetirements {
         // profile) is resumed under the key it was first written with, so a
         // retried remove never conflicts and its stops replay their receipts.
         let (key, started) = match commands.read(|store| {
-            store.begin_profile_retirement_keyed(host, profile, request, now, deadline, drain)
+            if is_cache {
+                store.begin_cache_profile_retirement_keyed(
+                    host, profile, request, now, deadline, drain,
+                )
+            } else {
+                store.begin_profile_retirement_keyed(host, profile, request, now, deadline, drain)
+            }
         }) {
             Ok(started) => started,
             Err(_) => {
@@ -82,7 +94,10 @@ impl ProfileRetirements for StoreRetirements {
         };
         if key != request {
             if let Ok(mut standing) = self.standing.lock() {
-                standing.insert((host.into(), profile.into(), request.into()), key.clone());
+                standing.insert(
+                    (is_cache, host.into(), profile.into(), request.into()),
+                    key.clone(),
+                );
             }
         }
         let key = key.as_str();
@@ -96,9 +111,13 @@ impl ProfileRetirements for StoreRetirements {
         // A retried retirement reuses its row, and with it the time and
         // deadline first written: each stop's request (and so its receipt)
         // stays identical.
-        let (recorded, deadline) = match commands
-            .read(|store| store.profile_retirement_span(host, profile, key))
-        {
+        let (recorded, deadline) = match commands.read(|store| {
+            if is_cache {
+                store.cache_profile_retirement_span(host, profile, key)
+            } else {
+                store.profile_retirement_span(host, profile, key)
+            }
+        }) {
             Ok(Some(span)) => span,
             _ => {
                 return RetirementStep::Refused(
@@ -107,15 +126,25 @@ impl ProfileRetirements for StoreRetirements {
             }
         };
         if let Ok(mut known) = self.deadlines.lock() {
-            known.insert((host.into(), profile.into(), key.into()), deadline);
+            known.insert(
+                (is_cache, host.into(), profile.into(), key.into()),
+                deadline,
+            );
         }
         let names: Vec<String> = named.iter().map(|c| c.name.clone()).collect();
         let mut first = Some(named.iter().map(|c| c.drain()).collect::<Vec<_>>());
+        let stop_prefix = if is_cache { "retire-cache" } else { "retire" };
         let rounds = crate::drain::drain_rounds(
             &mut || match first.take() {
                 Some(named) => Ok(named),
                 None => commands
-                    .read(|store| store.profile_candidates(host, profile))
+                    .read(|store| {
+                        if is_cache {
+                            store.cache_profile_candidates(host, profile)
+                        } else {
+                            store.profile_candidates(host, profile)
+                        }
+                    })
                     .map(|found| found.iter().map(|c| c.drain()).collect())
                     .map_err(|_| store_failure()),
             },
@@ -143,7 +172,7 @@ impl ProfileRetirements for StoreRetirements {
                     candidate.instance,
                     candidate.revision,
                     &format!(
-                        "retire:{key}:{}:{}",
+                        "{stop_prefix}:{key}:{}:{}",
                         candidate.deployment_id, candidate.instance
                     ),
                     stop_deadline,
@@ -151,14 +180,26 @@ impl ProfileRetirements for StoreRetirements {
             },
             &mut |issued| {
                 commands
-                    .read(|store| store.record_profile_retirement_stops(host, profile, key, issued))
+                    .read(|store| {
+                        if is_cache {
+                            store.record_cache_profile_retirement_stops(host, profile, key, issued)
+                        } else {
+                            store.record_profile_retirement_stops(host, profile, key, issued)
+                        }
+                    })
                     .map_err(|_| store_failure())
             },
         );
         match rounds {
             Ok(rounds) if rounds.issued.is_empty() && !rounds.refused.is_empty() => {
                 // Nothing could be stopped: end the retirement unconfirmed.
-                let _ = commands.read(|store| store.cancel_profile_retirement(host, profile, key));
+                let _ = commands.read(|store| {
+                    if is_cache {
+                        store.cancel_cache_profile_retirement(host, profile, key)
+                    } else {
+                        store.cancel_profile_retirement(host, profile, key)
+                    }
+                });
                 RetirementStep::Holding(names)
             }
             // A stop refused beside others issued keeps its instance named, so
@@ -168,7 +209,13 @@ impl ProfileRetirements for StoreRetirements {
             Err(_) => {
                 // Stops already issued stay durable and complete through the
                 // ordinary cleanup path; only the retirement is withdrawn.
-                let _ = commands.read(|store| store.cancel_profile_retirement(host, profile, key));
+                let _ = commands.read(|store| {
+                    if is_cache {
+                        store.cancel_cache_profile_retirement(host, profile, key)
+                    } else {
+                        store.cancel_profile_retirement(host, profile, key)
+                    }
+                });
                 RetirementStep::Refused(
                     "the stops could not all be recorded; the profile was not removed".into(),
                 )
@@ -176,8 +223,19 @@ impl ProfileRetirements for StoreRetirements {
         }
     }
 
-    fn poll(&self, host: &str, profile: &str, request: &str) -> Option<RetirementStep> {
-        let request_entry = (host.to_owned(), profile.to_owned(), request.to_owned());
+    fn poll_inner(
+        &self,
+        is_cache: bool,
+        host: &str,
+        profile: &str,
+        request: &str,
+    ) -> Option<RetirementStep> {
+        let request_entry = (
+            is_cache,
+            host.to_owned(),
+            profile.to_owned(),
+            request.to_owned(),
+        );
         let resumed = self
             .standing
             .lock()
@@ -188,11 +246,19 @@ impl ProfileRetirements for StoreRetirements {
         // unconfirmed (`Expired`), so this poll answers `Holding` rather than
         // waiting without end.
         let now = (self.clock)();
-        let progress = self
-            .source
-            .commands()
-            .read(|store| store.profile_retirement_progress(host, profile, key, now));
-        let entry = (host.to_owned(), profile.to_owned(), key.to_owned());
+        let progress = self.source.commands().read(|store| {
+            if is_cache {
+                store.cache_profile_retirement_progress(host, profile, key, now)
+            } else {
+                store.profile_retirement_progress(host, profile, key, now)
+            }
+        });
+        let entry = (
+            is_cache,
+            host.to_owned(),
+            profile.to_owned(),
+            key.to_owned(),
+        );
         let step = match progress {
             Ok(RetirementProgress::Waiting(_)) => None,
             Ok(RetirementProgress::Settled) => Some(RetirementStep::Confirmed),
@@ -224,5 +290,23 @@ impl ProfileRetirements for StoreRetirements {
             }
         }
         step
+    }
+}
+
+impl ProfileRetirements for StoreRetirements {
+    fn begin(&self, host: &str, profile: &str, request: &str, drain: bool) -> RetirementStep {
+        self.begin_inner(false, host, profile, request, drain)
+    }
+
+    fn poll(&self, host: &str, profile: &str, request: &str) -> Option<RetirementStep> {
+        self.poll_inner(false, host, profile, request)
+    }
+
+    fn begin_cache(&self, host: &str, profile: &str, request: &str, drain: bool) -> RetirementStep {
+        self.begin_inner(true, host, profile, request, drain)
+    }
+
+    fn poll_cache(&self, host: &str, profile: &str, request: &str) -> Option<RetirementStep> {
+        self.poll_inner(true, host, profile, request)
     }
 }

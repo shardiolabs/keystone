@@ -810,6 +810,7 @@ fn retire(request_id: &str, profile: &str, drain: bool) -> pb::AgentToServer {
             request_id: request_id.into(),
             profile: profile.into(),
             drain,
+            is_cache: false,
         })),
     }
 }

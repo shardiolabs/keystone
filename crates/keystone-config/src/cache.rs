@@ -1233,16 +1233,22 @@ fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+#[cfg(unix)]
+fn uid_allowed(uid: u32, euid: u32, extra_allowed_uid: Option<u32>) -> bool {
+    uid == 0 || uid == euid || extra_allowed_uid == Some(uid)
+}
+
 /// Open a regular non-symlink file with `O_NOFOLLOW | O_NONBLOCK`, check ownership
-/// (root or current euid), forbid group/world write (`0o022`), optionally require
-/// executable bits (`0o111`), stream-hash its contents up to `max_bytes`, and
-/// return `(byte_len, sha256_digest)`.
+/// (root, current euid, or `extra_allowed_uid`), forbid group/world write
+/// (`0o022`), optionally require executable bits (`0o111`), stream-hash its
+/// contents up to `max_bytes`, and return `(byte_len, sha256_digest)`.
 #[cfg(unix)]
 fn measure_regular_file(
     label: &str,
     path: &Path,
     require_executable: bool,
     max_bytes: u64,
+    extra_allowed_uid: Option<u32>,
 ) -> Result<(u64, [u8; 32]), CacheMeasureError> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
@@ -1268,9 +1274,9 @@ fn measure_regular_file(
         )));
     }
     let euid = current_euid();
-    if meta.uid() != 0 && meta.uid() != euid {
+    if !uid_allowed(meta.uid(), euid, extra_allowed_uid) {
         return Err(measure_err(format!(
-            "{label} {} must be owned by root or current user (uid {euid}), found uid {}",
+            "{label} {} must be owned by root or allowed user (uid {euid}), found uid {}",
             path.display(),
             meta.uid()
         )));
@@ -1321,7 +1327,11 @@ fn measure_regular_file(
 }
 
 #[cfg(unix)]
-fn check_ancestor_chain(label: &str, path: &Path) -> Result<(), CacheMeasureError> {
+fn check_ancestor_chain(
+    label: &str,
+    path: &Path,
+    extra_allowed_uid: Option<u32>,
+) -> Result<(), CacheMeasureError> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
     let canonical = std::fs::canonicalize(path).map_err(|e| {
@@ -1368,9 +1378,9 @@ fn check_ancestor_chain(label: &str, path: &Path) -> Result<(), CacheMeasureErro
                 ancestor.display()
             )));
         }
-        if meta.uid() != 0 && meta.uid() != euid {
+        if !uid_allowed(meta.uid(), euid, extra_allowed_uid) {
             return Err(measure_err(format!(
-                "{label} ancestor {} must be owned by root or current user (uid {euid}), found uid {}",
+                "{label} ancestor {} must be owned by root or allowed user (uid {euid}), found uid {}",
                 ancestor.display(),
                 meta.uid()
             )));
@@ -1390,7 +1400,11 @@ fn check_ancestor_chain(label: &str, path: &Path) -> Result<(), CacheMeasureErro
 }
 
 #[cfg(unix)]
-fn check_trusted_dir(label: &str, path: &Path) -> Result<(), CacheMeasureError> {
+fn check_trusted_dir(
+    label: &str,
+    path: &Path,
+    extra_allowed_uid: Option<u32>,
+) -> Result<(), CacheMeasureError> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
     let dir_fd = std::fs::OpenOptions::new()
@@ -1417,9 +1431,9 @@ fn check_trusted_dir(label: &str, path: &Path) -> Result<(), CacheMeasureError> 
         )));
     }
     let euid = current_euid();
-    if meta.uid() != 0 && meta.uid() != euid {
+    if !uid_allowed(meta.uid(), euid, extra_allowed_uid) {
         return Err(measure_err(format!(
-            "{label} {} must be owned by root or current user (uid {euid}), found uid {}",
+            "{label} {} must be owned by root or allowed user (uid {euid}), found uid {}",
             path.display(),
             meta.uid()
         )));
@@ -1443,6 +1457,7 @@ fn walk_connector_tree(
     depth: usize,
     files: &mut BTreeMap<String, [u8; 32]>,
     total_bytes: &mut u64,
+    extra_allowed_uid: Option<u32>,
 ) -> Result<(), CacheMeasureError> {
     if depth > MAX_CONNECTOR_TREE_DEPTH {
         return Err(measure_err(format!(
@@ -1450,7 +1465,7 @@ fn walk_connector_tree(
             root.display()
         )));
     }
-    check_trusted_dir("connector directory", dir)?;
+    check_trusted_dir("connector directory", dir, extra_allowed_uid)?;
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(dir).map_err(|e| {
         measure_err(format!(
@@ -1502,7 +1517,15 @@ fn walk_connector_tree(
                     path.display()
                 )));
             }
-            walk_connector_tree(root, &path, &rel, depth + 1, files, total_bytes)?;
+            walk_connector_tree(
+                root,
+                &path,
+                &rel,
+                depth + 1,
+                files,
+                total_bytes,
+                extra_allowed_uid,
+            )?;
         } else if meta.file_type().is_file() {
             if !name.ends_with(".py") {
                 return Err(measure_err(format!(
@@ -1517,7 +1540,8 @@ fn walk_connector_tree(
                 )));
             }
             let remaining = MAX_CONNECTOR_TREE_BYTES.saturating_sub(*total_bytes);
-            let (len, digest) = measure_regular_file("connector file", &path, false, remaining)?;
+            let (len, digest) =
+                measure_regular_file("connector file", &path, false, remaining, extra_allowed_uid)?;
             *total_bytes = total_bytes.saturating_add(len);
             if *total_bytes > MAX_CONNECTOR_TREE_BYTES {
                 return Err(measure_err(format!(
@@ -1555,15 +1579,33 @@ pub fn measure_cache_prefix(
     connector_dir: Option<&Path>,
     kind: CacheBackend,
 ) -> Result<String, CacheMeasureError> {
+    measure_cache_prefix_for_owner(daemon_bin, connector_dir, kind, None)
+}
+
+/// As [`measure_cache_prefix`], additionally allowing directories and files
+/// owned by `extra_allowed_uid` (used when `sudo keystone cache ...` inspects
+/// or registers a prefix inside a service-user-owned `state_dir`).
+#[cfg(unix)]
+pub fn measure_cache_prefix_for_owner(
+    daemon_bin: &Path,
+    connector_dir: Option<&Path>,
+    kind: CacheBackend,
+    extra_allowed_uid: Option<u32>,
+) -> Result<String, CacheMeasureError> {
     if !is_normalized_abs_path(daemon_bin) {
         return Err(measure_err(format!(
             "daemon_bin {} must be an absolute, normalized path",
             daemon_bin.display()
         )));
     }
-    check_ancestor_chain("daemon_bin", daemon_bin)?;
-    let (daemon_len, daemon_digest) =
-        measure_regular_file("daemon_bin", daemon_bin, true, MAX_CACHE_ARTIFACT_BYTES)?;
+    check_ancestor_chain("daemon_bin", daemon_bin, extra_allowed_uid)?;
+    let (daemon_len, daemon_digest) = measure_regular_file(
+        "daemon_bin",
+        daemon_bin,
+        true,
+        MAX_CACHE_ARTIFACT_BYTES,
+        extra_allowed_uid,
+    )?;
     if daemon_len == 0 {
         return Err(measure_err(format!(
             "daemon_bin {} must not be empty",
@@ -1586,8 +1628,8 @@ pub fn measure_cache_prefix(
                 dir.display()
             )));
         }
-        check_ancestor_chain("connector_dir", dir)?;
-        check_trusted_dir("connector_dir", dir)?;
+        check_ancestor_chain("connector_dir", dir, extra_allowed_uid)?;
+        check_trusted_dir("connector_dir", dir, extra_allowed_uid)?;
 
         let allowed_top: &[&str] = match kind {
             CacheBackend::ShardioKv => &["shardiokv_vllm", "shardiokv_sglang"],
@@ -1638,7 +1680,15 @@ pub fn measure_cache_prefix(
                 )));
             }
             found_package = true;
-            walk_connector_tree(dir, &path, name, 1, &mut files, &mut total_bytes)?;
+            walk_connector_tree(
+                dir,
+                &path,
+                name,
+                1,
+                &mut files,
+                &mut total_bytes,
+                extra_allowed_uid,
+            )?;
         }
         if !found_package || files.is_empty() {
             return Err(measure_err(format!(

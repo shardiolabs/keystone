@@ -623,6 +623,7 @@ pub(crate) enum ProfileRequest {
         request_id: String,
         profile: String,
         drain: bool,
+        is_cache: bool,
         reply: mpsc::Sender<pb::ProfileRetirement>,
     },
 }
@@ -703,6 +704,13 @@ impl ProfileUpdates {
             .borrow()
             .contains(keystone_protocol::capabilities::LIVE_PROFILE_UPDATE)
     }
+    /// ADR 0060 §5 / ADR 0017: whether the connected server's SessionReady
+    /// listed both `live_profile_update` and `cache_profile_v1`.
+    pub fn server_supports_cache_profile(&self) -> bool {
+        let caps = self.server.borrow();
+        caps.contains(keystone_protocol::capabilities::LIVE_PROFILE_UPDATE)
+            && caps.contains(keystone_protocol::capabilities::CACHE_PROFILE_V1)
+    }
     /// What the session learned: `Some(capabilities)` once SessionReady
     /// arrives, `None` when the session ends.
     pub fn observe_session(&self, capabilities: Option<&[String]>) {
@@ -759,10 +767,30 @@ impl ProfileUpdates {
     /// ADR 0018 §4: ask the server to retire `profile`; wait for a terminal
     /// answer (`draining` is progress, not an answer).
     pub async fn retire(&self, profile: &str, drain: bool, bound: Duration) -> RetireOutcome {
+        self.retire_inner(profile, drain, false, bound).await
+    }
+
+    /// ADR 0060 §1: ask the server to retire published cache profile `profile`;
+    /// wait for a terminal answer.
+    pub async fn retire_cache(&self, profile: &str, drain: bool, bound: Duration) -> RetireOutcome {
+        self.retire_inner(profile, drain, true, bound).await
+    }
+
+    async fn retire_inner(
+        &self,
+        profile: &str,
+        drain: bool,
+        is_cache: bool,
+        bound: Duration,
+    ) -> RetireOutcome {
         if !self.connected() {
             return RetireOutcome::NotConnected;
         }
-        if !self.server_supports() {
+        if is_cache {
+            if !self.server_supports_cache_profile() {
+                return RetireOutcome::RestartRequired;
+            }
+        } else if !self.server_supports() {
             return RetireOutcome::RestartRequired;
         }
         let (reply, mut answers) = mpsc::channel(4);
@@ -770,6 +798,7 @@ impl ProfileUpdates {
             request_id: ulid::Ulid::new().to_string(),
             profile: profile.into(),
             drain,
+            is_cache,
             reply,
         };
         if self.sender.send(request).await.is_err() {
@@ -1309,9 +1338,9 @@ async fn connect_once(
                     // Likewise a retirement (queued across a reconnect): nobody
                     // would finish the removal.
                     Some(ProfileRequest::Retire { reply, .. }) if reply.is_closed() => {}
-                    Some(ProfileRequest::Retire { request_id, profile, drain, reply }) => {
+                    Some(ProfileRequest::Retire { request_id, profile, drain, is_cache, reply }) => {
                         reports
-                            .try_send(frame(agent_to_server::Msg::RetireProfile(pb::RetireProfile { request_id: request_id.clone(), profile, drain })))
+                            .try_send(frame(agent_to_server::Msg::RetireProfile(pb::RetireProfile { request_id: request_id.clone(), profile, drain, is_cache })))
                             .map_err(end("outbound report queue is full"))?;
                         retiring.insert(request_id, reply);
                     }

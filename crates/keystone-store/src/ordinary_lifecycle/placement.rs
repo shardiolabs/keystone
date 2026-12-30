@@ -216,11 +216,20 @@ pub(super) fn candidates(
             preferred_device,
         )?;
         candidate.occupied = occupied;
-        // ADR 0018 §4: exclude a retiring or absent profile, without stopping
-        // anything already placed.
+        // ADR 0018 §4 & ADR 0060 §1: exclude a retiring or absent runtime or
+        // cache profile, without stopping anything already placed.
+        let cache_profile = e
+            .cache
+            .as_ref()
+            .and_then(|c| c.shardiokv().profile.as_ref())
+            .map(|p| p.name.as_str());
         candidate.eligible &= eligible.is_none_or(|set| set.contains(&host))
             && match &profile {
                 Some(profile) => crate::profile_retirement::profile_placeable(tx, &host, profile)?,
+                None => true,
+            }
+            && match cache_profile {
+                Some(cp) => crate::profile_retirement::cache_profile_placeable(tx, &host, cp)?,
                 None => true,
             };
         candidate.instances_here = instances_here;
