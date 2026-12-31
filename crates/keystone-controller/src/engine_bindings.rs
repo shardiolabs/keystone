@@ -861,6 +861,11 @@ impl ProfileBindings {
                     api: effective.api,
                 })
             }
+            // ADR 0061 §14: Magnitude runtime execution lands in Slice 3
+            // (`magnitude_engine_v1` is not advertised until then).
+            Engine::Magnitude => Err(CoordinatorError::Service(
+                "host_capability_missing:magnitude_engine_v1".into(),
+            )),
             Engine::Custom => {
                 let endpoint = crate::port::engine_url(work.endpoint()).ok_or_else(|| {
                     CoordinatorError::Service(format!(

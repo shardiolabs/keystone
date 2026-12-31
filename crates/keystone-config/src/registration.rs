@@ -858,6 +858,10 @@ pub fn is_verified_in(table: &[(Engine, &str)], engine: Engine, version: &str) -
             Some(build) => build.release().to_owned(),
             None => return false,
         },
+        Engine::Magnitude => match crate::magnitude::MagnitudeBuild::from_fingerprint(version) {
+            Some(build) => build.release().to_owned(),
+            None => return false,
+        },
         Engine::Vllm | Engine::Sglang | Engine::Tensorfold => version.to_owned(),
         // ADR 0031 §1: no custom engine is ever in the verified set.
         Engine::Custom => return false,
@@ -921,23 +925,30 @@ pub fn listed_version(
 ) -> String {
     // ADR 0031 §1: a custom engine's version is its manifest's, never what a
     // host's measurement of a shared installation reports.
-    let reported = reported
-        .filter(|v| !v.is_empty() && !matches!(engine, Some(Engine::Llamacpp | Engine::Custom)));
+    let reported = reported.filter(|v| {
+        !v.is_empty()
+            && !matches!(
+                engine,
+                Some(Engine::Llamacpp | Engine::Magnitude | Engine::Custom)
+            )
+    });
     reported
         .or(build_fingerprint)
         .unwrap_or("unknown")
         .to_owned()
 }
 
-/// ADR 0018 §5: the profile names standalone gives its environment-variable
-/// installations (`KEYSTONE_VLLM_BIN`, `KEYSTONE_SGLANG_BIN`,
-/// `KEYSTONE_TENSORFOLD_BIN` and `KEYSTONE_LLAMACPP_BIN`).
+/// ADR 0018 §5, ADR 0061 §2: the profile names standalone gives its
+/// environment-variable installations (`KEYSTONE_VLLM_BIN`,
+/// `KEYSTONE_SGLANG_BIN`, `KEYSTONE_TENSORFOLD_BIN`, `KEYSTONE_LLAMACPP_BIN`
+/// and `KEYSTONE_MAGNITUDE_BIN`).
 pub const ENVIRONMENT_PROFILES: &[&str] = &[
     "local",
     "local-vllm",
     "local-sglang",
     "local-tensorfold",
     "local-llamacpp",
+    "local-magnitude",
 ];
 
 /// Bounds on operator-authored identifiers and inventory collections, shared

@@ -75,7 +75,7 @@ pub fn support(engine: Engine) -> Option<EmbeddingSupport> {
         // Owner decision 2026-10-27, question 2: deep parking in 0.2.0,
         // qualified per engine by row EM9.
         Engine::Vllm | Engine::Sglang => Some(EmbeddingSupport { deep_park: true }),
-        Engine::Llamacpp | Engine::Custom | Engine::Tensorfold => None,
+        Engine::Llamacpp | Engine::Magnitude | Engine::Custom | Engine::Tensorfold => None,
     }
 }
 

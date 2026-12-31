@@ -46,6 +46,8 @@ pub const VLLM_BIN_ENV: &str = "KEYSTONE_VLLM_BIN";
 pub const SGLANG_BIN_ENV: &str = "KEYSTONE_SGLANG_BIN";
 pub const TENSORFOLD_BIN_ENV: &str = "KEYSTONE_TENSORFOLD_BIN";
 pub const LLAMACPP_BIN_ENV: &str = "KEYSTONE_LLAMACPP_BIN";
+/// ADR 0061 §2: the role's own `magnitude-engine` binary.
+pub const MAGNITUDE_BIN_ENV: &str = "KEYSTONE_MAGNITUDE_BIN";
 pub const ENGINE_FINGERPRINT_ENV: &str = "KEYSTONE_ENGINE_FINGERPRINT";
 pub const ENGINE_ARGS_ENV: &str = "KEYSTONE_ENGINE_ARGS";
 pub const KV_CACHE_ENV: &str = "KEYSTONE_KV_CACHE_BYTES";
@@ -84,6 +86,7 @@ pub struct EngineOverrides {
     pub sglang: Option<PathBuf>,
     pub tensorfold: Option<PathBuf>,
     pub llamacpp: Option<PathBuf>,
+    pub magnitude: Option<PathBuf>,
     pub build_fingerprint: Option<String>,
     pub args: Option<Vec<String>>,
     pub kv_cache: Option<String>,
@@ -107,6 +110,7 @@ impl EngineOverrides {
             sglang: self.sglang.or(lower.sglang),
             tensorfold: self.tensorfold.or(lower.tensorfold),
             llamacpp: self.llamacpp.or(lower.llamacpp),
+            magnitude: self.magnitude.or(lower.magnitude),
             build_fingerprint: self.build_fingerprint.or(lower.build_fingerprint),
             args: self.args.or(lower.args),
             kv_cache: self.kv_cache.or(lower.kv_cache),
@@ -128,6 +132,7 @@ impl EngineOverrides {
             || self.sglang.is_some()
             || self.tensorfold.is_some()
             || self.llamacpp.is_some()
+            || self.magnitude.is_some()
     }
 
     /// The environment's layer, read through `get` (the raw value; `None`
@@ -152,6 +157,7 @@ impl EngineOverrides {
             sglang: text(SGLANG_BIN_ENV).map(PathBuf::from),
             tensorfold: text(TENSORFOLD_BIN_ENV).map(PathBuf::from),
             llamacpp: text(LLAMACPP_BIN_ENV).map(PathBuf::from),
+            magnitude: text(MAGNITUDE_BIN_ENV).map(PathBuf::from),
             build_fingerprint: text(ENGINE_FINGERPRINT_ENV),
             args: text(ENGINE_ARGS_ENV).map(|value| split_args(&value)),
             kv_cache: text(KV_CACHE_ENV)
@@ -278,6 +284,7 @@ impl EngineOverrides {
             sglang: path_of(local.get("sglang"), "local_engine.sglang")?,
             tensorfold: path_of(local.get("tensorfold"), "local_engine.tensorfold")?,
             llamacpp: path_of(local.get("llamacpp"), "local_engine.llamacpp")?,
+            magnitude: path_of(local.get("magnitude"), "local_engine.magnitude")?,
             build_fingerprint: text_of("build_fingerprint")?,
             args,
             kv_cache: text_of("kv_cache")?
@@ -414,6 +421,7 @@ pub struct EngineSettings {
     pub sglang: Option<PathBuf>,
     pub tensorfold: Option<PathBuf>,
     pub llamacpp: Option<PathBuf>,
+    pub magnitude: Option<PathBuf>,
     /// Stated, or `None` to ask the engine for its version.
     pub build_fingerprint: Option<String>,
     pub args: Vec<String>,
@@ -452,6 +460,7 @@ pub fn resolve(
         sglang: merged.sglang,
         tensorfold: merged.tensorfold,
         llamacpp: merged.llamacpp,
+        magnitude: merged.magnitude,
         build_fingerprint: merged.build_fingerprint,
         args: merged.args.unwrap_or_default(),
         kv_cache: merged.kv_cache,
@@ -486,6 +495,7 @@ impl EngineSettings {
             (Engine::Sglang, &self.sglang),
             (Engine::Tensorfold, &self.tensorfold),
             (Engine::Llamacpp, &self.llamacpp),
+            (Engine::Magnitude, &self.magnitude),
         ]
         .into_iter()
         .filter_map(|(engine, path)| path.clone().map(|path| (engine, path)))
@@ -501,6 +511,7 @@ impl EngineSettings {
                     Engine::Sglang => "local-sglang",
                     Engine::Tensorfold => "local-tensorfold",
                     Engine::Llamacpp => "local-llamacpp",
+                    Engine::Magnitude => "local-magnitude",
                     // ADR 0031 §1: a custom engine is registered only with
                     // `engine add --custom`; the list above never holds one.
                     Engine::Custom => unreachable!("no role-local custom engine"),
@@ -626,7 +637,9 @@ pub fn apply_to_host_with(
         }
         // ADR 0014 §1: SGLang's protected entry takes no argument vector.
         let args = match engine {
-            Engine::Vllm | Engine::Tensorfold | Engine::Llamacpp => settings.args.clone(),
+            Engine::Vllm | Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude => {
+                settings.args.clone()
+            }
             // ADR 0031 §1: `installations` never yields a custom engine.
             Engine::Sglang | Engine::Custom => Vec::new(),
         };
@@ -634,9 +647,12 @@ pub fn apply_to_host_with(
             engine,
             executable,
             build_fingerprint: checked,
-            // TensorFold and llama.cpp never park.
+            // TensorFold, llama.cpp and Magnitude never park.
             deep_park: settings.deep_park
-                && !matches!(engine, Engine::Tensorfold | Engine::Llamacpp),
+                && !matches!(
+                    engine,
+                    Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude
+                ),
             installation_drift: settings.installation_drift,
             args,
             // ADR 0039 §2: the native line runs no CUDA toolkit; none is

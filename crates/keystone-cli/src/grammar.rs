@@ -1490,6 +1490,11 @@ struct RoleSettingsArgs {
     /// profile. Wins over KEYSTONE_LLAMACPP_BIN and local_engine.llamacpp.
     #[arg(long, value_name = "PATH", value_parser = parse_engine_path)]
     llamacpp_bin: Option<PathBuf>,
+    /// ADR 0061 §2: the Magnitude `magnitude-engine` binary this role runs as
+    /// its `local` profile. Wins over KEYSTONE_MAGNITUDE_BIN and
+    /// local_engine.magnitude.
+    #[arg(long, value_name = "PATH", value_parser = parse_engine_path)]
+    magnitude_bin: Option<PathBuf>,
     /// The build fingerprint the local engine publishes (default: what
     /// `<engine> --version` prints). Wins over KEYSTONE_ENGINE_FINGERPRINT and
     /// local_engine.build_fingerprint.
@@ -1589,6 +1594,7 @@ impl RoleSettingsArgs {
             sglang: self.sglang_bin.clone(),
             tensorfold: self.tensorfold_bin.clone(),
             llamacpp: self.llamacpp_bin.clone(),
+            magnitude: self.magnitude_bin.clone(),
             build_fingerprint: self.engine_fingerprint.clone(),
             args: self
                 .engine_args

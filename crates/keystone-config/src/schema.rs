@@ -305,6 +305,8 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
         ("tensorfold", SCALAR),
         // ADR 0029 §2: the role's own `llama-server`.
         ("llamacpp", SCALAR),
+        // ADR 0061 §2: the role's own `magnitude-engine`.
+        ("magnitude", SCALAR),
         ("build_fingerprint", SCALAR),
         ("args", FieldSpec::Seq(&SCALAR)),
         ("kv_cache", BYTES),
@@ -451,6 +453,18 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
                 ("mmproj_file", SCALAR),
                 ("ple_file", SCALAR),
                 ("draft_gguf_file", SCALAR),
+            ]),
+        ),
+        // ADR 0061 §4: Magnitude's own typed fields.
+        (
+            "magnitude",
+            FieldSpec::Struct(&[
+                ("gguf_file", SCALAR),
+                ("mmproj_file", SCALAR),
+                ("draft_file", SCALAR),
+                ("kv_codec", SCALAR),
+                ("weight_cap_bytes", BYTES),
+                ("device_room_bytes", BYTES),
             ]),
         ),
         ("accept_extra_args", SCALAR),

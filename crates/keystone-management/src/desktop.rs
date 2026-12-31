@@ -776,6 +776,7 @@ fn engine_kind(engine: Engine) -> &'static str {
         Engine::Sglang => "sglang",
         Engine::Tensorfold => "tensorfold",
         Engine::Llamacpp => "llamacpp",
+        Engine::Magnitude => "magnitude",
         Engine::Custom => "custom",
     }
 }

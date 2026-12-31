@@ -481,6 +481,12 @@ const GROUP_CODES: &[(&str, Named, Option<ExitCode>)] = &[
         Named::Bare,
         Some(ExitCode::UNSUPPORTED),
     ),
+    // ADR 0061 §1: Magnitude native engine support.
+    (
+        "host_capability_missing:magnitude_engine_v1",
+        Named::Bare,
+        Some(ExitCode::UNSUPPORTED),
+    ),
     (
         "engine_isolation_landlock_unavailable",
         Named::Bare,

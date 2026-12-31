@@ -497,6 +497,14 @@ fn restate_engine_fields(
             "ple_file",
             "draft_gguf_file",
         ],
+        Some("magnitude") => &[
+            "gguf_file",
+            "mmproj_file",
+            "draft_file",
+            "kv_codec",
+            "weight_cap_bytes",
+            "device_room_bytes",
+        ],
         _ => return Err(invalid("snapshot.engine_config", "unsupported engine")),
     };
     let prefix = engine.expect("engine checked above");

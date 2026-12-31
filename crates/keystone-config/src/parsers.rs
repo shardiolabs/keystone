@@ -175,8 +175,11 @@ fn declared(settings: &LaunchSettings, kind: Kind) -> Option<Option<&str>> {
     let (tool, reasoning) = match settings {
         LaunchSettings::Vllm(s) => (&s.tool_call_parser, &s.reasoning_parser),
         LaunchSettings::Sglang(s) => (&s.tool_call_parser, &s.reasoning_parser),
-        // ADR 0029 §12: llama-server derives its parsers from the chat template.
-        LaunchSettings::Tensorfold(_) | LaunchSettings::Llamacpp(_) => return None,
+        // ADR 0029 §12, ADR 0061 §10: llama-server and magnitude-engine derive
+        // their parsers from the checkpoint's family/chat template.
+        LaunchSettings::Tensorfold(_)
+        | LaunchSettings::Llamacpp(_)
+        | LaunchSettings::Magnitude(_) => return None,
         // ADR 0031 §4: no parser is ever rendered for a custom engine.
         LaunchSettings::Custom(_) => return None,
     };

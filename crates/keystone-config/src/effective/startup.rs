@@ -30,8 +30,10 @@ pub(super) fn host_estimate(
             .iter()
             .chain(settings.extra_args())
             .any(|arg| crate::engine_policy::normalize_option_name(arg) == "--no-mmap"),
-        // ADR 0023 / ADR 0031: these engines must declare all resources.
-        LaunchSettings::Tensorfold(_) | LaunchSettings::Custom(_) => return Ok(Some(steady)),
+        // ADR 0023 / ADR 0031 / ADR 0061: these engines must declare all resources.
+        LaunchSettings::Tensorfold(_)
+        | LaunchSettings::Magnitude(_)
+        | LaunchSettings::Custom(_) => return Ok(Some(steady)),
         LaunchSettings::Vllm(_) | LaunchSettings::Sglang(_) => false,
     };
     if streaming {
@@ -570,7 +572,9 @@ fn host_domain_estimate(
             .iter()
             .chain(effective.engine_config.extra_args())
             .any(|arg| crate::engine_policy::normalize_option_name(arg) == "--no-mmap"),
-        LaunchSettings::Tensorfold(_) | LaunchSettings::Custom(_) => {
+        LaunchSettings::Tensorfold(_)
+        | LaunchSettings::Magnitude(_)
+        | LaunchSettings::Custom(_) => {
             return (
                 Some(steady_bytes),
                 "declared_resources",

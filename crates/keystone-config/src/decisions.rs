@@ -145,6 +145,12 @@ pub fn engine_refusal(engine: Engine, build_fingerprint: &str) -> Option<String>
     let (name, minimum) = match engine {
         Engine::Llamacpp => ("llama.cpp", LLAMACPP_MINIMUM),
         Engine::Sglang => ("SGLang", SGLANG_MINIMUM),
+        Engine::Magnitude => {
+            return Some(format!(
+                "{CAPABILITY_MISSING}: Keystone does not run decision models on Magnitude \
+                 yet; {serve_on}"
+            ))
+        }
         // ADR 0030 §6 (amended 2026-10-21, owner decision): measured live,
         // vLLM 0.32.0 answers Clef and Clef-Flash from their text output
         // instead of their decision head.

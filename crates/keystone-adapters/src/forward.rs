@@ -676,10 +676,10 @@ impl CacheSalt {
     }
 }
 
-/// SPEC §10: whether an engine family partitions its prefix cache by
-/// `cache_salt`. Unknown families must never silently bypass isolation.
+/// SPEC §10, ADR 0061 §9: whether an engine family partitions its prefix cache
+/// by `cache_salt`. Unknown families must never silently bypass isolation.
 pub fn engine_honours_cache_salt(engine: Option<&str>) -> bool {
-    matches!(engine, Some("vllm" | "sglang"))
+    matches!(engine, Some("vllm" | "sglang" | "magnitude"))
 }
 
 impl ChatHttp {

@@ -1891,6 +1891,19 @@ fn resolve_with(
     if native && (instance_spec.group.is_some() || local.is_some()) {
         return Err(native_topology_refusal(instance_spec.group.is_some()));
     }
+    // ADR 0061 §1: Magnitude runs single-GPU, non-group deployments in v1.
+    if raw_profile.engine == Engine::Magnitude && (instance_spec.group.is_some() || local.is_some())
+    {
+        return Err(ConfigError::new(
+            ConfigErrorCode::UnsupportedCombination,
+            if instance_spec.group.is_some() {
+                "topology"
+            } else {
+                "topology.tensor_parallel"
+            },
+            "capability_missing: Magnitude supports single-GPU, single-host deployments only in v1",
+        ));
+    }
     // ADR 0030 §1: only an installation that serves `/v1/systemone` takes a
     // decisions deployment; ADR 0036 §1: only one with an embeddings route
     // takes an embeddings deployment. Refused before anything else resolves.
@@ -1968,6 +1981,14 @@ fn resolve_with(
             TENSORFOLD_NEEDS_RESOURCES,
         ));
     }
+    // ADR 0061 §6: Magnitude requires explicit `resources` in v1.
+    if raw_profile.engine == Engine::Magnitude && d.resources.is_none() {
+        return Err(ConfigError::new(
+            ConfigErrorCode::MissingRequired,
+            "resources",
+            "a Magnitude deployment states `resources` explicitly (short-form `gpu`/`ram` or phased budgets)",
+        ));
+    }
     // ADR 0031 §2, §4: what a custom engine's deployment may state, checked
     // against the manifest its profile carries before anything is resolved.
     if raw_profile.engine == Engine::Custom {
@@ -1979,6 +2000,32 @@ fn resolve_with(
     if raw_profile.engine == Engine::Llamacpp {
         if let Some(reason) = crate::llamacpp::refused_env(d.engine_config.env().keys()) {
             return Err(invalid("engine_config.env", reason));
+        }
+    }
+    // ADR 0061 §5, §9: Magnitude refuses closed-environment variables (including
+    // `SEISMIC_NVRTC_DIRECTORY`, `SEISMIC_*`, `MAGNITUDE_*`, `OTEL_*`), and
+    // under `retention: zero` refuses debug/trace `RUST_LOG`.
+    if raw_profile.engine == Engine::Magnitude {
+        if let Some(reason) = crate::magnitude::refused_env(d.engine_config.env().keys()) {
+            return Err(invalid("engine_config.env", reason));
+        }
+        let zero_retention = d.retention == Retention::Zero || h.retention == Retention::Zero;
+        if zero_retention {
+            for (env_map, path) in [
+                (&raw_profile.env, "runtime_profiles.env"),
+                (d.engine_config.env(), "engine_config.env"),
+            ] {
+                if env_map
+                    .get("RUST_LOG")
+                    .is_some_and(|v| crate::magnitude::rust_log_refused_for_zero_retention(v))
+                {
+                    return Err(invalid(
+                        path,
+                        "retention_zero:engine_log: `RUST_LOG` debug/trace levels are refused \
+                         for Magnitude under `retention: zero`",
+                    ));
+                }
+            }
         }
     }
     // ADR 0039 §5: a native TensorFold deployment's env names neither what
@@ -2231,7 +2278,7 @@ fn resolve_with(
         weights_bytes,
         gguf: facts
             .gguf
-            .filter(|_| raw_profile.engine == Engine::Llamacpp),
+            .filter(|_| matches!(raw_profile.engine, Engine::Llamacpp | Engine::Magnitude)),
         ..facts
     };
     let model = core::normalize_model(
@@ -2301,12 +2348,12 @@ fn resolve_with(
         let discrete = device_sizing
             .filter(|_| !sglang_speculative)
             .map(|_| (sizing.weights_bytes, core::system_parked_limit(&host)));
-        // TensorFold, llama.cpp and custom engines default to restart_only.
+        // TensorFold, llama.cpp, Magnitude and custom engines default to restart_only.
         crate::deployment_defaults::default_residency_with_host_tables(
             raw_profile.security.deep_park.is_enabled()
                 && !matches!(
                     raw_profile.engine,
-                    Engine::Tensorfold | Engine::Llamacpp | Engine::Custom
+                    Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude | Engine::Custom
                 ),
             discrete,
             host_tables_bytes,

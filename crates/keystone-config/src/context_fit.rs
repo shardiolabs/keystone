@@ -540,6 +540,7 @@ pub fn fit_for_launch(
         LaunchSettings::Sglang(s) => (&s.common, &s.memory, None, 0),
         LaunchSettings::Tensorfold(s) => (&s.common, &s.memory, None, 0),
         LaunchSettings::Llamacpp(s) => (&s.common, &s.memory, None, 0),
+        LaunchSettings::Magnitude(s) => (&s.common, &s.memory, None, 0),
         // ADR 0031 §4: Keystone fits nothing for a custom engine; a declared
         // context reaches it only through its placeholder, and otherwise the
         // manifest, the host's own command, decides.
@@ -1037,6 +1038,7 @@ pub fn fit_on_remote_host(effective: &crate::effective::EffectiveDeployment) -> 
         LaunchSettings::Sglang(s) => s.common.context_length,
         LaunchSettings::Tensorfold(s) => s.common.context_length,
         LaunchSettings::Llamacpp(s) => s.common.context_length,
+        LaunchSettings::Magnitude(s) => s.common.context_length,
         LaunchSettings::Custom(s) => s.common.context_length,
     };
     let fit = fit_for_launch(
@@ -1175,6 +1177,13 @@ pub fn max_running_for_effective(
                 },
                 reason: streams.reason.clone(),
             },
+            None => MaxRunning::of(None, MaxRunningSource::EngineDefault),
+        },
+        // ADR 0061: Magnitude schedules continuous batching dynamically; a
+        // declared max_concurrent_requests bounds router admission, else the
+        // router's own bound applies.
+        LaunchSettings::Magnitude(s) => match s.common.max_concurrent_requests {
+            Some(declared) => MaxRunning::of(Some(declared), MaxRunningSource::Declared),
             None => MaxRunning::of(None, MaxRunningSource::EngineDefault),
         },
         // ADR 0031 §4: Keystone does not know how many requests the program

@@ -262,7 +262,9 @@ pub fn default_kernel_cache_plan(
             bind("TRITON_CACHE_DIR", triton_default)?;
             bind("CUDA_CACHE_PATH", nv_default)?;
         }
-        (Engine::Tensorfold, TensorfoldLine::Native) | (Engine::Llamacpp, _) => {
+        (Engine::Tensorfold, TensorfoldLine::Native)
+        | (Engine::Llamacpp, _)
+        | (Engine::Magnitude, _) => {
             bind("CUDA_CACHE_PATH", nv_default)?;
         }
         (Engine::Custom, _) => {

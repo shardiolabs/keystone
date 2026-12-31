@@ -64,7 +64,7 @@ fn llamacpp_is_a_named_engine() {
     for spelling in ["llama.cpp", "llama-cpp", "LlamaCpp", "llama-server"] {
         assert_eq!(Engine::from_name(spelling), None, "{spelling}");
     }
-    assert!(Engine::ALL.ends_with(&[Engine::Llamacpp, Engine::Custom]));
+    assert!(Engine::ALL.ends_with(&[Engine::Llamacpp, Engine::Magnitude, Engine::Custom]));
     assert!(ENVIRONMENT_PROFILES.contains(&"local-llamacpp"));
 }
 

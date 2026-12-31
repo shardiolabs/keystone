@@ -50,6 +50,7 @@ pub enum LaunchSettings {
     Sglang(SglangLaunchSettings),
     Tensorfold(TensorfoldLaunchSettings),
     Llamacpp(LlamacppLaunchSettings),
+    Magnitude(MagnitudeLaunchSettings),
     Custom(CustomLaunchSettings),
 }
 
@@ -62,7 +63,7 @@ impl LaunchSettings {
         match self {
             Self::Vllm(settings) => settings.priority_scheduling,
             Self::Sglang(settings) => settings.priority_scheduling,
-            Self::Tensorfold(_) | Self::Llamacpp(_) | Self::Custom(_) => false,
+            Self::Tensorfold(_) | Self::Llamacpp(_) | Self::Magnitude(_) | Self::Custom(_) => false,
         }
     }
 
@@ -72,6 +73,7 @@ impl LaunchSettings {
             Self::Sglang(settings) => &settings.common,
             Self::Tensorfold(settings) => &settings.common,
             Self::Llamacpp(settings) => &settings.common,
+            Self::Magnitude(settings) => &settings.common,
             Self::Custom(settings) => &settings.common,
         }
     }
@@ -82,6 +84,7 @@ impl LaunchSettings {
             Self::Sglang(settings) => &settings.memory,
             Self::Tensorfold(settings) => &settings.memory,
             Self::Llamacpp(settings) => &settings.memory,
+            Self::Magnitude(settings) => &settings.memory,
             Self::Custom(settings) => &settings.memory,
         }
     }
@@ -92,6 +95,7 @@ impl LaunchSettings {
             Self::Sglang(settings) => &mut settings.memory,
             Self::Tensorfold(settings) => &mut settings.memory,
             Self::Llamacpp(settings) => &mut settings.memory,
+            Self::Magnitude(settings) => &mut settings.memory,
             Self::Custom(settings) => &mut settings.memory,
         }
     }
@@ -102,6 +106,7 @@ impl LaunchSettings {
             Self::Sglang(settings) => &settings.extra_args,
             Self::Tensorfold(settings) => &settings.extra_args,
             Self::Llamacpp(settings) => &settings.extra_args,
+            Self::Magnitude(settings) => &settings.extra_args,
             // ADR 0031 §4: the manifest is the whole command.
             Self::Custom(_) => &[],
         }
@@ -113,6 +118,7 @@ impl LaunchSettings {
             Self::Sglang(settings) => &mut settings.provenance,
             Self::Tensorfold(settings) => &mut settings.provenance,
             Self::Llamacpp(settings) => &mut settings.provenance,
+            Self::Magnitude(settings) => &mut settings.provenance,
             Self::Custom(settings) => &mut settings.provenance,
         }
     }
@@ -123,6 +129,7 @@ impl LaunchSettings {
             Self::Sglang(settings) => &settings.provenance,
             Self::Tensorfold(settings) => &settings.provenance,
             Self::Llamacpp(settings) => &settings.provenance,
+            Self::Magnitude(settings) => &settings.provenance,
             Self::Custom(settings) => &settings.provenance,
         }
     }
@@ -489,6 +496,41 @@ impl LlamacppLaunchSettings {
             .max_concurrent_requests
             .unwrap_or(LLAMACPP_DEFAULT_PARALLEL)
     }
+}
+
+/// ADR 0061 §4: Magnitude's resolved launch settings. `common.context_length`
+/// is always set (`--context-tokens`), `memory` is always explicitly declared
+/// via `resources` in v1, and optional typed fields render `--model`,
+/// `--projector` (or `--no-projector`), `--draft`, `--kv-codec`, and one of
+/// `--weight-cap` or `--device-room`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MagnitudeLaunchSettings {
+    pub common: CommonEngineSettings,
+    pub memory: MemoryRequest,
+    /// ADR 0061 §4: the GGUF to serve, relative to the checkpoint; `None`
+    /// when the checkpoint holds exactly one candidate.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gguf_file: Option<String>,
+    /// ADR 0061 §4: an optional multimodal projector, relative to the
+    /// checkpoint (`--projector`); when `None`, Keystone renders `--no-projector`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmproj_file: Option<String>,
+    /// ADR 0061 §4: an optional draft GGUF, relative to `model.draft` (`--draft`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_file: Option<String>,
+    /// ADR 0061 §4: optional `--kv-codec` (`dense` or `affine-k8v4`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_codec: Option<String>,
+    /// ADR 0061 §4: optional `--weight-cap` in bytes (mutually exclusive with
+    /// `device_room_bytes`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weight_cap_bytes: Option<i64>,
+    /// ADR 0061 §4: optional `--device-room` in bytes (mutually exclusive with
+    /// `weight_cap_bytes`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_room_bytes: Option<i64>,
+    pub extra_args: Vec<String>,
+    pub provenance: BTreeMap<String, SettingSource>,
 }
 
 /// ADR 0031 §4: a custom engine's resolved settings. Keystone renders none of

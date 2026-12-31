@@ -10,8 +10,8 @@ use crate::engine_policy::{
 };
 use keystone_domain::launch::{
     CommonEngineSettings, CudaGraphs, CustomLaunchSettings, LaunchSettings, LlamacppGpuLayers,
-    LlamacppLaunchSettings, MemoryRequest, SafetensorsLoadStrategy, SettingSource,
-    SglangLaunchSettings, TensorfoldLaunchSettings, VllmLaunchSettings,
+    LlamacppLaunchSettings, MagnitudeLaunchSettings, MemoryRequest, SafetensorsLoadStrategy,
+    SettingSource, SglangLaunchSettings, TensorfoldLaunchSettings, VllmLaunchSettings,
 };
 
 /// ADR 0014 §5: conservative placeholder overhead margins, per engine family,
@@ -136,7 +136,7 @@ pub fn startup_graph_allowance(engine: Engine, draft_model: bool) -> i64 {
         Engine::Vllm | Engine::Sglang => {
             STARTUP_GRAPH_ALLOWANCE_BYTES * if draft_model { 2 } else { 1 }
         }
-        Engine::Tensorfold | Engine::Llamacpp | Engine::Custom => 0,
+        Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude | Engine::Custom => 0,
     }
 }
 
@@ -188,6 +188,8 @@ pub fn overhead_margin(engine: Engine) -> i64 {
         Engine::Sglang => SGLANG_OVERHEAD_MARGIN_BYTES,
         Engine::Tensorfold => TENSORFOLD_OVERHEAD_MARGIN_BYTES,
         Engine::Llamacpp => LLAMACPP_OVERHEAD_MARGIN_BYTES,
+        // ADR 0061 §6: Magnitude deployments declare explicit resources in v1.
+        Engine::Magnitude => 0,
         // ADR 0031 §4: a custom engine declares its resources; nothing is
         // derived beside them.
         Engine::Custom => 0,
@@ -371,6 +373,8 @@ pub(super) struct RawEngineConfig {
     #[serde(default)]
     llamacpp: Option<RawLlamacppFields>,
     #[serde(default)]
+    magnitude: Option<RawMagnitudeFields>,
+    #[serde(default)]
     accept_extra_args: Option<bool>,
     #[serde(default)]
     extra_args: Option<Vec<String>>,
@@ -507,6 +511,46 @@ struct RawLlamacppFields {
     ple_file: Option<String>,
     #[serde(default)]
     draft_gguf_file: Option<String>,
+}
+
+/// Byte quantity accepted either as a byte string (`"6GiB"`) or an integer
+/// byte count (snapshot round-trip).
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+enum RawByteQuantity {
+    Bytes(i64),
+    Text(String),
+}
+
+impl RawByteQuantity {
+    fn parse(&self, path: &str) -> Result<i64, ConfigError> {
+        let bytes = match self {
+            Self::Bytes(value) => *value,
+            Self::Text(text) => parse_bytes(text)?,
+        };
+        if bytes <= 0 {
+            return Err(invalid(path, "must be positive"));
+        }
+        Ok(bytes)
+    }
+}
+
+/// ADR 0061 §4: `engine_config.magnitude`.
+#[derive(Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMagnitudeFields {
+    #[serde(default)]
+    gguf_file: Option<String>,
+    #[serde(default)]
+    mmproj_file: Option<String>,
+    #[serde(default)]
+    draft_file: Option<String>,
+    #[serde(default)]
+    kv_codec: Option<String>,
+    #[serde(default)]
+    weight_cap_bytes: Option<RawByteQuantity>,
+    #[serde(default)]
+    device_room_bytes: Option<RawByteQuantity>,
 }
 
 /// Review decision (discrete GPU design §3): how a memory request derived from
@@ -1506,17 +1550,19 @@ pub(super) fn normalize_engine_config(
         ("sglang", raw.sglang.is_some()),
         ("tensorfold", raw.tensorfold.is_some()),
         ("llamacpp", raw.llamacpp.is_some()),
+        ("magnitude", raw.magnitude.is_some()),
     ];
     for (block, present) in foreign {
         if *present && *block != engine.name() {
             return Err(family_mismatch(block));
         }
     }
-    // ADR 0023 §4, ADR 0029 §5: TensorFold and llama.cpp have no flag for
-    // these common fields (llama.cpp's quantization is in the GGUF file).
+    // ADR 0023 §4, ADR 0029 §5, ADR 0061 §4: TensorFold, llama.cpp and
+    // Magnitude have no flag for these common fields (quantization is in GGUF).
     if let Some(family) = match engine {
         Engine::Tensorfold => Some("TensorFold"),
         Engine::Llamacpp => Some("llama.cpp"),
+        Engine::Magnitude => Some("Magnitude"),
         Engine::Vllm | Engine::Sglang | Engine::Custom => None,
     } {
         for (field, set) in [
@@ -1537,11 +1583,41 @@ pub(super) fn normalize_engine_config(
             return Err(ConfigError::new(
                 ConfigErrorCode::MissingRequired,
                 "engine_config.context_length",
-                if engine == Engine::Llamacpp {
-                    "a llama.cpp deployment states context_length: it is each request's window, and every slot's KV cache is allocated for it at start"
-                } else {
-                    "a TensorFold deployment states context_length: it fixes the window TensorFold serves"
+                match engine {
+                    Engine::Llamacpp => {
+                        "a llama.cpp deployment states context_length: it is each request's window, and every slot's KV cache is allocated for it at start"
+                    }
+                    Engine::Magnitude => {
+                        "a Magnitude deployment states context_length: it sets `--context-tokens` for the served model"
+                    }
+                    _ => "a TensorFold deployment states context_length: it fixes the window TensorFold serves",
                 },
+            ));
+        }
+    }
+    // ADR 0061 §4: Magnitude configures KV compression via
+    // `engine_config.magnitude.kv_codec`, not `engine_config.kv_cache_dtype`.
+    if engine == Engine::Magnitude {
+        if raw.kv_cache_dtype.is_some() {
+            return Err(invalid(
+                "engine_config.kv_cache_dtype",
+                "Magnitude configures KV compression via `engine_config.magnitude.kv_codec` \
+                 (`dense` or `affine-k8v4`); remove `kv_cache_dtype`",
+            ));
+        }
+        let context_length = raw.context_length.unwrap_or_default();
+        if let Some(trained) = inputs
+            .facts
+            .gguf
+            .and_then(|gguf| gguf.training_context)
+            .filter(|trained| context_length > *trained)
+        {
+            return Err(invalid(
+                "engine_config.context_length",
+                format!(
+                    "context_length {context_length} is above the model's training context \
+                     ({trained} tokens, the GGUF's context_length); lower it"
+                ),
             ));
         }
     }
@@ -1832,8 +1908,9 @@ pub(super) fn normalize_engine_config(
             sglang.tool_call_parser.clone(),
             sglang.reasoning_parser.clone(),
         )),
-        // ADR 0029 §12: llama-server derives its parsers from the chat template.
-        Engine::Tensorfold | Engine::Llamacpp | Engine::Custom => None,
+        // ADR 0029 §12, ADR 0061 §10: llama-server and magnitude-engine derive
+        // their parsers from the checkpoint's family/chat template.
+        Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude | Engine::Custom => None,
     };
     let (tool_call_parser, reasoning_parser) = match parser_fields {
         Some((block, tool, reasoning)) => (
@@ -2181,7 +2258,7 @@ pub(super) fn normalize_engine_config(
     // reservation less the weights bounds it.
     let declared_kv_bound = matches!(
         engine,
-        Engine::Tensorfold | Engine::Llamacpp | Engine::Custom
+        Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude | Engine::Custom
     ) && kv_cache.is_none();
     let kv_cache = match (declared_kv_bound, engine) {
         (true, Engine::Llamacpp) => match (inputs.declared_ready_total, inputs.facts.weights_bytes)
@@ -2586,6 +2663,60 @@ pub(super) fn normalize_engine_config(
                 provenance,
             })
         }
+        Engine::Magnitude => {
+            let mag = raw.magnitude.clone().unwrap_or_default();
+            if let Some(ref file) = mag.gguf_file {
+                crate::magnitude::checkpoint_file(file)
+                    .map_err(|detail| invalid("engine_config.magnitude.gguf_file", detail))?;
+            }
+            if let Some(ref file) = mag.mmproj_file {
+                crate::magnitude::checkpoint_file(file)
+                    .map_err(|detail| invalid("engine_config.magnitude.mmproj_file", detail))?;
+            }
+            if let Some(ref file) = mag.draft_file {
+                crate::magnitude::checkpoint_file(file)
+                    .map_err(|detail| invalid("engine_config.magnitude.draft_file", detail))?;
+            }
+            if let Some(ref codec) = mag.kv_codec {
+                if !crate::magnitude::valid_kv_codec(codec) {
+                    return Err(invalid(
+                        "engine_config.magnitude.kv_codec",
+                        format!(
+                            "Magnitude kv_codec must be one of: {}",
+                            crate::magnitude::KV_CODECS.join(", ")
+                        ),
+                    ));
+                }
+            }
+            let weight_cap_bytes = mag
+                .weight_cap_bytes
+                .as_ref()
+                .map(|q| q.parse("engine_config.magnitude.weight_cap_bytes"))
+                .transpose()?;
+            let device_room_bytes = mag
+                .device_room_bytes
+                .as_ref()
+                .map(|q| q.parse("engine_config.magnitude.device_room_bytes"))
+                .transpose()?;
+            if weight_cap_bytes.is_some() && device_room_bytes.is_some() {
+                return Err(invalid(
+                    "engine_config.magnitude",
+                    "`weight_cap_bytes` and `device_room_bytes` are mutually exclusive; set at most one",
+                ));
+            }
+            LaunchSettings::Magnitude(MagnitudeLaunchSettings {
+                common,
+                memory,
+                gguf_file: mag.gguf_file,
+                mmproj_file: mag.mmproj_file,
+                draft_file: mag.draft_file,
+                kv_codec: mag.kv_codec,
+                weight_cap_bytes,
+                device_room_bytes,
+                extra_args,
+                provenance,
+            })
+        }
         // ADR 0031 §4: the declared `resources` and, at most, the context
         // its placeholder renders.
         Engine::Custom => LaunchSettings::Custom(CustomLaunchSettings {
@@ -2652,17 +2783,38 @@ pub(super) fn declared_engine_config(raw: &RawEngineConfig) -> Result<Value, Con
             }
             block
         }),
+        "magnitude": raw.magnitude.as_ref().map(|m| {
+            Ok::<_, ConfigError>(serde_json::json!({
+                "gguf_file": m.gguf_file,
+                "mmproj_file": m.mmproj_file,
+                "draft_file": m.draft_file,
+                "kv_codec": m.kv_codec,
+                "weight_cap_bytes": m
+                    .weight_cap_bytes
+                    .as_ref()
+                    .map(|q| q.parse("engine_config.magnitude.weight_cap_bytes"))
+                    .transpose()?,
+                "device_room_bytes": m
+                    .device_room_bytes
+                    .as_ref()
+                    .map(|q| q.parse("engine_config.magnitude.device_room_bytes"))
+                    .transpose()?,
+            }))
+        }).transpose()?,
         "accept_extra_args": raw.accept_extra_args,
         "extra_args": raw.extra_args,
     });
-    // ADR 0023 §4, ADR 0029 §5: the keys appear only when declared, so every
-    // earlier command fingerprint keeps its identity.
+    // ADR 0023 §4, ADR 0029 §5, ADR 0061 §4: the keys appear only when
+    // declared, so every earlier command fingerprint keeps its identity.
     if let Some(object) = declared.as_object_mut() {
         if raw.tensorfold.is_none() {
             object.remove("tensorfold");
         }
         if raw.llamacpp.is_none() {
             object.remove("llamacpp");
+        }
+        if raw.magnitude.is_none() {
+            object.remove("magnitude");
         }
     }
     // ADR 0028 §2.1: likewise the environment, only when declared.

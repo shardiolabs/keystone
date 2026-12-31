@@ -485,6 +485,13 @@ fn engine_of(effective: &EffectiveDeployment) -> Result<GroupEngine, GroupActiva
                 "llamacpp: no multi-node mode",
             ))
         }
+        // ADR 0061 §1: multi-rank groups are out of Magnitude's v1 scope.
+        Engine::Magnitude => {
+            return Err(GroupActivationError::refused(
+                "group_shape_unsupported",
+                "magnitude: single-GPU, single-host only in v1",
+            ))
+        }
         // ADR 0031 §4: a custom engine runs one process per instance.
         Engine::Custom => {
             return Err(GroupActivationError::refused(
