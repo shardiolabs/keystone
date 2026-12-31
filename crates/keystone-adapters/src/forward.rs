@@ -2282,7 +2282,9 @@ impl<'a> Parser<'a> {
                 return Err(uncertain());
             }
             match choices[0].get("finish_reason") {
-                Some(Value::Null) => {}
+                // ADR 0061 (found live): `magnitude-engine` omits `finish_reason`
+                // on intermediate SSE deltas (`skip_serializing_if = "Option::is_none"`).
+                None | Some(Value::Null) => {}
                 Some(Value::String(s))
                     if matches!(
                         s.as_str(),
@@ -3460,6 +3462,19 @@ pub(crate) mod tests {
     /// vLLM Cohere `citations`) and any unknown key still end the stream
     /// uncertain instead of being relayed untested.
     // T19
+    #[tokio::test]
+    async fn intermediate_sse_chunks_without_finish_reason_key_are_accepted() {
+        let chunks = [
+            r#"data: {"id":"chatcmpl-icn-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":null}}]}"#,
+            r#"data: {"id":"chatcmpl-icn-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"reasoning_content":"ok"}}]}"#,
+            r#"data: {"id":"chatcmpl-icn-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#,
+            "data: [DONE]",
+        ];
+        let (end, relayed) = relay_stream(&chunks).await;
+        assert_eq!(end.unwrap(), crate::traits::StreamEnded::Completed);
+        assert_eq!(relayed.len(), 3);
+    }
+
     #[tokio::test]
     async fn unlisted_delta_keys_still_end_the_stream_uncertain() {
         for key in ["hidden_states", "citations", "audio"] {

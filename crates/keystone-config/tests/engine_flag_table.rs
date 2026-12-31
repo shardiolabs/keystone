@@ -40,6 +40,11 @@ const SECTIONS: &[(&str, Engine, TensorfoldLine)] = &[
         Engine::Llamacpp,
         TensorfoldLine::Python,
     ),
+    (
+        "## Magnitude 0.1.0",
+        Engine::Magnitude,
+        TensorfoldLine::Python,
+    ),
 ];
 
 const HEADER: &str = "| Need | Option | Class | Keystone |";
