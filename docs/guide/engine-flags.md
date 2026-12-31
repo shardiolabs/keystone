@@ -398,6 +398,44 @@ cannot admit them. Ordinary kernel/scheduling tuning still needs host
 approval. The source decision fixture and full name-by-name comparison are
 recorded in the [source audit](../design/adr/0029-llamacpp-engine.md#amendment-a2-of-2026-12-01-v100-and-v110-source-audit).
 
+## Magnitude 0.1.0
+
+The options of `magnitude-engine` audited against `magnitudedev/magnitude`
+commit `1691bf504ded3b44e77471c876579bf64304a24b`
+(`inference/engine/cli/src/main.rs`; see
+[ADR 0061](../design/adr/0061-magnitude-engine.md)). `magnitude-engine` takes
+only `--name value` (never `--name=value`) and exact flag names; short options
+are refused for every engine.
+
+| Need | Option | Class | Keystone |
+|---|---|---|---|
+| The model file(s) | `--model` | typed | `engine_config.magnitude.gguf_file` (Keystone renders repeatable `--model` for single or split GGUF checkpoints). |
+| Vision projector | `--projector`, `--no-projector` | typed | `engine_config.magnitude.mmproj_file` (Keystone renders `--no-projector` when unset so Magnitude never auto-discovers an unintended projector). |
+| Speculative draft model | `--draft` | typed | `engine_config.magnitude.draft_file` (and `model.draft`). |
+| Context length | `--context-tokens` | typed | `engine_config.context_length`. |
+| KV cache codec | `--kv-codec` | typed | `engine_config.magnitude.kv_codec` (`dense` or `affine-k8v4`). |
+| Hybrid VRAM weight cap | `--weight-cap` | typed | `engine_config.magnitude.weight_cap_bytes` (mutually exclusive with `device_room_bytes`). |
+| VRAM headroom floor | `--device-room` | typed | `engine_config.magnitude.device_room_bytes` (mutually exclusive with `weight_cap_bytes`). |
+| Max output tokens per request | `--output-capacity` | extra | Upstream default is 256 tokens; set explicitly in `extra_args` (e.g. `4096`) when serving longer completions. |
+| Prefill batch size | `--prefill-tokens` | extra | |
+| Speculative decoding method | `--method` | extra | `auto`, `plain`, `mtp`, `dflash`, `dspark`, `dflash2`, or `lilicorr`. Refused when `speculation: off` (which renders `--method plain`). |
+| Speculative proposals & budget | `--mtp-proposals`, `--draft-budget`, `--lookahead` | extra | `--mtp-proposals` and `--draft-budget` are refused when `speculation: off`. |
+| Kernel autotuning | `--tuning-budget`, `--fresh-tuning` | extra | Cold first-run NVRTC autotuning runs in `magnitude-engine --worker` and persists to `--cache-dir`. |
+| Numerical profile JSON | `--numerical-profile` | approval | File path must lie inside `security.approved_paths` (checked lexically at deploy and canonically after symlink resolution at launch). |
+| Listener | `--host`, `--port` | reserved | Keystone binds `127.0.0.1` on an allocated loopback port. |
+| Served name | `--served-model` | reserved | The deployment's route name. |
+| Device selection | `--device` | reserved | `devices` (Keystone renders `--device cuda` and pins `CUDA_VISIBLE_DEVICES`). |
+| Kernel cache directory | `--cache-dir` | reserved | Keystone provisions a private `0700` version-scoped directory `<state>/engines/magnitude/<build_fingerprint>/kernels`. |
+| Telemetry | `--telemetry` | reserved | Keystone renders `--telemetry ""` (no-op tracer; zero outbound network traffic). |
+| Internal worker, trace & info | `--worker`, `--tuning-trace`, `--help`, `--version` | reserved | Internal self-re-exec entrypoint, arbitrary-path trace writer, and non-serving info flags. |
+
+The closed launch environment refuses `SEISMIC_NVRTC_DIRECTORY`, `SEISMIC_*`,
+`MAGNITUDE_*`, `OTEL_*`, `XDG_*`, `LD_*`, `KEYSTONE_*`, `PATH`, `HOME`,
+`CUDA_VISIBLE_DEVICES`, `CUDA_HOME`, `HF_TOKEN`, `HF_HUB_OFFLINE`, and
+`TRANSFORMERS_OFFLINE` (even under wildcard `approved_env`). `RUST_LOG`
+defaults to `info` and may be approved in `security.approved_env` (debug/trace
+levels are refused under `retention: zero`).
+
 ## Reproducing a fixed memory share
 
 Use the typed setting, not the raw reserved flag:

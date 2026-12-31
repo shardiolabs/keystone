@@ -134,17 +134,17 @@ pub const RESERVED_NEVER_RENDERED: &[&[&str]] = &[
     &["--tuning-trace"],
 ];
 
-/// ADR 0061 §5: reserved options that map to a typed Keystone deployment field,
-/// so the refusal names the field the user should set instead.
+/// ADR 0061 §5: reserved options that map to a typed Keystone deployment field
+/// under `engine_config`, so the refusal names `engine_config.<field>`.
 pub const TYPED_FIELDS: &[(&str, &str)] = &[
-    ("--model", "model"),
-    ("--projector", "engine_config.magnitude.mmproj_file"),
-    ("--no-projector", "engine_config.magnitude.mmproj_file"),
-    ("--draft", "model.draft"),
-    ("--context-tokens", "engine_config.context_length"),
-    ("--kv-codec", "engine_config.magnitude.kv_codec"),
-    ("--weight-cap", "engine_config.magnitude.weight_cap_bytes"),
-    ("--device-room", "engine_config.magnitude.device_room_bytes"),
+    ("--model", "magnitude.gguf_file"),
+    ("--projector", "magnitude.mmproj_file"),
+    ("--no-projector", "magnitude.mmproj_file"),
+    ("--draft", "magnitude.draft_file"),
+    ("--context-tokens", "context_length"),
+    ("--kv-codec", "magnitude.kv_codec"),
+    ("--weight-cap", "magnitude.weight_cap_bytes"),
+    ("--device-room", "magnitude.device_room_bytes"),
 ];
 
 /// ADR 0061 §5: sensitive options requiring named host approval.
