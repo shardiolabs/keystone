@@ -213,7 +213,6 @@ pub const REFUSED_ENV_PREFIXES: &[&str] = &[
     "XDG_",
     "LD_",
     "KEYSTONE_",
-    "CAPYCTL_",
 ];
 
 /// ADR 0061 §5: exact environment variable names refused in `magnitude`
