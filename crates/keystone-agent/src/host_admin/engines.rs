@@ -469,6 +469,23 @@ fn check_builtin(
             ));
         }
     }
+    if resolved.engine == Engine::Magnitude {
+        // ADR 0061 §2: Magnitude has no deep-park capability in v1 and requires
+        // a sibling `<prefix>/runtime/` directory with NVRTC libraries.
+        if request.deep_park == Some(true) {
+            return Err(error(
+                "capability_missing",
+                "Magnitude has no on-demand sleep or wake; it runs restart_only, so \
+                 --deep-park enabled is refused and nothing was written",
+            ));
+        }
+        if let Err(reason) = crate::installation::check_magnitude_runtime(&resolved.executable) {
+            return Err(error(
+                "engine_unsupported",
+                format!("{reason}; nothing was written"),
+            ));
+        }
+    }
     Ok(Checked {
         resolved,
         name,
@@ -677,7 +694,7 @@ fn register(
     state_dir: &Path,
     cuda_home: Option<&Path>,
 ) -> Result<Registration, HostAdminError> {
-    let reported = check_version(resolved, VERSION_CHECK_TIMEOUT).map_err(|e| {
+    let mut reported = check_version(resolved, VERSION_CHECK_TIMEOUT).map_err(|e| {
         error(
             e.code(),
             format!(
@@ -716,6 +733,15 @@ fn register(
         });
     }
     let fingerprint = measurer.measure(resolved.engine, &resolved.executable).ok();
+    // ADR 0061 §2: an unpatched `magnitude-engine` binary without `--version`
+    // anchors its `build_fingerprint` to `unversioned+<digest-prefix>`.
+    if resolved.engine == Engine::Magnitude && reported.version == "unversioned" {
+        if let Some(fp) = &fingerprint {
+            let hex = fp.digest.strip_prefix("sha256:").unwrap_or(&fp.digest);
+            let short = &hex[..hex.len().min(12)];
+            reported.build_fingerprint = format!("unversioned+{short}");
+        }
+    }
     // ADR 0033 §1: LMCache's version and digest, read from the environment's
     // files (nothing runs); recorded only when found and measurable, and
     // never installed by keystone.
@@ -874,11 +900,13 @@ pub async fn add_builtin(
     // Owner decision 2026-09-25: missing deep park is recorded as disabled unless asked.
     let deep = match request.deep_park {
         Some(asked) => asked,
-        // ADR 0023 §2, ADR 0029 §2: restart-only engines
+        // ADR 0023 §2, ADR 0029 §2, ADR 0061 §2: restart-only engines
         // remain disabled even when the probe could not run.
         None => {
-            !matches!(resolved.engine, Engine::Tensorfold | Engine::Llamacpp)
-                && registration.deep_park_missing != Some(true)
+            !matches!(
+                resolved.engine,
+                Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude
+            ) && registration.deep_park_missing != Some(true)
         }
     };
     let spec = ProfileSpec {

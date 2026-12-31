@@ -2382,6 +2382,7 @@ fn validate_wheel(dir: &safe_fs::Directory, document: &spec::EngineInstall) -> R
         spec::Engine::Vllm => "vllm",
         spec::Engine::Llamacpp => "llama_cpp_python",
         spec::Engine::Tensorfold => "tensorfold",
+        spec::Engine::Magnitude => "magnitude",
     };
     let wheels: Vec<_> = dir
         .entries_under(Path::new("wheels"), false, false)?
@@ -2606,6 +2607,7 @@ fn inspect_distribution_metadata(
             spec::Engine::Vllm => "vllm",
             spec::Engine::Llamacpp => "llama-cpp-python",
             spec::Engine::Tensorfold => "tensorfold",
+            spec::Engine::Magnitude => "magnitude",
         });
     let observed = installed
         .get(&package_key(expected))

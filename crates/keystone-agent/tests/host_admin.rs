@@ -889,3 +889,101 @@ async fn packaged_layout_host_admin_add_remove_with_read_only_config_directory()
     assert!(!configuration.join("engines.yaml.lock").exists());
     std::fs::set_permissions(configuration, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
+
+// T83 (ADR 0061 §2): `engine add` enforces Magnitude's sibling NVRTC runtime,
+// refuses `--deep-park enabled`, records patched `--version` fingerprints, and
+// falls back to `unversioned+<digest-prefix>` for unpatched builds.
+#[tokio::test]
+async fn magnitude_builtin_add_enforces_runtime_deep_park_and_unversioned_fallback() {
+    let dir = private_dir();
+    let target = host(dir.path());
+    let role = Role::answering(json!({"ok":true,"published":true,"retired":true}));
+    let measurer = Arc::new(InstallationMeasurer::new());
+    let toolchain_search = search(dir.path());
+    let toolchain = Toolchain {
+        cuda_home_env: None,
+        search: &toolchain_search,
+    };
+
+    let make_prefix = |name: &str, body: &str, with_runtime: bool| {
+        let root = dir.path().join(name);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        script(&root.join("bin/magnitude-engine"), body);
+        if with_runtime {
+            std::fs::create_dir_all(root.join("runtime")).unwrap();
+            std::fs::write(root.join("runtime/libnvrtc.so.12"), b"\x7fELF nvrtc").unwrap();
+            std::fs::write(
+                root.join("runtime/libnvrtc-builtins.so.12.9"),
+                b"\x7fELF builtins",
+            )
+            .unwrap();
+        }
+        root
+    };
+
+    // Missing sibling runtime/ is refused with engine_unsupported and writes nothing.
+    let no_rt = make_prefix("mag-nort", "echo 'magnitude-engine 0.1.0+1691bf50'", false);
+    let err = host_admin::add_builtin(
+        &target,
+        &builtin(&no_rt, false),
+        &toolchain,
+        BuiltinApproval::Operator,
+        &measurer,
+        &role,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "engine_unsupported", "{err}");
+    assert!(engines_profiles(&target).is_empty());
+
+    // `--deep-park enabled` is refused with capability_missing and writes nothing.
+    let patched = make_prefix("mag-ok", "echo 'magnitude-engine 0.1.0+1691bf50'", true);
+    let mut dp_req = builtin(&patched, false);
+    dp_req.deep_park = Some(true);
+    let err = host_admin::add_builtin(
+        &target,
+        &dp_req,
+        &toolchain,
+        BuiltinApproval::Operator,
+        &measurer,
+        &role,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, "capability_missing", "{err}");
+    assert!(engines_profiles(&target).is_empty());
+
+    // Valid patched binary registers cleanly with versioned build_fingerprint.
+    let added = host_admin::add_builtin(
+        &target,
+        &builtin(&patched, false),
+        &toolchain,
+        BuiltinApproval::Operator,
+        &measurer,
+        &role,
+    )
+    .await
+    .unwrap();
+    assert_eq!(added["engine"], "magnitude");
+    assert_eq!(added["build_fingerprint"], "0.1.0+1691bf50");
+    assert_eq!(added["deep_park"], "disabled");
+
+    // Unpatched binary exiting non-zero falls back to unversioned+<12-hex-digest>.
+    let unpatched = make_prefix("mag-unpatched", "exit 1", true);
+    let mut unpatched_req = builtin(&unpatched, false);
+    unpatched_req.name = Some("magnitude-unpatched".into());
+    let added_unpatched = host_admin::add_builtin(
+        &target,
+        &unpatched_req,
+        &toolchain,
+        BuiltinApproval::Operator,
+        &measurer,
+        &role,
+    )
+    .await
+    .unwrap();
+    let fp = added_unpatched["build_fingerprint"].as_str().unwrap();
+    let digest = added_unpatched["fingerprint"]["digest"].as_str().unwrap();
+    let short = &digest.strip_prefix("sha256:").unwrap()[..12];
+    assert_eq!(fp, format!("unversioned+{short}"));
+}

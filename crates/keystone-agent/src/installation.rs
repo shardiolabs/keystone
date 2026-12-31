@@ -387,6 +387,9 @@ impl InstallationMeasurer {
         if engine == Engine::Tensorfold && line.is_native() {
             return self.measure_native(executable);
         }
+        if engine == Engine::Magnitude {
+            return self.measure_magnitude(executable);
+        }
         let Some(package) = package_name(engine) else {
             return self.measure_binary(executable);
         };
@@ -580,11 +583,43 @@ impl InstallationMeasurer {
             return Err(FingerprintError::UnsafeFile);
         }
         let dir = executable.parent().ok_or(FingerprintError::NotFound)?;
-        let name = executable.file_name().ok_or(FingerprintError::NotFound)?;
-        let mut dirs: Vec<(&[u8], PathBuf)> = vec![(b"", dir.to_path_buf())];
+        let mut dirs: Vec<(&[u8], PathBuf)> = vec![(b"bin/", dir.to_path_buf())];
         if let Some(lib) = install_layout_lib(dir) {
-            dirs = vec![(b"bin/", dir.to_path_buf()), (b"lib/", lib)];
+            dirs.push((b"lib/", lib));
         }
+        let lib_dirs: Vec<&Path> = dirs.iter().map(|(_, dir)| dir.as_path()).collect();
+        let version = library_version(&lib_dirs).unwrap_or_else(|| "unknown".into());
+        self.hash_binary_and_libs(executable, &dirs, version)
+    }
+
+    /// ADR 0061 §2, ADR 0008: a Magnitude installation is `<prefix>/bin/magnitude-engine`
+    /// plus every `lib*.so*` regular file in `<prefix>/bin/` and `<prefix>/runtime/`
+    /// (covering `libnvrtc.so.<major>` and `libnvrtc-builtins.so.<major>.<minor>`).
+    fn measure_magnitude(
+        &self,
+        executable: &Path,
+    ) -> Result<InstallationFingerprint, FingerprintError> {
+        let metadata =
+            std::fs::symlink_metadata(executable).map_err(|_| FingerprintError::NotFound)?;
+        if !metadata.is_file() {
+            return Err(FingerprintError::UnsafeFile);
+        }
+        let dir = executable.parent().ok_or(FingerprintError::NotFound)?;
+        let runtime = install_layout_runtime(dir).ok_or(FingerprintError::NotFound)?;
+        let dirs: Vec<(&[u8], PathBuf)> =
+            vec![(b"bin/", dir.to_path_buf()), (b"runtime/", runtime)];
+        self.hash_binary_and_libs(executable, &dirs, "unknown".to_owned())
+    }
+
+    fn hash_binary_and_libs(
+        &self,
+        executable: &Path,
+        dirs: &[(&[u8], PathBuf)],
+        version: String,
+    ) -> Result<InstallationFingerprint, FingerprintError> {
+        let metadata =
+            std::fs::symlink_metadata(executable).map_err(|_| FingerprintError::NotFound)?;
+        let name = executable.file_name().ok_or(FingerprintError::NotFound)?;
         let mut entries = vec![(
             [dirs[0].0, name.as_bytes()].concat(),
             metadata.size(),
@@ -592,7 +627,7 @@ impl InstallationMeasurer {
         )];
         let mut total = metadata.size();
         let mut seen = std::collections::BTreeSet::from([executable.to_path_buf()]);
-        for (prefix, dir) in &dirs {
+        for (prefix, dir) in dirs {
             let listing = std::fs::read_dir(dir).map_err(|_| FingerprintError::Io)?;
             for entry in listing {
                 let entry = entry.map_err(|_| FingerprintError::Io)?;
@@ -634,9 +669,8 @@ impl InstallationMeasurer {
             });
         }
         let digest = manifest_digest(&mut entries)?;
-        let lib_dirs: Vec<&Path> = dirs.iter().map(|(_, dir)| dir.as_path()).collect();
         Ok(InstallationFingerprint {
-            version: library_version(&lib_dirs).unwrap_or_else(|| "unknown".into()),
+            version,
             digest,
             files: entries.len(),
             bytes: total,
@@ -805,6 +839,88 @@ pub(crate) fn install_layout_lib(bin: &Path) -> Option<PathBuf> {
     std::fs::symlink_metadata(&lib)
         .is_ok_and(|metadata| metadata.is_dir())
         .then_some(lib)
+}
+
+/// ADR 0061 §2: `<prefix>/runtime` when `bin` is `<prefix>/bin` and that
+/// directory exists as a real directory (never a symlink).
+pub(crate) fn install_layout_runtime(bin: &Path) -> Option<PathBuf> {
+    let runtime = bin
+        .file_name()
+        .filter(|name| *name == "bin")
+        .and(bin.parent())?
+        .join("runtime");
+    std::fs::symlink_metadata(&runtime)
+        .is_ok_and(|metadata| metadata.is_dir())
+        .then_some(runtime)
+}
+
+/// ADR 0061 §2: verify that `<prefix>/bin/magnitude-engine` has a sibling
+/// real directory `<prefix>/runtime/` containing a matched pair of regular
+/// files `libnvrtc.so.<major>` and `libnvrtc-builtins.so.<major>.<minor>`.
+/// Metadata only; nothing is executed.
+pub fn check_magnitude_runtime(executable: &Path) -> Result<PathBuf, String> {
+    let bin = executable
+        .parent()
+        .filter(|dir| dir.file_name().is_some_and(|name| name == "bin"))
+        .ok_or_else(|| {
+            format!(
+                "{} must live in <prefix>/bin/ with a sibling <prefix>/runtime/ directory",
+                executable.display()
+            )
+        })?;
+    let runtime = install_layout_runtime(bin).ok_or_else(|| {
+        format!(
+            "{} is missing sibling runtime directory {}/runtime",
+            executable.display(),
+            bin.parent().map_or_else(
+                || "<prefix>".to_owned(),
+                |prefix| prefix.display().to_string()
+            )
+        )
+    })?;
+    let listing = std::fs::read_dir(&runtime).map_err(|_| {
+        format!(
+            "cannot read Magnitude runtime directory {}",
+            runtime.display()
+        )
+    })?;
+    let mut nvrtc_majors = std::collections::BTreeSet::<String>::new();
+    let mut builtins_majors = std::collections::BTreeSet::<String>::new();
+    for entry in listing.flatten().take(MAX_SITE_ENTRIES) {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else {
+            continue;
+        };
+        let path = entry.path();
+        if let Some(major) = text.strip_prefix("libnvrtc.so.") {
+            if !major.is_empty()
+                && major.bytes().all(|b| b.is_ascii_digit())
+                && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+            {
+                nvrtc_majors.insert(major.to_owned());
+            }
+        } else if let Some(rest) = text.strip_prefix("libnvrtc-builtins.so.") {
+            let mut parts = rest.split('.');
+            if let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) {
+                if !major.is_empty()
+                    && !minor.is_empty()
+                    && major.bytes().all(|b| b.is_ascii_digit())
+                    && minor.bytes().all(|b| b.is_ascii_digit())
+                    && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+                {
+                    builtins_majors.insert(major.to_owned());
+                }
+            }
+        }
+    }
+    if nvrtc_majors.intersection(&builtins_majors).next().is_none() {
+        return Err(format!(
+            "{} must contain a matched regular-file pair libnvrtc.so.<major> and \
+             libnvrtc-builtins.so.<major>.<minor>",
+            runtime.display()
+        ));
+    }
+    Ok(runtime)
 }
 
 /// ADR 0029 §2: the version a `libllama.so.<major>.<minor>.<patch>` name in

@@ -1556,6 +1556,33 @@ fn origins_and_resolved_addresses_default_to_public_only() {
     assert!(install::remote_origin_allowed("https://example.invalid/simple", &facts).is_err());
 }
 
+#[test] // T83 / ADR 0061 §2: Magnitude engine_install uses native_archive only.
+fn magnitude_engine_install_requires_native_archive() {
+    let mut archive = package();
+    archive["engine"] = json!("magnitude");
+    archive.as_object_mut().unwrap().remove("package");
+    archive.as_object_mut().unwrap().remove("python");
+    archive["package_indexes"] = json!([]);
+    archive["build"]["backend"] = json!("native_archive");
+    archive["archive"] = json!({
+        "url": "https://example.invalid/magnitude-0.1.0-linux-x86_64.tar.gz",
+        "bytes": 64_000_000,
+        "sha256": "a".repeat(64)
+    });
+    let plan = install::preview(&verified(&archive), &host()).unwrap();
+    assert_eq!(plan.spec.engine, Engine::Magnitude);
+    assert_eq!(plan.spec.build.backend, Backend::NativeArchive);
+    assert!(plan.invocations.is_empty());
+
+    let mut wheel = package();
+    wheel["engine"] = json!("magnitude");
+    let err = install::parse(&wheel.to_string()).unwrap_err();
+    assert!(
+        err.to_string().contains("native_archive"),
+        "expected native_archive refusal, got: {err}"
+    );
+}
+
 #[test] // T56 / ADR 0044 §2: wheel identity is checked before any declared install.
 fn artifact_wheel_identity_inspection_is_rendered_before_pip() {
     let mut spec = package();
