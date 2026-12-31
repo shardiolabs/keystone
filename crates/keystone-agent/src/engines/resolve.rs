@@ -6,6 +6,7 @@
 use super::{packages, release_version, release_version_text, ReleaseVersion};
 use keystone_config::engine_policy::Engine;
 use keystone_config::llamacpp::{LlamacppBuild, EXECUTABLE};
+use keystone_config::magnitude::{self, MagnitudeBuild};
 use keystone_config::tensorfold_native::{self, TensorfoldLine};
 use std::io::Read;
 use std::os::unix::fs::PermissionsExt as _;
@@ -128,6 +129,53 @@ fn resolve_binary(binary: PathBuf) -> Result<Resolved, ResolveError> {
     })
 }
 
+/// ADR 0061 §2: `binary` is `<prefix>/bin/magnitude-engine`, a regular
+/// executable file with a sibling `<prefix>/runtime/` directory holding
+/// matched `libnvrtc.so.<major>` and `libnvrtc-builtins.so.<major>.<minor>`
+/// regular files. Nothing is executed.
+fn resolve_magnitude(binary: PathBuf) -> Result<Resolved, ResolveError> {
+    let meta = std::fs::symlink_metadata(&binary)
+        .map_err(|_| ResolveError::NotFound(format!("{} does not exist", binary.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(ResolveError::Unsupported(
+            match std::fs::canonicalize(&binary) {
+                Ok(target) => format!(
+                    "{} is a symbolic link; name the file it points to, {}",
+                    binary.display(),
+                    target.display()
+                ),
+                Err(_) => format!("{} is a symbolic link to nothing", binary.display()),
+            },
+        ));
+    }
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(ResolveError::Unsupported(format!(
+            "{} is not an executable file",
+            binary.display()
+        )));
+    }
+    let env = binary
+        .parent()
+        .filter(|bin| bin.file_name().is_some_and(|name| name == "bin"))
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            ResolveError::Unsupported(format!(
+                "{} is not in a Magnitude install's bin directory; name \
+                 <prefix>/bin/{}, its bin directory or the install prefix",
+                binary.display(),
+                magnitude::EXECUTABLE
+            ))
+        })?;
+    crate::installation::check_magnitude_runtime(&binary).map_err(ResolveError::Unsupported)?;
+    Ok(Resolved {
+        engine: Engine::Magnitude,
+        version: "unknown".into(),
+        env,
+        executable: binary,
+        line: TensorfoldLine::Python,
+    })
+}
+
 /// ADR 0039 §2: `binary` is a release's `bin/tensorfold-native`, a regular
 /// executable file (a link is named by what it points to, so the release
 /// measured is the one that runs). The root is the directory above `bin`;
@@ -215,6 +263,13 @@ pub fn resolve(path: &Path) -> Result<Resolved, ResolveError> {
     if path.file_name().is_some_and(|name| name == EXECUTABLE) {
         return resolve_binary(path);
     }
+    // ADR 0061 §2: a Magnitude binary, named directly.
+    if path
+        .file_name()
+        .is_some_and(|name| name == magnitude::EXECUTABLE)
+    {
+        return resolve_magnitude(path);
+    }
     // ADR 0039 §2: the native line is a file named `tensorfold-native`.
     if path
         .file_name()
@@ -226,6 +281,19 @@ pub fn resolve(path: &Path) -> Result<Resolved, ResolveError> {
         .map_err(|_| ResolveError::NotFound(format!("{} does not exist", path.display())))?;
     if meta.is_dir() && std::fs::symlink_metadata(path.join(EXECUTABLE)).is_ok() {
         return resolve_binary(path.join(EXECUTABLE));
+    }
+    // ADR 0061 §2: Magnitude's `bin` directory, or its install prefix.
+    if meta.is_dir() {
+        if std::fs::symlink_metadata(path.join(magnitude::EXECUTABLE)).is_ok() {
+            return resolve_magnitude(path.join(magnitude::EXECUTABLE));
+        }
+        let bin = path.join("bin");
+        let installed = bin.join(magnitude::EXECUTABLE);
+        if std::fs::symlink_metadata(&bin).is_ok_and(|m| m.is_dir())
+            && std::fs::symlink_metadata(&installed).is_ok()
+        {
+            return resolve_magnitude(installed);
+        }
     }
     // ADR 0039 §2: the release's `bin` directory, or its root.
     if meta.is_dir() {
@@ -265,7 +333,7 @@ pub fn resolve(path: &Path) -> Result<Resolved, ResolveError> {
             Engine::Sglang
         } else {
             return Err(ResolveError::Unsupported(format!(
-                "{} is not bin/vllm, bin/tensorfold, bin/python3 or llama-server",
+                "{} is not bin/vllm, bin/tensorfold, bin/python3, llama-server or magnitude-engine",
                 path.display()
             )));
         };
@@ -287,7 +355,7 @@ pub fn resolve(path: &Path) -> Result<Resolved, ResolveError> {
         }
         return Err(ResolveError::Unsupported(format!(
             "{} is not a Python environment (no lib/python3.*/site-packages) and holds no \
-             llama-server",
+             llama-server or magnitude-engine",
             env.display()
         )));
     }
@@ -601,6 +669,22 @@ pub fn check_version(
         RunError::TimedOut => VersionCheckError::TimedOut,
         RunError::Output => VersionCheckError::Output,
     })?;
+    if resolved.engine == Engine::Magnitude {
+        if !status.success() {
+            // ADR 0061 §2: an unpatched `magnitude-engine` binary without `--version`
+            // exits non-zero; registration falls back to `unversioned+<digest-prefix>`.
+            return Ok(ReportedVersion {
+                version: "unversioned".to_owned(),
+                build_fingerprint: "unversioned".to_owned(),
+            });
+        }
+        let text = String::from_utf8(output).map_err(|_| VersionCheckError::Output)?;
+        let build = MagnitudeBuild::parse_version_output(&text).ok_or(VersionCheckError::Output)?;
+        return Ok(ReportedVersion {
+            build_fingerprint: build.fingerprint(),
+            version: build.version,
+        });
+    }
     if !status.success() {
         return Err(VersionCheckError::Failed);
     }

@@ -275,12 +275,59 @@ impl Scan<'_> {
         children
     }
 
+    /// ADR 0061 §2: an executable regular file named `magnitude-engine` in `dir`,
+    /// inside `<prefix>/bin/` with a sibling `<prefix>/runtime/` holding NVRTC.
+    /// Metadata only: nothing is executed.
+    fn magnitude(&mut self, dir: &Path, root: &Path, source: &'static str) {
+        if self.examined >= self.bounds.max_envs {
+            return;
+        }
+        let named = dir.join(keystone_config::magnitude::EXECUTABLE);
+        let Ok(meta) = std::fs::symlink_metadata(&named) else {
+            return;
+        };
+        let file = if meta.file_type().is_symlink() {
+            match (named.canonicalize(), root.canonicalize()) {
+                (Ok(target), Ok(root)) if target.starts_with(&root) => target,
+                _ => return,
+            }
+        } else {
+            named
+        };
+        let regular_executable = std::fs::symlink_metadata(&file)
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
+        let Some(bin) = file.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        let Ok(key) = file.canonicalize() else { return };
+        if !regular_executable
+            || crate::installation::check_magnitude_runtime(&file).is_err()
+            || !self.seen.insert(key)
+        {
+            return;
+        }
+        self.examined += 1;
+        let version = "unknown".to_owned();
+        let custom = !keystone_config::registration::is_verified(Engine::Magnitude, &version);
+        self.found.push(Candidate {
+            engine: Engine::Magnitude,
+            version,
+            env: bin,
+            entry: file,
+            source,
+            line: TensorfoldLine::Python,
+            custom,
+        });
+    }
+
     /// `--path`: the directory itself, or environments, `llama-server`
-    /// binaries and (ADR 0039 §2) `tensorfold-native` binaries below it, to
-    /// `depth`. A link leads nowhere outside `top`.
+    /// binaries, `magnitude-engine` binaries, and (ADR 0039 §2)
+    /// `tensorfold-native` binaries below it, to `depth`. A link leads nowhere
+    /// outside `top`.
     fn tree(&mut self, root: &Path, top: &Path, depth: usize) {
         self.binary(root, top, "path");
         self.native(root, top, "path");
+        self.magnitude(root, top, "path");
         if !site_packages(root).is_empty() {
             self.env(root, "path");
             return;
@@ -310,9 +357,10 @@ pub fn detect(roots: &ScanRoots, bounds: &ScanBounds) -> Vec<Candidate> {
             }
         }
         // ADR 0029 §2: a `llama-server` in any PATH entry; ADR 0039 §2: a
-        // `tensorfold-native` too.
+        // `tensorfold-native` too; ADR 0061 §2: `magnitude-engine` too.
         scan.binary(dir, dir, "PATH");
         scan.native(dir, dir, "PATH");
+        scan.magnitude(dir, dir, "PATH");
     }
     if let Some(home) = &roots.home {
         let listed = home.join(".conda/environments.txt");
@@ -342,6 +390,13 @@ pub fn detect(roots: &ScanRoots, bounds: &ScanBounds) -> Vec<Candidate> {
             }
             // ADR 0039 §2: `~/*/bin/tensorfold-native` (`~/tensorfold-1.0.0`).
             scan.native(&child.join("bin"), &child, "home");
+            // ADR 0061 §2: `~/magnitude*/bin/magnitude-engine`.
+            if child
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("magnitude"))
+            {
+                scan.magnitude(&child.join("bin"), &child, "home");
+            }
         }
         scan.env(&home.join(".venv"), "venv");
         for parent in ["venvs", ".virtualenvs"] {
@@ -379,14 +434,16 @@ pub fn detect(roots: &ScanRoots, bounds: &ScanBounds) -> Vec<Candidate> {
             scan.env(&child.join("venv"), "opt");
             scan.env(&child.join(".venv"), "opt");
             // ADR 0029 §2: `/opt/*/bin/llama-server`; ADR 0039 §2:
-            // `/opt/*/bin/tensorfold-native`.
+            // `/opt/*/bin/tensorfold-native`; ADR 0061 §2: `/opt/*/bin/magnitude-engine`.
             scan.binary(&child.join("bin"), &child, "opt");
             scan.native(&child.join("bin"), &child, "opt");
+            scan.magnitude(&child.join("bin"), &child, "opt");
         }
     }
     for dir in &roots.system_bins {
         scan.binary(dir, dir, "system");
         scan.native(dir, dir, "system");
+        scan.magnitude(dir, dir, "system");
     }
     for extra in &roots.extra {
         scan.tree(extra, extra, bounds.max_depth);

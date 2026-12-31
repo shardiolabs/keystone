@@ -1217,3 +1217,128 @@ fn native_registration_records_drafter_capability_from_serve_flags() {
     let reg115 = check_native_release(&b115, "1.1.5", Duration::from_secs(5)).unwrap();
     assert_eq!(reg115.drafter_supported, Some(true));
 }
+
+fn magnitude_prefix(root: &Path, body: &str) -> PathBuf {
+    let binary = root.join("bin/magnitude-engine");
+    script(&binary, body);
+    let runtime = root.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    std::fs::write(runtime.join("libnvrtc.so.12"), b"\x7fELF nvrtc v1").unwrap();
+    std::fs::write(
+        runtime.join("libnvrtc-builtins.so.12.9"),
+        b"\x7fELF nvrtc builtins v1",
+    )
+    .unwrap();
+    binary
+}
+
+// T83 (ADR 0061 §2): Magnitude detection (metadata-only, never executes),
+// resolution by prefix/bin/binary, NVRTC runtime requirement, `--version`
+// parsing + unpatched fallback, and installation digest drift on NVRTC change.
+#[test]
+fn magnitude_detect_resolve_version_and_nvrtc_drift() {
+    use keystone_agent::installation::{register_profile, InstallationMeasurer};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sentinel = dir.path().join("must-not-run");
+    let home = dir.path().join("home");
+    let prefix = home.join("magnitude-0.1.0");
+    let binary = magnitude_prefix(
+        &prefix,
+        &format!(
+            "touch '{}' && echo 'magnitude-engine 0.1.0+1691bf50'",
+            sentinel.display()
+        ),
+    );
+
+    // Incomplete prefix (missing builtins) is ignored by detect and refused by resolve.
+    let broken = home.join("magnitude-broken");
+    let broken_bin = broken.join("bin/magnitude-engine");
+    script(&broken_bin, "echo 'magnitude-engine 0.1.0+1691bf50'");
+    std::fs::create_dir_all(broken.join("runtime")).unwrap();
+    std::fs::write(broken.join("runtime/libnvrtc.so.12"), b"\x7fELF").unwrap();
+
+    // Detection under ~/magnitude*/bin finds only the complete prefix and runs nothing.
+    let mut roots = empty_roots(dir.path());
+    roots.home = Some(home.clone());
+    let found = detect(&roots, &ScanBounds::default());
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].engine, Engine::Magnitude);
+    assert_eq!(found[0].entry, binary);
+    assert_eq!(found[0].env, prefix.join("bin"));
+    assert_eq!(found[0].source, "home");
+    assert!(!sentinel.exists(), "detect must never execute binaries");
+
+    // Detection also works via --path and PATH without duplicating.
+    let mut extra_roots = empty_roots(dir.path());
+    extra_roots.extra.push(prefix.clone());
+    extra_roots.path_dirs.push(prefix.join("bin"));
+    let found_extra = detect(&extra_roots, &ScanBounds::default());
+    assert_eq!(found_extra.len(), 1, "{found_extra:?}");
+    assert_eq!(found_extra[0].entry, binary);
+    assert!(!sentinel.exists(), "detect must never execute binaries");
+
+    // Resolution accepts prefix, prefix/bin, and prefix/bin/magnitude-engine.
+    for named in [prefix.clone(), prefix.join("bin"), binary.clone()] {
+        let resolved = resolve(&named).unwrap();
+        assert_eq!(resolved.engine, Engine::Magnitude);
+        assert_eq!(resolved.env, prefix.join("bin"));
+        assert_eq!(resolved.executable, binary);
+    }
+    assert!(!sentinel.exists(), "resolve must never execute binaries");
+
+    // Resolution refuses broken NVRTC layout and symlinked executables.
+    let err = resolve(&broken).unwrap_err();
+    assert_eq!(err.code(), "engine_unsupported", "{err}");
+    let link = dir.path().join("magnitude-engine");
+    std::os::unix::fs::symlink(&binary, &link).unwrap();
+    let err = resolve(&link).unwrap_err();
+    assert_eq!(err.code(), "engine_unsupported", "{err}");
+
+    // Version check parses patched `--version` output.
+    let resolved = resolve(&prefix).unwrap();
+    let reported = check_version(&resolved, Duration::from_secs(5)).unwrap();
+    assert_eq!(reported.version, "0.1.0");
+    assert_eq!(reported.build_fingerprint, "0.1.0+1691bf50");
+    assert!(sentinel.exists());
+
+    // Unpatched binary exiting non-zero falls back to `unversioned`.
+    let unpatched_prefix = dir.path().join("magnitude-unpatched");
+    magnitude_prefix(
+        &unpatched_prefix,
+        "echo 'error: unknown argument: --version' >&2; exit 1",
+    );
+    let unpatched_reported =
+        check_version(&resolve(&unpatched_prefix).unwrap(), Duration::from_secs(5)).unwrap();
+    assert_eq!(unpatched_reported.version, "unversioned");
+    assert_eq!(unpatched_reported.build_fingerprint, "unversioned");
+
+    // Garbage output on exit 0 is refused rather than accepted silently.
+    let garbage_prefix = dir.path().join("magnitude-garbage");
+    magnitude_prefix(&garbage_prefix, "echo 'not a version'");
+    let err =
+        check_version(&resolve(&garbage_prefix).unwrap(), Duration::from_secs(5)).unwrap_err();
+    assert_eq!(err.code(), "engine_version_failed", "{err}");
+
+    // Installation digest covers bin/magnitude-engine + runtime/libnvrtc*.so*
+    // and changes when a bundled NVRTC library is modified.
+    let measure = || {
+        InstallationMeasurer::new()
+            .measure(Engine::Magnitude, &binary)
+            .unwrap()
+    };
+    let first = measure();
+    assert_eq!(first.files, 3);
+    let profile = serde_json::json!({
+        "engine": "magnitude",
+        "executable": binary,
+        "build_fingerprint": "0.1.0+1691bf50"
+    });
+    let mut status = keystone_protocol::pb::RuntimeProfileStatus::default();
+    register_profile(&InstallationMeasurer::new(), &profile, &mut status);
+    assert_eq!(status.installation_state, "measured");
+    assert_eq!(status.installation_digest, first.digest);
+
+    std::fs::write(prefix.join("runtime/libnvrtc.so.12"), b"\x7fELF nvrtc v2").unwrap();
+    assert_ne!(measure().digest, first.digest);
+}

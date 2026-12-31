@@ -282,6 +282,9 @@ pub enum Engine {
     Vllm,
     Llamacpp,
     Tensorfold,
+    /// ADR 0061 §2: Magnitude prebuilt `native_archive` release (`bin/magnitude-engine`
+    /// + `runtime/libnvrtc*`).
+    Magnitude,
 }
 
 /// A strict lock is a complete, reachable dependency graph, not a constraints file.
@@ -588,6 +591,9 @@ fn validate(spec: &EngineInstall) -> Result<()> {
                 return refuse("native_archive requires an archive and no build or Python inputs");
             }
         }
+    }
+    if spec.engine == Engine::Magnitude && spec.build.backend != Backend::NativeArchive {
+        return refuse("magnitude engine installation uses backend `native_archive`");
     }
     if spec.install.only_binary && spec.build.backend != Backend::PythonWheel {
         return refuse("only_binary is a Python package installation policy");
@@ -2268,6 +2274,7 @@ fn preview_inner(
                     Engine::Vllm => "vllm",
                     Engine::Llamacpp => "llama-cpp-python",
                     Engine::Tensorfold => "tensorfold",
+                    Engine::Magnitude => "magnitude",
                 };
                 // The worker substitutes only the one validated wheel produced
                 // by this build, never a remote distribution with the same name.
