@@ -46,6 +46,8 @@ pub mod install_settings;
 pub mod instances;
 // ADR 0029: llama.cpp's registration constants and its `--version` line.
 pub mod llamacpp;
+// ADR 0061: Magnitude's standalone `magnitude-engine` constants and option tables.
+pub mod magnitude;
 // SPEC §13.3 / T67: what a local model directory must hold for vLLM and SGLang.
 pub mod local_source;
 // ADR 0033: LMCache, a private KV cache server per deployment instance.

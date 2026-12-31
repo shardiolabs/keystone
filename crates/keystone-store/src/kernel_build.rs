@@ -157,7 +157,9 @@ pub fn pool_key_for_domains(host_id: &str, domains: &BTreeMap<String, DomainPoli
 ///   need no slot.
 pub fn engine_requires_build_slot(engine: Engine, line: TensorfoldLine) -> bool {
     match engine {
-        Engine::Vllm | Engine::Sglang | Engine::Custom => true,
+        // ADR 0061 §7: Magnitude performs in-process NVRTC kernel autotuning on
+        // cold starts, so it acquires the physical build-pool slot before arm.
+        Engine::Vllm | Engine::Sglang | Engine::Magnitude | Engine::Custom => true,
         Engine::Tensorfold => line.is_python(),
         Engine::Llamacpp => false,
     }
@@ -167,12 +169,13 @@ pub fn engine_requires_build_slot(engine: Engine, line: TensorfoldLine) -> bool 
 /// observation and paused non-build clock allowance.
 ///
 /// llama.cpp, native TensorFold, and custom engines do NOT receive automatic
-/// Python-JIT build-phase allowance.
+/// Python-JIT build-phase allowance (Magnitude cache-writer observation lands
+/// in ADR 0061 Slice 3).
 pub fn engine_supports_build_phase(engine: Engine, line: TensorfoldLine) -> bool {
     match engine {
         Engine::Vllm | Engine::Sglang => true,
         Engine::Tensorfold => line.is_python(),
-        Engine::Llamacpp | Engine::Custom => false,
+        Engine::Llamacpp | Engine::Magnitude | Engine::Custom => false,
     }
 }
 

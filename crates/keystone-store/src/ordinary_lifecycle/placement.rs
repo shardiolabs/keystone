@@ -403,7 +403,13 @@ fn candidate(
     .then_some((
         keystone_config::cache::SHARDIOKV_ZERO_CAPABILITY_MISSING,
         None,
-    )));
+    )))
+    // ADR 0061 §1 / ADR 0017: Magnitude deployments require `magnitude_engine_v1`.
+    .or(
+        (e.profile.engine == keystone_config::engine_policy::Engine::Magnitude
+            && !declared(keystone_config::magnitude::HOST_CAPABILITY)?)
+        .then_some((keystone_config::magnitude::HOST_CAPABILITY_MISSING, None)),
+    );
     // ADR 0033 §6, ADR 0025 amendment of 2026-10-23: name the same host-KV
     // setting and LMCache pool remedy a start's refusal names.
     let host_kv_remedy = {

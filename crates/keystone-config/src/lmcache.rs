@@ -1177,6 +1177,7 @@ pub fn engine_gate(engine: Engine, build_fingerprint: &str) -> Option<LmcacheOff
     };
     let (name, floor) = match engine {
         Engine::Llamacpp => return unsupported("llama.cpp has no LMCache integration"),
+        Engine::Magnitude => return unsupported("Magnitude has no LMCache integration"),
         Engine::Tensorfold => return unsupported("TensorFold has no LMCache integration"),
         Engine::Custom => {
             return unsupported("Keystone does not render options for a custom engine")
@@ -1827,6 +1828,7 @@ fn engine_display(engine: Engine) -> &'static str {
         Engine::Sglang => "SGLang",
         Engine::Tensorfold => "TensorFold",
         Engine::Llamacpp => "llama.cpp",
+        Engine::Magnitude => "Magnitude",
         Engine::Custom => "custom engine",
     }
 }

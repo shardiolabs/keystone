@@ -1571,7 +1571,7 @@ fn a_discrete_standalone_host_has_system_and_device_domains() {
     assert_eq!(domains["system"]["memory"], "distinct");
     assert_eq!(domains["gpu0"]["memory"], "device");
     assert_eq!(domains["gpu0"]["device"], "gpu0");
-    let reserve = (16376 * MIB / 100 * 8).max(GIB);
+    let reserve = (16376 * MIB / 100 * 5).max(384 * MIB);
     assert_eq!(domains["gpu0"]["free_reserve"], format!("{reserve}B"));
     assert_eq!(
         domains["gpu0"]["managed_limit"],
@@ -1621,15 +1621,40 @@ fn two_gpus_publish_two_device_domains() {
     keystone_config::effective::normalize_host_policy(&doc).expect("a valid two-GPU host policy");
 }
 
-// T26
+// T26, T83 (ADR 0019 §2 amended by ADR 0061 §6)
 #[test]
 fn device_limits_follow_the_spec_table() {
-    let limits = device_limits(&rtx(0, 16376, 0).memory.unwrap(), 4);
-    assert_eq!(limits.free_reserve, GIB.max(16376 * MIB / 100 * 8));
+    let limits_16g = device_limits(&rtx(0, 16376, 0).memory.unwrap(), 4);
     assert_eq!(
-        limits.parked_limit,
+        limits_16g.free_reserve,
+        (384 * MIB).max(16376 * MIB / 100 * 5)
+    );
+    assert_eq!(
+        limits_16g.managed_limit,
+        16376 * MIB - limits_16g.free_reserve
+    );
+    assert_eq!(
+        limits_16g.parked_limit,
         (2 * GIB * 4).min(16376 * MIB / 100 * 25)
     );
+
+    // 8 GiB discrete card (8,188 MiB): 5% = ~409 MiB reserve, ~7.60 GiB managed_limit.
+    let limits_8g = device_limits(&rtx(0, 8188, 0).memory.unwrap(), 4);
+    assert_eq!(
+        limits_8g.free_reserve,
+        (384 * MIB).max(8188 * MIB / 100 * 5)
+    );
+    assert_eq!(limits_8g.managed_limit, 8188 * MIB - limits_8g.free_reserve);
+    assert!(
+        limits_8g.managed_limit > 7712 * MIB,
+        "8 GiB managed_limit ({} MiB) must fit 7,712 MiB all-GPU workloads",
+        limits_8g.managed_limit / MIB
+    );
+
+    // Small 6 GiB card hits the 384 MiB floor (5% of 6,144 MiB = 307 MiB < 384 MiB).
+    let limits_6g = device_limits(&rtx(0, 6144, 0).memory.unwrap(), 4);
+    assert_eq!(limits_6g.free_reserve, 384 * MIB);
+    assert_eq!(limits_6g.managed_limit, (6144 - 384) * MIB);
 }
 
 fn source() -> ModelSource {

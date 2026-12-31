@@ -21,6 +21,10 @@ pub enum Engine {
     /// ADR 0029: llama.cpp's `llama-server`, restart-only, one GGUF model per
     /// deployment, registered as a bare binary with `engine add`.
     Llamacpp,
+    /// ADR 0061: Magnitude's standalone `magnitude-engine`, restart-only, one
+    /// GGUF model per deployment, registered as a bare binary prefix with
+    /// sibling `runtime/` NVRTC libraries.
+    Magnitude,
     /// ADR 0031: a custom engine, a program Keystone has no integration for,
     /// started from a host-approved manifest; restart-only, one process per
     /// instance, registered with `engine add --custom`.
@@ -29,11 +33,12 @@ pub enum Engine {
 
 impl Engine {
     /// Every engine kind, in the order lists show them.
-    pub const ALL: [Engine; 5] = [
+    pub const ALL: [Engine; 6] = [
         Engine::Vllm,
         Engine::Sglang,
         Engine::Tensorfold,
         Engine::Llamacpp,
+        Engine::Magnitude,
         Engine::Custom,
     ];
 
@@ -44,6 +49,7 @@ impl Engine {
             Engine::Sglang => "sglang",
             Engine::Tensorfold => "tensorfold",
             Engine::Llamacpp => "llamacpp",
+            Engine::Magnitude => "magnitude",
             Engine::Custom => "custom",
         }
     }
@@ -595,6 +601,9 @@ pub fn draft_model_path(engine: Engine, args: &[String]) -> Option<String> {
         // ADR 0029 §8: llama.cpp's draft model is a GGUF file
         // (`--model-draft`), never a draft directory.
         Engine::Llamacpp => return None,
+        // ADR 0061 §4: Magnitude's draft model is a GGUF file rendered by
+        // Keystone from `model.draft` / `engine_config.magnitude.draft_file`.
+        Engine::Magnitude => return None,
         // ADR 0031 §4: Keystone reads nothing from a custom engine's options.
         Engine::Custom => return None,
     };
@@ -610,7 +619,11 @@ pub fn draft_model_path(engine: Engine, args: &[String]) -> Option<String> {
             Engine::Vllm => serde_json::from_str::<serde_json::Value>(&value)
                 .ok()
                 .and_then(|config| config["model"].as_str().map(str::to_owned)),
-            Engine::Sglang | Engine::Tensorfold | Engine::Llamacpp | Engine::Custom => Some(value),
+            Engine::Sglang
+            | Engine::Tensorfold
+            | Engine::Llamacpp
+            | Engine::Magnitude
+            | Engine::Custom => Some(value),
         };
     }
     named.filter(|path| Path::new(path).is_absolute())
@@ -662,6 +675,12 @@ pub fn no_speculation_admitted(engine: Engine, args: &[String]) -> Result<(), St
                         | "--hf-repo-draft"
                 ) || (name == "--spec-type" && value != Some("none"))
             }
+            // ADR 0061 §5, §10: explicit `speculation: off` renders `--method plain`
+            // and refuses conflicting speculative flags.
+            Engine::Magnitude => {
+                matches!(name, "--draft" | "--mtp-proposals" | "--draft-budget")
+                    || (name == "--method" && value != Some("plain"))
+            }
             Engine::Custom => unreachable!(),
         };
         if enables {
@@ -693,6 +712,10 @@ pub const TENSORFOLD_DECLARED_DRAFTER_CONFLICT: &str = "`model.draft` names Tens
 pub const LLAMACPP_DECLARED_DRAFTER_CONFLICT: &str = "`model.draft` names llama.cpp's \
      draft model, so the engine arguments may not also state `--model-draft` or \
      `--spec-draft-model`";
+/// ADR 0061 §10: conflict between `model.draft` and Magnitude's `--draft` or
+/// `--method plain`.
+pub const MAGNITUDE_DECLARED_DRAFTER_CONFLICT: &str = "`model.draft` names Magnitude's \
+     draft model, so the engine arguments may not state `--draft` or `--method plain`";
 
 /// Whether `args` set `option` (abbreviations and the `=` spelling included).
 fn names_option(args: &[String], option: &str) -> Result<bool, ProfileArgError> {
@@ -740,6 +763,16 @@ pub fn declared_draft_admitted(engine: Engine, args: &[String]) -> Result<(), St
                 || names_option(args, "--spec-draft-model").map_err(malformed)?
             {
                 return Err(LLAMACPP_DECLARED_DRAFTER_CONFLICT.into());
+            }
+        }
+        // ADR 0061 §4, §10: Keystone renders `--draft <path>` from `model.draft`.
+        Engine::Magnitude => {
+            for option in parse_options(args).map_err(malformed)? {
+                if option.name == "--draft"
+                    || (option.name == "--method" && option.value.as_deref() == Some("plain"))
+                {
+                    return Err(MAGNITUDE_DECLARED_DRAFTER_CONFLICT.into());
+                }
             }
         }
         // ADR 0031 §4: a custom engine takes no typed engine field.
@@ -847,7 +880,7 @@ pub fn disk_table_cache_bytes(engine: Engine, args: &[String]) -> Option<i64> {
             }
             lazy_on.then_some(LLAMACPP_TABLE_CACHE_BYTES)
         }
-        Engine::Vllm | Engine::Custom => None,
+        Engine::Vllm | Engine::Magnitude | Engine::Custom => None,
     }
 }
 
@@ -950,7 +983,7 @@ pub fn host_staged_tables(engine: Engine, args: &[String]) -> bool {
             }
             !offload_disabled && !file && (offload_explicit || backend_non_file)
         }
-        Engine::Tensorfold | Engine::Llamacpp | Engine::Custom => false,
+        Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude | Engine::Custom => false,
     }
 }
 
@@ -1379,6 +1412,13 @@ pub fn reserved_options(engine: Engine, sleep_mode: bool) -> Vec<String> {
             .chain(crate::llamacpp::RESERVED_NEVER_RENDERED)
             .flat_map(|row| row.iter().map(|name| (*name).to_owned()))
             .collect(),
+        // ADR 0061 §5: every reserved option of `magnitude-engine`, matched
+        // exactly ([`validate_magnitude_args`]).
+        Engine::Magnitude => crate::magnitude::RESERVED_RENDERED
+            .iter()
+            .chain(crate::magnitude::RESERVED_NEVER_RENDERED)
+            .flat_map(|row| row.iter().map(|name| (*name).to_owned()))
+            .collect(),
         // ADR 0031 §4: Keystone renders none of a custom engine's options.
         Engine::Custom => Vec::new(),
     }
@@ -1390,7 +1430,7 @@ pub fn reserved_families(engine: Engine) -> &'static [&'static str] {
         Engine::Vllm => VLLM_RESERVED_FAMILIES,
         Engine::Sglang => SGLANG_RESERVED_FAMILIES,
         Engine::Tensorfold => TENSORFOLD_RESERVED_FAMILIES,
-        Engine::Llamacpp | Engine::Custom => &[],
+        Engine::Llamacpp | Engine::Magnitude | Engine::Custom => &[],
     }
 }
 
@@ -1402,6 +1442,7 @@ pub fn typed_options(engine: Engine) -> &'static [(&'static str, &'static str)] 
         Engine::Sglang => SGLANG_TYPED_OPTIONS,
         Engine::Tensorfold => TENSORFOLD_TYPED_OPTIONS,
         Engine::Llamacpp => crate::llamacpp::TYPED_OPTIONS,
+        Engine::Magnitude => crate::magnitude::TYPED_FIELDS,
         Engine::Custom => &[],
     }
 }
@@ -1537,6 +1578,18 @@ pub fn sensitivity(engine: Engine, name: &str) -> Option<Sensitivity> {
                     }
                 });
         }
+        // ADR 0061 §5: `magnitude-engine` parses exact long option names only.
+        Engine::Magnitude => {
+            return crate::magnitude::sensitive(name)
+                .map(|(_, kind)| kind)
+                .or_else(|| {
+                    if crate::magnitude::ORDINARY_SHAPED.contains(&name) {
+                        None
+                    } else {
+                        shape(name)
+                    }
+                });
+        }
     };
     for candidate in candidate_names(name) {
         let abbreviation_ok = ORDINARY_EXACT.contains(&candidate.as_str());
@@ -1650,6 +1703,10 @@ pub fn validate_extra_args(
 ) -> Result<(), ProfileArgError> {
     if context.engine == Engine::Llamacpp {
         return validate_llamacpp_args(args, Some(context));
+    }
+    // ADR 0061 §5: exact names, Magnitude tables, no `--name=value`, no prefix rule.
+    if context.engine == Engine::Magnitude {
+        return validate_magnitude_args(args, Some(context));
     }
     // ADR 0039 §4: exact names, the native tables, no prefix rule.
     if context.engine == Engine::Tensorfold && context.line.is_native() {
@@ -1841,6 +1898,83 @@ fn validate_llamacpp_args(
     Ok(())
 }
 
+/// ADR 0061 §5: `magnitude-engine`'s parser takes exact `--name value` pairs
+/// (no abbreviation, no `--name=value`, no short options). Names are checked
+/// against `magnitude.rs`'s exact tables. With `context`, deploy-time checks
+/// (duplicates of host-fixed options, host approval of sensitive options and
+/// approved-path containment for `--numerical-profile`) apply too.
+fn validate_magnitude_args(
+    args: &[String],
+    context: Option<&ExtraArgsContext<'_>>,
+) -> Result<(), ProfileArgError> {
+    use crate::magnitude;
+    if let Some(token) = args
+        .iter()
+        .find(|token| token.starts_with("--") && token.contains('='))
+    {
+        return Err(ProfileArgError::EqualsSpelling(normalize_option_name(
+            token,
+        )));
+    }
+    let mut seen = BTreeSet::new();
+    for option in parse_options(args)? {
+        let name = option.name;
+        if config_file_option(&name) {
+            return Err(ProfileArgError::ConfigFile(name));
+        }
+        if let Some(field) = magnitude::typed_field(&name) {
+            return Err(ProfileArgError::ReservedField {
+                option: name,
+                field: field.to_owned(),
+            });
+        }
+        if magnitude::is_reserved(&name) {
+            return Err(ProfileArgError::Reserved(name));
+        }
+        let key = magnitude::option_key(&name);
+        let Some(context) = context else {
+            if !seen.insert(key) {
+                return Err(ProfileArgError::Duplicate(name));
+            }
+            continue;
+        };
+        let folded = candidate_names(&name).pop().unwrap_or_else(|| name.clone());
+        if !seen.insert(key.clone())
+            || context.host_fixed.contains(&key)
+            || context.host_fixed.contains(&folded)
+        {
+            return Err(ProfileArgError::Duplicate(name));
+        }
+        let Some(kind) = sensitivity(Engine::Magnitude, &name) else {
+            continue;
+        };
+        let spellings = magnitude::sensitive(&name).map_or(&[][..], |(row, _)| row);
+        let approved = context.approved_options.contains(&name)
+            || spellings
+                .iter()
+                .any(|spelling| context.approved_options.contains(*spelling));
+        if !approved {
+            return Err(ProfileArgError::Sensitive(name));
+        }
+        if let Sensitivity::Path { checkpoint_exempt } = kind {
+            let value = option.value.as_deref().unwrap_or_default();
+            let inside = !value.is_empty()
+                && (context
+                    .approved_paths
+                    .iter()
+                    .any(|root| path_within(value, root))
+                    || (checkpoint_exempt
+                        && context
+                            .checkpoint_root
+                            .is_some_and(|root| path_within(value, root))));
+            if !inside {
+                return Err(ProfileArgError::PathNotApproved(name));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Host-fixed profile arguments (ADR 0014 §1). The host operator writes these,
 /// so sensitive options are theirs to pass; reserved names, configuration files
 /// and malformed lists are still refused. SGLang's protected entry takes no
@@ -1874,6 +2008,9 @@ pub fn validate_rendered_args(
 ) -> Result<(), ProfileArgError> {
     if engine == Engine::Llamacpp {
         return validate_llamacpp_args(args, None);
+    }
+    if engine == Engine::Magnitude {
+        return validate_magnitude_args(args, None);
     }
     let mut seen = BTreeSet::new();
     for option in parse_options(args)? {
@@ -2266,6 +2403,7 @@ pub fn flag_table(engine: Engine) -> Vec<FlagRow> {
     for name in reserved_options(engine, false) {
         let typed = match engine {
             Engine::Llamacpp => crate::llamacpp::typed_field(&name),
+            Engine::Magnitude => crate::magnitude::typed_field(&name),
             _ => None,
         };
         let reason = match typed {
@@ -2318,6 +2456,10 @@ pub fn flag_table(engine: Engine) -> Vec<FlagRow> {
             .iter()
             .flat_map(|(names, _)| names.iter().copied())
             .collect(),
+        Engine::Magnitude => crate::magnitude::SENSITIVE
+            .iter()
+            .flat_map(|(names, _)| names.iter().copied())
+            .collect(),
         // ADR 0031 §4: Keystone knows none of a custom engine's options.
         Engine::Custom => Vec::new(),
     };
@@ -2325,7 +2467,7 @@ pub fn flag_table(engine: Engine) -> Vec<FlagRow> {
         Engine::Vllm => VLLM_SHAPED,
         Engine::Sglang => SGLANG_SHAPED,
         Engine::Tensorfold => TENSORFOLD_SHAPED,
-        Engine::Llamacpp => &[],
+        Engine::Llamacpp | Engine::Magnitude => &[],
         Engine::Custom => &[],
     };
     for name in explicit.into_iter().chain(shaped.iter().copied()) {
@@ -2346,6 +2488,7 @@ pub fn flag_table(engine: Engine) -> Vec<FlagRow> {
     }
     let ordinary: &[&str] = match engine {
         Engine::Llamacpp => crate::llamacpp::ORDINARY_SHAPED,
+        Engine::Magnitude => crate::magnitude::ORDINARY_SHAPED,
         _ => ORDINARY_EXACT,
     };
     for name in ordinary {

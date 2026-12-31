@@ -446,6 +446,8 @@ fn every_post_baseline_field_names_its_capability() {
             CACHE_PROFILE_V1,
             // ADR 0059 A3: memory-only ZDR external KV caching under `retention: zero`.
             SHARDIOKV_ZERO_V1,
+            // ADR 0061: Magnitude (`magnitude-engine`) native engine support.
+            MAGNITUDE_ENGINE_V1,
         ]
         .contains(name)
         {
@@ -2152,4 +2154,54 @@ fn cache_profile_v1_and_shardiokv_zero_v1_capability_gating() {
     capable_caps.insert(SHARDIOKV_ZERO_V1.to_owned());
     assert_eq!(cache_profile_refusal(&capable_caps), None);
     assert_eq!(shardiokv_zero_refusal(&capable_caps), None);
+}
+
+// T83 (ADR 0061 §1 / ADR 0017): `magnitude` launches require
+// `magnitude_engine_v1`; while Slice 1 leaves runtime execution unimplemented,
+// `agent_capabilities()` does not advertise it yet.
+#[test]
+fn magnitude_engine_v1_capability_gating() {
+    use keystone_protocol::capabilities::{
+        agent_capabilities, is_gate_refusal, magnitude_engine_refusal, refusal, required,
+        CHECKPOINT_DIGEST, MAGNITUDE_ENGINE_V1,
+    };
+
+    assert_eq!(MAGNITUDE_ENGINE_V1, "magnitude_engine_v1");
+    assert!(is_gate_refusal(
+        "host_capability_missing:magnitude_engine_v1"
+    ));
+    assert!(
+        !agent_capabilities()
+            .iter()
+            .any(|c| c == MAGNITUDE_ENGINE_V1),
+        "Slice 1 must not advertise magnitude_engine_v1 before Slice 3 runtime execution"
+    );
+
+    let MemberAction::LaunchSingle(mut plan) = launch(true, false) else {
+        unreachable!()
+    };
+    plan.deployment_config = serde_json::json!({
+        "engine_config": {
+            "context_length": 32768,
+            "magnitude": { "gguf_file": "model.gguf", "kv_codec": "affine-k8v4" }
+        }
+    })
+    .to_string();
+    let cmd = wire(MemberAction::LaunchSingle(plan), 0);
+    assert!(required(&cmd).contains(&MAGNITUDE_ENGINE_V1));
+
+    let without = BTreeSet::from([CHECKPOINT_DIGEST.to_owned()]);
+    assert_eq!(
+        refusal(false, &without, &cmd).as_deref(),
+        Some("host_capability_missing:magnitude_engine_v1")
+    );
+    assert_eq!(
+        magnitude_engine_refusal(&without).as_deref(),
+        Some("host_capability_missing:magnitude_engine_v1")
+    );
+
+    let mut with = BTreeSet::from([CHECKPOINT_DIGEST.to_owned()]);
+    with.insert(MAGNITUDE_ENGINE_V1.to_owned());
+    assert_eq!(refusal(false, &with, &cmd), None);
+    assert_eq!(magnitude_engine_refusal(&with), None);
 }

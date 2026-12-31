@@ -1262,7 +1262,9 @@ impl EnvEngineProvider {
         // default; an undeclared context is fitted to the KV grant at launch.
         // Explicit engine args are kept as the host's fixed args.
         let args = match engine {
-            Engine::Vllm | Engine::Tensorfold | Engine::Llamacpp => settings.args,
+            Engine::Vllm | Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude => {
+                settings.args
+            }
             // ADR 0031 §1: a role's own installation is never a custom engine.
             Engine::Sglang | Engine::Custom => Vec::new(),
         };
@@ -1621,6 +1623,13 @@ fn probe_fingerprint(executable: &Path, engine: Engine) -> Result<String, Provid
             .to_owned(),
         Engine::Llamacpp => {
             keystone_config::llamacpp::LlamacppBuild::parse_version_output(&printed)
+                .map(|build| build.fingerprint())
+                .unwrap_or_default()
+        }
+        // ADR 0061 §2: packaged `magnitude-engine --version` prints
+        // `magnitude-engine <version>+<commit>`.
+        Engine::Magnitude => {
+            keystone_config::magnitude::MagnitudeBuild::parse_version_output(&printed)
                 .map(|build| build.fingerprint())
                 .unwrap_or_default()
         }

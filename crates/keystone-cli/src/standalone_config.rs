@@ -38,14 +38,17 @@ pub struct DeviceLimits {
     pub parked_limit: i64,
 }
 
-/// ADR 0019: the device reserve absorbs a display server's use — the larger of
-/// 1 GiB and 8 % of the card — and everything above it is managed. Parked
+/// ADR 0019 §2 (amended by ADR 0061 §6): the device reserve absorbs transient
+/// driver or display headroom — the larger of 384 MiB and 5 % of the card —
+/// and everything above it is managed (live NVML availability checks still
+/// subtract memory held by a display server or other processes). Parked
 /// engines leave a CUDA context on the card, bounded at 2 GiB for each engine
 /// that may be parked and at most a quarter of the card.
 pub fn device_limits(memory: &GpuMemory, max_parked: i64) -> DeviceLimits {
+    const MIB: i64 = 1 << 20;
     const GIB: i64 = 1 << 30;
     let total = memory.total_bytes;
-    let free_reserve = (total / 100 * 8).max(GIB);
+    let free_reserve = (total / 100 * 5).max(384 * MIB);
     DeviceLimits {
         managed_limit: total - free_reserve,
         free_reserve,

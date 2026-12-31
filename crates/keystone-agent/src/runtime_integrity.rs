@@ -69,6 +69,9 @@ pub fn required_files(
         // ADR 0029 §2: llama-server imports nothing of Keystone's and is never
         // probed.
         Engine::Llamacpp => &[],
+        // ADR 0061 §2: magnitude-engine imports nothing of Keystone's and is never
+        // probed.
+        Engine::Magnitude => &[],
         // ADR 0031 §4: a custom engine imports nothing of Keystone's.
         Engine::Custom => &[],
     }

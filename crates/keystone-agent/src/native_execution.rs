@@ -2036,6 +2036,9 @@ impl NativeHostExecution {
                     .map_err(|_| SessionError)?,
             ))),
             Engine::Llamacpp => Err(SessionError),
+            // ADR 0061 §14: Magnitude runtime execution lands in Slice 3
+            // (`magnitude_engine_v1` is not advertised until then).
+            Engine::Magnitude => Err(SessionError),
             // ADR 0031 §4: one process per instance; a `topology` is refused
             // at resolution, and a group member is never built.
             Engine::Custom if group.is_none() => Ok(PreparedLaunch::Custom(Box::new(
@@ -2197,6 +2200,8 @@ impl NativeHostExecution {
             Engine::Vllm => Box::new(self.vllm_adapter(effective, plan, Some(keys), served)?),
             Engine::Tensorfold => Box::new(self.tensorfold_adapter(effective, plan, served)?),
             Engine::Llamacpp => Box::new(self.llamacpp_adapter(effective, plan, served)?),
+            // ADR 0061 §14: Magnitude runtime execution lands in Slice 3.
+            Engine::Magnitude => return Err(SessionError),
             Engine::Custom => Box::new(self.custom_adapter(effective, plan, Some(keys), served)?),
         })
     }
@@ -4069,6 +4074,8 @@ impl LocalExecutionPolicy for NativeHostExecution {
             Engine::Tensorfold => Err(JournalError::Unauthorized),
             // ADR 0029 §1, §10: llama.cpp is restart-only and never parks.
             Engine::Llamacpp => Err(JournalError::Unauthorized),
+            // ADR 0061 §1: Magnitude is restart-only and never parks.
+            Engine::Magnitude => Err(JournalError::Unauthorized),
             // ADR 0031 §4: a custom engine is restart-only and never parks.
             Engine::Custom => Err(JournalError::Unauthorized),
         }

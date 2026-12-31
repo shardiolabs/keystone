@@ -1555,6 +1555,7 @@ fn inspect_portable_deployment(
         "vllm" => Some(PolicyEngine::Vllm),
         "sglang" => Some(PolicyEngine::Sglang),
         "llamacpp" => Some(PolicyEngine::Llamacpp),
+        "magnitude" => Some(PolicyEngine::Magnitude),
         "tensorfold" => Some(PolicyEngine::Tensorfold),
         _ => None,
     });

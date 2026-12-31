@@ -395,7 +395,9 @@ fn check_builtin(
     // native line compile nothing at run time and record no toolkit.
     let cuda_home = match resolved.engine {
         // ADR 0031 §1: `--custom` registers through its own path.
-        Engine::Llamacpp | Engine::Custom => None,
+        // ADR 0061 §2: Magnitude bundles its own NVRTC under `runtime/` and
+        // records no host CUDA toolkit.
+        Engine::Llamacpp | Engine::Magnitude | Engine::Custom => None,
         Engine::Tensorfold if native => None,
         Engine::Vllm | Engine::Sglang | Engine::Tensorfold => {
             keystone_config::registration::detect_cuda_home_in(
@@ -412,6 +414,7 @@ fn check_builtin(
         if let Some(family) = match resolved.engine {
             Engine::Tensorfold => Some("TensorFold"),
             Engine::Llamacpp => Some("llama.cpp"),
+            Engine::Magnitude => Some("Magnitude"),
             Engine::Vllm | Engine::Sglang => None,
             Engine::Custom => Some("a custom engine"),
         } {
@@ -722,7 +725,7 @@ fn register(
                 .ok()
                 .flatten()
         }
-        Engine::Tensorfold | Engine::Llamacpp | Engine::Custom => None,
+        Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude | Engine::Custom => None,
     };
     // review decision 2026-09-25: `engine add` before any role has started
     // is the first run. The state root the role will use is created

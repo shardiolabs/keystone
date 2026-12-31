@@ -236,7 +236,7 @@ pub fn engine_supported(engine: Engine, engine_version: &str) -> bool {
     let floor = match engine {
         Engine::Vllm => VLLM_FLOOR,
         Engine::Sglang => SGLANG_FLOOR,
-        Engine::Llamacpp | Engine::Tensorfold | Engine::Custom => return false,
+        Engine::Llamacpp | Engine::Magnitude | Engine::Tensorfold | Engine::Custom => return false,
     };
     EngineVersion::parse(engine_version.trim()).is_some_and(|version| version.at_least(&floor))
 }

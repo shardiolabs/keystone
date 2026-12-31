@@ -87,6 +87,16 @@ pub const LLAMACPP_UNAUTHENTICATED_LOCAL_SURFACES: UnauthenticatedSurfaces =
         access: "inference",
     };
 
+/// ADR 0061 §3: `magnitude-engine` has no engine key; its HTTP surface
+/// (`/v1`, `/health`, `/anthropic`, `/api/v1`) is unauthenticated on loopback
+/// and reached only through Keystone's routed path, which forwards chat alone.
+pub const MAGNITUDE_UNAUTHENTICATED_LOCAL_SURFACES: UnauthenticatedSurfaces =
+    UnauthenticatedSurfaces {
+        surface: &["/v1", "/health", "/anthropic", "/api/v1"],
+        listener: "loopback",
+        access: "inference",
+    };
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExposureState {
@@ -177,6 +187,9 @@ fn classify(
     if engine == Engine::Llamacpp {
         controls.unauthenticated_local_surfaces = Some(LLAMACPP_UNAUTHENTICATED_LOCAL_SURFACES);
     }
+    if engine == Engine::Magnitude {
+        controls.unauthenticated_local_surfaces = Some(MAGNITUDE_UNAUTHENTICATED_LOCAL_SURFACES);
+    }
     if engine != Engine::Vllm {
         return controls;
     }
@@ -205,6 +218,7 @@ pub fn for_effective(effective: &EffectiveDeployment) -> DevelopmentControls {
         LaunchSettings::Sglang(_)
         | LaunchSettings::Tensorfold(_)
         | LaunchSettings::Llamacpp(_)
+        | LaunchSettings::Magnitude(_)
         | LaunchSettings::Custom(_) => None,
     };
     classify(

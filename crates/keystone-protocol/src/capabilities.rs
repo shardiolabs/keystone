@@ -264,6 +264,8 @@ pub const CACHE_PROFILE_V1: &str = keystone_config::cache::CACHE_PROFILE_CAPABIL
 /// ADR 0059 A3 / ADR 0017: bounded-TTL, account-salted, memory-only Shardio KV
 /// external caching under `retention: zero`.
 pub const SHARDIOKV_ZERO_V1: &str = keystone_config::cache::SHARDIOKV_ZERO_CAPABILITY;
+/// ADR 0061 §1 / ADR 0017: Magnitude (`magnitude-engine`) native engine support.
+pub const MAGNITUDE_ENGINE_V1: &str = keystone_config::magnitude::HOST_CAPABILITY;
 
 /// ADR 0018: bounds on the new messages' strings and lists.
 pub const MAX_REQUEST_ID: usize = 64;
@@ -381,17 +383,24 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (SHARDIOKV_V1, Direction::ServerToHost),
     (CACHE_PROFILE_V1, Direction::ServerToHost),
     (SHARDIOKV_ZERO_V1, Direction::ServerToHost),
+    (MAGNITUDE_ENGINE_V1, Direction::ServerToHost),
 ];
 
 /// Whether this build's runtime implements `capability`.
 ///
-/// ADR 0060 / ADR 0059 A3: `cache_profile_v1` and `shardiokv_zero_v1` are
-/// staged in [`CATALOGUE`] ahead of Slice 2 runtime execution so command gating
-/// and `is_gate_refusal` already know them, while agents do not advertise them
-/// and current-version hosts are not flagged as missing them until Slice 2 lands.
+/// ADR 0060 / ADR 0059 A3 and ADR 0061: staged capabilities live in
+/// [`CATALOGUE`] ahead of runtime execution so command gating and
+/// `is_gate_refusal` already know them, while agents do not advertise them and
+/// current-version hosts are not flagged as missing them until runtime support
+/// lands.
 pub fn is_implemented(capability: &str) -> bool {
-    keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED
-        || !matches!(capability, CACHE_PROFILE_V1 | SHARDIOKV_ZERO_V1)
+    match capability {
+        CACHE_PROFILE_V1 | SHARDIOKV_ZERO_V1 => {
+            keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED
+        }
+        MAGNITUDE_ENGINE_V1 => keystone_config::magnitude::RUNTIME_EXECUTION_IMPLEMENTED,
+        _ => true,
+    }
 }
 
 /// What this build's agent declares: every feature it implements.
@@ -608,6 +617,24 @@ fn launch_feature_needs(plan: &pb::SingleLaunchPlan, needs: &mut Vec<&'static st
     if shardiokv_zero_required(&plan.deployment_config) {
         needs.push(SHARDIOKV_ZERO_V1);
     }
+    // ADR 0061 §1 / ADR 0017: `magnitude` deployments require `magnitude_engine_v1`.
+    if magnitude_engine_required(&plan.deployment_config) {
+        needs.push(MAGNITUDE_ENGINE_V1);
+    }
+}
+
+/// ADR 0061 §1 / ADR 0017: true when a deployment JSON targets `magnitude`
+/// (carries `engine_config.magnitude`).
+pub fn magnitude_engine_required(deployment_config: &str) -> bool {
+    if !deployment_config.contains("magnitude") {
+        return false;
+    }
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(deployment_config) else {
+        return false;
+    };
+    document
+        .pointer("/engine_config/magnitude")
+        .is_some_and(|v| !v.is_null())
 }
 
 /// ADR 0059 / ADR 0017: true when a deployment JSON enables Shardio KV
@@ -891,6 +918,13 @@ pub fn videos_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
 /// may be placed. A decisions custom engine needs [`decisions_refusal`] too.
 pub fn custom_engines_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
     (!host_capabilities.contains(CUSTOM_ENGINES)).then(|| missing(CUSTOM_ENGINES))
+}
+
+/// ADR 0061 §1 / ADR 0017: the typed refusal for placing a `magnitude`
+/// deployment on a host that did not declare `magnitude_engine_v1`, or `None`
+/// when it may be placed.
+pub fn magnitude_engine_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
+    (!host_capabilities.contains(MAGNITUDE_ENGINE_V1)).then(|| missing(MAGNITUDE_ENGINE_V1))
 }
 
 /// ADR 0033 §§9, 10, 13: the typed refusal for placing a deployment with

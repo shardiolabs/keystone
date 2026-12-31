@@ -147,6 +147,13 @@ pub(super) fn normalize_profile(
             return Err(invalid("runtime_profiles.env", reason));
         }
     }
+    // ADR 0061 §5: Magnitude reads NVRTC path, telemetry, and runtime settings
+    // from these variables, so a Magnitude profile may not set them.
+    if raw_profile.engine == Engine::Magnitude {
+        if let Some(reason) = crate::magnitude::refused_env(raw_profile.env.keys()) {
+            return Err(invalid("runtime_profiles.env", reason));
+        }
+    }
     // Spec §3: `--trust-remote-code` makes the engine execute Python that arrived
     // with the checkpoint. There are models that need it, but a profile may only
     // pass it where the host has said so in as many words.
@@ -178,6 +185,14 @@ pub(super) fn normalize_profile(
             ConfigErrorCode::UnsupportedCombination,
             "residency",
             "capability_missing: llama.cpp supports restart_only only",
+        ));
+    }
+    // ADR 0061 §1, §2: Magnitude has no deep-park capability in v1.
+    if raw_profile.engine == Engine::Magnitude && residency.parks() {
+        return Err(ConfigError::new(
+            ConfigErrorCode::UnsupportedCombination,
+            "residency",
+            "capability_missing: Magnitude supports restart_only only",
         ));
     }
     // SPEC §9.1 / T21 / ADR 0012: deep park is on unless the host opts out. A

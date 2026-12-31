@@ -443,6 +443,7 @@ impl Entry {
             "sglang" => Engine::Sglang,
             "tensorfold" => Engine::Tensorfold,
             "llamacpp" => Engine::Llamacpp,
+            "magnitude" => Engine::Magnitude,
             "custom" if self.availability == "measured_only" => Engine::Custom,
             _ => return Err(invalid("entry.engine", "unsupported catalog engine")),
         };
@@ -463,6 +464,11 @@ impl Entry {
                     "none" | "mtp" | "draft-model" | "lilicorr"
                 ) || (self.availability == "measured_only" && self.method == "eagle3")
             }
+            // ADR 0061 §10: Magnitude supports native drafting methods.
+            "magnitude" => matches!(
+                self.method.as_str(),
+                "none" | "mtp" | "dflash" | "dspark" | "dflash2" | "lilicorr"
+            ),
             // SPEC §17: native custom observations are evidence, not adapter support.
             "custom" => {
                 self.availability == "measured_only"

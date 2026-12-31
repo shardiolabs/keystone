@@ -72,6 +72,8 @@ pub(crate) fn entry(env: &Path, engine: Engine) -> PathBuf {
         Engine::Tensorfold => env.join("bin/tensorfold"),
         // ADR 0029 §2: `env` is the directory holding the binary.
         Engine::Llamacpp => env.join(EXECUTABLE),
+        // ADR 0061 §2: `env` is the directory holding `magnitude-engine`.
+        Engine::Magnitude => env.join(keystone_config::magnitude::EXECUTABLE),
         // ADR 0031 §1: a custom engine's executable is named, never derived;
         // `env` is it.
         Engine::Custom => env.to_path_buf(),
@@ -575,7 +577,7 @@ pub fn check_version(
     timeout: Duration,
 ) -> Result<ReportedVersion, VersionCheckError> {
     let (executable, args): (PathBuf, &[&str]) = match resolved.engine {
-        Engine::Vllm | Engine::Tensorfold | Engine::Llamacpp => {
+        Engine::Vllm | Engine::Tensorfold | Engine::Llamacpp | Engine::Magnitude => {
             (resolved.executable.clone(), &["--version"])
         }
         Engine::Sglang => (

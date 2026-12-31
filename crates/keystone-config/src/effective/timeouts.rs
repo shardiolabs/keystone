@@ -343,6 +343,18 @@ pub(super) fn resolve_timeouts(
                 .saturating_add(STARTUP_WARMUP_MS)
                 .min(INITIALIZE_CAP_MS),
         },
+        // ADR 0061 §7: cold first-run in-process NVRTC autotuning (~99 s
+        // observed) needs at least a 300 s default initialize floor.
+        Engine::Magnitude => {
+            let floor = (crate::magnitude::DEFAULT_INITIALIZE_FLOOR_SECONDS as i64) * 1_000;
+            let base = match weights {
+                None => derived_initialize_ms(None),
+                Some(_) => derived_initialize_ms(weights)
+                    .saturating_add(STARTUP_WARMUP_MS)
+                    .min(INITIALIZE_CAP_MS),
+            };
+            base.max(floor).min(INITIALIZE_CAP_MS)
+        }
         // ADR 0031 §5: undeclared, a custom engine's start follows ADR 0014
         // A1 alone; a program that starts slower declares `timeouts.initialize`.
         Engine::Custom => derived_initialize_ms(weights),

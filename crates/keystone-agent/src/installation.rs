@@ -79,6 +79,8 @@ pub fn capability_names(engine: Engine) -> &'static [&'static str] {
         Engine::Tensorfold => &["core", "deep_park", "metrics"],
         // ADR 0029 §2: nothing is probed; deep parking is reported missing.
         Engine::Llamacpp => &["deep_park"],
+        // ADR 0061 §2: nothing is probed; deep parking is reported missing.
+        Engine::Magnitude => &["deep_park"],
         // ADR 0031 §1, §4: nothing is ever executed or probed; it cannot park.
         Engine::Custom => &["deep_park"],
     }
@@ -92,6 +94,8 @@ pub fn package_name(engine: Engine) -> Option<&'static str> {
         Engine::Vllm => Some("vllm"),
         Engine::Tensorfold => Some("tensorfold"),
         Engine::Llamacpp => None,
+        // ADR 0061 §2: Magnitude is a bare binary with sibling `runtime/` NVRTC libraries.
+        Engine::Magnitude => None,
         // ADR 0031 §3: a custom engine is measured from its executable and
         // environment, never through a package of its own.
         Engine::Custom => None,
@@ -104,7 +108,7 @@ pub fn package_name(engine: Engine) -> Option<&'static str> {
 fn probed(engine: Engine) -> bool {
     match engine {
         Engine::Sglang | Engine::Vllm | Engine::Tensorfold => true,
-        Engine::Llamacpp | Engine::Custom => false,
+        Engine::Llamacpp | Engine::Magnitude | Engine::Custom => false,
     }
 }
 

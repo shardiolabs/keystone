@@ -1016,6 +1016,9 @@ fn engine_flags_are_parsed_on_start_standalone_and_host() {
             // T42 (ADR 0029 §2).
             "--llamacpp-bin",
             "/opt/llama.cpp/bin/llama-server",
+            // T83 (ADR 0061 §2).
+            "--magnitude-bin",
+            "/opt/magnitude/bin/magnitude-engine",
             "--engine-fingerprint",
             "vllm 0.29.0",
             "--engine-args",
@@ -1055,6 +1058,7 @@ fn engine_flags_are_parsed_on_start_standalone_and_host() {
                 sglang: Some("/opt/sglang/bin/python3".into()),
                 tensorfold: Some("/opt/tensorfold/bin/tensorfold".into()),
                 llamacpp: Some("/opt/llama.cpp/bin/llama-server".into()),
+                magnitude: Some("/opt/magnitude/bin/magnitude-engine".into()),
                 build_fingerprint: Some("vllm 0.29.0".into()),
                 args: Some(vec![
                     "--enforce-eager".into(),
