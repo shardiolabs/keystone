@@ -484,6 +484,41 @@ impl ProfileBindings {
         .map_err(|error| refuse(error.to_string()))
     }
 
+    /// ADR 0061 §§5, 9: the embedded Magnitude plan through the shared builder.
+    fn magnitude_plan(
+        &self,
+        work: &InitializeWork,
+        effective: &keystone_config::effective::EffectiveDeployment,
+    ) -> Result<keystone_adapters::magnitude::PlanInputMagnitude, CoordinatorError> {
+        let refuse = |what: String| {
+            CoordinatorError::Service(format!("cannot build a Magnitude launch plan: {what}"))
+        };
+        let endpoint = crate::port::engine_url(work.endpoint())
+            .ok_or_else(|| refuse(format!("endpoint names no address: {}", work.endpoint())))?;
+        let port = endpoint
+            .port()
+            .ok_or_else(|| refuse("the leased endpoint names no port".into()))?;
+        let dirs = self
+            .engine_cache
+            .as_ref()
+            .ok_or_else(|| refuse("no private engine cache".into()))?
+            .magnitude_dirs(&effective.profile.build_fingerprint)
+            .map_err(|error| refuse(error.to_string()))?;
+        keystone_adapters::magnitude::plan_from_effective(
+            effective,
+            port,
+            crate::engine_logs::standalone_log_path(
+                &self.log_dir,
+                &work.fence().deployment_id,
+                work.incarnation(),
+            )
+            .to_string_lossy()
+            .into_owned(),
+            &dirs,
+        )
+        .map_err(|error| refuse(error.to_string()))
+    }
+
     /// ADR 0031 §2: the embedded custom plan through the shared builder. The
     /// key is left for the resolver, which takes it from the spec.
     fn custom_plan(
@@ -861,11 +896,21 @@ impl ProfileBindings {
                     api: effective.api,
                 })
             }
-            // ADR 0061 §14: Magnitude runtime execution lands in Slice 3
-            // (`magnitude_engine_v1` is not advertised until then).
-            Engine::Magnitude => Err(CoordinatorError::Service(
-                "host_capability_missing:magnitude_engine_v1".into(),
-            )),
+            Engine::Magnitude => {
+                let endpoint = crate::port::engine_url(work.endpoint()).ok_or_else(|| {
+                    CoordinatorError::Service(format!(
+                        "frozen binding endpoint names no address: {}",
+                        work.endpoint()
+                    ))
+                })?;
+                let launch = self.magnitude_plan(work, &self.sized(work)?)?;
+                Ok(AdapterSpec::Magnitude {
+                    endpoint,
+                    fingerprint: profile.build_fingerprint.clone(),
+                    model_id: launch.served_model_name.clone(),
+                    launch: Some(launch),
+                })
+            }
             Engine::Custom => {
                 let endpoint = crate::port::engine_url(work.endpoint()).ok_or_else(|| {
                     CoordinatorError::Service(format!(

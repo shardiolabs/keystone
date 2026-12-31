@@ -284,7 +284,7 @@ pub fn observe_compiler_group(
         let Some(comm) = stat_comm(&raw) else {
             continue;
         };
-        let is_worker = COMPILER_WORKERS.contains(&comm);
+        let is_worker = COMPILER_WORKERS.contains(&comm) || is_magnitude_worker(api.pid, pid, comm);
         let is_driver = BUILD_DRIVERS.contains(&comm);
         if !is_worker && !is_driver {
             continue;
@@ -357,8 +357,22 @@ fn builds_in(
     members.into_iter().any(|(fact, comm)| {
         fact.process_group == api.pid
             && fact.start_ticks >= api.start_ticks
-            && KERNEL_BUILD_TOOLS.contains(&comm.as_str())
+            && (KERNEL_BUILD_TOOLS.contains(&comm.as_str())
+                || is_magnitude_worker(api.pid, fact.pid, &comm))
     })
+}
+
+/// ADR 0061 §10 / ADR 0049 §1: `magnitude-engine` spawns a child process
+/// (`magnitude-engine --worker`, truncated to 15-byte comm `magnitude-engin`)
+/// in its own process group during NVRTC kernel `Prepare`/autotuning.
+fn is_magnitude_worker(api_pid: u32, pid: u32, comm: &str) -> bool {
+    if pid == api_pid || comm != "magnitude-engin" {
+        return false;
+    }
+    let Ok(raw) = read_bounded(&format!("/proc/{pid}/cmdline"), MAX_STAT_BYTES) else {
+        return false;
+    };
+    raw.split('\0').any(|arg| arg == "--worker")
 }
 
 /// The process name in a `/proc/<pid>/stat` line: between the first `(` and

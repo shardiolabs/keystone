@@ -879,6 +879,9 @@ pub enum LaunchSignal {
     /// `tensorfold:` family is read from `/metrics` alone, never folded with
     /// `/health`.
     TensorfoldNative,
+    /// ADR 0061 §10: Magnitude exposes no `/metrics` work gauges in v1, so it
+    /// is never scraped for Prometheus metrics and never mistaken for `Unknown`.
+    Magnitude,
     /// A custom engine, with its manifest's idle signal when it has one.
     Custom(Option<keystone_config::custom::IdleSignal>),
     /// ADR 0031 §6, AGENTS.md (uncertainty must retain accounting): the
@@ -1136,7 +1139,9 @@ impl LoadReporter {
             futures::future::join_all(targets.iter().zip(&signals).map(|(t, s)| async move {
                 match s {
                     LaunchSignal::Builtin | LaunchSignal::TensorfoldNative => self.scrape(t).await,
-                    LaunchSignal::Custom(_) | LaunchSignal::Unknown => None,
+                    LaunchSignal::Magnitude | LaunchSignal::Custom(_) | LaunchSignal::Unknown => {
+                        None
+                    }
                 }
             }))
             .await;
@@ -1200,7 +1205,8 @@ impl LoadReporter {
                         }),
                         // ADR 0031 §6, AGENTS.md: unknown idleness carries no
                         // engine figures, so it never reads quiescent.
-                        LaunchSignal::Unknown => None,
+                        // ADR 0061 §10: Magnitude exposes no `/metrics` gauges.
+                        LaunchSignal::Unknown | LaunchSignal::Magnitude => None,
                         // ADR 0039 §11: the gauges alone, never `/health`.
                         LaunchSignal::TensorfoldNative => {
                             body.as_deref().and_then(parse_tensorfold_native_load)

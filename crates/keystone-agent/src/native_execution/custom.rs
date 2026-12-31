@@ -49,6 +49,13 @@ pub(super) fn engine_access(
             signal: crate::load::LaunchSignal::TensorfoldNative,
             ..EngineAccess::builtin()
         },
+        // ADR 0061 §§4, 10: Magnitude takes no bearer key on loopback and
+        // exposes no `/metrics` work gauges.
+        (Engine::Magnitude, _) => EngineAccess {
+            signal: crate::load::LaunchSignal::Magnitude,
+            keyed: false,
+            ..EngineAccess::builtin()
+        },
         _ => EngineAccess::builtin(),
     }
 }

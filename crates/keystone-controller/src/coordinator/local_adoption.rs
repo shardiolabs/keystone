@@ -132,8 +132,11 @@ pub(super) fn factory(
                         *api_key = Some(recorded(SecretRole::Inference)?);
                     }
                 }
-                // ADR 0023 §3, ADR 0029 §4: TensorFold and llama.cpp hold no key to recover.
-                AdapterSpec::Tensorfold { .. } | AdapterSpec::Llamacpp { .. } => {}
+                // ADR 0023 §3, ADR 0029 §4, ADR 0061 §4: TensorFold, llama.cpp,
+                // and Magnitude hold no key to recover.
+                AdapterSpec::Tensorfold { .. }
+                | AdapterSpec::Llamacpp { .. }
+                | AdapterSpec::Magnitude { .. } => {}
             }
             // ADR 0033 §§3, 7: an adopted launch runs on the server its
             // Initialize started (recorded beside its engine), never a new

@@ -135,6 +135,14 @@ pub enum AdapterSpec {
         /// ADR 0030 §1: the API the deployment serves.
         api: keystone_config::effective::DeploymentApi,
     },
+    /// ADR 0061 §4: magnitude-engine listens on loopback without a key; an
+    /// owned launch carries its plan.
+    Magnitude {
+        endpoint: reqwest::Url,
+        fingerprint: String,
+        model_id: String,
+        launch: Option<crate::magnitude::PlanInputMagnitude>,
+    },
     /// ADR 0031: a custom engine listens on loopback; an owned launch
     /// carries its plan. The key, when the manifest uses `{api_key}` (§7),
     /// is this spec's `api_key`, the one source the plan and every request
@@ -168,6 +176,7 @@ impl AdapterSpec {
             Self::Sglang { .. } => Engine::Sglang,
             Self::Tensorfold { .. } => Engine::Tensorfold,
             Self::Llamacpp { .. } => Engine::Llamacpp,
+            Self::Magnitude { .. } => Engine::Magnitude,
             Self::Custom { .. } => Engine::Custom,
         }
     }
@@ -340,6 +349,22 @@ pub fn resolve(
             let mut adapter =
                 crate::llamacpp::LlamacppAdapter::new(endpoint, fingerprint, model_id)
                     .with_api(api);
+            if let Some(launch) = launch {
+                adapter = adapter.with_launch(launch);
+            }
+            if let Some(tools) = tools {
+                adapter = adapter.with_tools(tools);
+            }
+            Box::new(adapter)
+        }
+        AdapterSpec::Magnitude {
+            endpoint,
+            fingerprint,
+            model_id,
+            launch,
+        } => {
+            let mut adapter =
+                crate::magnitude::MagnitudeAdapter::new(endpoint, fingerprint, model_id);
             if let Some(launch) = launch {
                 adapter = adapter.with_launch(launch);
             }
