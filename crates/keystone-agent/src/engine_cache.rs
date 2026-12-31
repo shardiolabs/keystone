@@ -104,6 +104,37 @@ impl EngineCacheRoot {
         }
         Ok(keystone_adapters::llamacpp::LlamacppDirs { config, cache })
     }
+
+    /// ADR 0061 §5: private `0700` `<root>/magnitude/{home,config,cache}` and
+    /// version-scoped `<root>/magnitude/<fingerprint>/kernels` (passed as
+    /// `--cache-dir` for persistent NVRTC autotune artifacts).
+    pub fn magnitude_dirs(
+        &self,
+        fingerprint: &str,
+    ) -> Result<keystone_adapters::magnitude::MagnitudeDirs, EngineCacheError> {
+        if !component(fingerprint) {
+            return Err(EngineCacheError::Fingerprint);
+        }
+        ensure(&self.dir)?;
+        let engine = self.dir.join("magnitude");
+        ensure(&engine)?;
+        let home = engine.join("home");
+        let config = engine.join("config");
+        let cache = engine.join("cache");
+        for dir in [&home, &config, &cache] {
+            ensure(dir)?;
+        }
+        let versioned = engine.join(fingerprint);
+        ensure(&versioned)?;
+        let kernels = versioned.join("kernels");
+        ensure(&kernels)?;
+        Ok(keystone_adapters::magnitude::MagnitudeDirs {
+            home,
+            config,
+            cache,
+            kernels,
+        })
+    }
 }
 
 /// ADR 0023 §4: whether an earlier start finished a build here. torch's
@@ -328,5 +359,24 @@ mod tests {
             "unknown is not gone"
         );
         assert!(extension.join("lock").exists());
+    }
+
+    #[test]
+    fn magnitude_dirs_are_private_and_version_scoped() {
+        let (_tmp, root) = root();
+        let dirs = root.magnitude_dirs("0.1.0+1691bf50").unwrap();
+        assert!(dirs.home.ends_with("magnitude/home"));
+        assert!(dirs.config.ends_with("magnitude/config"));
+        assert!(dirs.cache.ends_with("magnitude/cache"));
+        assert!(dirs.kernels.ends_with("magnitude/0.1.0+1691bf50/kernels"));
+        for dir in [&dirs.home, &dirs.config, &dirs.cache, &dirs.kernels] {
+            let mode = std::fs::symlink_metadata(dir).unwrap().mode() & 0o7777;
+            assert_eq!(mode, 0o700);
+        }
+        assert_eq!(root.magnitude_dirs("0.1.0+1691bf50").unwrap(), dirs);
+        assert_eq!(
+            root.magnitude_dirs("../escape"),
+            Err(EngineCacheError::Fingerprint)
+        );
     }
 }

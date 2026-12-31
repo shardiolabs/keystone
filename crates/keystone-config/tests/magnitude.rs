@@ -83,7 +83,7 @@ fn magnitude_is_a_named_engine() {
         "host_capability_missing:magnitude_engine_v1"
     );
     // Slice 1 stages the capability without advertising runtime execution yet.
-    const { assert!(!RUNTIME_EXECUTION_IMPLEMENTED) };
+    const { assert!(RUNTIME_EXECUTION_IMPLEMENTED) };
 }
 
 // T83 (ADR 0061 §2): `--version` parsing and build fingerprint round-trip.

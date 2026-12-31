@@ -227,6 +227,42 @@ pub fn llamacpp_launch_settings() -> LaunchSettings {
     })
 }
 
+/// ADR 0061 §4: Magnitude settings: a declared context and explicit memory
+/// request from the deployment's `resources`.
+pub fn magnitude_launch_settings() -> LaunchSettings {
+    LaunchSettings::Magnitude(keystone_domain::launch::MagnitudeLaunchSettings {
+        common: CommonEngineSettings {
+            context_length: Some(32768),
+            ..CommonEngineSettings::default()
+        },
+        memory: MemoryRequest {
+            share: None,
+            request_bytes: 8 << 30,
+            kv_cache_bytes: 2 << 30,
+            margin_bytes: 0,
+            weights_bytes: None,
+            startup_bytes: None,
+            device_total_bytes: None,
+            overhead_bytes: None,
+            startup_graphs_bytes: None,
+            startup_eager_cap_bytes: None,
+            state_slot_bytes: None,
+            state_bytes: None,
+            member: None,
+            disk_tables: None,
+            gguf: None,
+        },
+        gguf_file: None,
+        mmproj_file: None,
+        draft_file: None,
+        kv_codec: Some("affine-k8v4".into()),
+        weight_cap_bytes: None,
+        device_room_bytes: None,
+        extra_args: Vec::new(),
+        provenance: Default::default(),
+    })
+}
+
 /// ADR 0031 §4: custom engine settings: a declared context and a memory
 /// request from the deployment's `resources`.
 pub fn custom_launch_settings() -> LaunchSettings {

@@ -11,10 +11,9 @@
 use crate::engine_policy::Sensitivity;
 
 /// ADR 0061 §1, §14: runtime execution (`crates/keystone-adapters/src/magnitude/`
-/// and host agent launch wiring) lands in Slice 3. While `false`, agents do not
-/// advertise `magnitude_engine_v1` in `Connect.capabilities`, while command
-/// gating and `is_gate_refusal` already recognise the capability.
-pub const RUNTIME_EXECUTION_IMPLEMENTED: bool = false;
+/// and host agent launch wiring) is implemented in Slice 3, so agents advertise
+/// `magnitude_engine_v1` in `Connect.capabilities`.
+pub const RUNTIME_EXECUTION_IMPLEMENTED: bool = true;
 
 /// ADR 0061 §1 / ADR 0017: negotiated capability required on hosts placing a
 /// `magnitude` deployment.

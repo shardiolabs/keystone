@@ -43,6 +43,8 @@ mod vllm;
 mod tensorfold;
 // ADR 0029: llama.cpp's plan and adapter.
 mod llamacpp;
+// ADR 0061: Magnitude's plan and adapter.
+mod magnitude;
 // ADR 0031: custom engines' plan, adapter and loopback check.
 mod custom;
 // ADR 0035 §§5, 6: launches on several GPUs of this host.
@@ -239,6 +241,7 @@ enum PreparedLaunch {
     /// The plan and whether its extensions are already built.
     Tensorfold(Box<(keystone_adapters::tensorfold::PlanInputTensorfold, bool)>),
     Llamacpp(Box<keystone_adapters::llamacpp::PlanInputLlamacpp>),
+    Magnitude(Box<keystone_adapters::magnitude::PlanInputMagnitude>),
     /// ADR 0031: the plan, keyed when the manifest uses `{api_key}`.
     Custom(Box<keystone_adapters::custom::PlanInputCustom>),
 }
@@ -2036,8 +2039,11 @@ impl NativeHostExecution {
                     .map_err(|_| SessionError)?,
             ))),
             Engine::Llamacpp => Err(SessionError),
-            // ADR 0061 §14: Magnitude runtime execution lands in Slice 3
-            // (`magnitude_engine_v1` is not advertised until then).
+            // ADR 0061 §10: one single-model magnitude-engine; single-GPU only in v1.
+            Engine::Magnitude if group.is_none() => Ok(PreparedLaunch::Magnitude(Box::new(
+                self.magnitude_plan(effective, plan)
+                    .map_err(|_| SessionError)?,
+            ))),
             Engine::Magnitude => Err(SessionError),
             // ADR 0031 §4: one process per instance; a `topology` is refused
             // at resolution, and a group member is never built.
@@ -2164,6 +2170,11 @@ impl NativeHostExecution {
                     .with_launch(*input)
                     .with_tools(tools),
             ),
+            PreparedLaunch::Magnitude(input) => Box::new(
+                self.magnitude_adapter(effective, plan, served)?
+                    .with_launch(*input)
+                    .with_tools(tools),
+            ),
             PreparedLaunch::Custom(input) => {
                 // ADR 0031 §7: the plan renders the key the adapter presents.
                 let adapter = self.custom_adapter(effective, plan, keys, served)?;
@@ -2200,8 +2211,7 @@ impl NativeHostExecution {
             Engine::Vllm => Box::new(self.vllm_adapter(effective, plan, Some(keys), served)?),
             Engine::Tensorfold => Box::new(self.tensorfold_adapter(effective, plan, served)?),
             Engine::Llamacpp => Box::new(self.llamacpp_adapter(effective, plan, served)?),
-            // ADR 0061 §14: Magnitude runtime execution lands in Slice 3.
-            Engine::Magnitude => return Err(SessionError),
+            Engine::Magnitude => Box::new(self.magnitude_adapter(effective, plan, served)?),
             Engine::Custom => Box::new(self.custom_adapter(effective, plan, Some(keys), served)?),
         })
     }
@@ -2368,6 +2378,7 @@ impl NativeHostExecution {
                 effective.profile.engine,
                 keystone_config::engine_policy::Engine::Vllm
                     | keystone_config::engine_policy::Engine::Sglang
+                    | keystone_config::engine_policy::Engine::Magnitude
             ) || (effective.profile.engine
                 == keystone_config::engine_policy::Engine::Tensorfold
                 && effective.profile.line.is_python());

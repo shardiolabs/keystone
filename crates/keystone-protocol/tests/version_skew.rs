@@ -2171,10 +2171,10 @@ fn magnitude_engine_v1_capability_gating() {
         "host_capability_missing:magnitude_engine_v1"
     ));
     assert!(
-        !agent_capabilities()
+        agent_capabilities()
             .iter()
             .any(|c| c == MAGNITUDE_ENGINE_V1),
-        "Slice 1 must not advertise magnitude_engine_v1 before Slice 3 runtime execution"
+        "Slice 3 advertises magnitude_engine_v1 once runtime execution is implemented"
     );
 
     let MemberAction::LaunchSingle(mut plan) = launch(true, false) else {

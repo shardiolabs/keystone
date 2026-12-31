@@ -153,6 +153,17 @@ impl BuildWatch {
         api: ProcessIdentity,
         rendered_env: &BTreeMap<String, String>,
     ) -> Self {
+        Self::start_for_launch_with_roots(tools, api, rendered_env, Vec::new())
+    }
+
+    /// ADR 0049 / ADR 0061 §10: as [`Self::start_for_launch`], plus additional
+    /// explicit absolute kernel-cache roots (such as Magnitude's `--cache-dir`).
+    pub fn start_for_launch_with_roots(
+        tools: Arc<dyn OwnedProcessLaunch>,
+        api: ProcessIdentity,
+        rendered_env: &BTreeMap<String, String>,
+        extra_cache_roots: Vec<std::path::PathBuf>,
+    ) -> Self {
         match current_build_phase() {
             Some(config) => {
                 let jobs = rendered_env
@@ -166,7 +177,12 @@ impl BuildWatch {
                         JobsSource::Automatic
                     }
                 });
-                let cache_roots = approved_cache_roots(rendered_env);
+                let mut cache_roots = approved_cache_roots(rendered_env);
+                for root in extra_cache_roots {
+                    if root.is_absolute() && !cache_roots.contains(&root) {
+                        cache_roots.push(root);
+                    }
+                }
                 Self::start_with_policy(
                     BUILD_POLL,
                     tools,
