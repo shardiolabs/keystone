@@ -4,7 +4,8 @@ Rust controller for managing inference-engine deployments on hardware that canno
 keep all model weights resident. The primary audience is home users and prosumers
 running models on GPU machines they own.
 
-Current phase: 0.9.0 is ready for release on `main` (shipping first-class
+Current phase: 0.10.0-dev is under development on `main`. 0.9.0 was the latest
+minor release, cut from `release/0.9` (shipping first-class
 native **Magnitude** (`magnitude-engine`) support ADR 0061 across domain/schema/
 option policy, metadata-only detection, NVRTC pair fingerprinting and drift
 refusal, `native_archive` install, split GGUF / projector / DFlash2 `--draft`
