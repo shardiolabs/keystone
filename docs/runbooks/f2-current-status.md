@@ -1,5 +1,187 @@
 # Current implementation and launch status
 
+## ADR 0061 Slice 4 — Magnitude live discrete-GPU qualification (MG1–MG10), SSE fix, and docs — 2026-12-30
+
+Implements Slice 4 of [ADR 0061](../design/adr/0061-magnitude-engine.md):
+
+- **Live SSE compatibility fix (`crates/keystone-adapters/src/forward.rs`)**:
+  caught during live `MG2` qualification — `magnitude-engine` omits `finish_reason`
+  on intermediate SSE chunks (`#[serde(skip_serializing_if = "Option::is_none")]`)
+  rather than serializing `"finish_reason": null`. Updated `Parser::chunk` to
+  accept `None | Some(Value::Null)` on intermediate deltas while continuing to
+  require an explicit terminal `finish_reason` before `[DONE]`, with a regression
+  unit test (`intermediate_sse_chunks_without_finish_reason_key_are_accepted`).
+- **Typed option table & operator guide (`docs/guide/engine-flags.md`, `crates/keystone-config/src/magnitude.rs`, `crates/keystone-config/tests/engine_flag_table.rs`)**:
+  added the `## Magnitude 0.1.0` option table (matching `engine_flag_table` and
+  `engine_flag_ownership` tests) and aligned `TYPED_FIELDS` with Keystone's
+  `engine_config.<field>` convention.
+
+## Live discrete-GPU qualification (`MG1`–`MG10`)
+
+Executed end-to-end through the compiled `keystone` standalone role against
+patched `magnitude-engine 0.1.0+1691bf50` (built from pinned upstream commit
+`1691bf504ded3b44e77471c876579bf64304a24b`) with bundled CUDA 12.9 NVRTC
+(`libnvrtc.so.12`, `libnvrtc-builtins.so.12.9`), `Muse-Glimmer-1.5-30B-EQ2.gguf`,
+and `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` on an NVIDIA GeForce RTX 4090
+Laptop GPU (`16,376 MiB`, driver `620.70.10`, Linux `7.0.0-48-generic` with
+Landlock enabled):
+
+| Row | Result | Observed live evidence |
+|---|---|---|
+| `MG1` | PASS | `keystone engine detect` discovered `magnitude-engine` via metadata only; `--deep-park enabled` refused `capability_missing`; `engine add --drift refuse` recorded `0.1.0+1691bf50` + combined binary/NVRTC digest (`sha256:fd03dd8f...`); appending 1 byte to `runtime/libnvrtc.so.12` after registration marked the profile `drifted` and refused launch with `installation_drift`. |
+| `MG2` | PASS | Cold first-run NVRTC autotune reached Ready in `263.88 s`, populating `1,151` cache files (`3.1 MiB`) inside `<state>/engines/magnitude/0.1.0+1691bf50/kernels`; warm second start reused the cache and reached Ready in `31.81 s` (`8.3×` faster). |
+| `MG3` | PASS | Through Keystone's router: `reasoning_effort` `high`/`low`/`none` (`"391"`), `tool_calls` (`get_weather({"city":"Lisbon"})`), strict `json_schema` (`{"city":"Lisbon","temp_c":22}`), and 7,686-token long-context needle retrieval (`AURORA-7391-ZETA` in `5.5 s`). |
+| `MG4` | PASS | Multi-tenant `cache_salt` isolation: `tenant-alpha-1` cold TTFT `2.652 s` (`0/2,664` cached) → warm TTFT `0.137 s` (`2,663/2,664` cached, `19.4×` faster); `tenant-beta-2` cold TTFT `2.648 s` (`0/2,664` cached, zero cross-tenant reuse). |
+| `MG5` | PASS | Concurrent streaming continuous batching completed `4/4` at C4 (`64.0 agg tok/s`) and `8/8` at C8 (`78.0 agg tok/s`). |
+| `MG6` | PASS | Amended ADR 0019 §2 discrete reserve (`max(384 MiB, 5%)`) derived `15.2 GiB` `managed_limit` on `16 GiB` (`5%` reserve). All-GPU `EQ2` (`device_room_bytes: 8800MiB`) allocated `7.39 GiB` (`7,933,526,016 B`), fitting inside an 8 GiB card's `7.60 GiB` limit. Forwarding `--weight-cap 4500MiB` on dense `EQ2` failed closed cleanly (`experts cannot stream: the model routes no experts`) with zero leaked GPU memory (`109 MiB` baseline); `--weight-cap` expert streaming applies to MoE models. |
+| `MG7` | PASS | Native DFlash2 speculative decoding (`--draft` + `--method dflash2`) reached **`96.4 tok/s`** single-stream (`59` tokens in `0.612 s`, `11,712 MiB` VRAM, `~2.6×` over non-speculative); `speculation: off` (`--method plain`) booted warm in `34.97 s` and answered `"OK"`. |
+| `MG8` | PASS | `keystone stop deployment` drained and terminated in `0.12 s` with zero leftover `magnitude-engine` / `--worker` processes and GPU memory returned to baseline `109 MiB`. |
+| `MG9` | PASS | Real Linux 7.0 Landlock `engine_isolation: files` booted warm in `31.79 s` and answered `"CONFINED"` with read-only prefix/checkpoint and writable private `--cache-dir`. |
+| `MG10` | PASS | Under `host.retention: zero`, both `RUST_LOG=debug` and `--tuning-trace` were refused at deploy; inference with `cache_salt` echoed the sentinel token and a full byte scan of the state directory found zero leaks (`disk_leaks: []`), returning to `109 MiB` VRAM on stop. |
+
+## Qualification status & remaining boundary
+
+All 10 live rows (`MG1`–`MG10`) passed on discrete CUDA hardware. Per ADR 0061
+§13, promoting `0.1.0+1691bf50` into the verified set additionally requires live
+verification on a unified-memory host; until that run is recorded, Magnitude
+builds remain classified as `custom: true` (runnable with notice).
+
+## ADR 0061 Slice 3 — Magnitude native adapter, runtime wiring, and ADR 0049 observation — 2026-12-30
+
+Implements Slice 3 of [ADR 0061](../design/adr/0061-magnitude-engine.md):
+
+- **Magnitude adapter (`crates/keystone-adapters/src/magnitude/`)**:
+  - Command & closed-environment rendering (`args.rs`): renders `--host 127.0.0.1`,
+    `--port`, repeatable `--model` for single or split GGUF shards, `--served-model`,
+    `--context-tokens`, `--device cuda`, persistent `--cache-dir`, `--telemetry ""`,
+    `--projector` / `--no-projector`, optional `--draft`, `--kv-codec`,
+    `--weight-cap` / `--device-room`, and `--method plain` when `speculation: off`,
+    with a closed environment (`HOME`/`XDG_*` under private `0700` state dirs,
+    `HF_HUB_OFFLINE=1`, `TRANSFORMERS_OFFLINE=1`, `RUST_LOG`, zero `SEISMIC_*` /
+    `MAGNITUDE_*` / `OTEL_*`).
+  - Shared frozen launch builder (`frozen.rs`): resolves GGUF shards, optional
+    projector and draft files, and enforces launch-time symlink confinement for
+    `--numerical-profile` against `approved_paths`.
+  - Bounded loopback HTTP client (`http.rs`): reads `/health`, `/v1/models`, and
+    `/v1/memory` with strict body and timeout bounds.
+  - Restart-only adapter & `Initialize` (`adapter.rs`, `initialize.rs`): verifies
+    `/health` (`ready: true`, `--served-model`, `--context-tokens`, failing closed
+    with `effective_args_mismatch` on drift), runs one bounded chat readiness
+    probe, reports `cache_salt_supported: true`, and delegates drain to Keystone's
+    router gate (no `/metrics` work gauges).
+- **ADR 0049 NVRTC build-phase observation (`crates/keystone-launchers/src/group_observation.rs`, `crates/keystone-adapters/src/kernel_builds.rs`)**:
+  recognizes owned `magnitude-engine --worker` subprocesses during cold NVRTC
+  autotuning and observes writes under `<state>/engines/magnitude/<fingerprint>/kernels`.
+- **Host agent, embedded controller, and Landlock wiring (`crates/keystone-agent/`, `crates/keystone-controller/`, `crates/keystone-adapters/src/resolve.rs`)**:
+  adds `EngineCacheRoot::magnitude_dirs`, `AdapterSpec::Magnitude`,
+  `LaunchSignal::Magnitude` (no `/metrics` scrape, no bearer key on loopback),
+  `NativeHostExecution::magnitude_plan` / `magnitude_adapter`, and enables
+  `RUNTIME_EXECUTION_IMPLEMENTED = true` so hosts advertise `magnitude_engine_v1`.
+
+## Evidence boundary
+
+CPU-only unit and integration tests using an in-process HTTP stub and scripted
+launcher verify rendering, closed environment, readiness, `effective_args_mismatch`,
+`cache_salt` namespacing/enforcement, `/v1/memory`, and restart-only semantics.
+These are **not** GPU qualification; real-binary live GPU qualification
+(`MG1`–`MG10`) lands in Slice 4.
+
+## ADR 0061 Slice 2 — Magnitude registration, NVRTC fingerprinting, and native_archive install — 2026-12-30
+
+Implements Slice 2 of [ADR 0061](../design/adr/0061-magnitude-engine.md):
+
+- **Metadata-only detection (`crates/keystone-agent/src/engines/detect.rs`)**:
+  detects `<prefix>/bin/magnitude-engine` with a sibling `<prefix>/runtime/`
+  containing matched `libnvrtc.so.<major>` and
+  `libnvrtc-builtins.so.<major>.<minor>` regular files under `PATH`,
+  `~/magnitude*/bin`, `/opt/*/bin`, `/usr/local/bin`, and `--path` trees
+  without executing the binary.
+- **Resolution and version probing (`crates/keystone-agent/src/engines/resolve.rs`)**:
+  resolves `<prefix>`, `<prefix>/bin`, or `<prefix>/bin/magnitude-engine`;
+  refuses symlinked binaries and missing/incomplete NVRTC layouts with
+  `engine_unsupported`; probes `magnitude-engine --version` for
+  `magnitude-engine <version>+<short-sha>` and falls back to
+  `unversioned+<digest-prefix>` on unpatched binaries that exit non-zero on
+  `--version`.
+- **Host registration and NVRTC drift fingerprinting (`crates/keystone-agent/src/installation.rs`, `crates/keystone-agent/src/host_admin/engines.rs`)**:
+  refuses `--deep-park enabled` with `capability_missing` and measures both
+  `bin/magnitude-engine` and all `lib*.so*` regular files in `bin/` and
+  `runtime/` so NVRTC changes are surfaced as installation drift.
+- **Prebuilt archive installation (`crates/keystone-config/src/engine_install.rs`, `crates/keystone-agent/src/engine_install/mod.rs`)**:
+  adds `engine: magnitude` restricted to `backend: native_archive` (ADR 0044
+  bounded no-follow archive extraction).
+
+## Evidence boundary
+
+CPU-only unit and integration tests using fake binaries verify detection,
+resolution, version parsing/fallback, NVRTC digest drift, host registration,
+and `native_archive` install preview. These are **not** GPU qualification;
+runtime execution (`magnitude_engine_v1`) remains gated off until Slice 3 and
+live GPU qualification (`MG1`–`MG10`) lands in Slice 4.
+
+## ADR 0061 Slice 1 — Magnitude domain/config/policy plumbing and ADR 0019 §2 discrete reserve floor — 2026-12-30 (branch `feat/magnitude-slice-1-domain-policy-and-reserve`)
+
+Implemented [ADR 0061](../design/adr/0061-magnitude-engine.md) Slice 1 and the
+[ADR 0019](../design/adr/0019-discrete-gpu-and-network-endpoint.md) §2 discrete GPU
+reserve floor amendment (owner decisions 2026-12-30):
+
+- **Discrete GPU reserve floor (ADR 0019 §2 / ADR 0061 §6):** lowered the auto-derived
+  discrete GPU `free_reserve` in `keystone-cli::standalone_config::device_limits` from
+  `max(1 GiB, 8% of total)` to `max(384 MiB, 5% of total)` (`~7.60 GiB` `managed_limit`
+  on 8 GiB cards), keeping live NVML `observed_available` checks and explicit per-GPU
+  `free_reserve` overrides intact.
+- **Magnitude domain, schema, and option/environment policy (ADR 0061 §§1, 4–10):**
+  added `Engine::Magnitude`, `LaunchSettings::Magnitude` (`MagnitudeLaunchSettings`),
+  `crates/keystone-config/src/magnitude.rs`, `engine_config.magnitude` schema validation
+  (`gguf_file`, `mmproj_file`, `draft_file`, `kv_codec`, mutually exclusive
+  `weight_cap_bytes`/`device_room_bytes`), exact-name option tables (`--name=value` and
+  short flags refused, `--numerical-profile` path-confined, `--telemetry`/`--worker`/
+  `--tuning-trace` reserved), closed-environment blocklist (`SEISMIC_NVRTC_DIRECTORY`,
+  `SEISMIC_*`, `MAGNITUDE_*`, `OTEL_*`, and `RUST_LOG` debug/trace refusal under
+  `retention: zero`), `speculation: off` conflict checks, `restart_only` + single-GPU +
+  explicit-`resources` enforcement, 300 s cold-autotune `timeouts.initialize` floor,
+  `engine_honours_cache_salt` wiring, ADR 0049 build-slot acquisition, and effective
+  snapshot round-trip support.
+- **Staged protocol capability (`magnitude_engine_v1`):** registered in
+  `keystone-protocol::capabilities` and placement gating while keeping
+  `RUNTIME_EXECUTION_IMPLEMENTED = false` so agents do not advertise it until Slice 3
+  runtime execution lands.
+
+Added unit and snapshot round-trip tests in `crates/keystone-config/tests/magnitude.rs`,
+discrete reserve tests in `crates/keystone-cli/src/standalone_config/tests.rs`, and
+capability gating tests in `crates/keystone-protocol/tests/version_skew.rs`. CPU,
+SQLite, and Fake-engine tests are not qualification; Slices 2–4 and live qualification
+rows `MG1`–`MG10` remain owed.
+
+## ADR 0061 accepted — Magnitude (`magnitude-engine`) as a first-class native engine — 2026-12-30 (branch `docs/adr-0061-magnitude-engine`)
+
+Accepted [ADR 0061](../design/adr/0061-magnitude-engine.md) (owner decisions
+2026-12-30) to add Magnitude (`magnitude-engine`, Apache-2.0) as a first-class
+`restart_only` native engine in Keystone, targeting Elastic Quants (`EQ1`–`EQ4`),
+continuous batching, native speculative decoding (`dflash2`/`dspark`/`mtp`), and native
+`cache_salt` prefix-cache partitioning. Also amends [ADR 0019](../design/adr/0019-discrete-gpu-and-network-endpoint.md)
+§2 to lower the auto-derived discrete GPU `free_reserve` floor from `max(1 GiB, 8%)` to
+`max(384 MiB, 5%)` so 8 GiB discrete cards expose `~7.60 GiB` `managed_limit` while live
+NVML availability continues to guard workstation headroom. Based on an upstream source
+audit of `magnitudedev/magnitude` commit `1691bf504ded3b44e77471c876579bf64304a24b` and a
+local discrete-GPU exploration of the shared `magnitude-serving` / `magnitude-executor`
+runtime (`0.1.0+src.8aa3c12e`). No runtime code changed in this pull request; Slices
+1–4 and live qualification rows `MG1`–`MG10` remain owed. Pre-ADR exploration and
+documentation checks are not qualification.
+
+## Move `main` to `0.9.0-dev` and sync `0.8.1` release docs — 2026-12-30 (branch `chore/bump-main-0.9.0-dev`)
+
+Post-`v0.8.1` housekeeping on `main`:
+
+- **Development version (`Cargo.toml`, `Cargo.lock`, `web/package.json`, `web/package-lock.json`, `AGENTS.md`):**
+  Moved `main` from `0.8.0` to `0.9.0-dev` so builds from `main` report
+  `"prerelease": true` and remain distinct from `release/0.8` (`v0.8.0` /
+  `v0.8.1`).
+- **Release docs sync (`docs/operations/release-notes-0.8.1.md`, `docs/runbooks/f2-current-status.md`, `docs/guide/index.md`):**
+  Synced the published `0.8.1` release notes, runbook entry, and guide index
+  link from `v0.8.1`, removing the already-released
+  `docs/changes/cache-install-github-wheel.md`.
+
 ## Fix `keystone cache install` for real GitHub Releases redirects and multi-engine `shardiokv` wheels — 2026-12-30 (branch `fix/cache-install-github-wheel`)
 
 Fixes three real-world issues found while running the published `keystone 0.8.0`
