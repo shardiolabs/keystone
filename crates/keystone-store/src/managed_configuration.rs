@@ -489,8 +489,10 @@ impl crate::Store {
         // ADR 0013 §2: the deployment's instance count and placement constraints.
         let instance_spec = keystone_config::instances::parse_instance_spec(&config)
             .map_err(ManagedConfigurationError::Rejected)?;
-        // ADR 0013 §3: resolve against every allowed host, in host order so the
-        // canonical (first resolving) host is deterministic.
+        // ADR 0013 §3 / ADR 0062 §8: resolve against every allowed host, in
+        // host order so canonical selection is deterministic (for non-group
+        // multimodal revisions, preferring the first `chat_multimodal_v1`-capable
+        // resolved host).
         // A host outside the allowed set is not a candidate at all (ADR 0013
         // §2: `placement.hosts` or the `host` shorthand, by id or by name).
         let group = instance_spec.group.as_ref();
@@ -574,29 +576,10 @@ impl crate::Store {
         {
             let mut chosen = None;
             for candidate in &resolved {
-                let enrolled: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM enrolled_hosts WHERE host_id=?1)",
-                    [&candidate.host_id],
-                    |r| r.get(0),
-                )?;
-                let capable = if !enrolled {
-                    keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED
-                } else {
-                    tx.query_row(
-                        "SELECT EXISTS(
-                            SELECT 1 FROM host_versions v
-                            JOIN enrolled_hosts h ON h.host_id=v.host_id
-                            JOIN json_each(v.capabilities_json) c
-                            WHERE v.host_id=?1 AND h.revoked=0 AND c.value=?2
-                        )",
-                        params![
-                            &candidate.host_id,
-                            keystone_config::multimodal::HOST_CAPABILITY
-                        ],
-                        |r| r.get(0),
-                    )?
-                };
-                if capable {
+                if crate::ordinary_lifecycle::host_has_multimodal_capability(
+                    &tx,
+                    &candidate.host_id,
+                )? {
                     chosen = Some(candidate);
                     break;
                 }

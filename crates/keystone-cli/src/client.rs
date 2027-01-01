@@ -454,11 +454,7 @@ impl Management {
             // if wire capability gating refused digest measurement on the target
             // host, let start return the authoritative `host_capability_missing:*`
             // refusal at once instead of waiting out the digest window.
-            let digest_gate_blocked = digest_pending
-                && digest["diagnostic"]
-                    .as_str()
-                    .is_some_and(keystone_protocol::capabilities::is_gate_refusal);
-            if (!digest_pending || digest_gate_blocked) && !source_pending && !stop_pending {
+            if activation_inputs_ready(digest_pending, digest, source_pending, stop_pending) {
                 return Ok(());
             }
             let (deadline, window_ms) = match until {
@@ -991,6 +987,23 @@ fn stopping(deployment: &Value) -> bool {
         || deployment["instances"]
             .as_array()
             .is_some_and(|items| items.iter().any(|i| i["observed_state"] == "stopping"))
+}
+
+/// ADR 0062 §8 / ADR 0017: `start --wait` finishes waiting for activation inputs
+/// once stops and model-source downloads have settled AND either the checkpoint
+/// digest is no longer pending or wire capability gating already recorded a gate
+/// refusal diagnostic (`host_capability_missing:*`, `host_upgrade_required`).
+fn activation_inputs_ready(
+    digest_pending: bool,
+    digest: &Value,
+    source_pending: bool,
+    stop_pending: bool,
+) -> bool {
+    let digest_gate_blocked = digest_pending
+        && digest["diagnostic"]
+            .as_str()
+            .is_some_and(keystone_protocol::capabilities::is_gate_refusal);
+    (!digest_pending || digest_gate_blocked) && !source_pending && !stop_pending
 }
 
 impl Management {
@@ -3171,6 +3184,38 @@ mod installer_route_tests {
             reqwest::StatusCode::NOT_FOUND,
             "/hosts/missing/engine-installs",
             Some(&json!({"error": {"code": "host_not_found"}}))
+        ));
+    }
+
+    // T84 (ADR 0062 §8): gate-refused digest skips the digest wait only after
+    // pending stops and model-source downloads have settled; non-gate diagnostics
+    // continue waiting.
+    #[test]
+    fn activation_inputs_ready_respects_stop_and_source_waits() {
+        let gate_digest = json!({
+            "state": "pending",
+            "provisional": true,
+            "diagnostic": keystone_config::multimodal::HOST_CAPABILITY_MISSING
+        });
+        let transient_digest = json!({
+            "state": "pending",
+            "provisional": true,
+            "diagnostic": "host_unavailable"
+        });
+        assert!(activation_inputs_ready(true, &gate_digest, false, false));
+        assert!(!activation_inputs_ready(true, &gate_digest, true, false));
+        assert!(!activation_inputs_ready(true, &gate_digest, false, true));
+        assert!(!activation_inputs_ready(
+            true,
+            &transient_digest,
+            false,
+            false
+        ));
+        assert!(activation_inputs_ready(
+            false,
+            &transient_digest,
+            false,
+            false
         ));
     }
 }

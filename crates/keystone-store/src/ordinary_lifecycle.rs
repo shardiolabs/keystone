@@ -809,6 +809,34 @@ pub(crate) fn retired_profile(
     ).optional()
 }
 
+/// ADR 0062 §8 / ADR 0017: shared host capability check for `chat_multimodal_v1`.
+/// Non-enrolled (standalone embedded) hosts follow `RUNTIME_EXECUTION_IMPLEMENTED`;
+/// enrolled remote hosts must be non-revoked and advertise `chat_multimodal_v1`
+/// in `host_versions`.
+pub(crate) fn host_has_multimodal_capability(
+    tx: &Transaction<'_>,
+    host: &str,
+) -> rusqlite::Result<bool> {
+    let enrolled: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM enrolled_hosts WHERE host_id=?1)",
+        [host],
+        |r| r.get(0),
+    )?;
+    if !enrolled {
+        return Ok(keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED);
+    }
+    tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM host_versions v
+            JOIN enrolled_hosts h ON h.host_id=v.host_id
+            JOIN json_each(v.capabilities_json) c
+            WHERE v.host_id=?1 AND h.revoked=0 AND c.value=?2
+        )",
+        params![host, keystone_config::multimodal::HOST_CAPABILITY],
+        |r| r.get(0),
+    )
+}
+
 impl crate::Store {
     pub(super) fn check_engine_support(
         tx: &Transaction<'_>,
@@ -825,11 +853,11 @@ impl crate::Store {
     /// declaring `engine_config.multimodal`. Non-multimodal revisions return
     /// immediately (A2). For a group revision, every enrolled member host must
     /// advertise `chat_multimodal_v1`; for an ordinary revision, at least one
-    /// resolved host must be capable (standalone embedded host or an enrolled
-    /// host advertising `chat_multimodal_v1`). Runs before `checkpoint_digests::admit_start`
-    /// so provisional multimodal deployments targeting pre-0.10 hosts fail fast
-    /// with `PlacementRefused` instead of stalling on `checkpoint_digest_pending`
-    /// or evicting victims under `start --evict`.
+    /// resolved host (`outcome='resolved'`) must be capable. Runs before
+    /// `checkpoint_digests::admit_start` so provisional multimodal deployments
+    /// targeting pre-0.10 hosts fail fast with `PlacementRefused` instead of
+    /// stalling on `checkpoint_digest_pending` or evicting victims under
+    /// `start --evict`.
     pub(super) fn check_multimodal_capability(
         tx: &Transaction<'_>,
         deployment: &str,
@@ -839,8 +867,8 @@ impl crate::Store {
             "SELECT EXISTS(
                 SELECT 1 FROM effective_revisions
                 WHERE deployment_id=?1 AND revision=?2
-                  AND json_valid(effective_json)
-                  AND json_type(effective_json,'$.engine_config.common.multimodal')='object'
+                  AND CASE WHEN json_valid(effective_json)
+                      THEN json_type(effective_json,'$.engine_config.common.multimodal') END = 'object'
             )",
             params![deployment, revision],
             |r| r.get(0),
@@ -848,31 +876,11 @@ impl crate::Store {
         if !declared {
             return Ok(());
         }
-        let host_capable = |host: &str| -> rusqlite::Result<bool> {
-            let enrolled: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM enrolled_hosts WHERE host_id=?1)",
-                [host],
-                |r| r.get(0),
-            )?;
-            if !enrolled {
-                return Ok(keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED);
-            }
-            tx.query_row(
-                "SELECT EXISTS(
-                    SELECT 1 FROM host_versions v
-                    JOIN enrolled_hosts h ON h.host_id=v.host_id
-                    JOIN json_each(v.capabilities_json) c
-                    WHERE v.host_id=?1 AND h.revoked=0 AND c.value=?2
-                )",
-                params![host, keystone_config::multimodal::HOST_CAPABILITY],
-                |r| r.get(0),
-            )
-        };
         let code = keystone_config::multimodal::HOST_CAPABILITY_MISSING;
         if let Some(shape) = worker::group_shape(tx, deployment, revision)? {
             let mut missing = Vec::new();
             for host in &shape.hosts {
-                if !host_capable(host)? {
+                if !host_has_multimodal_capability(tx, host)? {
                     missing.push(format!("host {host}: {code}"));
                 }
             }
@@ -887,7 +895,7 @@ impl crate::Store {
         let mut hosts: Vec<String> = tx
             .prepare(
                 "SELECT host_id FROM host_effective_revisions
-                 WHERE deployment_id=?1 AND revision=?2
+                 WHERE deployment_id=?1 AND revision=?2 AND outcome='resolved'
                  ORDER BY host_id",
             )?
             .query_map(params![deployment, revision], |r| r.get(0))?
@@ -912,7 +920,7 @@ impl crate::Store {
             return Ok(());
         }
         for host in &hosts {
-            if host_capable(host)? {
+            if host_has_multimodal_capability(tx, host)? {
                 return Ok(());
             }
         }

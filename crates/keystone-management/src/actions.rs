@@ -1213,6 +1213,8 @@ fn command_failure(error: CoordinatorCommandError) -> ConfigurationFailure {
             LifecycleError::PlacementRefused(reason) => F::InvalidConfigReason {
                 path: if reason.starts_with(keystone_config::lmcache::MISSING_RETENTION) {
                     "retention".into()
+                } else if reason.starts_with(keystone_config::multimodal::HOST_CAPABILITY_MISSING) {
+                    "engine_config.multimodal".into()
                 } else {
                     "lmcache".into()
                 },

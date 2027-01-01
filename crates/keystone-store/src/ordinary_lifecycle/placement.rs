@@ -347,17 +347,6 @@ fn candidate(
             |r| r.get::<_, bool>(0),
         )
     };
-    let declared_multimodal_cap = |capability: &str| -> rusqlite::Result<bool> {
-        if embedded {
-            return Ok(keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED);
-        }
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM host_versions v, json_each(v.capabilities_json) c
-                            WHERE v.host_id=?1 AND c.value=?2)",
-            params![host, capability],
-            |r| r.get::<_, bool>(0),
-        )
-    };
     let (host_lmcache, host_retention) = host_lmcache_settings(tx, host, e)?;
     let gate = {
         use keystone_config::lmcache::{placement_refusal, CAPABILITY, RETENTION_CAPABILITY};
@@ -424,7 +413,7 @@ fn candidate(
     // ADR 0062 §8 / ADR 0017: deployments declaring `engine_config.multimodal`
     // require `chat_multimodal_v1`.
     .or((e.engine_config.common().multimodal.is_some()
-        && !declared_multimodal_cap(keystone_config::multimodal::HOST_CAPABILITY)?)
+        && !super::host_has_multimodal_capability(tx, host)?)
     .then_some((keystone_config::multimodal::HOST_CAPABILITY_MISSING, None)));
     // ADR 0033 §6, ADR 0025 amendment of 2026-10-23: name the same host-KV
     // setting and LMCache pool remedy a start's refusal names.
@@ -476,13 +465,13 @@ pub(super) const PLACEMENT_REFUSALS: [&str; 4] = [
     "checkpoint_digest_pending",
 ];
 
-/// ADR 0059 / ADR 0060 / ADR 0061 / ADR 0062: capability and `retention: zero`
-/// gates. Kept separate from [`PLACEMENT_REFUSALS`] so parked wakes preserve them.
-pub(super) const CACHE_PLACEMENT_REFUSALS: [&str; 7] = [
+/// ADR 0059 / ADR 0060 / ADR 0062: external-cache, multimodal capability, and
+/// `retention: zero` gates. Kept separate from [`PLACEMENT_REFUSALS`] so parked
+/// wakes preserve them.
+pub(super) const CACHE_PLACEMENT_REFUSALS: [&str; 6] = [
     keystone_config::shardiokv::HOST_CAPABILITY_MISSING,
     keystone_config::cache::CACHE_PROFILE_CAPABILITY_MISSING,
     keystone_config::cache::SHARDIOKV_ZERO_CAPABILITY_MISSING,
-    keystone_config::magnitude::HOST_CAPABILITY_MISSING,
     keystone_config::multimodal::HOST_CAPABILITY_MISSING,
     "retention_zero:shardiokv",
     "retention_zero:shardiokv_zdr_unsupported",
