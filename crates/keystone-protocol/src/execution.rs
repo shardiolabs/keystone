@@ -1919,6 +1919,10 @@ pub const POLICY_REFUSALS: &[&str] = &[
     keystone_config::local_source::MISSING_TOKENIZER,
     keystone_config::local_source::MISSING_DRAFT_CONFIG,
     keystone_config::local_source::DRAFT_TOKENIZER_MISMATCH,
+    // ADR 0062 §4: materialized checkpoint fails multimodal verification
+    // (sent only to servers advertising `chat_multimodal_v1`; downgraded to
+    // `unauthorized` otherwise).
+    keystone_config::local_source::CHECKPOINT_NOT_MULTIMODAL,
     // T68: older hosts can still return the saved-profile refusal.
     keystone_config::registration::RETIRED_ENGINE_CODE,
     // ADR 0047: host started with `--hold` refuses fresh effectful commands

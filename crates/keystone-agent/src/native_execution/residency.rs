@@ -702,9 +702,12 @@ impl NativeHostExecution {
             checkpoint_digest: digest.to_owned(),
             ..plan.clone()
         };
-        tokio::task::spawn_blocking(move || host.verify_checkpoint(&effective, &plan).is_ok())
-            .await
-            .unwrap_or(false)
+        tokio::task::spawn_blocking(move || {
+            host.verify_checkpoint(&effective, &plan).is_ok()
+                && keystone_config::local_source::check_multimodal_checkpoint(&effective).is_ok()
+        })
+        .await
+        .unwrap_or(false)
     }
 
     /// ADR 0014 §7 (WE3), owner decision 5: journal this host's own

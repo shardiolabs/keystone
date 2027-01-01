@@ -90,6 +90,7 @@ impl LifecyclePort for StubPort {
             field_types: Vec::new(),
             inputs: Vec::new(),
             video_inputs: Vec::new(),
+            chat_multimodal: None,
         }])
     }
 

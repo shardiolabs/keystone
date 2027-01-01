@@ -448,6 +448,8 @@ fn every_post_baseline_field_names_its_capability() {
             SHARDIOKV_ZERO_V1,
             // ADR 0061: Magnitude (`magnitude-engine`) native engine support.
             MAGNITUDE_ENGINE_V1,
+            // ADR 0062: explicit multimodal input contract for `api: chat`.
+            CHAT_MULTIMODAL_V1,
         ]
         .contains(name)
         {
@@ -623,6 +625,7 @@ fn live_profile_update_is_declared_both_ways() {
             KERNEL_BUILD_PHASE_V1.to_owned(),
             ENGINE_ISOLATION_V1.to_owned(),
             CACHE_PROFILE_V1.to_owned(),
+            CHAT_MULTIMODAL_V1.to_owned(),
         ]
     );
     let before = pb::SessionReady {
@@ -1298,6 +1301,13 @@ fn installation_unsupported_reaches_only_a_server_that_takes_it() {
         for &iso_refusal in keystone_domain::engine_isolation::ENGINE_ISOLATION_RUNTIME_REFUSALS {
             assert!(!server_takes_refusal(&server, iso_refusal), "{server:?}");
         }
+        assert!(
+            !server_takes_refusal(
+                &server,
+                keystone_config::local_source::CHECKPOINT_NOT_MULTIMODAL
+            ),
+            "{server:?}"
+        );
         for reason in POLICY_REFUSALS
             .iter()
             .filter(|reason| **reason != EDITABLE && **reason != FIXED_SHARE_MEMORY_TOTAL_CHANGED)
@@ -1308,6 +1318,7 @@ fn installation_unsupported_reaches_only_a_server_that_takes_it() {
             .filter(|reason| {
                 !keystone_domain::engine_isolation::is_engine_isolation_refusal(reason)
             })
+            .filter(|reason| **reason != keystone_config::local_source::CHECKPOINT_NOT_MULTIMODAL)
         {
             assert!(server_takes_refusal(&server, reason), "{reason}");
         }
@@ -2204,4 +2215,148 @@ fn magnitude_engine_v1_capability_gating() {
     with.insert(MAGNITUDE_ENGINE_V1.to_owned());
     assert_eq!(refusal(false, &with, &cmd), None);
     assert_eq!(magnitude_engine_refusal(&with), None);
+}
+
+// T84 (ADR 0062 §8, §11 / ADR 0017): deployments declaring
+// `engine_config.multimodal` (either `images: true` or `images: false`) require
+// `chat_multimodal_v1`; legacy deployments omitting `multimodal` do not. While
+// Slice 1 leaves runtime execution unimplemented, `agent_capabilities()` does
+// T84 (ADR 0062 §8, §4): `chat_multimodal_v1` is advertised on both agent and
+// server once Slices 1–3 are complete, gates multimodal launches, and
+// negotiates `checkpoint_not_multimodal` on SessionReady.
+#[test]
+fn chat_multimodal_v1_capability_gating() {
+    use keystone_protocol::capabilities::{
+        agent_capabilities, chat_multimodal_refusal, is_gate_refusal, refusal, required,
+        server_capabilities, server_takes_refusal, CHAT_MULTIMODAL_V1, CHECKPOINT_DIGEST,
+    };
+
+    assert_eq!(CHAT_MULTIMODAL_V1, "chat_multimodal_v1");
+    assert!(is_gate_refusal(
+        "host_capability_missing:chat_multimodal_v1"
+    ));
+    assert!(
+        agent_capabilities().iter().any(|c| c == CHAT_MULTIMODAL_V1),
+        "Slices 1-3 complete: agent advertises chat_multimodal_v1"
+    );
+    assert!(
+        server_capabilities()
+            .iter()
+            .any(|c| c == CHAT_MULTIMODAL_V1),
+        "Slices 1-3 complete: server advertises chat_multimodal_v1"
+    );
+    assert!(
+        server_takes_refusal(
+            &[CHAT_MULTIMODAL_V1.to_owned()],
+            keystone_config::local_source::CHECKPOINT_NOT_MULTIMODAL,
+        ),
+        "server advertising chat_multimodal_v1 accepts checkpoint_not_multimodal"
+    );
+    assert!(
+        !server_takes_refusal(
+            &[],
+            keystone_config::local_source::CHECKPOINT_NOT_MULTIMODAL,
+        ),
+        "older server without chat_multimodal_v1 downgrades checkpoint_not_multimodal"
+    );
+
+    // Legacy launch omitting `multimodal` does not require `chat_multimodal_v1`.
+    let MemberAction::LaunchSingle(mut legacy_plan) = launch(true, false) else {
+        unreachable!()
+    };
+    legacy_plan.deployment_config = serde_json::json!({
+        "engine_config": { "context_length": 32768 }
+    })
+    .to_string();
+    let legacy_cmd = wire(MemberAction::LaunchSingle(legacy_plan), 0);
+    assert!(!required(&legacy_cmd).contains(&CHAT_MULTIMODAL_V1));
+
+    // Both `images: true` and `images: false` require `chat_multimodal_v1`.
+    for enabled in [true, false] {
+        let MemberAction::LaunchSingle(mut plan) = launch(true, false) else {
+            unreachable!()
+        };
+        plan.deployment_config = serde_json::json!({
+            "engine_config": {
+                "context_length": 32768,
+                "multimodal": { "images": { "enabled": enabled } }
+            }
+        })
+        .to_string();
+        let cmd = wire(MemberAction::LaunchSingle(plan), 0);
+        assert!(
+            required(&cmd).contains(&CHAT_MULTIMODAL_V1),
+            "enabled={enabled}"
+        );
+
+        let without = BTreeSet::from([CHECKPOINT_DIGEST.to_owned()]);
+        assert_eq!(
+            refusal(false, &without, &cmd).as_deref(),
+            Some("host_capability_missing:chat_multimodal_v1")
+        );
+        assert_eq!(
+            chat_multimodal_refusal(&without).as_deref(),
+            Some("host_capability_missing:chat_multimodal_v1")
+        );
+
+        let mut with = BTreeSet::from([CHECKPOINT_DIGEST.to_owned()]);
+        with.insert(CHAT_MULTIMODAL_V1.to_owned());
+        assert_eq!(refusal(false, &with, &cmd), None);
+        assert_eq!(chat_multimodal_refusal(&with), None);
+
+        // Wire gating also covers DigestCheckpoint (both full and size_only)
+        // and MaterializeSource whenever `deployment_config` declares multimodal.
+        for size_only in [false, true] {
+            let digest_cmd = wire(
+                MemberAction::DigestCheckpoint(DigestCheckpointPlan {
+                    deployment_config: serde_json::json!({
+                        "engine_config": { "multimodal": { "images": { "enabled": enabled } } }
+                    })
+                    .to_string(),
+                    host_policy_fingerprint: "a".repeat(64),
+                    expected_digest: None,
+                    size_only,
+                }),
+                0,
+            );
+            assert!(
+                required(&digest_cmd).contains(&CHAT_MULTIMODAL_V1),
+                "DigestCheckpoint(size_only={size_only}, enabled={enabled}) must require chat_multimodal_v1"
+            );
+        }
+        let mut mat_cmd = cmd.clone();
+        mat_cmd.action = Some(pb::execute_member::Action::MaterializeSource(
+            pb::MaterializeSourceRequest {
+                deployment_config: serde_json::json!({
+                    "engine_config": { "multimodal": { "images": { "enabled": enabled } } }
+                })
+                .to_string(),
+                host_policy_fingerprint: "a".repeat(64),
+            },
+        ));
+        assert!(
+            required(&mat_cmd).contains(&CHAT_MULTIMODAL_V1),
+            "MaterializeSource(enabled={enabled}) must require chat_multimodal_v1"
+        );
+    }
+
+    // Legacy DigestCheckpoint & MaterializeSource omitting multimodal do NOT require chat_multimodal_v1.
+    let legacy_digest = wire(
+        MemberAction::DigestCheckpoint(DigestCheckpointPlan {
+            deployment_config: r#"{"engine_config":{"context_length":32768}}"#.into(),
+            host_policy_fingerprint: "a".repeat(64),
+            expected_digest: None,
+            size_only: true,
+        }),
+        0,
+    );
+    assert!(!required(&legacy_digest).contains(&CHAT_MULTIMODAL_V1));
+    let mut legacy_mat = legacy_digest.clone();
+    legacy_mat.action = Some(pb::execute_member::Action::MaterializeSource(
+        pb::MaterializeSourceRequest {
+            deployment_config: r#"{"engine_config":{"context_length":32768}}"#.into(),
+            host_policy_fingerprint: "a".repeat(64),
+        },
+    ));
+    assert!(!required(&legacy_mat).contains(&CHAT_MULTIMODAL_V1));
 }

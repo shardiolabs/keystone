@@ -282,6 +282,26 @@ pub const TYPED_OPTIONS: &[(&str, &str)] = &[
     ("--shard", "llamacpp.ple_file"),
 ];
 
+/// ADR 0062 §3: llama-server multimodal flags owned conditionally only when
+/// `engine_config.multimodal` is declared (leaving legacy deployments omitting
+/// `multimodal` completely untouched — owner decision A2).
+pub const MULTIMODAL_TYPED_OPTIONS: &[(&str, &str)] = &[
+    ("--no-mmproj", "multimodal.images.enabled"),
+    ("--mmproj-auto", "multimodal.images.enabled"),
+    ("--no-mmproj-auto", "multimodal.images.enabled"),
+    ("--image-min-tokens", "multimodal.images.min_tokens"),
+    ("--image-max-tokens", "multimodal.images.max_tokens"),
+];
+
+/// The typed multimodal field a llama-server flag conflicts with when
+/// `engine_config.multimodal` is declared.
+pub fn multimodal_typed_field(name: &str) -> Option<&'static str> {
+    MULTIMODAL_TYPED_OPTIONS
+        .iter()
+        .find(|(option, _)| *option == name)
+        .map(|(_, field)| *field)
+}
+
 /// ADR 0029 §6, §8 (ADR 0014 §8): options the host approves by name. The
 /// path options' values must lie inside `security.approved_paths`;
 /// `--video-ffmpeg-dir` names programs llama-server runs.

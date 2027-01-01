@@ -113,6 +113,7 @@ fn classify(engine: Engine, line: TensorfoldLine, option: &str) -> (&'static str
         api: keystone_config::effective::DeploymentApi::Chat,
         line,
         sleep_mode: false,
+        multimodal_declared: false,
         approved_options: &none,
         approved_paths: &paths,
         checkpoint_root: None,

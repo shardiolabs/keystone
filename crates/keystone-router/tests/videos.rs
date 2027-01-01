@@ -148,6 +148,7 @@ impl LifecyclePort for MockAuthority {
                 field_types: Vec::new(),
                 inputs: Vec::new(),
                 video_inputs: self.video_inputs.clone(),
+                chat_multimodal: None,
             },
             PublicRoute {
                 id: CHAT_ROUTE.into(),
@@ -155,6 +156,7 @@ impl LifecyclePort for MockAuthority {
                 field_types: Vec::new(),
                 inputs: Vec::new(),
                 video_inputs: Vec::new(),
+                chat_multimodal: None,
             },
         ])
     }
@@ -255,6 +257,8 @@ impl LifecyclePort for MockAuthority {
             cache_salt_supported: false,
             require_cache_salt: false,
             priority_scheduling: false,
+            multimodal: None,
+            zero_retention: false,
         }))
     }
 

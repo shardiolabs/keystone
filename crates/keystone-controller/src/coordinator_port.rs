@@ -405,6 +405,25 @@ impl CoordinatorLifecycle {
             .store()
             .revision_priority_scheduling(deployment, binding.revision)?;
         let require_cache_salt = owner.store().binding_require_cache_salt(&binding.id)?;
+        let multimodal = owner.store().binding_multimodal(&binding.id)?;
+        // ADR 0062 §6 & A2: only opted-in multimodal deployments enforce the
+        // durable-batch zero-retention gate, and policy lookup failures on a
+        // candidate host fail closed for durable image batches (`zero_retention =
+        // true`) without breaking legacy deployments or synchronous/text-only
+        // dispatch on this healthy binding.
+        let zero_retention = if multimodal.is_some() {
+            match (
+                owner.store().binding_is_zero_retention(&binding.id),
+                owner
+                    .store()
+                    .deployment_any_zero_retention(&binding.deployment_id),
+            ) {
+                (Ok(binding_zdr), Ok(deployment_zdr)) => binding_zdr || deployment_zdr,
+                _ => true,
+            }
+        } else {
+            false
+        };
         // ADR 0033 §5: the salt namespace is the launch's own deployment and
         // the revision its binding runs, never the deployment's current one.
         let revision = u64::try_from(binding.revision).map_err(|_| {
@@ -433,6 +452,8 @@ impl CoordinatorLifecycle {
                 cache_salt_supported: lane.as_ref().is_some_and(|lane| lane.cache_salt_supported),
                 require_cache_salt,
                 priority_scheduling,
+                multimodal,
+                zero_retention,
             },
             lane,
         ))
@@ -1112,6 +1133,19 @@ impl LifecyclePort for CoordinatorLifecycle {
     ) -> Result<bool, LifecycleFault> {
         self.commands
             .read(|store| store.deployment_always_requires_cache_salt(deployment))
+    }
+
+    fn deployment_multimodal(
+        &self,
+        deployment: &str,
+    ) -> Result<Option<keystone_domain::launch::MultimodalSettings>, LifecycleFault> {
+        self.commands
+            .read(|store| store.deployment_multimodal(deployment))
+    }
+
+    fn deployment_any_zero_retention(&self, deployment: &str) -> Result<bool, LifecycleFault> {
+        self.commands
+            .read(|store| store.deployment_any_zero_retention(deployment))
     }
 
     fn deployment_request_limit(&self, deployment: &str) -> Result<Option<usize>, LifecycleFault> {

@@ -398,8 +398,24 @@ impl Attempt {
         body: &keystone_adapters::request::InferenceRequest,
         endpoint: crate::endpoint::Endpoint,
     ) -> Result<Self, Refusal> {
+        self.check_request_body_with_batch(body, endpoint, false)
+            .await
+    }
+
+    /// ADR 0062 §6: as [`Self::check_request_body`], distinguishing durable
+    /// `/v1/batches` chat items (`durable_batch == true`) from synchronous
+    /// `/v1/chat/completions` requests.
+    pub(crate) async fn check_request_body_with_batch(
+        self,
+        body: &keystone_adapters::request::InferenceRequest,
+        endpoint: crate::endpoint::Endpoint,
+        durable_batch: bool,
+    ) -> Result<Self, Refusal> {
         use keystone_adapters::traits::InferenceKind;
         let kind = match endpoint {
+            crate::endpoint::Endpoint::ChatCompletions if durable_batch => {
+                InferenceKind::DurableBatchChat
+            }
             crate::endpoint::Endpoint::ChatCompletions => InferenceKind::Chat,
             crate::endpoint::Endpoint::Decisions => InferenceKind::Decision,
             crate::endpoint::Endpoint::Extractions => InferenceKind::Extraction,

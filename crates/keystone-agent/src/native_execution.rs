@@ -1170,6 +1170,14 @@ impl NativeHostExecution {
         if effective.cache.is_some() && !keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED {
             return Err(JournalError::Unauthorized);
         }
+        // ADR 0062 §11: refuse opted-in `engine_config.multimodal` launches
+        // fail-closed until Slice 3's closed content grammar, ingress checks,
+        // and content-free error mapping land.
+        if effective.engine_config.common().multimodal.is_some()
+            && !keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED
+        {
+            return Err(JournalError::Unauthorized);
+        }
         // ADR 0060 §5 / ADR 0059: lay the external cache host-RAM charge over
         // the launch phases so host admission and co-residence reserve the
         // daemon's L1 pool (and slab overhead for generic `cache:`).
@@ -2359,6 +2367,7 @@ impl NativeHostExecution {
                         effective.profile.custom.as_ref(),
                     )
                     .with_api(effective.api)
+                    .with_multimodal(effective.engine_config.common().multimodal.clone())
                     .with_request_abort(request_abort::request_abort_capable(&effective))
                     .with_engine_trace(tracing.is_on()),
                 )
@@ -5494,6 +5503,65 @@ mod tests {
             !executor
                 .checkpoint_unchanged(&legacy, &legacy_plan, "")
                 .await
+        );
+    }
+
+    /// T84 (ADR 0062 §4): remote wake (ordinary restore and LMCache
+    /// restart-restore) rechecks multimodal checkpoint evidence alongside the
+    /// checkpoint digest so an external `--hf-config-path` mutated while parked
+    /// is refused even when the checkpoint directory digest is unchanged.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn remote_wake_rechecks_external_hf_config_multimodal_evidence() {
+        let root = directory();
+        let identity_dir = directory();
+        let ext_cfg = directory();
+        std::fs::write(
+            ext_cfg.path().join("config.json"),
+            r#"{"model_type":"qwen3_vl","vision_config":{}}"#,
+        )
+        .unwrap();
+        let ext_path = ext_cfg.path().to_str().unwrap().to_owned();
+        let ext_for_host = ext_path.clone();
+        let (executor, mut deployment, policy) =
+            checkpoint_fixture_with(root.path(), identity_dir.path(), move |document| {
+                document["runtime_profiles"]["local"]["security"]["approved_options"] =
+                    serde_json::json!(["--hf-config-path"]);
+                document["runtime_profiles"]["local"]["security"]["approved_paths"] =
+                    serde_json::json!([ext_for_host]);
+            });
+        std::fs::write(root.path().join("models/toy/tokenizer.json"), b"{}").unwrap();
+        deployment["engine_config"]["multimodal"] =
+            serde_json::json!({ "images": { "enabled": true, "max_per_prompt": 4 } });
+        deployment["engine_config"]["accept_extra_args"] = serde_json::json!(true);
+        deployment["engine_config"]["extra_args"] =
+            serde_json::json!(["--hf-config-path", ext_path]);
+        let recorded = crate::checkpoint::CheckpointVerifier::in_memory()
+            .measure(&root.path().join("models"), &root.path().join("models/toy"))
+            .unwrap()
+            .manifest
+            .digest;
+        let (launch, plan) = launch_with(&deployment, &policy, &recorded);
+        let effective = executor.resolve_retained(&launch).unwrap();
+        executor.verify_checkpoint(&effective, &plan).unwrap();
+        keystone_config::local_source::check_multimodal_checkpoint(&effective).unwrap();
+        assert!(
+            executor
+                .checkpoint_unchanged(&launch, &plan, &recorded)
+                .await,
+            "valid multimodal external config passes remote wake check"
+        );
+        // Mutate ONLY the external `--hf-config-path` while parked; checkpoint
+        // directory digest stays identical.
+        std::fs::write(
+            ext_cfg.path().join("config.json"),
+            r#"{"architectures":["LlamaForCausalLM"],"model_type":"llama"}"#,
+        )
+        .unwrap();
+        assert!(
+            !executor
+                .checkpoint_unchanged(&launch, &plan, &recorded)
+                .await,
+            "external config stripped of vision_config must fail remote wake even with unchanged digest"
         );
     }
 

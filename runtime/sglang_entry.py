@@ -128,7 +128,7 @@ _OPTIONAL_SETTINGS = _PARSER_SETTINGS + ("max_mamba_cache_size", "group", "draft
                                          "lmcache_config_file", "shardiokv_hicache_config",
                                          "cache_connector_dir",
                                          "is_embedding", "trace_endpoint",
-                                         "priority_scheduling")
+                                         "priority_scheduling", "multimodal")
 # ADR 0028 §10: a member's group object (crates/keystone-adapters/src/sglang/
 # args.rs `public_group`); `gloo_socket_ifname` only when the host resolved one.
 _GROUP_KEYS = ("tp_size", "pp_size", "nnodes", "node_rank", "dist_init_addr", "host_ip")
@@ -262,6 +262,23 @@ def _validate_settings(settings):
         _literal(settings["is_embedding"], True)
     if "priority_scheduling" in settings:
         _literal(settings["priority_scheduling"], True)
+    if "multimodal" in settings:
+        mm = settings["multimodal"]
+        _exact_object(mm, ("images",))
+        imgs = mm["images"]
+        if type(imgs) is not dict:
+            _reject()
+        opt_keys = ("max_per_prompt",) if "max_per_prompt" in imgs else ()
+        _exact_object(imgs, ("enabled",) + opt_keys)
+        _boolean(imgs["enabled"])
+        if imgs["enabled"] is True:
+            if settings["language_model_only"] is not False:
+                _reject()
+            if "max_per_prompt" in imgs:
+                _integer(imgs["max_per_prompt"], 1, 64)
+        else:
+            if settings["language_model_only"] is not True or "max_per_prompt" in imgs:
+                _reject()
     if "lmcache_config_file" in settings:
         config = _text(settings["lmcache_config_file"], 4096)
         # ADR 0033 §2: one private server on one machine; never a group member.

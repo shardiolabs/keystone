@@ -556,6 +556,13 @@ pub(crate) struct ChatHttp {
     request_ids: RequestIdLane,
     /// ADR 0057: whether the target engine was launched with priority scheduling enabled.
     priority_scheduling: bool,
+    /// ADR 0062 §5: frozen multimodal chat contract for opted-in deployments.
+    /// `None` preserves legacy behavior unchanged (A2).
+    multimodal: Option<keystone_domain::launch::MultimodalSettings>,
+    /// ADR 0062 §6: true when this launch's revision or placed host requires
+    /// `retention: zero`, fencing durable `/v1/batches` image items at every
+    /// lease/retry.
+    zero_retention: bool,
 }
 
 /// ADR 0033 §5: the domain separator of [`effective_cache_salt`]. A new
@@ -711,6 +718,8 @@ impl ChatHttp {
             cache_salt,
             request_ids: RequestIdLane::Absent,
             priority_scheduling: false,
+            multimodal: None,
+            zero_retention: false,
             client: client.build().expect("static client configuration"),
         }
     }
@@ -725,6 +734,22 @@ impl ChatHttp {
     /// whose engine was started with priority scheduling enabled.
     pub(crate) fn with_priority_scheduling(mut self, enabled: bool) -> Self {
         self.priority_scheduling = enabled;
+        self
+    }
+
+    /// ADR 0062 §5: bind the frozen multimodal chat contract for this launch.
+    pub(crate) fn with_multimodal(
+        mut self,
+        multimodal: Option<keystone_domain::launch::MultimodalSettings>,
+    ) -> Self {
+        self.multimodal = multimodal;
+        self
+    }
+
+    /// ADR 0062 §6: bind whether this launch or its placed host requires
+    /// `retention: zero` for durable batch fencing.
+    pub(crate) fn with_zero_retention(mut self, zero_retention: bool) -> Self {
+        self.zero_retention = zero_retention;
         self
     }
 
@@ -810,6 +835,10 @@ impl ChatSink for Collecting<'_> {
     /// ADR 0057: and its scheduling priority.
     fn priority(&self) -> crate::traits::RequestPriority {
         self.observer.priority()
+    }
+    /// ADR 0062 §6: preserve durable-batch identity across collected dispatch.
+    fn is_durable_batch(&self) -> bool {
+        self.observer.is_durable_batch()
     }
     async fn send(&mut self, chunk: String) -> Result<(), DeliveryFailed> {
         self.observer.collected(&chunk);
@@ -1103,6 +1132,7 @@ impl ChatHttp {
     /// host ingress only). `trace` goes as the W3C `traceparent` and
     /// `tracestate` headers (ADR 0037 §6: the router decided this lane
     /// carries them).
+    #[allow(clippy::too_many_arguments)]
     async fn post<'a>(
         &self,
         url: &'a reqwest::Url,
@@ -1111,6 +1141,7 @@ impl ChatHttp {
         request_id: Option<&str>,
         trace: Option<&crate::traits::TraceHeaders>,
         unverified: fn() -> AdapterError,
+        redact_error_text: bool,
     ) -> Result<(reqwest::Response, ForwardDiagnostic<'a>), AdapterError> {
         // SPEC §10, ADR 0036 §10: the legacy bound includes encoded rewrites.
         if matches!(self.request_ids, RequestIdLane::LegacyIngress { .. })
@@ -1189,6 +1220,7 @@ impl ChatHttp {
                         | RequestIdLane::IngressWithoutAbort
                         | RequestIdLane::LegacyIngress { .. }
                 ),
+                redact_error_text,
             )
             .await);
         }
@@ -1196,7 +1228,13 @@ impl ChatHttp {
         // error answer is relayed with its message; the request is cancelling
         // rather than uncertain, so the engine's quiescence settles it.
         if engine_error_status(status) {
-            return Err(failed_by_engine(response, unverified, url == &self.embeddings).await);
+            return Err(failed_by_engine(
+                response,
+                unverified,
+                url == &self.embeddings,
+                redact_error_text,
+            )
+            .await);
         }
         Ok((response, diagnostic))
     }
@@ -1262,6 +1300,7 @@ impl ChatHttp {
                 None,
                 trace,
                 decision_uncertain,
+                false,
             )
             .await?;
         if !response.status().is_success() || !content_type_is(&response, "application/json") {
@@ -1323,6 +1362,7 @@ impl ChatHttp {
                 None,
                 None,
                 embedding_uncertain,
+                false,
             )
             .await?;
         if !response.status().is_success() || !content_type_is(&response, "application/json") {
@@ -1456,6 +1496,20 @@ impl ChatHttp {
         // parameter the relay cannot answer faithfully is refused before
         // anything is sent (tools are forwarded: SPEC §10 preserves tool calls).
         validate_chat_request(body)?;
+        // ADR 0062 §5: enforce the frozen launch revision's closed multimodal
+        // chat grammar on every attempt (including retries after revision
+        // replacement) before anything touches the wire.
+        let has_images = match &self.multimodal {
+            Some(policy) => {
+                crate::chat_multimodal::validate_chat_multimodal(body, policy)?.has_images()
+            }
+            None => false,
+        };
+        if has_images && self.zero_retention && sink.is_durable_batch() {
+            return Err(AdapterError::InputUnsupported(
+                "image-bearing batch chat requests are not supported on zero-retention deployments",
+            ));
+        }
         let public = body
             .get("model")
             .and_then(Value::as_str)
@@ -1517,6 +1571,7 @@ impl ChatHttp {
                 header,
                 sink.trace_headers(),
                 uncertain,
+                has_images,
             )
             .await?;
         if !response.status().is_success() || !content_type_is(&response, "text/event-stream") {
@@ -1526,7 +1581,9 @@ impl ChatHttp {
         // ADR 0032 §4: SGLang's graceful abort ends a request it was asked to
         // abort with a final chunk whose finish reason is `abort`; only a
         // request that carries Keystone's ID can have been asked.
-        let mut parser = Parser::new(&self.model, public, request_id.is_some());
+        // ADR 0062 §5: when the opted-in request carries images, upstream SSE
+        // error events are mapped to content-free Keystone messages.
+        let mut parser = Parser::new(&self.model, public, request_id.is_some(), has_images);
         loop {
             let next = match read_idle {
                 Some(idle) => tokio::time::timeout(idle, stream.next())
@@ -1820,6 +1877,7 @@ async fn rejected_by_engine(
     response: reqwest::Response,
     unverified: fn() -> AdapterError,
     ingress: bool,
+    redact_error_text: bool,
 ) -> AdapterError {
     let status = response.status().as_u16();
     let Some(body) = read_answer(response).await else {
@@ -1841,8 +1899,45 @@ async fn rejected_by_engine(
             }
         }
     }
+    // ADR 0062 §5: preserve deterministic multimodal refusals from host ingress.
+    if ingress && status == 400 {
+        if let Some(object) = json_object(&body) {
+            let error = object.get("error").unwrap_or(&Value::Null);
+            match error["code"].as_str() {
+                Some("input_unsupported") => {
+                    return AdapterError::InputUnsupported(
+                        "input is not supported by this deployment",
+                    );
+                }
+                Some("image_source_unsupported") => {
+                    return AdapterError::ImageSourceUnsupported(
+                        "only inline base64 data: URIs for image/png and image/jpeg are supported",
+                    );
+                }
+                Some("image_limit_exceeded") => {
+                    if let Some(max) = error["max_images_per_prompt"]
+                        .as_u64()
+                        .and_then(|m| u32::try_from(m).ok())
+                    {
+                        return AdapterError::ImageLimitExceeded { max };
+                    }
+                    return AdapterError::InputUnsupported(
+                        "request exceeds maximum images per prompt",
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
     match rejection_message(&body) {
-        Some(message) => AdapterError::Rejected { status, message },
+        Some(message) => AdapterError::Rejected {
+            status,
+            message: if redact_error_text {
+                crate::chat_multimodal::CONTENT_FREE_REJECTION_MESSAGE.to_owned()
+            } else {
+                message
+            },
+        },
         None => unverified(),
     }
 }
@@ -1855,6 +1950,7 @@ async fn failed_by_engine(
     response: reqwest::Response,
     unverified: fn() -> AdapterError,
     is_embedding: bool,
+    redact_error_text: bool,
 ) -> AdapterError {
     let status = response.status().as_u16();
     let Some(body) = read_answer(response).await else {
@@ -1869,7 +1965,14 @@ async fn failed_by_engine(
         }
     }
     match engine_error_message(&body) {
-        Some(message) => AdapterError::EngineError { status, message },
+        Some(message) => AdapterError::EngineError {
+            status,
+            message: if redact_error_text {
+                crate::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE.to_owned()
+            } else {
+                message
+            },
+        },
         None => unverified(),
     }
 }
@@ -1969,31 +2072,51 @@ impl crate::traits::ChatForward for EngineForward {
         body: &InferenceRequest,
         kind: crate::traits::InferenceKind,
     ) -> Result<(), AdapterError> {
+        // ADR 0062 §§5–6: enforce the leased launch revision's closed
+        // multimodal chat grammar (and durable-batch zero-retention fence)
+        // before response headers commit.
+        if matches!(
+            kind,
+            crate::traits::InferenceKind::Chat | crate::traits::InferenceKind::DurableBatchChat
+        ) {
+            if let Some(policy) = &self.0.multimodal {
+                let check = crate::chat_multimodal::validate_chat_multimodal(body, policy)?;
+                if check.has_images()
+                    && self.0.zero_retention
+                    && matches!(kind, crate::traits::InferenceKind::DurableBatchChat)
+                {
+                    return Err(AdapterError::InputUnsupported(
+                        "image-bearing batch chat requests are not supported on zero-retention deployments",
+                    ));
+                }
+            }
+        }
         // ADR 0059 A3: under `retention: zero` with an external KV cache,
         // refuse missing/null/empty `cache_salt` before response headers are
         // sent (so streaming chat returns HTTP 400 `cache_salt_required`, not
         // HTTP 200 SSE) on every lane, not only legacy ingress.
-        if matches!(kind, crate::traits::InferenceKind::Chat)
-            && matches!(
-                (
-                    body.get("cache_salt")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty()),
-                    &self.0.cache_salt,
-                ),
-                (
-                    None,
-                    CacheSalt::RequiredNamespaced { .. } | CacheSalt::RequiredUnsupported,
-                )
+        if matches!(
+            kind,
+            crate::traits::InferenceKind::Chat | crate::traits::InferenceKind::DurableBatchChat
+        ) && matches!(
+            (
+                body.get("cache_salt")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+                &self.0.cache_salt,
+            ),
+            (
+                None,
+                CacheSalt::RequiredNamespaced { .. } | CacheSalt::RequiredUnsupported,
             )
-        {
+        ) {
             return Err(AdapterError::CacheSaltRequired);
         }
         if !matches!(self.0.request_ids, RequestIdLane::LegacyIngress { .. }) {
             return Ok(());
         }
         let length = match kind {
-            crate::traits::InferenceKind::Chat => {
+            crate::traits::InferenceKind::Chat | crate::traits::InferenceKind::DurableBatchChat => {
                 let usage = if body.get("stream").and_then(Value::as_bool) == Some(true) {
                     Usage::AsSent
                 } else {
@@ -2119,10 +2242,37 @@ pub fn engine_forwarder_with_priority(
     request_ids: RequestIdLane,
     priority_scheduling: bool,
 ) -> std::sync::Arc<dyn crate::traits::ChatForward> {
+    engine_forwarder_with_multimodal(
+        base,
+        model,
+        key,
+        cache_salt,
+        request_ids,
+        priority_scheduling,
+        None,
+        false,
+    )
+}
+
+/// ADR 0062 §§5–6: build an engine forwarder bound to a launch revision's
+/// frozen multimodal chat contract and live zero-retention policy.
+#[allow(clippy::too_many_arguments)]
+pub fn engine_forwarder_with_multimodal(
+    base: reqwest::Url,
+    model: String,
+    key: Option<String>,
+    cache_salt: CacheSalt,
+    request_ids: RequestIdLane,
+    priority_scheduling: bool,
+    multimodal: Option<keystone_domain::launch::MultimodalSettings>,
+    zero_retention: bool,
+) -> std::sync::Arc<dyn crate::traits::ChatForward> {
     std::sync::Arc::new(EngineForward(
         ChatHttp::new(base, model, key, cache_salt)
             .with_request_ids(request_ids)
-            .with_priority_scheduling(priority_scheduling),
+            .with_priority_scheduling(priority_scheduling)
+            .with_multimodal(multimodal)
+            .with_zero_retention(zero_retention),
     ))
 }
 
@@ -2140,9 +2290,17 @@ struct Parser<'a> {
     /// abort, `entrypoints/openai/serving_chat.py` 0.5.22) finishes the
     /// stream: only on a lane that sent Keystone's request ID.
     abort_finishes: bool,
+    /// ADR 0062 §5: when true, upstream SSE error messages are replaced with
+    /// content-free Keystone messages so media bytes can never leak.
+    redact_error_text: bool,
 }
 impl<'a> Parser<'a> {
-    fn new(backend: &'a str, public: &'a str, abort_finishes: bool) -> Self {
+    fn new(
+        backend: &'a str,
+        public: &'a str,
+        abort_finishes: bool,
+        redact_error_text: bool,
+    ) -> Self {
         Self {
             backend,
             public: Value::String(public.to_owned()),
@@ -2153,6 +2311,7 @@ impl<'a> Parser<'a> {
             id: None,
             finished: false,
             abort_finishes,
+            redact_error_text,
         }
     }
     fn byte(
@@ -2210,24 +2369,53 @@ impl<'a> Parser<'a> {
         // answer, as a 400 body would be; anything later stays uncertain.
         // SPEC §10 (amended 2026-10-17): one with a 5xx code but 503 is its
         // complete error answer, as a 500 body would be.
-        if self.id.is_none() {
-            if let Some(status) = chunk["error"]["code"]
-                .as_u64()
-                .and_then(|code| u16::try_from(code).ok())
-            {
-                if rejection_status(status) {
-                    return Err(match rejection_message(data.as_bytes()) {
-                        Some(message) => AdapterError::Rejected { status, message },
-                        None => uncertain(),
-                    });
-                }
-                if engine_error_status(status) {
-                    return Err(match engine_error_message(data.as_bytes()) {
-                        Some(message) => AdapterError::EngineError { status, message },
-                        None => uncertain(),
-                    });
+        // ADR 0062 §5: reject any chunk carrying an `error` member regardless
+        // of stream position or code representation (numeric, string, or
+        // absent), and when redacting multimodal errors also reject top-level
+        // `detail` / `message` keys so echoed payloads can never survive into
+        // relayed chunks, collected responses, or batch output JSONL.
+        if chunk.get("error").is_some_and(|v| !v.is_null()) {
+            if self.id.is_none() {
+                if let Some(status) = chunk["error"]["code"]
+                    .as_u64()
+                    .and_then(|code| u16::try_from(code).ok())
+                {
+                    if rejection_status(status) {
+                        return Err(match rejection_message(data.as_bytes()) {
+                            Some(message) => AdapterError::Rejected {
+                                status,
+                                message: if self.redact_error_text {
+                                    crate::chat_multimodal::CONTENT_FREE_REJECTION_MESSAGE
+                                        .to_owned()
+                                } else {
+                                    message
+                                },
+                            },
+                            None => uncertain(),
+                        });
+                    }
+                    if engine_error_status(status) {
+                        return Err(match engine_error_message(data.as_bytes()) {
+                            Some(message) => AdapterError::EngineError {
+                                status,
+                                message: if self.redact_error_text {
+                                    crate::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE
+                                        .to_owned()
+                                } else {
+                                    message
+                                },
+                            },
+                            None => uncertain(),
+                        });
+                    }
                 }
             }
+            return Err(uncertain());
+        }
+        if self.redact_error_text
+            && json_contains_forbidden_key(&chunk, &["error", "detail", "message"])
+        {
+            return Err(uncertain());
         }
         if chunk["model"].as_str() != Some(self.backend)
             || chunk["object"] != "chat.completion.chunk"
@@ -2244,6 +2432,15 @@ impl<'a> Parser<'a> {
         }
         self.id = Some(id.into());
         let choices = chunk["choices"].as_array().ok_or_else(uncertain)?;
+        // ADR 0062 §5: reject any error-bearing choice object when redacting
+        // multimodal errors (preserving legacy A2 forwarding when unset).
+        if self.redact_error_text
+            && choices
+                .iter()
+                .any(|choice| choice.get("error").is_some_and(|v| !v.is_null()))
+        {
+            return Err(uncertain());
+        }
         if choices.is_empty() && self.finished && chunk["usage"].is_object() {
             // Final usage event contains no generation delta.
         } else {
@@ -2309,6 +2506,18 @@ impl<'a> Parser<'a> {
             .ok_or_else(uncertain)?;
         on_chunk(relayed);
         Ok(())
+    }
+}
+
+fn json_contains_forbidden_key(value: &Value, keys: &[&str]) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| keys.contains(&k.as_str()) || json_contains_forbidden_key(v, keys)),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| json_contains_forbidden_key(item, keys)),
+        _ => false,
     }
 }
 

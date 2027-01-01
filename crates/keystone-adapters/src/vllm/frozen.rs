@@ -239,6 +239,7 @@ pub fn plan_from_effective(
         enforce_eager: common.cuda_graphs == Some(false.into()),
         language_model_only: common.language_model_only,
         trust_remote_code: common.trust_remote_code,
+        multimodal: common.multimodal.clone(),
         tool_call_parser,
         reasoning_parser,
         enable_auto_tool_choice,

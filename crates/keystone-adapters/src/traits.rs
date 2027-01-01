@@ -339,6 +339,18 @@ pub enum AdapterError {
     /// `retention: zero` with an external KV cache, so every inference request
     /// must supply a non-empty `cache_salt` before anything is sent.
     CacheSaltRequired,
+    /// ADR 0062 §5 (`input_unsupported`): the chat request carries a modality,
+    /// content shape, or field outside the deployment's frozen multimodal policy.
+    InputUnsupported(&'static str),
+    /// ADR 0062 §5, Q2 (`image_source_unsupported`): an image input uses a
+    /// non-`data:` URL or unsupported source scheme.
+    ImageSourceUnsupported(&'static str),
+    /// ADR 0062 §5 (`image_limit_exceeded`): the chat request exceeds the
+    /// deployment's configured `multimodal.images.max_per_prompt`.
+    ImageLimitExceeded { max: u32 },
+    /// ADR 0062 §5 (`invalid_request`): malformed inline image data URI,
+    /// base64 payload, header, or image byte/dimension/pixel bound violation.
+    InvalidMultimodalRequest(&'static str),
 }
 
 /// Spec §3: an adapter error is quoted into failure reasons that reach a journal,
@@ -376,6 +388,12 @@ impl std::fmt::Display for AdapterError {
             AdapterError::CacheSaltRequired => f.write_str(
                 "this deployment runs under retention: zero with an external KV cache and requires a non-empty cache_salt",
             ),
+            AdapterError::InputUnsupported(msg)
+            | AdapterError::ImageSourceUnsupported(msg)
+            | AdapterError::InvalidMultimodalRequest(msg) => f.write_str(msg),
+            AdapterError::ImageLimitExceeded { max } => {
+                write!(f, "request exceeds maximum of {max} images per prompt")
+            }
         }
     }
 }
@@ -688,6 +706,13 @@ pub trait ChatSink: Send {
     fn priority(&self) -> RequestPriority {
         RequestPriority::Interactive
     }
+    /// ADR 0062 §6: true ONLY for durable `/v1/batches` chat item dispatches
+    /// (never synchronous `/v1/chat/completions`, even with
+    /// `X-Keystone-Priority: batch`), so per-lease zero-retention batch fencing
+    /// stays strictly scoped to durable batches.
+    fn is_durable_batch(&self) -> bool {
+        false
+    }
 }
 
 /// ADR 0036 §4: where a streamed embeddings answer goes, a backpressure-aware
@@ -721,6 +746,9 @@ pub struct EmbeddingAnswered {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InferenceKind {
     Chat,
+    /// ADR 0062 §6: durable `/v1/batches` chat item (distinct from synchronous
+    /// `Chat` with `X-Keystone-Priority: batch`).
+    DurableBatchChat,
     Decision,
     Extraction,
     Embedding,

@@ -48,6 +48,8 @@ pub mod instances;
 pub mod llamacpp;
 // ADR 0061: Magnitude's standalone `magnitude-engine` constants and option tables.
 pub mod magnitude;
+// ADR 0062: explicit multimodal input contract for `api: chat` deployments.
+pub mod multimodal;
 // SPEC §13.3 / T67: what a local model directory must hold for vLLM and SGLang.
 pub mod local_source;
 // ADR 0033: LMCache, a private KV cache server per deployment instance.

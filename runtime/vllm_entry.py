@@ -158,6 +158,10 @@ TP_EXPECTED = "KEYSTONE_TP_EXPECTED"
 TP_DESTS = ("tensor_parallel_size", "pipeline_parallel_size", "data_parallel_size",
             "distributed_executor_backend")
 _TP_CODES = frozenset("tp_drift:" + field for field in (*TP_DESTS, "devices"))
+# ADR 0062 §3: explicit `engine_config.multimodal` policy checked independently
+# against both the baseline (typed + host-fixed) and final (plus extras) parses.
+MULTIMODAL_EXPECTED = "KEYSTONE_MULTIMODAL_EXPECTED"
+MULTIMODAL_CONDITIONAL_TYPED = ("limit_mm_per_prompt",)
 
 
 class LaunchError(Exception):
@@ -355,7 +359,7 @@ def same_resolution(name, before, after):
     return want == have
 
 
-def check_extra(base, actual, approvals, checkpoint):
+def check_extra(base, actual, approvals, checkpoint, multimodal_declared=False):
     """ADR 0014 §2, §8: what the extras changed, as vLLM resolved it.
 
     The destinations whose value differs between the typed-and-fixed parse and
@@ -371,13 +375,83 @@ def check_extra(base, actual, approvals, checkpoint):
             supplied[name] = value
     if any(name in TYPED for name in supplied):
         raise LaunchError("effective_args_mismatch")
+    if multimodal_declared:
+        if any(name in MULTIMODAL_CONDITIONAL_TYPED for name in supplied):
+            raise LaunchError("effective_args_mismatch")
+        for opt in ("mm_processor_kwargs", "enable_mm_embeds"):
+            if opt in supplied and opt not in approvals.options:
+                raise LaunchError("sensitive_option_refused")
     try:
         policy.check("vllm", supplied, approvals, checkpoint)
     except policy.Refused:
         raise LaunchError("sensitive_option_refused") from None
 
 
-def resolve(argv, parser, approvals=None):
+def _multimodal_expected():
+    raw = os.environ.pop(MULTIMODAL_EXPECTED, None)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except Exception:
+        raise LaunchError("invalid_launch_arguments") from None
+    if (type(data) is not dict
+            or type(data.get("images_enabled")) is not bool
+            or type(data.get("language_model_only")) is not bool):
+        raise LaunchError("invalid_launch_arguments")
+    if data["images_enabled"] is True:
+        limit = data.get("limit_mm_per_prompt")
+        if (type(limit) is not dict
+                or not all(type(k) is str and type(v) is int for k, v in limit.items())):
+            raise LaunchError("invalid_launch_arguments")
+    elif "limit_mm_per_prompt" in data:
+        raise LaunchError("invalid_launch_arguments")
+    return data
+
+
+def _normalize_mm_limit(value):
+    if type(value) is dict:
+        return value
+    if type(value) is str:
+        try:
+            parsed = json.loads(value)
+        except Exception:
+            return None
+        return parsed if type(parsed) is dict else None
+    return None
+
+
+def check_multimodal(expected, namespace, defined, approvals=None):
+    """ADR 0062 §3: independently verify a parsed namespace (both baseline and
+    final) matches the protected `KEYSTONE_MULTIMODAL_EXPECTED` policy and
+    conditional processor/embedding approval requirements."""
+    approved = approvals.options if approvals is not None else frozenset()
+    if "language_model_only" in defined:
+        have_lmo = getattr(namespace, "language_model_only", None)
+        if type(have_lmo) is not bool or have_lmo != expected["language_model_only"]:
+            raise LaunchError("effective_args_mismatch")
+    if expected["images_enabled"] is True:
+        if "limit_mm_per_prompt" in defined:
+            have_limit = _normalize_mm_limit(getattr(namespace, "limit_mm_per_prompt", None))
+            if have_limit != expected["limit_mm_per_prompt"]:
+                raise LaunchError("effective_args_mismatch")
+        if "mm_processor_kwargs" in defined:
+            kwargs_val = getattr(namespace, "mm_processor_kwargs", None)
+            if kwargs_val not in (None, {}, "") and "mm_processor_kwargs" not in approved:
+                raise LaunchError("sensitive_option_refused")
+        if "enable_mm_embeds" in defined:
+            if getattr(namespace, "enable_mm_embeds", False) and "enable_mm_embeds" not in approved:
+                raise LaunchError("sensitive_option_refused")
+    else:
+        if "mm_processor_kwargs" in defined:
+            kwargs_val = getattr(namespace, "mm_processor_kwargs", None)
+            if kwargs_val not in (None, {}, ""):
+                raise LaunchError("effective_args_mismatch")
+        if "enable_mm_embeds" in defined and getattr(namespace, "enable_mm_embeds", False):
+            raise LaunchError("effective_args_mismatch")
+
+
+def resolve(argv, parser, approvals=None, multimodal_expected=None):
     """Parse with the installed parser and return the checked namespace."""
     policy = _policy()
     if approvals is None:
@@ -397,7 +471,11 @@ def resolve(argv, parser, approvals=None):
     actual = _parse(parser, effective_reserved + fixed + extra)
     check_reserved(expected, base, defined)
     check_reserved(expected, actual, defined)
-    check_extra(base, actual, approvals, argv[1])
+    check_extra(base, actual, approvals, argv[1],
+                multimodal_declared=multimodal_expected is not None)
+    if multimodal_expected is not None:
+        check_multimodal(multimodal_expected, base, defined, approvals)
+        check_multimodal(multimodal_expected, actual, defined, approvals)
     # ADR 0060 §3 / ADR 0033 §4: when Keystone rendered `--kv-transfer-config`
     # in the reserved block, neither `fixed` nor an approved `extra` may alter
     # its resolved value (preserving `sensitive_option_refused` above for
@@ -754,6 +832,7 @@ def main(argv=None, runtime=None, stderr=None):
         except policy.Refused:
             raise LaunchError("invalid_extra_approvals") from None
         cache_connector_dir = _pop_cache_connector_dir()
+        expected_multimodal = _multimodal_expected()
         # ADR 0012 / T21: no plugin loads; a foreign one refuses the launch.
         os.environ["VLLM_PLUGINS"] = ""
         # ADR 0018 amendment A11 / SPEC §9.1 (vLLM 0.36.0): keep the protected
@@ -790,7 +869,7 @@ def main(argv=None, runtime=None, stderr=None):
         runtime = InstalledVllm() if runtime is None else runtime
         runtime.env_setup()
         parser = runtime.parser()
-        args = resolve(argv, parser, approvals)
+        args = resolve(argv, parser, approvals, multimodal_expected=expected_multimodal)
         if cache_connector_dir is not None:
             _attach_cache_connector(cache_connector_dir, args, reserved)
         try:

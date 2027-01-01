@@ -1052,6 +1052,10 @@ fn adapter_code(err: &AdapterError) -> String {
         AdapterError::EngineError { status, .. } => format!("engine_error:{status}"),
         AdapterError::CacheSaltUnsupported => "cache_salt_unsupported".to_string(),
         AdapterError::CacheSaltRequired => "cache_salt_required".to_string(),
+        AdapterError::InputUnsupported(_) => "input_unsupported".to_string(),
+        AdapterError::ImageSourceUnsupported(_) => "image_source_unsupported".to_string(),
+        AdapterError::ImageLimitExceeded { .. } => "image_limit_exceeded".to_string(),
+        AdapterError::InvalidMultimodalRequest(_) => "invalid_request".to_string(),
     }
 }
 

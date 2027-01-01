@@ -2162,3 +2162,474 @@ async fn concurrent_large_bodies_share_one_host_budget_and_survive_a_shrink() {
     task.abort();
     native_task.abort();
 }
+
+// T84 (ADR 0062 §5, MM8): host ingress enforces the launch's frozen multimodal
+// chat policy before forwarding, and maps echoing upstream HTTP 400/500 bodies
+// AND HTTP 200 SSE error events to content-free responses on image-bearing
+// requests without leaking sentinel bytes.
+#[tokio::test]
+async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
+    use keystone_domain::launch::{ImageInputSettings, MultimodalSettings};
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    // Mode:
+    // 0=HTTP 400 echo, 1=HTTP 500 echo, 2=HTTP 200 SSE error echo,
+    // 3=HTTP 200 SSE ok, 4=HTTP 200 SSE `event: error` plain text echo,
+    // 5=HTTP 200 SSE `{"message": echo}` without top-level `error`,
+    // 6=HTTP 200 SSE invalid UTF-8 + CR-only `\r\r` framing,
+    // 7=HTTP 200 `application/json` error envelope echo,
+    // 8=HTTP 200 SSE many valid chunks totaling >64 KiB in a single write
+    let mode = Arc::new(AtomicU8::new(0));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mode_srv = mode.clone();
+    let hits_srv = hits.clone();
+    let native = Router::new().route(
+        "/v1/chat/completions",
+        post(move |raw: String| {
+            let m = mode_srv.load(Ordering::SeqCst);
+            hits_srv.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match m {
+                    0 => (
+                        StatusCode::BAD_REQUEST,
+                        [("content-type", "application/json")],
+                        Body::from(
+                            serde_json::json!({"error":{"message": format!("bad img: {raw}")}})
+                                .to_string(),
+                        ),
+                    ),
+                    1 => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [("content-type", "application/json")],
+                        Body::from(
+                            serde_json::json!({"error":{"message": format!("boom img: {raw}")}})
+                                .to_string(),
+                        ),
+                    ),
+                    2 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(format!(
+                            "data: {}\n\n",
+                            serde_json::json!({"error":{"code": 400, "message": format!("sse echo: {raw}")}})
+                        )),
+                    ),
+                    3 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"vlm\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+                    ),
+                    4 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(format!("event: error\r\ndata: plain echo {raw}\r\n\n")),
+                    ),
+                    5 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(format!(
+                            "data: {}\r\r",
+                            serde_json::json!({"message": format!("no-error-key echo: {raw}")})
+                        )),
+                    ),
+                    6 => {
+                        let mut bad = b"data: ".to_vec();
+                        bad.extend_from_slice(&[0xff, 0xfe]);
+                        bad.extend_from_slice(raw.as_bytes());
+                        bad.extend_from_slice(b"\r\r");
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(bad),
+                        )
+                    }
+                    7 => (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        Body::from(
+                            serde_json::json!({"error":{"message": format!("200-json echo: {raw}")}})
+                                .to_string(),
+                        ),
+                    ),
+                    8 => {
+                        // Pack 40 valid ~2 KiB SSE events (>80 KiB > 64 KiB single event limit)
+                        // into a single response body write to verify per-event bounding.
+                        let pad = "a".repeat(2000);
+                        let mut out = String::new();
+                        for i in 0..40 {
+                            let finish = if i == 39 {
+                                serde_json::json!("stop")
+                            } else {
+                                serde_json::Value::Null
+                            };
+                            let chunk = serde_json::json!({
+                                "id": "c-big",
+                                "object": "chat.completion.chunk",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{"index": 0, "delta": {"content": pad}, "finish_reason": finish}]
+                            });
+                            out.push_str(&format!("data: {chunk}\n\n"));
+                        }
+                        out.push_str("data: [DONE]\n\n");
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(out),
+                        )
+                    }
+                    9 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            serde_json::json!({
+                                "id": "c-nested",
+                                "object": "chat.completion.chunk",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": "ok"},
+                                    "error": {"code": 400, "message": format!("nested-sse echo: {raw}")},
+                                    "finish_reason": "stop"
+                                }]
+                            })
+                        )),
+                    ),
+                    10 => (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        Body::from(
+                            serde_json::json!({
+                                "id": "c-nested-json",
+                                "object": "chat.completion",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": "ok"},
+                                    "error": {"message": format!("nested-json echo: {raw}")}
+                                }]
+                            })
+                            .to_string(),
+                        ),
+                    ),
+                    11 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(
+                            "data: {\"id\":\"c-ml\",\n\
+                             data: \"object\":\"chat.completion.chunk\",\n\
+                             data: \"created\":1,\"model\":\"vlm\",\n\
+                             data: \"choices\":[{\"index\":0,\"delta\":{\"content\":\"multi\"},\"finish_reason\":\"stop\"}]}\n\
+                             \n\
+                             data: [DONE]\n\n",
+                        ),
+                    ),
+                    12 => (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        Body::from(
+                            serde_json::json!({
+                                "id": "c-nested-msg",
+                                "object": "chat.completion",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"message": format!("nested-msg echo: {raw}")}
+                                }]
+                            })
+                            .to_string(),
+                        ),
+                    ),
+                    13 => {
+                        let leaked = serde_json::to_string(&format!("dup-sse echo: {raw}")).unwrap();
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(format!(
+                                "data: {{\"id\":\"c-dup\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"vlm\",\"choices\":[{{\"index\":0,\"error\":{{\"message\":{leaked}}}}}],\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                            )),
+                        )
+                    }
+                    14 => {
+                        let leaked = serde_json::to_string(&format!("dup-json echo: {raw}")).unwrap();
+                        (
+                            StatusCode::OK,
+                            [("content-type", "application/json")],
+                            Body::from(format!(
+                                "{{\"id\":\"c-dup-j\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"vlm\",\"choices\":[{{\"index\":0,\"error\":{{\"message\":{leaked}}}}}],\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"ok\"}}}}]}}"
+                            )),
+                        )
+                    }
+                    15 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            serde_json::json!({
+                                "id": "c-fin-err",
+                                "object": "chat.completion.chunk",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": format!("finish-err-sse echo: {raw}")},
+                                    "finish_reason": "error"
+                                }]
+                            })
+                        )),
+                    ),
+                    _ => (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        Body::from(
+                            serde_json::json!({
+                                "id": "c-fin-err-json",
+                                "object": "chat.completion",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": format!("finish-err-json echo: {raw}")},
+                                    "finish_reason": "error"
+                                }]
+                            })
+                            .to_string(),
+                        ),
+                    ),
+                }
+            }
+        }),
+    );
+    let (native_addr, native_task) = serve(native).await;
+
+    let ingress = Ingress::new().unwrap();
+    let scope_on = IngressScope {
+        deployment_id: "dep-mm-on".into(),
+        ..scope(1)
+    };
+    let scope_off = IngressScope {
+        deployment_id: "dep-mm-off".into(),
+        ..scope(2)
+    };
+    let gate_on = [11u8; 32];
+    let gate_off = [12u8; 32];
+    ingress
+        .register(
+            scope_on.clone(),
+            native_addr,
+            "vlm".into(),
+            gate_on,
+            [21u8; 32],
+        )
+        .unwrap();
+    ingress
+        .bind_handle(
+            &scope_on,
+            "launch-on",
+            EngineAccess::builtin().with_multimodal(Some(MultimodalSettings {
+                images: ImageInputSettings {
+                    enabled: true,
+                    max_per_prompt: Some(2),
+                    min_tokens: None,
+                    max_tokens: None,
+                },
+            })),
+        )
+        .unwrap();
+    ingress.open(&scope_on).unwrap();
+
+    ingress
+        .register(
+            scope_off.clone(),
+            native_addr,
+            "vlm".into(),
+            gate_off,
+            [22u8; 32],
+        )
+        .unwrap();
+    ingress
+        .bind_handle(
+            &scope_off,
+            "launch-off",
+            EngineAccess::builtin().with_multimodal(Some(MultimodalSettings {
+                images: ImageInputSettings {
+                    enabled: false,
+                    max_per_prompt: None,
+                    min_tokens: None,
+                    max_tokens: None,
+                },
+            })),
+        )
+        .unwrap();
+    ingress.open(&scope_off).unwrap();
+
+    let (addr, ingress_task) = serve(ingress.router()).await;
+
+    // Build a valid 64x64 PNG with a distinctive sentinel payload.
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&64u32.to_be_bytes());
+    png.extend_from_slice(&64u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    let sentinel = b"INGRESS_SENTINEL_5511";
+    png.extend_from_slice(&(sentinel.len() as u32).to_be_bytes());
+    png.extend_from_slice(b"tEXt");
+    png.extend_from_slice(sentinel);
+    png.extend_from_slice(&[0, 0, 0, 0]);
+    png.extend_from_slice(&1u32.to_be_bytes());
+    png.extend_from_slice(b"IDAT");
+    png.push(0);
+    png.extend_from_slice(&[0, 0, 0, 0]);
+    png.extend_from_slice(&0u32.to_be_bytes());
+    png.extend_from_slice(b"IEND");
+    png.extend_from_slice(&[0, 0, 0, 0]);
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for chunk in png.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        b64.push(B64[(b0 >> 2) as usize] as char);
+        b64.push(B64[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        b64.push(if chunk.len() > 1 {
+            B64[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        b64.push(if chunk.len() > 2 {
+            B64[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    let data_uri = format!("data:image/png;base64,{b64}");
+    let sentinel_prefix = &b64[..20];
+
+    let send = |gate: [u8; 32], body: serde_json::Value| async move {
+        reqwest::Client::new()
+            .post(format!("http://{addr}/v1/chat/completions"))
+            .bearer_auth(hex::encode(gate))
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .unwrap()
+    };
+
+    // 1. Pre-forward refusals never hit the native engine.
+    let r_off = send(
+        gate_off,
+        serde_json::json!({"model":"vlm","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":data_uri}}]}]}),
+    )
+    .await;
+    assert_eq!(r_off.status(), StatusCode::BAD_REQUEST);
+    let j_off: serde_json::Value = r_off.json().await.unwrap();
+    assert_eq!(j_off["error"]["code"], "input_unsupported");
+
+    let r_url = send(
+        gate_on,
+        serde_json::json!({"model":"vlm","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://evil.test/x.png"}}]}]}),
+    )
+    .await;
+    assert_eq!(r_url.status(), StatusCode::BAD_REQUEST);
+    let j_url: serde_json::Value = r_url.json().await.unwrap();
+    assert_eq!(j_url["error"]["code"], "image_source_unsupported");
+
+    let r_lim = send(
+        gate_on,
+        serde_json::json!({"model":"vlm","messages":[{"role":"user","content":[
+            {"type":"image_url","image_url":{"url":data_uri}},
+            {"type":"image_url","image_url":{"url":data_uri}},
+            {"type":"image_url","image_url":{"url":data_uri}}
+        ]}]}),
+    )
+    .await;
+    assert_eq!(r_lim.status(), StatusCode::BAD_REQUEST);
+    let j_lim: serde_json::Value = r_lim.json().await.unwrap();
+    assert_eq!(j_lim["error"]["code"], "image_limit_exceeded");
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // 2. Echoing engine HTTP 400, HTTP 500, HTTP 200 SSE error event,
+    //    `event: error` plain text, `{"message":...}`, invalid UTF-8, and
+    //    HTTP 200 `application/json` error envelope: zero sentinel bytes leave ingress.
+    let img_req = serde_json::json!({
+        "model": "vlm",
+        "stream": true,
+        "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_uri}}]}]
+    });
+    for (m, expected_status, expect_mm_msg) in [
+        (0u8, StatusCode::BAD_REQUEST, true),
+        (1u8, StatusCode::INTERNAL_SERVER_ERROR, true),
+        (2u8, StatusCode::OK, true),
+        (4u8, StatusCode::OK, true),
+        (5u8, StatusCode::OK, true),
+        (6u8, StatusCode::OK, true),
+        (7u8, StatusCode::BAD_GATEWAY, false),
+        (9u8, StatusCode::OK, true),
+        (10u8, StatusCode::BAD_GATEWAY, false),
+        (12u8, StatusCode::BAD_GATEWAY, false),
+        (13u8, StatusCode::OK, true),
+        (14u8, StatusCode::BAD_GATEWAY, false),
+        (15u8, StatusCode::OK, true),
+        (16u8, StatusCode::BAD_GATEWAY, false),
+    ] {
+        mode.store(m, Ordering::SeqCst);
+        let resp = send(gate_on, img_req.clone()).await;
+        assert_eq!(resp.status(), expected_status, "mode={m}");
+        let text = resp.text().await.unwrap();
+        assert!(
+            !text.contains(sentinel_prefix) && !text.contains("INGRESS_SENTINEL_5511"),
+            "sentinel leaked through ingress in mode={m}: {text}"
+        );
+        if expect_mm_msg {
+            assert!(
+                text.contains("multimodal chat request"),
+                "expected content-free message in mode={m}: {text}"
+            );
+        }
+    }
+
+    // 3. Normal HTTP 200 SSE stream, multi-event >64 KiB single transport
+    //    chunk, and valid multiline SSE `data:` events all pass through with
+    //    valid SSE framing.
+    mode.store(3, Ordering::SeqCst);
+    let ok_resp = send(gate_on, img_req.clone()).await;
+    assert_eq!(ok_resp.status(), StatusCode::OK);
+    let ok_text = ok_resp.text().await.unwrap();
+    assert!(ok_text.contains("\"content\":\"ok\"") && ok_text.contains("[DONE]"));
+
+    mode.store(8, Ordering::SeqCst);
+    let big_resp = send(gate_on, img_req.clone()).await;
+    assert_eq!(big_resp.status(), StatusCode::OK);
+    let big_text = big_resp.text().await.unwrap();
+    assert!(big_text.contains("\"id\":\"c-big\"") && big_text.contains("[DONE]"));
+
+    mode.store(11, Ordering::SeqCst);
+    let ml_resp = send(gate_on, img_req).await;
+    assert_eq!(ml_resp.status(), StatusCode::OK);
+    let ml_text = ml_resp.text().await.unwrap();
+    for line in ml_text.lines().filter(|l| !l.is_empty()) {
+        assert!(
+            line.starts_with("data: "),
+            "multiline SSE continuation line must carry `data: ` prefix: {line:?}"
+        );
+    }
+    let first_event = ml_text.split("\n\n").next().unwrap();
+    let reassembled: String = first_event
+        .lines()
+        .map(|l| l.strip_prefix("data: ").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed_ml: serde_json::Value = serde_json::from_str(&reassembled).unwrap();
+    assert_eq!(parsed_ml["id"], "c-ml");
+    assert!(ml_text.contains("data: [DONE]"));
+
+    ingress_task.abort();
+    native_task.abort();
+}

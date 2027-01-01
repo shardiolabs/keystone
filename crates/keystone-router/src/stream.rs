@@ -189,6 +189,8 @@ pub(crate) struct ProgressOnly {
     trace: Option<keystone_adapters::traits::TraceHeaders>,
     /// ADR 0057: scheduling priority carried to capable engines.
     priority: keystone_adapters::traits::RequestPriority,
+    /// ADR 0062 §6: true ONLY for durable `/v1/batches` chat item dispatches.
+    durable_batch: bool,
     /// ADR 0032 §3: set at a cut on a capable lane; from then on the response
     /// read after the abort is discarded and records nothing.
     discard: Arc<std::sync::atomic::AtomicBool>,
@@ -202,6 +204,7 @@ impl ProgressOnly {
             request_id: None,
             trace: None,
             priority: keystone_adapters::traits::RequestPriority::Interactive,
+            durable_batch: false,
             discard: Arc::default(),
         }
     }
@@ -212,6 +215,12 @@ impl ProgressOnly {
         priority: keystone_adapters::traits::RequestPriority,
     ) -> Self {
         self.priority = priority;
+        self
+    }
+
+    /// ADR 0062 §6: mark this dispatch as a durable `/v1/batches` chat item.
+    pub(crate) fn with_durable_batch(mut self, durable_batch: bool) -> Self {
+        self.durable_batch = durable_batch;
         self
     }
 
@@ -253,6 +262,10 @@ impl ChatSink for ProgressOnly {
 
     fn priority(&self) -> keystone_adapters::traits::RequestPriority {
         self.priority
+    }
+
+    fn is_durable_batch(&self) -> bool {
+        self.durable_batch
     }
 
     fn progressed(&mut self) {
@@ -867,6 +880,9 @@ pub fn stream_planned_timed_with_priority(
                     | "unsupported_parameter"
                     | "cache_salt_required"
                     | "cache_salt_unsupported"
+                    | "input_unsupported"
+                    | "image_limit_exceeded"
+                    | "image_source_unsupported"
                     | "request_too_large"
                     | "engine_rejected"
                     | "engine_error"

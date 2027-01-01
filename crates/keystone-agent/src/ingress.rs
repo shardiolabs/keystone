@@ -79,6 +79,8 @@ pub struct EngineAccess {
     pub inputs: Option<Arc<[keystone_config::extractions::InputKind]>>,
     /// ADR 0053 §3: declared video input modalities from that launch's frozen manifest.
     pub video_inputs: Option<Arc<[keystone_config::videos::VideoInputKind]>>,
+    /// ADR 0062 §5: frozen multimodal chat contract declared by this launch.
+    pub multimodal: Option<keystone_domain::launch::MultimodalSettings>,
 }
 impl EngineAccess {
     /// A built-in engine: read by its family's `/metrics`, always keyed.
@@ -93,6 +95,7 @@ impl EngineAccess {
             field_types: None,
             inputs: None,
             video_inputs: None,
+            multimodal: None,
         }
     }
     /// ADR 0031 §6, §7: a custom engine, read by its manifest's idle signal
@@ -114,6 +117,7 @@ impl EngineAccess {
             video_inputs: (custom.manifest.api
                 == keystone_config::effective::DeploymentApi::Videos)
                 .then(|| Arc::from(custom.manifest.video_inputs())),
+            multimodal: None,
         }
     }
     /// ADR 0031 §6, AGENTS.md (uncertainty must retain accounting): a launch
@@ -130,6 +134,7 @@ impl EngineAccess {
             field_types: None,
             inputs: None,
             video_inputs: None,
+            multimodal: None,
         }
     }
     /// ADR 0032 §2: the same access, with whether the launch's engine takes
@@ -150,6 +155,13 @@ impl EngineAccess {
     /// ADR 0041 §3: bind the API resolved from the retained launch document.
     pub fn with_api(self, api: keystone_config::effective::DeploymentApi) -> Self {
         Self { api, ..self }
+    }
+    /// ADR 0062 §5: bind the frozen multimodal chat contract for this launch.
+    pub fn with_multimodal(
+        self,
+        multimodal: Option<keystone_domain::launch::MultimodalSettings>,
+    ) -> Self {
+        Self { multimodal, ..self }
     }
 }
 struct Entry {
@@ -841,6 +853,413 @@ async fn read_body(body: Body, limit: usize) -> Result<Bytes, BodyReadError> {
     }
     Ok(Bytes::from(out))
 }
+/// ADR 0062 §5: deterministic, content-free refusal returned by host ingress
+/// when a chat request violates the launch's frozen multimodal policy.
+fn multimodal_refusal(
+    refusal: keystone_adapters::chat_multimodal::ChatMultimodalRefusal,
+) -> Response {
+    let code = refusal.code();
+    let mut error = serde_json::json!({
+        "code": code,
+        "message": refusal.message(),
+    });
+    if let keystone_adapters::chat_multimodal::ChatMultimodalRefusal::ImageLimitExceeded { max } =
+        refusal
+    {
+        error["max_images_per_prompt"] = serde_json::json!(max);
+    }
+    let mut response = (
+        StatusCode::BAD_REQUEST,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({ "error": error })),
+    )
+        .into_response();
+    response.extensions_mut().insert(AnswerCode(code));
+    response
+}
+
+/// Maximum size of a single buffered SSE event while sanitizing upstream SSE
+/// streams on image-bearing multimodal requests (matching `forward.rs`).
+const SSE_EVENT_LIMIT: usize = 64 * 1024;
+/// Maximum size of an unexpected HTTP 200 `application/json` chat response
+/// inspected on an image-bearing multimodal request before deciding whether to
+/// relay or fail closed.
+const MULTIMODAL_JSON_LIMIT: usize = 1024 * 1024;
+
+/// ADR 0062 §5: fail-closed, per-event-bounded SSE sanitizer for image-bearing
+/// multimodal chat streams. Recognizes `\r\n`, `\n`, and `\r` line endings
+/// (including mixed framing), enforces `SSE_EVENT_LIMIT` per individual event,
+/// and admits ONLY recognized OpenAI `chat.completion.chunk` objects (without
+/// any `error`/`detail`/`message` keys) and `[DONE]`. Any error event,
+/// non-`data:` field (`event: error`), invalid UTF-8, malformed JSON, or
+/// unrecognized shape is mapped to a fixed content-free error (before first
+/// chunk) or terminates the stream safely without forwarding raw bytes.
+struct SseSanitizer {
+    expected_model: String,
+    line: Vec<u8>,
+    event_bytes: usize,
+    data_lines: Vec<String>,
+    has_non_data_field: bool,
+    invalid_line: bool,
+    prev_was_cr: bool,
+    seen_completion: bool,
+    terminated: bool,
+    ready: std::collections::VecDeque<Result<Bytes, std::io::Error>>,
+}
+
+impl SseSanitizer {
+    fn new(expected_model: String) -> Self {
+        Self {
+            expected_model,
+            line: Vec::new(),
+            event_bytes: 0,
+            data_lines: Vec::new(),
+            has_non_data_field: false,
+            invalid_line: false,
+            prev_was_cr: false,
+            seen_completion: false,
+            terminated: false,
+            ready: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.terminated {
+                return;
+            }
+            if self.prev_was_cr {
+                self.prev_was_cr = false;
+                if b == b'\n' {
+                    // Second byte of `\r\n`: already terminated the line on `\r`.
+                    continue;
+                }
+            }
+            self.event_bytes = self.event_bytes.saturating_add(1);
+            if self.event_bytes > SSE_EVENT_LIMIT {
+                self.fail_closed(None);
+                return;
+            }
+            if b == b'\r' {
+                self.prev_was_cr = true;
+                self.finish_line();
+            } else if b == b'\n' {
+                self.finish_line();
+            } else {
+                self.line.push(b);
+            }
+        }
+    }
+
+    fn finish_eof(&mut self) {
+        if self.terminated {
+            return;
+        }
+        if !self.line.is_empty() {
+            self.finish_line();
+        }
+        if !self.terminated
+            && (!self.data_lines.is_empty() || self.has_non_data_field || self.invalid_line)
+        {
+            self.finish_event();
+        }
+    }
+
+    fn finish_line(&mut self) {
+        let raw = std::mem::take(&mut self.line);
+        if raw.is_empty() {
+            self.finish_event();
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            self.invalid_line = true;
+            return;
+        };
+        if text.starts_with(':') {
+            // Drop SSE comments so engines cannot leak text through comments.
+            return;
+        }
+        if let Some(rest) = text.strip_prefix("data:") {
+            self.data_lines
+                .push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+        } else {
+            // Non-`data:` fields such as `event: error` are never passed raw.
+            self.has_non_data_field = true;
+        }
+    }
+
+    fn finish_event(&mut self) {
+        self.event_bytes = 0;
+        let data_lines = std::mem::take(&mut self.data_lines);
+        let non_data = std::mem::replace(&mut self.has_non_data_field, false);
+        let invalid = std::mem::replace(&mut self.invalid_line, false);
+        if invalid || non_data {
+            self.fail_closed(None);
+            return;
+        }
+        if data_lines.is_empty() {
+            return;
+        }
+        let data = data_lines.join("\n");
+        if data.trim() == "[DONE]" {
+            self.ready
+                .push_back(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
+            return;
+        }
+        let Ok(value) = keystone_adapters::request::parse_strict_json_str(&data) else {
+            self.fail_closed(None);
+            return;
+        };
+        let Some(obj) = value.as_object() else {
+            self.fail_closed(None);
+            return;
+        };
+        if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()).or_else(|| {
+            obj.get("choices")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|choices| {
+                    choices
+                        .iter()
+                        .find_map(|choice| choice.get("error").filter(|v| !v.is_null()))
+                })
+        }) {
+            let code = err_val
+                .get("code")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|c| u16::try_from(c).ok());
+            self.fail_closed(code);
+            return;
+        }
+        // Fail closed on any error-like keys anywhere in the chunk (including
+        // nested `choices[i].error` / `detail` / `message`) or unrecognized shape.
+        let is_clean_chunk = !json_contains_forbidden_key(&value, &["error", "detail", "message"])
+            && obj.get("object").and_then(serde_json::Value::as_str)
+                == Some("chat.completion.chunk")
+            && obj.get("model").and_then(serde_json::Value::as_str)
+                == Some(self.expected_model.as_str())
+            && obj
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && obj
+                .get("created")
+                .and_then(serde_json::Value::as_u64)
+                .is_some()
+            && obj
+                .get("choices")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|choices| {
+                    choices.iter().all(|choice| {
+                        choice.as_object().is_some_and(|c| {
+                            c.get("index").and_then(serde_json::Value::as_u64).is_some()
+                                && valid_finish_reason(c)
+                        })
+                    })
+                });
+        if !is_clean_chunk {
+            self.fail_closed(None);
+            return;
+        }
+        self.seen_completion = true;
+        // Preserve multiline SSE framing by prefixing every `data:` line
+        // individually so continuation lines never become bare SSE fields.
+        let mut framed = String::new();
+        for line in &data_lines {
+            framed.push_str("data: ");
+            framed.push_str(line);
+            framed.push('\n');
+        }
+        framed.push('\n');
+        self.ready.push_back(Ok(Bytes::from(framed)));
+    }
+
+    fn fail_closed(&mut self, upstream_code: Option<u16>) {
+        self.terminated = true;
+        if !self.seen_completion {
+            let code = upstream_code.unwrap_or(500);
+            let (out_code, message) = if keystone_adapters::forward::rejection_status(code) {
+                (
+                    code,
+                    keystone_adapters::chat_multimodal::CONTENT_FREE_REJECTION_MESSAGE,
+                )
+            } else if keystone_adapters::forward::engine_error_status(code) {
+                (
+                    code,
+                    keystone_adapters::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE,
+                )
+            } else {
+                (
+                    500,
+                    keystone_adapters::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE,
+                )
+            };
+            let clean = serde_json::json!({
+                "error": {
+                    "code": out_code,
+                    "message": message,
+                }
+            });
+            self.ready
+                .push_back(Ok(Bytes::from(format!("data: {clean}\n\n"))));
+        } else {
+            self.ready.push_back(Err(std::io::Error::other(
+                "upstream multimodal SSE stream failed validation",
+            )));
+        }
+    }
+}
+
+/// ADR 0062 §5: verify an unexpected HTTP 200 `application/json` chat response
+/// on an image-bearing request so HTTP 200 JSON error envelopes never leak raw
+/// engine text across host ingress.
+async fn relay_checked_multimodal_json(
+    response: reqwest::Response,
+    expected_model: &str,
+    guard: InFlight,
+    received: Instant,
+    mut span: StreamSpan,
+) -> Response {
+    let status = response.status();
+    if response
+        .content_length()
+        .is_some_and(|len| len > MULTIMODAL_JSON_LIMIT as u64)
+    {
+        span.end(Outcome::Failed);
+        return failure(StatusCode::BAD_GATEWAY);
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    let mut seen = false;
+    let read = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| ())?;
+            if !seen {
+                seen = true;
+                guard.entry.record(Mark::FirstByte, received);
+            }
+            if body.len().saturating_add(chunk.len()) > MULTIMODAL_JSON_LIMIT {
+                return Err(());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(())
+    })
+    .await;
+    if !matches!(read, Ok(Ok(()))) {
+        span.end(Outcome::Failed);
+        return failure(StatusCode::BAD_GATEWAY);
+    }
+    let Ok(value) = keystone_adapters::request::parse_strict_json_slice(&body) else {
+        span.end(Outcome::Failed);
+        return failure(StatusCode::BAD_GATEWAY);
+    };
+    if !is_clean_multimodal_completion_json(&value, expected_model) {
+        span.end(Outcome::Failed);
+        return failure(StatusCode::BAD_GATEWAY);
+    }
+    guard.entry.record(Mark::LastByte, received);
+    span.end(Outcome::Completed);
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| failure(StatusCode::BAD_GATEWAY))
+}
+
+fn is_clean_multimodal_completion_json(value: &serde_json::Value, expected_model: &str) -> bool {
+    const MESSAGE_FIELDS: &[&str] = &[
+        "role",
+        "content",
+        "refusal",
+        "reasoning",
+        "reasoning_content",
+        "tool_calls",
+        "function_call",
+        "annotations",
+        "audio",
+    ];
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.contains_key("error") || obj.contains_key("detail") || obj.contains_key("message") {
+        return false;
+    }
+    if obj.get("object").and_then(serde_json::Value::as_str) != Some("chat.completion")
+        || obj.get("model").and_then(serde_json::Value::as_str) != Some(expected_model)
+        || obj
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+        || obj
+            .get("created")
+            .and_then(serde_json::Value::as_u64)
+            .is_none()
+    {
+        return false;
+    }
+    // Outside `choices`, `error`/`detail`/`message` are forbidden at every depth.
+    if obj
+        .iter()
+        .filter(|(k, _)| k.as_str() != "choices")
+        .any(|(_, v)| json_contains_forbidden_key(v, &["error", "detail", "message"]))
+    {
+        return false;
+    }
+    let Some(choices) = obj.get("choices").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    choices.iter().all(|choice| {
+        let Some(c) = choice.as_object() else {
+            return false;
+        };
+        if c.contains_key("error") || c.contains_key("detail") {
+            return false;
+        }
+        if c.get("index").and_then(serde_json::Value::as_u64).is_none() || !valid_finish_reason(c) {
+            return false;
+        }
+        if c.iter()
+            .filter(|(k, _)| k.as_str() != "message")
+            .any(|(_, v)| json_contains_forbidden_key(v, &["error", "detail", "message"]))
+        {
+            return false;
+        }
+        let Some(msg) = c.get("message").and_then(serde_json::Value::as_object) else {
+            return false;
+        };
+        msg.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+            && msg.keys().all(|k| MESSAGE_FIELDS.contains(&k.as_str()))
+            && !json_contains_forbidden_key(
+                &serde_json::Value::Object(msg.clone()),
+                &["error", "detail", "message"],
+            )
+    })
+}
+
+fn valid_finish_reason(choice: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match choice.get("finish_reason") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(s)) => matches!(
+            s.as_str(),
+            "stop" | "length" | "content_filter" | "tool_calls" | "abort"
+        ),
+        _ => false,
+    }
+}
+
+fn json_contains_forbidden_key(value: &serde_json::Value, keys: &[&str]) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| keys.contains(&k.as_str()) || json_contains_forbidden_key(v, keys)),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| json_contains_forbidden_key(item, keys)),
+        _ => false,
+    }
+}
+
 /// Relay an engine's complete answer, read in full within bounds, as `code`
 /// with the engine's status and its message as `message_of` reads it: an
 /// invalid-request answer as `engine_rejected`, an error answer as
@@ -853,6 +1272,7 @@ async fn engine_answer(
     code: &'static str,
     message_of: fn(&[u8]) -> Option<String>,
     remap_oversized_embedding: bool,
+    redact_message: Option<&'static str>,
 ) -> Response {
     let status = response.status();
     let limit = keystone_adapters::forward::REJECTION_BODY_LIMIT;
@@ -898,6 +1318,7 @@ async fn engine_answer(
     let Some(message) = message else {
         return failure(StatusCode::BAD_GATEWAY);
     };
+    let message = redact_message.map(str::to_owned).unwrap_or(message);
     let mut response = (
         status,
         [(header::CACHE_CONTROL, "no-store")],
@@ -943,16 +1364,20 @@ async fn forward(ingress: Arc<Ingress>, request: Request, kind: Kind) -> Respons
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .as_ref()
-        .map_or((true, false, false, None, None, None), |(_, engine)| {
-            (
-                engine.keyed,
-                engine.request_abort,
-                engine.engine_trace,
-                Some(engine.api),
-                engine.field_types.clone(),
-                engine.inputs.clone(),
-            )
-        });
+        .map_or(
+            (true, false, false, None, None, None, None),
+            |(_, engine)| {
+                (
+                    engine.keyed,
+                    engine.request_abort,
+                    engine.engine_trace,
+                    Some(engine.api),
+                    engine.field_types.clone(),
+                    engine.inputs.clone(),
+                    engine.multimodal.clone(),
+                )
+            },
+        );
     let Some(kind) = kind.for_launch(access.3) else {
         return failure(StatusCode::BAD_REQUEST);
     };
@@ -970,7 +1395,13 @@ async fn forward(ingress: Arc<Ingress>, request: Request, kind: Kind) -> Respons
         request,
         kind,
         guard,
-        (access.0, access.1, access.4.as_deref(), access.5.as_deref()),
+        RelayAccess {
+            keyed: access.0,
+            request_abort: access.1,
+            declared: access.4.as_deref(),
+            inputs: access.5.as_deref(),
+            multimodal: access.6,
+        },
         received,
         &mut trace,
     )
@@ -1091,17 +1522,26 @@ impl Drop for StreamSpan {
         self.end(Outcome::Cancelling);
     }
 }
+struct RelayAccess<'a> {
+    keyed: bool,
+    request_abort: bool,
+    declared: Option<&'a [keystone_config::extractions::FieldType]>,
+    inputs: Option<&'a [keystone_config::extractions::InputKind]>,
+    multimodal: Option<keystone_domain::launch::MultimodalSettings>,
+}
+
 async fn relay(
     ingress: &Ingress,
     request: Request,
     kind: Kind,
     mut guard: InFlight,
-    (keyed, request_abort, declared, inputs): (
-        bool,
-        bool,
-        Option<&[keystone_config::extractions::FieldType]>,
-        Option<&[keystone_config::extractions::InputKind]>,
-    ),
+    RelayAccess {
+        keyed,
+        request_abort,
+        declared,
+        inputs,
+        multimodal,
+    }: RelayAccess<'_>,
     received: Instant,
     trace: &mut IngressTrace,
 ) -> Response {
@@ -1160,6 +1600,20 @@ async fn relay(
     if !kind.allowed(&value, declared, inputs) {
         return failure(StatusCode::BAD_REQUEST);
     }
+    // ADR 0062 §5: independently enforce the launch's frozen multimodal chat
+    // policy before forwarding anything to the local engine.
+    let has_images = if matches!(kind, Kind::Chat) {
+        if let Some(policy) = multimodal.as_ref() {
+            match keystone_adapters::chat_multimodal::validate_chat_multimodal(&value, policy) {
+                Ok(check) => check.has_images(),
+                Err(refusal) => return multimodal_refusal(refusal),
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if !entry.open.load(Ordering::SeqCst) {
         return failure(StatusCode::FORBIDDEN);
     }
@@ -1238,6 +1692,8 @@ async fn relay(
                 "engine_rejected",
                 keystone_adapters::forward::rejection_message,
                 false,
+                has_images
+                    .then_some(keystone_adapters::chat_multimodal::CONTENT_FREE_REJECTION_MESSAGE),
             )
             .await;
         }
@@ -1254,6 +1710,9 @@ async fn relay(
                 "engine_error",
                 keystone_adapters::forward::engine_error_message,
                 matches!(kind, Kind::Embedding),
+                has_images.then_some(
+                    keystone_adapters::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE,
+                ),
             )
             .await;
         }
@@ -1284,6 +1743,70 @@ async fn relay(
     // embeddings request stays open here because the router keeps reading
     // this body to its end (ADR 0036 §4): the engine connection closes only
     // when the answer ends or the router's connection goes away.
+    if has_images && content.starts_with("application/json") {
+        // ADR 0062 §5: never blindly relay HTTP 200 JSON bodies on image-bearing
+        // chat requests (an engine returning an HTTP 200 error envelope would
+        // otherwise echo image data across host ingress).
+        return relay_checked_multimodal_json(response, &entry.model, guard, received, span).await;
+    }
+    if has_images && content.starts_with("text/event-stream") {
+        // ADR 0062 §5: fail-closed, per-event-bounded SSE sanitization so only
+        // verified completion chunks and `[DONE]` leave host ingress.
+        let sanitizer = SseSanitizer::new(entry.model.clone());
+        let stream = futures::stream::unfold(
+            (
+                response.bytes_stream(),
+                guard,
+                false,
+                span,
+                sanitizer,
+                false,
+            ),
+            move |(mut stream, guard, mut seen, mut span, mut sanitizer, mut eof)| async move {
+                loop {
+                    if let Some(item) = sanitizer.ready.pop_front() {
+                        if item.is_err() {
+                            span.end(Outcome::Failed);
+                        }
+                        return Some((item, (stream, guard, seen, span, sanitizer, eof)));
+                    }
+                    if sanitizer.terminated || eof {
+                        if sanitizer.terminated {
+                            span.end(Outcome::Failed);
+                        } else {
+                            guard.entry.record(Mark::LastByte, received);
+                            span.end(Outcome::Completed);
+                        }
+                        return None;
+                    }
+                    match stream.next().await {
+                        Some(Ok(chunk)) => {
+                            if !seen {
+                                seen = true;
+                                guard.entry.record(Mark::FirstByte, received);
+                            }
+                            sanitizer.push_bytes(&chunk);
+                        }
+                        Some(Err(err)) => {
+                            span.end(Outcome::Failed);
+                            sanitizer.terminated = true;
+                            return Some((
+                                Err(std::io::Error::other(err)),
+                                (stream, guard, seen, span, sanitizer, true),
+                            ));
+                        }
+                        None => {
+                            eof = true;
+                            sanitizer.finish_eof();
+                        }
+                    }
+                }
+            },
+        );
+        return builder
+            .body(Body::from_stream(stream))
+            .unwrap_or_else(|_| failure(StatusCode::BAD_GATEWAY));
+    }
     let stream = futures::stream::unfold(
         (response.bytes_stream(), guard, false, span),
         move |(mut stream, guard, mut seen, mut span)| async move {
@@ -1420,6 +1943,7 @@ async fn forward_video_create(State(ingress): State<Arc<Ingress>>, request: Requ
                 "engine_rejected",
                 keystone_adapters::forward::rejection_message,
                 false,
+                None,
             )
             .await;
         }
@@ -1431,6 +1955,7 @@ async fn forward_video_create(State(ingress): State<Arc<Ingress>>, request: Requ
                 "engine_error",
                 keystone_adapters::forward::engine_error_message,
                 false,
+                None,
             )
             .await;
         }
@@ -1517,6 +2042,7 @@ async fn forward_video_control(
                 "engine_rejected",
                 keystone_adapters::forward::rejection_message,
                 false,
+                None,
             )
             .await;
         }
@@ -1528,6 +2054,7 @@ async fn forward_video_control(
                 "engine_error",
                 keystone_adapters::forward::engine_error_message,
                 false,
+                None,
             )
             .await;
         }

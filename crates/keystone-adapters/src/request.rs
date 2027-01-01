@@ -311,6 +311,16 @@ impl<'de: 'a, 'a> Deserialize<'de> for Members<'a> {
 /// unambiguous interpretation.
 pub(crate) struct StrictValue(pub(crate) Value);
 
+/// Parse a JSON string while rejecting duplicate object keys at every depth.
+pub fn parse_strict_json_str(s: &str) -> Result<Value, serde_json::Error> {
+    serde_json::from_str::<StrictValue>(s).map(|StrictValue(v)| v)
+}
+
+/// Parse a JSON byte slice while rejecting duplicate object keys at every depth.
+pub fn parse_strict_json_slice(bytes: &[u8]) -> Result<Value, serde_json::Error> {
+    serde_json::from_slice::<StrictValue>(bytes).map(|StrictValue(v)| v)
+}
+
 impl<'de> Deserialize<'de> for StrictValue {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct StrictVisitor;

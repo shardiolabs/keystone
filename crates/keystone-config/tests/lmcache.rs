@@ -356,6 +356,7 @@ fn context<'a>(
         api: keystone_config::effective::DeploymentApi::Chat,
         line: Default::default(),
         sleep_mode: false,
+        multimodal_declared: false,
         approved_options: approved,
         approved_paths: paths,
         checkpoint_root: None,

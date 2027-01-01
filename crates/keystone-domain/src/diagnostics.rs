@@ -199,6 +199,10 @@ const HINTS: &[(&str, &str)] = &[
         "the target and draft models declare incompatible tokenizer or vocabulary-size metadata for draft-model speculation (llama.cpp draft-simple GGUF vocab type, >128 token-count difference, or enabled BOS/EOS id mismatch; or vLLM draft_model config.json vocab_size mismatch); pair a compatible draft checkpoint, or remove the draft configuration (model.draft or engine draft arguments) and deploy again",
     ),
     (
+        "checkpoint_not_multimodal",
+        "checkpoint_unusable: the checkpoint does not satisfy `engine_config.multimodal.images.enabled: true` (missing multimodal vision configuration, language_model_only checkpoint, malformed processor metadata, invalid override, or missing/aliased mmproj projector); pair a multimodal checkpoint or set `engine_config.multimodal.images: false`",
+    ),
+    (
         "checkpoint_unverified",
         "the host could not measure the checkpoint; check that it exists and the host agent can read it",
     ),

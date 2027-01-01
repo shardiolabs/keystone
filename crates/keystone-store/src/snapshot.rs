@@ -188,6 +188,15 @@ pub struct DeploymentSnapshot {
     /// Additive; absent for other APIs.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub extraction_field_types: Vec<keystone_config::extractions::FieldType>,
+    /// ADR 0062 §5: normalized multimodal contract declared by the current
+    /// revision (`engine_config.multimodal`). Additive; absent when undeclared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multimodal: Option<keystone_domain::launch::MultimodalSettings>,
+    /// ADR 0062 §4–§5: observed local checkpoint processor metadata presence
+    /// (`"present"` or `"absent"`) for standalone vLLM/SGLang multimodal
+    /// deployments. Additive; absent for remote or non-multimodal deployments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multimodal_processor_config: Option<String>,
     /// ADR 0046: closed summaries from the same typed current frozen revision.
     /// Internal projection metadata, never the raw revision or a guessed API.
     #[serde(skip)]
@@ -240,6 +249,8 @@ struct LaunchStatus {
     video_required_inputs: Vec<keystone_config::videos::VideoInputKind>,
     extraction_inputs: Vec<keystone_config::extractions::InputKind>,
     extraction_field_types: Vec<keystone_config::extractions::FieldType>,
+    multimodal: Option<keystone_domain::launch::MultimodalSettings>,
+    multimodal_processor_config: Option<String>,
     notes: Vec<String>,
     revision_summary: Option<(
         keystone_config::engine_policy::Engine,
@@ -301,6 +312,13 @@ fn context_status(
             keystone_config::tensorfold_native::deployment_notes(&effective, true),
         )
     };
+    let multimodal = effective.engine_config.common().multimodal.clone();
+    let multimodal_processor_config = if remote {
+        None
+    } else {
+        keystone_config::local_source::observed_processor_config_evidence(&effective)
+            .map(str::to_owned)
+    };
     Ok(LaunchStatus {
         context,
         parsers,
@@ -309,6 +327,8 @@ fn context_status(
         video_required_inputs,
         extraction_inputs,
         extraction_field_types,
+        multimodal,
+        multimodal_processor_config,
         notes,
         revision_summary: summary,
         revision_parks: parks,
@@ -1158,6 +1178,8 @@ impl Store {
                 video_required_inputs: Vec::new(),
                 extraction_inputs: Vec::new(),
                 extraction_field_types: Vec::new(),
+                multimodal: None,
+                multimodal_processor_config: None,
                 revision_summary: None,
                 revision_parks: None,
                 topology: None,
@@ -1214,6 +1236,8 @@ impl Store {
             entry.video_required_inputs = status.video_required_inputs;
             entry.extraction_inputs = status.extraction_inputs;
             entry.extraction_field_types = status.extraction_field_types;
+            entry.multimodal = status.multimodal;
+            entry.multimodal_processor_config = status.multimodal_processor_config;
             entry.notes = status.notes;
             entry.revision_summary = status.revision_summary;
             entry.revision_parks = status.revision_parks;

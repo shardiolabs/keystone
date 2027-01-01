@@ -678,6 +678,11 @@ impl EngineAdapter for RemoteEngine {
         if capabilities::cuda_graph_phases_required(&plan.deployment_config) {
             needs.push(capabilities::CUDA_GRAPH_PHASES);
         }
+        // ADR 0062 §8: explicit `engine_config.multimodal` requires `chat_multimodal_v1`
+        // before materialization or launch.
+        if capabilities::chat_multimodal_required(&plan.deployment_config) {
+            needs.push(capabilities::CHAT_MULTIMODAL_V1);
+        }
         if b.instance_index != 0 {
             needs.push(capabilities::INSTANCE_INDEX);
         }

@@ -110,7 +110,17 @@ pub struct LiveForwarders {
     cache: Mutex<HashMap<CacheKey, Arc<dyn ChatForward>>>,
 }
 
-type CacheKey = (String, Option<i64>, String, RequestIdLane, bool, bool, bool);
+type CacheKey = (
+    String,
+    Option<i64>,
+    String,
+    RequestIdLane,
+    bool,
+    bool,
+    bool,
+    Option<keystone_domain::launch::MultimodalSettings>,
+    bool,
+);
 
 /// SPEC §17: the cache is bounded. Past this many entries it is emptied, which
 /// only costs rebuilding a forwarder; every entry is re-validated per request.
@@ -155,6 +165,8 @@ impl LiveForwarders {
             runtime.cache_salt_supported,
             runtime.require_cache_salt,
             runtime.priority_scheduling,
+            runtime.multimodal.clone(),
+            runtime.zero_retention,
         );
         let mut cache = self.cache();
         if let Some(existing) = cache.get(&key) {
@@ -164,7 +176,7 @@ impl LiveForwarders {
             .endpoint
             .parse()
             .map_err(|_| ForwarderError::Endpoint(deployment.to_string()))?;
-        let forwarder = keystone_adapters::forward::engine_forwarder_with_priority(
+        let forwarder = keystone_adapters::forward::engine_forwarder_with_multimodal(
             base,
             runtime.served_model.clone(),
             runtime.engine_key.clone(),
@@ -181,8 +193,10 @@ impl LiveForwarders {
             ),
             request_ids,
             runtime.priority_scheduling,
+            runtime.multimodal,
+            runtime.zero_retention,
         );
-        cache.retain(|(cached, cached_generation, _, _, _, _, _), _| {
+        cache.retain(|(cached, cached_generation, _, _, _, _, _, _, _), _| {
             cached != deployment || *cached_generation != generation
         });
         if cache.len() >= MAX_CACHED_FORWARDERS {
@@ -198,10 +212,20 @@ impl ForwarderSource for LiveForwarders {
         // Read the authority before taking the lock: the read can block on the
         // coordinator's own store, and holding the cache across it would serialise
         // every deployment's dispatch behind one of them.
-        let runtime = self
+        let mut runtime = self
             .port
             .runtime_endpoint(deployment)?
             .ok_or_else(|| ForwarderError::NoRuntime(deployment.to_string()))?;
+        // ADR 0062 §6 & A2: scope deployment-wide retention checks to opted-in
+        // multimodal deployments; policy errors fail closed for durable image
+        // batches (`zero_retention = true`) without failing synchronous or
+        // text-only forwarder lookups.
+        if runtime.multimodal.is_some() && !runtime.zero_retention {
+            runtime.zero_retention = self
+                .port
+                .deployment_any_zero_retention(deployment)
+                .unwrap_or(true);
+        }
         // A dispatch to the deployment whole names no instance incarnation to
         // abort a request on, so its lane carries no request ID.
         self.build(deployment, None, runtime, RequestIdLane::Absent)
@@ -213,10 +237,20 @@ impl ForwarderSource for LiveForwarders {
         generation: i64,
         ingress: bool,
     ) -> Result<Lane, ForwarderError> {
-        let runtime = self
+        let mut runtime = self
             .port
             .instance_endpoint(deployment, generation)?
             .ok_or_else(|| ForwarderError::NoRuntime(deployment.to_string()))?;
+        // ADR 0062 §6 & A2: recheck deployment-wide live retention on every
+        // leased attempt for opted-in multimodal deployments; policy lookup
+        // errors fail closed for durable image batches (`zero_retention = true`)
+        // without blocking synchronous or text-only traffic on a healthy binding.
+        if runtime.multimodal.is_some() && !runtime.zero_retention {
+            runtime.zero_retention = self
+                .port
+                .deployment_any_zero_retention(deployment)
+                .unwrap_or(true);
+        }
         // ADR 0032 §1–§2: a capable lane carries Keystone's request ID, as
         // `rid` to an engine reached directly and as a header to a host's
         // ingress; any other lane carries none.

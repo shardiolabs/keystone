@@ -205,6 +205,7 @@ fn magnitude_numerical_profile_requires_approval_and_approved_path() {
         api: DeploymentApi::Chat,
         line: Default::default(),
         sleep_mode: false,
+        multimodal_declared: false,
         approved_options: &empty,
         approved_paths: &approved_paths,
         checkpoint_root: Some(Path::new("/srv/models/glimmer-eq2")),

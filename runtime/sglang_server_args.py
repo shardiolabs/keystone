@@ -200,6 +200,11 @@ _TYPED_DESTINATIONS = frozenset({
     "max_total_tokens", "chunked_prefill_size", "tokenizer_worker_num",
     "enable_priority_scheduling", "schedule_low_priority_values_first",
 })
+# ADR 0062 §3: destinations owned conditionally only when `settings["multimodal"]`
+# is declared, preserving legacy raw `--enable-multimodal` / `--limit-mm-data-per-request`.
+_MULTIMODAL_CONDITIONAL_DESTINATIONS = frozenset({
+    "enable_multimodal", "disable_multimodal", "limit_mm_data_per_request",
+})
 _FORBIDDEN_EXTRA = frozenset({*_RESERVED_CONSTANT, *_RESERVED_VERSIONED,
                               *_RESERVED_BOUND, *_RESERVED_DUMP,
                               *_RESERVED_TRACING, *_RESERVED_EXTERNAL_LINKER,
@@ -385,7 +390,8 @@ class _ClosedParser(argparse.ArgumentParser):
         raise ServerArgsError("invalid_extra_args")
 
 
-def parse_extra_args(extra_args, server_args_class, approvals=None, checkpoint=None):
+def parse_extra_args(extra_args, server_args_class, approvals=None, checkpoint=None,
+                     multimodal_declared=False):
     """ADR 0014 §6: parse extra arguments with the installed ServerArgs parser.
 
     Returns only the destinations the arguments actually supplied (every
@@ -414,7 +420,8 @@ def parse_extra_args(extra_args, server_args_class, approvals=None, checkpoint=N
         raise ServerArgsError("invalid_extra_args") from None
     for name in supplied:
         if (name in _FORBIDDEN_EXTRA or name.startswith(_RESERVED_FAMILIES)
-                or name in _TYPED_DESTINATIONS):
+                or name in _TYPED_DESTINATIONS
+                or (multimodal_declared and name in _MULTIMODAL_CONDITIONAL_DESTINATIONS)):
             raise ServerArgsError("effective_args_mismatch")
     try:
         extra_args_policy.check("sglang", supplied, approvals, checkpoint)
@@ -566,8 +573,10 @@ def construct_server_args(spec, placement, guarded_constructor, available_bytes=
     # approval is rechecked here, not only at deploy time.
     if settings["trust_remote_code"] is True and approvals.trust_remote_code is not True:
         raise ServerArgsError("sensitive_option_refused")
+    multimodal = settings.get("multimodal")
     extra = parse_extra_args(settings["extra_args"], guarded_constructor, approvals,
-                             spec._checkpoint_root)
+                             spec._checkpoint_root,
+                             multimodal_declared=multimodal is not None)
     # ADR 0024: resolution never passes a chosen parser beside the same extra.
     if any(name in settings and name in extra
            for name in ("tool_call_parser", "reasoning_parser")):
@@ -673,6 +682,30 @@ def construct_server_args(spec, placement, guarded_constructor, available_bytes=
     # trust_remote_code is host-approved (ADR 0014 §8); it is checked with the
     # reserved subset so no resolution path can turn it on unapproved.
     expected = dict(reserved, trust_remote_code=settings["trust_remote_code"])
+    # ADR 0062 §3: explicit `engine_config.multimodal` pins SGLang's multimodal
+    # enablement (required so Inkling-2-class architectures on SGLang 1.0.1 do
+    # not silently default multimodal OFF) and optional per-request image bound
+    # when supported by the installed SGLang build.
+    if multimodal is not None:
+        images = multimodal["images"]
+        if images["enabled"] is True:
+            if "language_model_only" in fields:
+                keywords["language_model_only"] = False
+                expected["language_model_only"] = False
+            if "enable_multimodal" in fields:
+                keywords["enable_multimodal"] = True
+                expected["enable_multimodal"] = True
+            if "max_per_prompt" in images and "limit_mm_data_per_request" in fields:
+                limit = {"image": images["max_per_prompt"], "video": 0, "audio": 0}
+                keywords["limit_mm_data_per_request"] = dict(limit)
+                expected["limit_mm_data_per_request"] = dict(limit)
+        else:
+            if "language_model_only" in fields:
+                keywords["language_model_only"] = True
+                expected["language_model_only"] = True
+            if "enable_multimodal" in fields:
+                keywords["enable_multimodal"] = False
+                expected["enable_multimodal"] = False
     try:
         native = guarded_constructor(**keywords)
         native.resolve_once()

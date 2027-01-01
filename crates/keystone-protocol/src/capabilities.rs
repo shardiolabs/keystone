@@ -266,6 +266,9 @@ pub const CACHE_PROFILE_V1: &str = keystone_config::cache::CACHE_PROFILE_CAPABIL
 pub const SHARDIOKV_ZERO_V1: &str = keystone_config::cache::SHARDIOKV_ZERO_CAPABILITY;
 /// ADR 0061 §1 / ADR 0017: Magnitude (`magnitude-engine`) native engine support.
 pub const MAGNITUDE_ENGINE_V1: &str = keystone_config::magnitude::HOST_CAPABILITY;
+/// ADR 0062 §8 / ADR 0017: explicit multimodal input contract for `api: chat`
+/// deployments (`engine_config.multimodal`).
+pub const CHAT_MULTIMODAL_V1: &str = keystone_config::multimodal::HOST_CAPABILITY;
 
 /// ADR 0018: bounds on the new messages' strings and lists.
 pub const MAX_REQUEST_ID: usize = 64;
@@ -276,7 +279,7 @@ pub const MAX_REASON: usize = 512;
 /// ADR 0033 §12: `lmcache`, so a host sends its LMCache samples; #235:
 /// `installation_unsupported`, so an upgraded host may report that refusal.
 pub fn server_capabilities() -> Vec<String> {
-    vec![
+    let mut caps = vec![
         LIVE_PROFILE_UPDATE.to_owned(),
         LMCACHE.to_owned(),
         INSTALLATION_UNSUPPORTED.to_owned(),
@@ -289,7 +292,11 @@ pub fn server_capabilities() -> Vec<String> {
         KERNEL_BUILD_PHASE_V1.to_owned(),
         ENGINE_ISOLATION_V1.to_owned(),
         CACHE_PROFILE_V1.to_owned(),
-    ]
+    ];
+    if keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED {
+        caps.push(CHAT_MULTIMODAL_V1.to_owned());
+    }
+    caps
 }
 
 /// ADR 0017 / #235: unknown refusal codes must not end an older server's
@@ -314,6 +321,9 @@ pub fn server_takes_refusal(server: &[String], reason: &str) -> bool {
     }
     if reason.starts_with("draft_incompatible:") {
         return server.iter().any(|name| name == DRAFT_INCOMPATIBLE);
+    }
+    if reason == keystone_config::local_source::CHECKPOINT_NOT_MULTIMODAL {
+        return server.iter().any(|name| name == CHAT_MULTIMODAL_V1);
     }
     !reason.starts_with("installation_unsupported:")
         || server.iter().any(|name| name == INSTALLATION_UNSUPPORTED)
@@ -384,11 +394,12 @@ pub const CATALOGUE: &[(&str, Direction)] = &[
     (CACHE_PROFILE_V1, Direction::ServerToHost),
     (SHARDIOKV_ZERO_V1, Direction::ServerToHost),
     (MAGNITUDE_ENGINE_V1, Direction::ServerToHost),
+    (CHAT_MULTIMODAL_V1, Direction::ServerToHost),
 ];
 
 /// Whether this build's runtime implements `capability`.
 ///
-/// ADR 0060 / ADR 0059 A3 and ADR 0061: staged capabilities live in
+/// ADR 0060 / ADR 0059 A3, ADR 0061, and ADR 0062: staged capabilities live in
 /// [`CATALOGUE`] ahead of runtime execution so command gating and
 /// `is_gate_refusal` already know them, while agents do not advertise them and
 /// current-version hosts are not flagged as missing them until runtime support
@@ -399,6 +410,7 @@ pub fn is_implemented(capability: &str) -> bool {
             keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED
         }
         MAGNITUDE_ENGINE_V1 => keystone_config::magnitude::RUNTIME_EXECUTION_IMPLEMENTED,
+        CHAT_MULTIMODAL_V1 => keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED,
         _ => true,
     }
 }
@@ -509,8 +521,16 @@ pub fn required(command: &pb::ExecuteMember) -> Vec<&'static str> {
             if request.size_only {
                 needs.push(CHECKPOINT_SIZE_ONLY);
             }
+            if chat_multimodal_required(&request.deployment_config) {
+                needs.push(CHAT_MULTIMODAL_V1);
+            }
         }
-        Some(Action::MaterializeSource(_)) => needs.push(MODEL_SOURCES),
+        Some(Action::MaterializeSource(request)) => {
+            needs.push(MODEL_SOURCES);
+            if chat_multimodal_required(&request.deployment_config) {
+                needs.push(CHAT_MULTIMODAL_V1);
+            }
+        }
         Some(Action::EngineLogTail(_)) => needs.push(ENGINE_LOG_TAIL),
         Some(Action::AbortRequest(_)) => needs.push(REQUEST_ABORT),
         _ => {}
@@ -621,6 +641,25 @@ fn launch_feature_needs(plan: &pb::SingleLaunchPlan, needs: &mut Vec<&'static st
     if magnitude_engine_required(&plan.deployment_config) {
         needs.push(MAGNITUDE_ENGINE_V1);
     }
+    // ADR 0062 §8 / ADR 0017: deployments declaring `engine_config.multimodal`
+    // require `chat_multimodal_v1`.
+    if chat_multimodal_required(&plan.deployment_config) {
+        needs.push(CHAT_MULTIMODAL_V1);
+    }
+}
+
+/// ADR 0062 §8 / ADR 0017: true when a deployment JSON explicitly declares
+/// `engine_config.multimodal` (either `images: true` or `images: false`).
+pub fn chat_multimodal_required(deployment_config: &str) -> bool {
+    if !deployment_config.contains("multimodal") {
+        return false;
+    }
+    let Ok(document) = serde_json::from_str::<serde_json::Value>(deployment_config) else {
+        return false;
+    };
+    document
+        .pointer("/engine_config/multimodal")
+        .is_some_and(|v| !v.is_null())
 }
 
 /// ADR 0061 §1 / ADR 0017: true when a deployment JSON targets `magnitude`
@@ -925,6 +964,13 @@ pub fn custom_engines_refusal(host_capabilities: &BTreeSet<String>) -> Option<St
 /// when it may be placed.
 pub fn magnitude_engine_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
     (!host_capabilities.contains(MAGNITUDE_ENGINE_V1)).then(|| missing(MAGNITUDE_ENGINE_V1))
+}
+
+/// ADR 0062 §8 / ADR 0017: the typed refusal for placing a deployment
+/// declaring `engine_config.multimodal` on a host that did not declare
+/// `chat_multimodal_v1`, or `None` when it may be placed.
+pub fn chat_multimodal_refusal(host_capabilities: &BTreeSet<String>) -> Option<String> {
+    (!host_capabilities.contains(CHAT_MULTIMODAL_V1)).then(|| missing(CHAT_MULTIMODAL_V1))
 }
 
 /// ADR 0033 §§9, 10, 13: the typed refusal for placing a deployment with

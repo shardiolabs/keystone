@@ -100,9 +100,48 @@ impl NativeHostExecution {
             .and_then(|document| document.get("api").cloned())
             .and_then(|api| serde_json::from_value(api).ok())
             .unwrap_or_default();
-        let request_abort = self
-            .resolve_retained(owned)
-            .is_ok_and(|effective| super::request_abort::request_abort_capable(&effective));
+        let resolved = self.resolve_retained(owned).ok();
+        let request_abort = resolved
+            .as_ref()
+            .is_some_and(super::request_abort::request_abort_capable);
+        // ADR 0062 §5: retain the launch's frozen multimodal chat policy across
+        // agent restarts / reprobes, falling back to decoding the journaled
+        // deployment document if the profile is no longer held.
+        let multimodal = resolved
+            .as_ref()
+            .and_then(|effective| effective.engine_config.common().multimodal.clone())
+            .or_else(|| {
+                owned.action.launch_plan().and_then(|plan| {
+                    keystone_config::effective::decode_effective_snapshot(&plan.deployment_config)
+                        .ok()
+                        .and_then(|eff| eff.engine_config.common().multimodal.clone())
+                        .or_else(|| {
+                            let doc: serde_json::Value =
+                                serde_json::from_str(&plan.deployment_config).ok()?;
+                            let raw = doc.get("engine_config")?.get("multimodal")?;
+                            if raw.is_null() {
+                                return None;
+                            }
+                            let parsed: keystone_config::multimodal::RawMultimodal =
+                                serde_json::from_value(raw.clone()).ok()?;
+                            keystone_config::multimodal::normalize_intrinsic(&parsed).ok()
+                        })
+                })
+            });
+        if multimodal.is_none()
+            && resolved.is_none()
+            && owned.action.launch_plan().is_some_and(|plan| {
+                serde_json::from_str::<serde_json::Value>(&plan.deployment_config)
+                    .ok()
+                    .and_then(|doc| doc.get("engine_config")?.get("multimodal").cloned())
+                    .is_some_and(|v| !v.is_null())
+            })
+        {
+            keystone_domain::role_log::notice(
+                keystone_domain::role_log::Level::Warning,
+                "retained launch recovery could not decode engine_config.multimodal; ingress multimodal guard degraded to router-only enforcement",
+            );
+        }
         owned
             .action
             .launch_plan()
@@ -117,6 +156,7 @@ impl NativeHostExecution {
             })
             .unwrap_or_else(EngineAccess::unknown)
             .with_api(api)
+            .with_multimodal(multimodal)
             .with_request_abort(request_abort)
             .with_engine_trace(self.frozen_engine_trace(&owned.identity.command_id))
     }

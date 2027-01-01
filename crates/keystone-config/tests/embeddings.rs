@@ -316,6 +316,7 @@ fn llamacpp_extra(api: DeploymentApi, list: &[&str]) -> Result<(), ProfileArgErr
             api,
             line: keystone_config::tensorfold_native::TensorfoldLine::Python,
             sleep_mode: false,
+            multimodal_declared: false,
             approved_options: &none,
             approved_paths: &[],
             checkpoint_root: None,

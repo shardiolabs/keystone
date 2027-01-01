@@ -70,6 +70,34 @@ pub async fn resolve_timed(
     .map(|(deployment, _)| deployment)
 }
 
+/// ADR 0062 §5: refuse chat requests that violate an opted-in deployment's
+/// current `engine_config.multimodal` policy before activating a cold or parked
+/// deployment. Leaves `unknown_model`, `api_mismatch`, and legacy deployments
+/// omitting `multimodal` untouched.
+pub(crate) fn check_pre_activation_multimodal(
+    deps: &RouterDeps,
+    model: &str,
+    body: &keystone_adapters::request::InferenceRequest,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    let Some(row) = deps
+        .controller
+        .find_deployment_by_route(model)
+        .map_err(map_controller)?
+    else {
+        return Ok(());
+    };
+    let Some(policy) = deps
+        .controller
+        .deployment_multimodal(&row.id)
+        .map_err(map_controller)?
+    else {
+        return Ok(());
+    };
+    keystone_adapters::chat_multimodal::validate_chat_multimodal(body, &policy)
+        .map(|_| ())
+        .map_err(|refusal| err(refusal.code(), &refusal.message()))
+}
+
 /// ADR 0059 A3: refuse unsalted chat requests (from `/v1/chat/completions` or
 /// `/v1/batches`) with HTTP 400 `cache_salt_required` before activating a cold
 /// or parked deployment when every candidate target requires `cache_salt`.
@@ -693,7 +721,41 @@ pub async fn dispatch_timed_with_priority(
     (StatusCode, Json<serde_json::Value>),
 > {
     let (answer, timing, _) = dispatch_resolved_timed_with_recall(
-        deps, endpoint, model, body, body_bytes, received, timing, ids, None, priority, None,
+        deps, endpoint, model, body, body_bytes, received, timing, ids, None, priority, None, false,
+    )
+    .await?;
+    Ok((answer, timing))
+}
+
+/// ADR 0062 §6: as [`dispatch_timed_with_priority`], marking the dispatch as a
+/// durable `/v1/batches` chat item so every leased attempt (including after
+/// activation and failover retries) re-enforces zero-retention batch fencing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_durable_batch_chat(
+    deps: &RouterDeps,
+    model: &str,
+    body: keystone_adapters::request::InferenceRequest,
+    body_bytes: usize,
+    received: tokio::time::Instant,
+    timing: RequestTiming,
+    ids: std::sync::Arc<crate::request_id::RequestIds>,
+) -> Result<
+    (keystone_adapters::answer::EngineAnswer, RequestTiming),
+    (StatusCode, Json<serde_json::Value>),
+> {
+    let (answer, timing, _) = dispatch_resolved_timed_with_recall(
+        deps,
+        Endpoint::ChatCompletions,
+        model,
+        body,
+        body_bytes,
+        received,
+        timing,
+        ids,
+        None,
+        RequestPriority::Batch,
+        None,
+        true,
     )
     .await?;
     Ok((answer, timing))
@@ -719,6 +781,7 @@ pub(crate) async fn dispatch_timed_with_recall(
 > {
     dispatch_resolved_timed_with_recall(
         deps, endpoint, model, body, body_bytes, received, timing, ids, None, priority, recall,
+        false,
     )
     .await
 }
@@ -745,6 +808,7 @@ pub(crate) async fn dispatch_resolved_timed_with_priority(
 > {
     let (answer, timing, _) = dispatch_resolved_timed_with_recall(
         deps, endpoint, model, body, body_bytes, received, timing, ids, resolved, priority, None,
+        false,
     )
     .await?;
     Ok((answer, timing))
@@ -766,6 +830,7 @@ async fn dispatch_resolved_timed_with_recall(
     )>,
     priority: RequestPriority,
     recall_ctx: Option<RecallContext>,
+    durable_batch: bool,
 ) -> Result<
     (keystone_adapters::answer::EngineAnswer, RequestTiming, bool),
     (StatusCode, Json<serde_json::Value>),
@@ -799,7 +864,7 @@ async fn dispatch_resolved_timed_with_recall(
     let first = plan
         .next()
         .await?
-        .check_request_body(&body, endpoint)
+        .check_request_body_with_batch(&body, endpoint, durable_batch)
         .await?;
     timing.leased(started.elapsed());
     // SPEC §10: the collected response is bounded like a relayed stream (the
@@ -838,7 +903,8 @@ async fn dispatch_resolved_timed_with_recall(
             let mut observer = crate::stream::ProgressOnly::new(progress.clone())
                 .carrying(attempt.request_id())
                 .tracing(trace_headers.clone())
-                .with_priority(priority);
+                .with_priority(priority)
+                .with_durable_batch(durable_batch);
             let discard = observer.discard_switch();
             // ADR 0028 §11: a request to a group's head is watched for its
             // first token; the watch holds nothing of the response.
@@ -1163,6 +1229,10 @@ pub(crate) fn forward_code(error: &AdapterError) -> &'static str {
         AdapterError::PolicyDenied => "invalid_request",
         AdapterError::CacheSaltUnsupported => "cache_salt_unsupported",
         AdapterError::CacheSaltRequired => "cache_salt_required",
+        AdapterError::InputUnsupported(_) => "input_unsupported",
+        AdapterError::ImageSourceUnsupported(_) => "image_source_unsupported",
+        AdapterError::ImageLimitExceeded { .. } => "image_limit_exceeded",
+        AdapterError::InvalidMultimodalRequest(_) => "invalid_request",
         error if refused_before_sending(error) => "unsupported",
         _ => "engine_error",
     }
@@ -1226,6 +1296,10 @@ pub(crate) fn refused_before_sending(error: &AdapterError) -> bool {
             | AdapterError::UnsupportedCombination
             | AdapterError::CacheSaltUnsupported
             | AdapterError::CacheSaltRequired
+            | AdapterError::InputUnsupported(_)
+            | AdapterError::ImageSourceUnsupported(_)
+            | AdapterError::ImageLimitExceeded { .. }
+            | AdapterError::InvalidMultimodalRequest(_)
     )
 }
 
@@ -1243,6 +1317,11 @@ pub(crate) fn adapter_refusal(error: &AdapterError) -> (StatusCode, Json<serde_j
         // ADR 0059 A3: `retention: zero` with external KV cache requires a
         // non-empty caller `cache_salt` before anything reaches the engine.
         AdapterError::CacheSaltRequired => err("cache_salt_required", &format!("{error}")),
+        // ADR 0062 §5: deterministic, content-free multimodal refusals.
+        AdapterError::InputUnsupported(msg) => err("input_unsupported", msg),
+        AdapterError::ImageSourceUnsupported(msg) => err("image_source_unsupported", msg),
+        AdapterError::ImageLimitExceeded { .. } => err("image_limit_exceeded", &format!("{error}")),
+        AdapterError::InvalidMultimodalRequest(msg) => err("invalid_request", msg),
         _ => err("unsupported", &format!("{error}")),
     }
 }
@@ -1375,6 +1454,9 @@ fn err(code: &str, message: &str) -> (StatusCode, Json<serde_json::Value>) {
             | "unsupported_parameter"
             | "cache_salt_unsupported"
             | "cache_salt_required"
+            | "input_unsupported"
+            | "image_limit_exceeded"
+            | "image_source_unsupported"
             | "api_mismatch" => StatusCode::BAD_REQUEST,
             // SPEC §10 (T19): a full queue is transient; 413 is for body size.
             "queue_full" => StatusCode::TOO_MANY_REQUESTS,

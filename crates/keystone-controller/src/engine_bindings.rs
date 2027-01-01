@@ -114,6 +114,16 @@ impl ProfileBindings {
         work: &InitializeWork,
     ) -> Result<keystone_config::effective::EffectiveDeployment, CoordinatorError> {
         let effective = work.effective();
+        // ADR 0062 §11: refuse opted-in `engine_config.multimodal` standalone
+        // launches fail-closed until Slice 3 completes.
+        if effective.engine_config.common().multimodal.is_some()
+            && !keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED
+        {
+            return Err(CoordinatorError::Service(format!(
+                "{}: `engine_config.multimodal` runtime execution is not yet implemented on this host",
+                keystone_config::multimodal::HOST_CAPABILITY_MISSING
+            )));
+        }
         if let Some(share) = effective
             .engine_config
             .memory()
