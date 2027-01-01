@@ -1419,3 +1419,98 @@ fn record_checkpoint_measurement_accepts_pre_narrowing_total_and_rejects_other_t
         Err(CheckpointDigestError::Invalid)
     ));
 }
+
+// T84 (ADR 0062 §8): a provisional multimodal deployment resolved on an enrolled
+// host lacking `chat_multimodal_v1` records the gate refusal diagnostic on its
+// pending digest and refuses Start immediately with `host_capability_missing:chat_multimodal_v1`
+// instead of stalling in `checkpoint_digest_pending`.
+#[test]
+fn provisional_multimodal_start_surfaces_missing_host_capability_before_digest_wait() {
+    let (store, session, mut config, mut host) = setup();
+    config.as_object_mut().unwrap().remove("resources");
+    config["engine_config"] = json!({
+        "memory": { "kv_cache": "4GiB" },
+        "multimodal": { "images": { "enabled": true, "max_per_prompt": 2 } }
+    });
+    host["runtime_profiles"]["local"]["security"]["extra_args"] = json!("allowed");
+    host["runtime_profiles"]["local"]["security"]["approved_options"] = json!([]);
+    host["runtime_profiles"]["local"]["build_fingerprint"] = json!("0.36.0");
+
+    // Enroll `lab` as a remote pre-0.10 host advertising capabilities without `chat_multimodal_v1`.
+    store
+        .conn
+        .execute(
+            "INSERT INTO enrolled_hosts(host_id,host_name,key_digest,revoked) VALUES('lab','lab','key',0)",
+            [],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO approved_host_publications(host_id,config_json,boot_id,fingerprint,received_at_ms)
+             VALUES('lab',?1,'boot-1','fp-old',1)",
+            params![host.to_string()],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO host_versions(host_id,binary_version,compatibility,reason,capabilities_json,recorded_at_ms)
+             VALUES('lab','0.9.0','upgrade_recommended','','[\"checkpoint_digest\"]',1)",
+            [],
+        )
+        .unwrap();
+
+    let receipt = deploy(&store, &session, "mm-provisional-skew", &config, &host);
+    let id = &receipt.deployment_id;
+    let record = store.checkpoint_digest(id, 1).unwrap().unwrap();
+    assert!(record.provisional);
+    assert_eq!(record.state, DigestState::Pending);
+
+    // Closed capability gate diagnostic is accepted by `note_checkpoint_digest_refusal`.
+    store
+        .note_checkpoint_digest_refusal(
+            &session,
+            id,
+            1,
+            keystone_config::multimodal::HOST_CAPABILITY_MISSING,
+            2,
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .checkpoint_digest(id, 1)
+            .unwrap()
+            .unwrap()
+            .diagnostic
+            .as_deref(),
+        Some(keystone_config::multimodal::HOST_CAPABILITY_MISSING)
+    );
+
+    // Starting the provisional deployment surfaces `host_capability_missing:chat_multimodal_v1`
+    // immediately instead of returning `CheckpointDigestPending`.
+    let start_err = store
+        .accept_scoped_start_command(
+            &session,
+            "principal",
+            id,
+            crate::ordinary_lifecycle::placement::StartScope::OnDemand,
+            1,
+            "start-mm-skew",
+            100,
+            100_100,
+            None,
+        )
+        .unwrap_err();
+    match start_err {
+        LifecycleError::CapacityBlocked(Some(detail)) => {
+            assert!(
+                detail.contains(keystone_config::multimodal::HOST_CAPABILITY_MISSING),
+                "expected host_capability_missing:chat_multimodal_v1 in detail, got: {detail}"
+            );
+        }
+        other => panic!(
+            "expected CapacityBlocked(Some(host_capability_missing:chat_multimodal_v1)), got: {other:?}"
+        ),
+    }
+}

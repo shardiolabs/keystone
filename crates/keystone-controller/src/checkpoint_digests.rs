@@ -486,10 +486,12 @@ impl DigestSource for RemoteDigests {
         let command = self.command(&pending);
         let sessions = self.sessions.clone();
         Box::pin(async move {
-            let result = sessions
-                .execute(command?)
-                .await
-                .map_err(|_| MeasureError::Unavailable)?;
+            let result = sessions.execute(command?).await.map_err(|status| {
+                match crate::agent_sessions::gate_refusal(&status) {
+                    Some(reason) => MeasureError::Refused(reason.to_owned()),
+                    None => MeasureError::Unavailable,
+                }
+            })?;
             measured_from(&result)
         })
     }
@@ -497,10 +499,12 @@ impl DigestSource for RemoteDigests {
         let command = self.command_for(&pending, true);
         let sessions = self.sessions.clone();
         Box::pin(async move {
-            let result = sessions
-                .execute(command?)
-                .await
-                .map_err(|_| MeasureError::Unavailable)?;
+            let result = sessions.execute(command?).await.map_err(|status| {
+                match crate::agent_sessions::gate_refusal(&status) {
+                    Some(reason) => MeasureError::Refused(reason.to_owned()),
+                    None => MeasureError::Unavailable,
+                }
+            })?;
             sized_from(&result)
         })
     }

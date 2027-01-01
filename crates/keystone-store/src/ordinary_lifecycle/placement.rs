@@ -763,6 +763,33 @@ pub(super) fn already_running(
     Ok(tx.query_row(&SQL, params![deployment, instance], |r| r.get(0))?)
 }
 
+/// ADR 0062 §8: when a provisional revision's checkpoint digest is still
+/// pending because every resolved candidate host lacks `chat_multimodal_v1`,
+/// wire capability gating blocks `DigestCheckpoint` on those hosts so the
+/// digest can never complete. Surface `host_capability_missing:chat_multimodal_v1`
+/// immediately rather than stalling in `checkpoint_digest_pending`.
+pub(super) fn all_candidates_missing_multimodal_capability(
+    tx: &Transaction<'_>,
+    deployment_id: &str,
+    revision: i64,
+    instance: u32,
+    eligible: Eligible<'_>,
+) -> Result<Option<Vec<HostCandidate>>, LifecycleError> {
+    if super::worker::group_shape(tx, deployment_id, revision)?.is_some() {
+        return Ok(None);
+    }
+    let hosts = candidates(tx, deployment_id, revision, instance, eligible, false)?;
+    if !hosts.is_empty()
+        && hosts
+            .iter()
+            .all(|c| c.gate == Some(keystone_config::multimodal::HOST_CAPABILITY_MISSING))
+    {
+        Ok(Some(hosts))
+    } else {
+        Ok(None)
+    }
+}
+
 /// ADR 0013 §4, §5: get instance `instance` ready for a start: join a start in
 /// flight, or place it and fence it on the deployment's current revision with
 /// its own generation (drawn from the deployment's counter the first time).
@@ -832,7 +859,43 @@ pub(crate) fn prepare(
     // Check its recorded reason before placement turns the empty candidate
     // set into a generic capacity block. Retained and joined launches above
     // keep their existing behavior.
-    crate::checkpoint_digests::admit_start(tx, deployment_id, current)?;
+    // ADR 0062 §8: if a provisional multimodal revision's digest is pending
+    // because every resolved candidate host lacks `chat_multimodal_v1`, surface
+    // the capability gate immediately instead of stalling on
+    // `checkpoint_digest_pending` (wire gating blocks DigestCheckpoint on
+    // pre-0.10 hosts).
+    match crate::checkpoint_digests::admit_start(tx, deployment_id, current) {
+        Ok(()) => {}
+        Err(LifecycleError::CheckpointDigestPending) => {
+            if let Some(gated) = all_candidates_missing_multimodal_capability(
+                tx,
+                deployment_id,
+                current,
+                instance,
+                eligible,
+            )? {
+                let owner = instance_owner_id(deployment_id, instance);
+                if let PlacementOutcome::Refused {
+                    code,
+                    detail,
+                    reason,
+                    beyond_limits,
+                    ..
+                } = evaluate_placement(
+                    &gated,
+                    || Ok::<_, LifecycleError>(gated.clone()),
+                    &owner,
+                    Strategy::Spread,
+                    None,
+                    last_host.as_deref(),
+                )? {
+                    return Ok(Prepared::Unplaceable(code, detail, reason, beyond_limits));
+                }
+            }
+            return Err(LifecycleError::CheckpointDigestPending);
+        }
+        Err(err) => return Err(err),
+    }
     // ADR 0028 §5: a group has fixed hosts; placement only validates that
     // its member fits on every one of them.
     if let Some(shape) = super::worker::group_shape(tx, deployment_id, current)? {

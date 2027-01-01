@@ -831,7 +831,15 @@ impl crate::Store {
     ) -> Result<(), LifecycleError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
         Self::check_engine_support(&tx, deployment, revision)?;
-        crate::checkpoint_digests::admit_start(&tx, deployment, revision)?;
+        match crate::checkpoint_digests::admit_start(&tx, deployment, revision) {
+            Ok(()) => {}
+            Err(LifecycleError::CheckpointDigestPending)
+                if placement::all_candidates_missing_multimodal_capability(
+                    &tx, deployment, revision, 0, None,
+                )?
+                .is_some() => {}
+            Err(err) => return Err(err),
+        }
         crate::model_sources::admit_start(&tx, deployment, revision)
     }
 
