@@ -2354,7 +2354,7 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
                             )),
                         )
                     }
-                    _ => {
+                    14 => {
                         let leaked = serde_json::to_string(&format!("dup-json echo: {raw}")).unwrap();
                         (
                             StatusCode::OK,
@@ -2364,6 +2364,42 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
                             )),
                         )
                     }
+                    15 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            serde_json::json!({
+                                "id": "c-fin-err",
+                                "object": "chat.completion.chunk",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": format!("finish-err-sse echo: {raw}")},
+                                    "finish_reason": "error"
+                                }]
+                            })
+                        )),
+                    ),
+                    _ => (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        Body::from(
+                            serde_json::json!({
+                                "id": "c-fin-err-json",
+                                "object": "chat.completion",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": format!("finish-err-json echo: {raw}")},
+                                    "finish_reason": "error"
+                                }]
+                            })
+                            .to_string(),
+                        ),
+                    ),
                 }
             }
         }),
@@ -2536,6 +2572,8 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
         (12u8, StatusCode::BAD_GATEWAY, false),
         (13u8, StatusCode::OK, true),
         (14u8, StatusCode::BAD_GATEWAY, false),
+        (15u8, StatusCode::OK, true),
+        (16u8, StatusCode::BAD_GATEWAY, false),
     ] {
         mode.store(m, Ordering::SeqCst);
         let resp = send(gate_on, img_req.clone()).await;

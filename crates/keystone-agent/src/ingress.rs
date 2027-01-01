@@ -1059,6 +1059,7 @@ impl SseSanitizer {
                     choices.iter().all(|choice| {
                         choice.as_object().is_some_and(|c| {
                             c.get("index").and_then(serde_json::Value::as_u64).is_some()
+                                && valid_finish_reason(c)
                         })
                     })
                 });
@@ -1222,7 +1223,7 @@ fn is_clean_multimodal_completion_json(value: &serde_json::Value, expected_model
         if c.contains_key("error") || c.contains_key("detail") {
             return false;
         }
-        if c.get("index").and_then(serde_json::Value::as_u64).is_none() {
+        if c.get("index").and_then(serde_json::Value::as_u64).is_none() || !valid_finish_reason(c) {
             return false;
         }
         if c.iter()
@@ -1241,6 +1242,17 @@ fn is_clean_multimodal_completion_json(value: &serde_json::Value, expected_model
                 &["error", "detail", "message"],
             )
     })
+}
+
+fn valid_finish_reason(choice: &serde_json::Map<String, serde_json::Value>) -> bool {
+    match choice.get("finish_reason") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(s)) => matches!(
+            s.as_str(),
+            "stop" | "length" | "content_filter" | "tool_calls" | "abort"
+        ),
+        _ => false,
+    }
 }
 
 fn json_contains_forbidden_key(value: &serde_json::Value, keys: &[&str]) -> bool {
