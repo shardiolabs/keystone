@@ -1021,7 +1021,15 @@ impl SseSanitizer {
             self.fail_closed(None);
             return;
         };
-        if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
+        if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()).or_else(|| {
+            obj.get("choices")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|choices| {
+                    choices
+                        .iter()
+                        .find_map(|choice| choice.get("error").filter(|v| !v.is_null()))
+                })
+        }) {
             let code = err_val
                 .get("code")
                 .and_then(serde_json::Value::as_u64)
@@ -1029,10 +1037,9 @@ impl SseSanitizer {
             self.fail_closed(code);
             return;
         }
-        // Fail closed on any top-level error-like keys or unrecognized shape.
-        let is_clean_chunk = !obj.contains_key("error")
-            && !obj.contains_key("detail")
-            && !obj.contains_key("message")
+        // Fail closed on any error-like keys anywhere in the chunk (including
+        // nested `choices[i].error` / `detail` / `message`) or unrecognized shape.
+        let is_clean_chunk = !json_contains_forbidden_key(&value, &["error", "detail", "message"])
             && obj.get("object").and_then(serde_json::Value::as_str)
                 == Some("chat.completion.chunk")
             && obj.get("model").and_then(serde_json::Value::as_str)
@@ -1048,14 +1055,28 @@ impl SseSanitizer {
             && obj
                 .get("choices")
                 .and_then(serde_json::Value::as_array)
-                .is_some();
+                .is_some_and(|choices| {
+                    choices.iter().all(|choice| {
+                        choice.as_object().is_some_and(|c| {
+                            c.get("index").and_then(serde_json::Value::as_u64).is_some()
+                        })
+                    })
+                });
         if !is_clean_chunk {
             self.fail_closed(None);
             return;
         }
         self.seen_completion = true;
-        self.ready
-            .push_back(Ok(Bytes::from(format!("data: {data}\n\n"))));
+        // Preserve multiline SSE framing by prefixing every `data:` line
+        // individually so continuation lines never become bare SSE fields.
+        let mut framed = String::new();
+        for line in &data_lines {
+            framed.push_str("data: ");
+            framed.push_str(line);
+            framed.push('\n');
+        }
+        framed.push('\n');
+        self.ready.push_back(Ok(Bytes::from(framed)));
     }
 
     fn fail_closed(&mut self, upstream_code: Option<u16>) {
@@ -1142,15 +1163,26 @@ async fn relay_checked_multimodal_json(
         span.end(Outcome::Failed);
         return failure(StatusCode::BAD_GATEWAY);
     };
-    let is_clean_completion = !obj.contains_key("error")
-        && !obj.contains_key("detail")
-        && !obj.contains_key("message")
+    let is_clean_completion = !obj.contains_key("message")
+        && !json_contains_forbidden_key(&value, &["error", "detail"])
         && obj.get("object").and_then(serde_json::Value::as_str) == Some("chat.completion")
         && obj.get("model").and_then(serde_json::Value::as_str) == Some(expected_model)
         && obj
             .get("choices")
             .and_then(serde_json::Value::as_array)
-            .is_some();
+            .is_some_and(|choices| {
+                choices.iter().all(|choice| {
+                    choice.as_object().is_some_and(|c| {
+                        c.get("index").and_then(serde_json::Value::as_u64).is_some()
+                            && c.get("message")
+                                .and_then(serde_json::Value::as_object)
+                                .is_some_and(|m| {
+                                    m.get("role")
+                                        .is_none_or(|r| r.is_null() || r == "assistant")
+                                })
+                    })
+                })
+            });
     if !is_clean_completion {
         span.end(Outcome::Failed);
         return failure(StatusCode::BAD_GATEWAY);
@@ -1163,6 +1195,18 @@ async fn relay_checked_multimodal_json(
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(body))
         .unwrap_or_else(|_| failure(StatusCode::BAD_GATEWAY))
+}
+
+fn json_contains_forbidden_key(value: &serde_json::Value, keys: &[&str]) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| keys.contains(&k.as_str()) || json_contains_forbidden_key(v, keys)),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .any(|item| json_contains_forbidden_key(item, keys)),
+        _ => false,
+    }
 }
 
 async fn engine_answer(

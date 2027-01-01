@@ -88,14 +88,16 @@ impl LocalHfSourceCheck {
     };
 
     /// The check for a vLLM launch, honouring admitted pass-through overrides
-    /// (`--tokenizer` skips the tokenizer check; `--hf-config-path` skips the
-    /// config check).
+    /// (`--tokenizer` skips the tokenizer check; `--hf-config-path` /
+    /// `--hf_config_path` skips the config check).
     pub fn from_vllm_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Self {
         let mut check = Self::TARGET;
         for arg in args {
-            if arg == "--tokenizer" || arg.starts_with("--tokenizer=") {
+            let name = arg.split_once('=').map_or(arg, |(n, _)| n);
+            let normalized = name.replace('_', "-");
+            if normalized == "--tokenizer" {
                 check.require_tokenizer = false;
-            } else if arg == "--hf-config-path" || arg.starts_with("--hf-config-path=") {
+            } else if normalized == "--hf-config-path" {
                 check.require_config = false;
             }
         }
@@ -127,18 +129,21 @@ pub fn check_local_hf_source(root: &Path, check: LocalHfSourceCheck) -> Result<(
     Ok(())
 }
 
-/// The value of the last `--flag value` or `--flag=value` among `args`.
+/// The value of the last `--flag value` or `--flag=value` among `args`,
+/// matching both `-` and `_` long-option spellings against `flag`.
 fn pass_through<'a>(args: impl IntoIterator<Item = &'a str>, flag: &str) -> Option<&'a str> {
     let mut value = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        if arg == flag {
-            value = args.next();
-        } else if let Some(stated) = arg
-            .strip_prefix(flag)
-            .and_then(|rest| rest.strip_prefix('='))
-        {
-            value = Some(stated);
+        let (name, inline) = match arg.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (arg, None),
+        };
+        if name.replace('_', "-") == flag {
+            value = match inline {
+                Some(stated) => Some(stated),
+                None => args.next(),
+            };
         }
     }
     value

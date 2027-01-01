@@ -2413,9 +2413,7 @@ impl<'a> Parser<'a> {
             return Err(uncertain());
         }
         if self.redact_error_text
-            && (chunk.get("error").is_some()
-                || chunk.get("detail").is_some()
-                || chunk.get("message").is_some())
+            && json_contains_forbidden_key(&chunk, &["error", "detail", "message"])
         {
             return Err(uncertain());
         }
@@ -2434,6 +2432,14 @@ impl<'a> Parser<'a> {
         }
         self.id = Some(id.into());
         let choices = chunk["choices"].as_array().ok_or_else(uncertain)?;
+        // ADR 0062 §5: reject any error-bearing choice object regardless of
+        // stream position or redaction mode.
+        if choices
+            .iter()
+            .any(|choice| choice.get("error").is_some_and(|v| !v.is_null()))
+        {
+            return Err(uncertain());
+        }
         if choices.is_empty() && self.finished && chunk["usage"].is_object() {
             // Final usage event contains no generation delta.
         } else {
@@ -2499,6 +2505,18 @@ impl<'a> Parser<'a> {
             .ok_or_else(uncertain)?;
         on_chunk(relayed);
         Ok(())
+    }
+}
+
+fn json_contains_forbidden_key(value: &Value, keys: &[&str]) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| keys.contains(&k.as_str()) || json_contains_forbidden_key(v, keys)),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| json_contains_forbidden_key(item, keys)),
+        _ => false,
     }
 }
 

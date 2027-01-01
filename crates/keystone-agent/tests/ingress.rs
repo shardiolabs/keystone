@@ -2251,7 +2251,7 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
                                 .to_string(),
                         ),
                     ),
-                    _ => {
+                    8 => {
                         // Pack 40 valid ~2 KiB SSE events (>80 KiB > 64 KiB single event limit)
                         // into a single response body write to verify per-event bounding.
                         let pad = "a".repeat(2000);
@@ -2278,6 +2278,55 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
                             Body::from(out),
                         )
                     }
+                    9 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(format!(
+                            "data: {}\n\ndata: [DONE]\n\n",
+                            serde_json::json!({
+                                "id": "c-nested",
+                                "object": "chat.completion.chunk",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": "ok"},
+                                    "error": {"code": 400, "message": format!("nested-sse echo: {raw}")},
+                                    "finish_reason": "stop"
+                                }]
+                            })
+                        )),
+                    ),
+                    10 => (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        Body::from(
+                            serde_json::json!({
+                                "id": "c-nested-json",
+                                "object": "chat.completion",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"role": "assistant", "content": "ok"},
+                                    "error": {"message": format!("nested-json echo: {raw}")}
+                                }]
+                            })
+                            .to_string(),
+                        ),
+                    ),
+                    _ => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(
+                            "data: {\"id\":\"c-ml\",\n\
+                             data: \"object\":\"chat.completion.chunk\",\n\
+                             data: \"created\":1,\"model\":\"vlm\",\n\
+                             data: \"choices\":[{\"index\":0,\"delta\":{\"content\":\"multi\"},\"finish_reason\":\"stop\"}]}\n\
+                             \n\
+                             data: [DONE]\n\n",
+                        ),
+                    ),
                 }
             }
         }),
@@ -2445,6 +2494,8 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
         (5u8, StatusCode::OK, true),
         (6u8, StatusCode::OK, true),
         (7u8, StatusCode::BAD_GATEWAY, false),
+        (9u8, StatusCode::OK, true),
+        (10u8, StatusCode::BAD_GATEWAY, false),
     ] {
         mode.store(m, Ordering::SeqCst);
         let resp = send(gate_on, img_req.clone()).await;
@@ -2462,8 +2513,9 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
         }
     }
 
-    // 3. Normal HTTP 200 SSE stream AND multi-event >64 KiB single transport
-    //    chunk both pass through cleanly.
+    // 3. Normal HTTP 200 SSE stream, multi-event >64 KiB single transport
+    //    chunk, and valid multiline SSE `data:` events all pass through with
+    //    valid SSE framing.
     mode.store(3, Ordering::SeqCst);
     let ok_resp = send(gate_on, img_req.clone()).await;
     assert_eq!(ok_resp.status(), StatusCode::OK);
@@ -2471,10 +2523,30 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
     assert!(ok_text.contains("\"content\":\"ok\"") && ok_text.contains("[DONE]"));
 
     mode.store(8, Ordering::SeqCst);
-    let big_resp = send(gate_on, img_req).await;
+    let big_resp = send(gate_on, img_req.clone()).await;
     assert_eq!(big_resp.status(), StatusCode::OK);
     let big_text = big_resp.text().await.unwrap();
     assert!(big_text.contains("\"id\":\"c-big\"") && big_text.contains("[DONE]"));
+
+    mode.store(11, Ordering::SeqCst);
+    let ml_resp = send(gate_on, img_req).await;
+    assert_eq!(ml_resp.status(), StatusCode::OK);
+    let ml_text = ml_resp.text().await.unwrap();
+    for line in ml_text.lines().filter(|l| !l.is_empty()) {
+        assert!(
+            line.starts_with("data: "),
+            "multiline SSE continuation line must carry `data: ` prefix: {line:?}"
+        );
+    }
+    let first_event = ml_text.split("\n\n").next().unwrap();
+    let reassembled: String = first_event
+        .lines()
+        .map(|l| l.strip_prefix("data: ").unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed_ml: serde_json::Value = serde_json::from_str(&reassembled).unwrap();
+    assert_eq!(parsed_ml["id"], "c-ml");
+    assert!(ml_text.contains("data: [DONE]"));
 
     ingress_task.abort();
     native_task.abort();

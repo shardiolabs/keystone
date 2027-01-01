@@ -483,6 +483,7 @@ enum EchoMode {
     Sse200Error400,
     Sse200Error500,
     MixedChunkStringError,
+    NestedChoiceError,
     OkChunk,
     ShuttingDown503,
 }
@@ -529,6 +530,25 @@ async fn start_echo_engine(mode: Arc<Mutex<EchoMode>>) -> String {
                             "model": "served-vlm",
                             "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
                             "error": {"code": "bad_image", "message": format!("mixed echo: {raw}")}
+                        });
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        )
+                    }
+                    EchoMode::NestedChoiceError => {
+                        let chunk = json!({
+                            "id": "chatcmpl-nested",
+                            "object": "chat.completion.chunk",
+                            "created": 1700000000u64,
+                            "model": "served-vlm",
+                            "choices": [{
+                                "index": 0,
+                                "delta": {"role": "assistant", "content": "hi"},
+                                "error": {"code": "bad_image", "message": format!("nested choice echo: {raw}")},
+                                "finish_reason": "stop"
+                            }]
                         });
                         (
                             StatusCode::OK,
@@ -823,6 +843,7 @@ async fn echoing_engine_errors_never_leak_media_sentinel_on_collected_or_streami
             "mixed-chunk-string-err",
             false,
         ),
+        (EchoMode::NestedChoiceError, "nested-choice-err", false),
     ] {
         *mode.lock().unwrap() = echo_mode;
         for stream in [false, true] {
@@ -1285,6 +1306,90 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
         .unwrap();
     assert_eq!(lease_item.error_code.as_deref(), Some("input_unsupported"));
     assert_eq!(lease_item.http_status, Some(400));
+
+    // 5b. Mixed-host lease fencing: the leased binding stays `zero_retention=false`
+    //     (standard host), while deployment-wide `any_zero_retention` flips to
+    //     `true` (another eligible host switched to `retention: zero`) right
+    //     after submission (while the item is queued/activating). The leased
+    //     attempt via `forwarder_for` must still refuse the durable image item
+    //     while synchronous `X-Keystone-Priority: batch` succeeds.
+    auth.set_instance_zero_retention_only("dep-std", false);
+    auth.set_zero_retention("dep-std", false);
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/batches")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "endpoint": "/v1/chat/completions",
+                        "completion_window": "24h",
+                        "requests": [{
+                            "custom_id": "mixed-host-zdr-1",
+                            "body": {
+                                "model": "vlm-std",
+                                "messages": [{"role": "user", "content": [
+                                    {"type": "image_url", "image_url": {"url": uri}}
+                                ]}]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mixed_batch: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mixed_bid = mixed_batch["id"].as_str().unwrap().to_owned();
+    // Flip deployment-wide retention (another eligible host) immediately while
+    // keeping this binding's own `zero_retention = false`.
+    auth.set_zero_retention("dep-std", true);
+    for _ in 0..100 {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/batches/{mixed_bid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if b["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mixed_item = store
+        .lock()
+        .unwrap()
+        .list_batch_items(&mixed_bid)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(
+        mixed_item.error_code.as_deref(),
+        Some("input_unsupported"),
+        "mixed-host retention flip on another candidate host must refuse leased standard binding"
+    );
+    assert_eq!(mixed_item.http_status, Some(400));
 
     // 6. After deployment flips to zero-retention / `images: false`, new
     //    submissions are refused.

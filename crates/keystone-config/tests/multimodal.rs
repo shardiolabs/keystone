@@ -868,4 +868,40 @@ fn checkpoint_multimodal_verification_covers_gguf_and_safetensors() {
         check_multimodal_checkpoint(&eff_cfg),
         Err(CHECKPOINT_NOT_MULTIMODAL)
     );
+
+    // 4. Underscore `--hf_config_path` is honored consistently by BOTH offline
+    //    local-source checks AND multimodal checkpoint inspection when the
+    //    checkpoint omits its own `config.json`.
+    let no_cfg_dir = tempfile::tempdir().unwrap();
+    std::fs::write(no_cfg_dir.path().join("tokenizer.json"), b"{}").unwrap();
+    let ext_mm_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        ext_mm_dir.path().join("config.json"),
+        r#"{"model_type":"qwen3_vl","vision_config":{}}"#,
+    )
+    .unwrap();
+    let (mut vllm_us, mut host_us) = fixture("vllm");
+    host_us["runtime_profiles"]["local"]["security"]["approved_options"] =
+        json!(["--hf-config-path"]);
+    host_us["runtime_profiles"]["local"]["security"]["approved_paths"] = json!([
+        ext_mm_dir.path().to_str().unwrap(),
+        cfg_dir.path().to_str().unwrap()
+    ]);
+    vllm_us["model"]["path"] = json!(no_cfg_dir.path().to_str().unwrap());
+    vllm_us["engine_config"]["multimodal"] = json!({ "images": true });
+    vllm_us["engine_config"]["accept_extra_args"] = json!(true);
+    vllm_us["engine_config"]["extra_args"] =
+        json!(["--hf_config_path", ext_mm_dir.path().to_str().unwrap()]);
+    let eff_us_ok = resolve_effective(&vllm_us, &host_us).unwrap();
+    assert_eq!(
+        keystone_config::local_source::check_effective(&eff_us_ok),
+        Ok(())
+    );
+    vllm_us["engine_config"]["extra_args"] =
+        json!(["--hf_config_path", cfg_dir.path().to_str().unwrap()]);
+    let eff_us_text = resolve_effective(&vllm_us, &host_us).unwrap();
+    assert_eq!(
+        keystone_config::local_source::check_effective(&eff_us_text),
+        Err(CHECKPOINT_NOT_MULTIMODAL)
+    );
 }
