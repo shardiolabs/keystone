@@ -8,7 +8,7 @@ Implemented [ADR 0062](../design/adr/0062-chat-multimodal.md) (owner decisions A
 
 **Tests:** Verified with `cargo test` across `keystone-config` (`multimodal`), `keystone-protocol` (`version_skew`), `keystone-adapters` (`chat_multimodal`, `multimodal_adapters`), `keystone-store` (`deployments`), `keystone-router` (`multimodal`, including echoing-engine media-sentinel tests across collected, SSE, and batch paths), and `keystone-agent` (`ingress`, including echoing HTTP 400/500 and HTTP 200 SSE error-event sentinel redaction), plus `pytest` (`runtime/tests/test_multimodal_entry.py` and existing entry suites).
 
-**Qualification status:** CPU, SQLite, and Fake-engine tests are not qualification. Live GPU qualification rows `MM1`–`MM10` in [ADR 0062 §10](../design/adr/0062-chat-multimodal.md#10-qualification-matrix-t84-live-rows-mm1mm10) remain owed across vLLM, SGLang, llama.cpp, and Magnitude before marking `T84` qualified for `0.10.0`.
+**Qualification status:** CPU, SQLite, and Fake-engine tests are not qualification. Live GPU qualification rows `MM1`–`MM10` in [ADR 0062 §10](../design/adr/0062-chat-multimodal.md#10-qualification-matrix-t84-live-rows-mm1mm10) — along with the normative `SPEC.md` section amendments (§§10, 13.3, 14, 15.1, 16) — remain owed across vLLM, SGLang, llama.cpp, and Magnitude in Slice 4 before marking `T84` qualified for `0.10.0`.
 
 # Release note: Requests
 

@@ -407,8 +407,24 @@ impl NativeHostExecution {
         // SPEC §13.3 / T67: vLLM and SGLang start offline, so a model
         // directory without a config or tokenizer file is refused by name
         // here, before the launch is accepted, journaled or started.
-        keystone_config::local_source::check_effective(&effective)
-            .map_err(|code| refused(self.source_refusal(code)))?;
+        // ADR 0062 §4: log the specific internal multimodal evidence reason
+        // alongside the negotiated `checkpoint_not_multimodal` wire refusal.
+        if let Err(code) = keystone_config::local_source::check_effective(&effective) {
+            if code == keystone_config::local_source::CHECKPOINT_NOT_MULTIMODAL {
+                if let Err(err) =
+                    keystone_config::local_source::inspect_multimodal_checkpoint(&effective)
+                {
+                    keystone_domain::role_log::notice(
+                        keystone_domain::role_log::Level::Warning,
+                        &format!(
+                            "checkpoint_unusable: {} ({}) for deployment {}",
+                            err.code, err.reason, effective.name
+                        ),
+                    );
+                }
+            }
+            return Err(refused(self.source_refusal(code)));
+        }
         // ADR 0051 §§3, 5: when `engine_isolation: files` is requested, re-check
         // Landlock ABI >= 3, shim availability, sidecar/GPU rules, and manifest
         // fail-closed on every launch before accepting or spawning anything.

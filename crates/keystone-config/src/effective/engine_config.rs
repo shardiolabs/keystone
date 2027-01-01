@@ -1833,8 +1833,10 @@ pub(super) fn normalize_engine_config(
         .map_err(|error| invalid("runtime_profiles.args", error.to_string()))?;
     // ADR 0062 §3: when `multimodal` is declared, host-fixed profile arguments
     // cannot also set the conditionally owned multimodal flags (or
-    // `--language-model-only` when derived from `images: false`).
-    if multimodal.is_some() {
+    // `--language-model-only` when derived from `images: false`), and vLLM
+    // multimodal-sensitive host-fixed options (`--mm-processor-kwargs`,
+    // `--enable-mm-embeds`) must be approved and cannot combine with `images: false`.
+    if let Some(ref mm) = multimodal {
         for option in crate::engine_policy::parse_options(inputs.profile_args)
             .map_err(|error| invalid("runtime_profiles.args", error.to_string()))?
         {
@@ -1848,6 +1850,31 @@ pub(super) fn normalize_engine_config(
                          remove one of them"
                     ),
                 ));
+            }
+            if let Some(sensitive) =
+                crate::engine_policy::multimodal_sensitive_option(engine, &option.name)
+            {
+                if !mm.images.enabled {
+                    return Err(invalid(
+                        "engine_config.multimodal.images.enabled",
+                        format!(
+                            "the installation's host-fixed args set `{sensitive}`, which \
+                             cannot be combined with `engine_config.multimodal.images: false`"
+                        ),
+                    ));
+                }
+                if !inputs.security.approved_options.iter().any(|approved| {
+                    crate::engine_policy::normalize_option_name(approved) == sensitive
+                }) {
+                    return Err(invalid(
+                        "runtime_profiles.args",
+                        format!(
+                            "the installation's host-fixed args set `{sensitive}`, which \
+                             requires `{sensitive}` in `security.approved_options` when \
+                             `engine_config.multimodal` is declared"
+                        ),
+                    ));
+                }
             }
         }
         if derived_language_model_only && host_fixed.contains("--language-model-only") {

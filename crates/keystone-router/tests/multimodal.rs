@@ -55,6 +55,10 @@ fn synthetic_png_with_sentinel(width: u32, height: u32, sentinel: &str) -> Vec<u
     out.extend_from_slice(b"tEXt");
     out.extend_from_slice(text_bytes);
     out.extend_from_slice(&[0, 0, 0, 0]);
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(b"IDAT");
+    out.push(0);
+    out.extend_from_slice(&[0, 0, 0, 0]);
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(b"IEND");
     out.extend_from_slice(&[0, 0, 0, 0]);

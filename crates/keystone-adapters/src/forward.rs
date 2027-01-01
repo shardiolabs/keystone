@@ -2432,11 +2432,12 @@ impl<'a> Parser<'a> {
         }
         self.id = Some(id.into());
         let choices = chunk["choices"].as_array().ok_or_else(uncertain)?;
-        // ADR 0062 §5: reject any error-bearing choice object regardless of
-        // stream position or redaction mode.
-        if choices
-            .iter()
-            .any(|choice| choice.get("error").is_some_and(|v| !v.is_null()))
+        // ADR 0062 §5: reject any error-bearing choice object when redacting
+        // multimodal errors (preserving legacy A2 forwarding when unset).
+        if self.redact_error_text
+            && choices
+                .iter()
+                .any(|choice| choice.get("error").is_some_and(|v| !v.is_null()))
         {
             return Err(uncertain());
         }

@@ -949,28 +949,46 @@ impl CheckpointGate {
     /// SPEC §13.3 / T67, embedded path: the check a host agent's admission
     /// runs (`keystone_config::local_source::check_effective`), on the
     /// checkpoint just verified. A refusal is evidence that nothing started.
+    /// ADR 0062 §4: multimodal checkpoint failures map to `checkpoint_unusable`
+    /// carrying the specific internal evidence reason in status details.
     async fn source_complete(&self) -> Result<(), RuntimeError> {
         let effective = self.effective.clone();
         tokio::task::spawn_blocking(move || {
-            keystone_config::local_source::check_effective(&effective)
+            if let Err(code) = keystone_config::local_source::check_effective(&effective) {
+                if code == keystone_config::local_source::CHECKPOINT_NOT_MULTIMODAL {
+                    if let Err(err) =
+                        keystone_config::local_source::inspect_multimodal_checkpoint(&effective)
+                    {
+                        return Err(format!(
+                            "checkpoint_unusable: {} ({})",
+                            err.code, err.reason
+                        ));
+                    }
+                    return Err(format!("checkpoint_unusable: {code}"));
+                }
+                return Err(code.to_owned());
+            }
+            Ok(())
         })
         .await
         .map_err(|_| RuntimeError::Uncertain("the model source could not be checked".into()))?
-        .map_err(|code| RuntimeError::Refused(code.into()))
+        .map_err(RuntimeError::Refused)
     }
 
     /// ADR 0062 §4: re-verify multimodal checkpoint evidence before wake so
-    /// external configuration changes cannot bypass `checkpoint_not_multimodal`.
+    /// external configuration changes cannot bypass `checkpoint_not_multimodal`,
+    /// preserving `checkpoint_unusable` and the internal evidence reason.
     async fn check_multimodal_wake(&self) -> Result<(), RuntimeError> {
         let effective = self.effective.clone();
         tokio::task::spawn_blocking(move || {
-            keystone_config::local_source::check_multimodal_checkpoint(&effective)
+            keystone_config::local_source::inspect_multimodal_checkpoint(&effective)
+                .map_err(|err| format!("checkpoint_unusable: {} ({})", err.code, err.reason))
         })
         .await
         .map_err(|_| {
             RuntimeError::Uncertain("the multimodal checkpoint could not be checked".into())
         })?
-        .map_err(|code| RuntimeError::Refused(code.into()))
+        .map_err(RuntimeError::Refused)
     }
 
     /// ADR 0014 §7: before Initialize a failure to verify is uncertain; the

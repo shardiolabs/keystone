@@ -468,8 +468,10 @@ fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), ChatMultimodalRefusa
         ));
     }
 
-    // Walk chunk headers to reject APNG (`acTL`) and truncated containers.
+    // Walk chunk headers to reject APNG (`acTL`), missing `IDAT`, trailing
+    // bytes after `IEND`, and truncated containers.
     let mut pos: usize = 8;
+    let mut saw_idat = false;
     let mut saw_iend = false;
     while pos < bytes.len() {
         if pos + 12 > bytes.len() {
@@ -493,15 +495,23 @@ fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), ChatMultimodalRefusa
                 "animated PNG (APNG) images are not supported",
             ));
         }
+        if kind == b"IDAT" {
+            saw_idat = true;
+        }
         pos = next;
         if kind == b"IEND" {
             saw_iend = true;
             break;
         }
     }
-    if !saw_iend {
+    if !saw_iend || pos != bytes.len() {
         return Err(ChatMultimodalRefusal::InvalidRequest(
-            "PNG is missing IEND terminator",
+            "PNG must terminate cleanly at IEND",
+        ));
+    }
+    if !saw_idat {
+        return Err(ChatMultimodalRefusal::InvalidRequest(
+            "PNG is missing image data (IDAT)",
         ));
     }
 
@@ -571,9 +581,9 @@ fn parse_jpeg_dimensions(bytes: &[u8]) -> Result<(u32, u32), ChatMultimodalRefus
                 let height = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
                 let width = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
                 let components = bytes[pos + 7];
-                if precision != 8 && precision != 12 {
+                if precision != 8 {
                     return Err(ChatMultimodalRefusal::InvalidRequest(
-                        "unsupported JPEG sample precision",
+                        "unsupported JPEG sample precision (only 8-bit JPEG is supported)",
                     ));
                 }
                 if !matches!(components, 1 | 3) {
@@ -655,6 +665,11 @@ mod tests {
             out.extend_from_slice(&[0; 8]);
             out.extend_from_slice(&[0, 0, 0, 0]);
         }
+        // Minimal 1-byte IDAT chunk
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(b"IDAT");
+        out.push(0);
+        out.extend_from_slice(&[0, 0, 0, 0]);
         // IEND (0 bytes)
         out.extend_from_slice(&0u32.to_be_bytes());
         out.extend_from_slice(b"IEND");
@@ -865,7 +880,36 @@ mod tests {
             "data:image/jpg;base64,{}",
             encode_b64(&synthetic_jpeg(64, 64, 0xC0, 3))
         );
-        for uri in [apng, cmyk, too_small, extreme_aspect, jpg_alias] {
+        // PNG without IDAT
+        let mut no_idat = Vec::new();
+        no_idat.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        no_idat.extend_from_slice(&13u32.to_be_bytes());
+        no_idat.extend_from_slice(b"IHDR");
+        no_idat.extend_from_slice(&64u32.to_be_bytes());
+        no_idat.extend_from_slice(&64u32.to_be_bytes());
+        no_idat.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        no_idat.extend_from_slice(&0u32.to_be_bytes());
+        no_idat.extend_from_slice(b"IEND");
+        no_idat.extend_from_slice(&[0, 0, 0, 0]);
+        let png_no_idat = format!("data:image/png;base64,{}", encode_b64(&no_idat));
+        // PNG with trailing garbage after IEND
+        let mut trailing = synthetic_png(64, 64, None);
+        trailing.extend_from_slice(b"TRAILING");
+        let png_trailing = format!("data:image/png;base64,{}", encode_b64(&trailing));
+        // 12-bit JPEG
+        let mut jpeg_12bit = synthetic_jpeg(64, 64, 0xC0, 3);
+        jpeg_12bit[6] = 12;
+        let jpeg_12bit_uri = format!("data:image/jpeg;base64,{}", encode_b64(&jpeg_12bit));
+        for uri in [
+            apng,
+            cmyk,
+            too_small,
+            extreme_aspect,
+            jpg_alias,
+            png_no_idat,
+            png_trailing,
+            jpeg_12bit_uri,
+        ] {
             let body = json!({
                 "model": "vlm",
                 "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": uri}}]}]
@@ -919,6 +963,10 @@ mod tests {
         padded_png.extend_from_slice(&(pad_len as u32).to_be_bytes());
         padded_png.extend_from_slice(b"tEXt");
         padded_png.resize(padded_png.len() + pad_len, b'x');
+        padded_png.extend_from_slice(&[0, 0, 0, 0]);
+        padded_png.extend_from_slice(&1u32.to_be_bytes());
+        padded_png.extend_from_slice(b"IDAT");
+        padded_png.push(0);
         padded_png.extend_from_slice(&[0, 0, 0, 0]);
         padded_png.extend_from_slice(&0u32.to_be_bytes());
         padded_png.extend_from_slice(b"IEND");

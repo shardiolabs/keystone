@@ -904,4 +904,64 @@ fn checkpoint_multimodal_verification_covers_gguf_and_safetensors() {
         keystone_config::local_source::check_effective(&eff_us_text),
         Err(CHECKPOINT_NOT_MULTIMODAL)
     );
+
+    // 5. A2 strictness: legacy deployment omitting `multimodal` keeps exact
+    //    `--hf-config-path` matching (underscore `--hf_config_path` does not
+    //    alter legacy source checks).
+    let (mut vllm_legacy_us, mut host_legacy_us) = fixture("vllm");
+    host_legacy_us["runtime_profiles"]["local"]["security"]["approved_options"] =
+        json!(["--hf-config-path"]);
+    host_legacy_us["runtime_profiles"]["local"]["security"]["approved_paths"] =
+        json!(["/nonexistent/legacy/hf-config"]);
+    vllm_legacy_us["model"]["path"] = json!(dir.path().to_str().unwrap());
+    vllm_legacy_us["engine_config"]["accept_extra_args"] = json!(true);
+    vllm_legacy_us["engine_config"]["extra_args"] =
+        json!(["--hf_config_path", "/nonexistent/legacy/hf-config"]);
+    let eff_legacy_us = resolve_effective(&vllm_legacy_us, &host_legacy_us).unwrap();
+    assert_eq!(
+        keystone_config::local_source::check_effective(&eff_legacy_us),
+        Ok(()),
+        "legacy deployment omitting multimodal must keep pre-existing exact flag matching"
+    );
+
+    // 6. Positive multimodal evidence also accepts string `vision_tower` and
+    //    recognized multimodal `architectures` (ADR 0062 §4).
+    for cfg_json in [
+        r#"{"vision_tower":"openai/clip-vit-large-patch14"}"#,
+        r#"{"architectures":["Gemma3ForConditionalGeneration"]}"#,
+    ] {
+        let arch_dir = tempfile::tempdir().unwrap();
+        std::fs::write(arch_dir.path().join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(arch_dir.path().join("config.json"), cfg_json).unwrap();
+        let (mut dep_arch, host_arch) = fixture("vllm");
+        dep_arch["model"]["path"] = json!(arch_dir.path().to_str().unwrap());
+        dep_arch["engine_config"]["multimodal"] = json!({ "images": true });
+        let eff_arch = resolve_effective(&dep_arch, &host_arch).unwrap();
+        assert_eq!(
+            check_multimodal_checkpoint(&eff_arch),
+            Ok(()),
+            "expected multimodal evidence to accept {cfg_json}"
+        );
+    }
+
+    // 7. vLLM deploy-time validation refuses host-fixed `--mm-processor-kwargs`
+    //    and `--enable-mm-embeds` without approval or alongside `images: false`.
+    let (mut dep_hf, mut host_hf) = fixture("vllm");
+    host_hf["runtime_profiles"]["local"]["args"] = json!(["--mm-processor-kwargs", "{}"]);
+    dep_hf["engine_config"]["multimodal"] = json!({ "images": true });
+    assert!(
+        resolve_effective(&dep_hf, &host_hf).is_err(),
+        "unapproved host-fixed --mm-processor-kwargs must fail at deploy validation"
+    );
+    host_hf["runtime_profiles"]["local"]["security"]["approved_options"] =
+        json!(["--mm-processor-kwargs"]);
+    assert!(
+        resolve_effective(&dep_hf, &host_hf).is_ok(),
+        "approved host-fixed --mm-processor-kwargs with images: true succeeds"
+    );
+    dep_hf["engine_config"]["multimodal"] = json!({ "images": false });
+    assert!(
+        resolve_effective(&dep_hf, &host_hf).is_err(),
+        "host-fixed --mm-processor-kwargs with images: false must fail at deploy validation"
+    );
 }

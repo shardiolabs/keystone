@@ -88,9 +88,23 @@ impl LocalHfSourceCheck {
     };
 
     /// The check for a vLLM launch, honouring admitted pass-through overrides
-    /// (`--tokenizer` skips the tokenizer check; `--hf-config-path` /
-    /// `--hf_config_path` skips the config check).
+    /// (`--tokenizer` skips the tokenizer check; `--hf-config-path` skips the
+    /// config check). Preserves exact legacy matching when `multimodal` is omitted.
     pub fn from_vllm_args<'a>(args: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut check = Self::TARGET;
+        for arg in args {
+            if arg == "--tokenizer" || arg.starts_with("--tokenizer=") {
+                check.require_tokenizer = false;
+            } else if arg == "--hf-config-path" || arg.starts_with("--hf-config-path=") {
+                check.require_config = false;
+            }
+        }
+        check
+    }
+
+    /// ADR 0062 §4: vLLM check for deployments declaring `engine_config.multimodal`,
+    /// recognizing both `--hf-config-path` and `--hf_config_path`.
+    fn from_vllm_args_multimodal<'a>(args: impl IntoIterator<Item = &'a str>) -> Self {
         let mut check = Self::TARGET;
         for arg in args {
             let name = arg.split_once('=').map_or(arg, |(n, _)| n);
@@ -129,9 +143,29 @@ pub fn check_local_hf_source(root: &Path, check: LocalHfSourceCheck) -> Result<(
     Ok(())
 }
 
-/// The value of the last `--flag value` or `--flag=value` among `args`,
-/// matching both `-` and `_` long-option spellings against `flag`.
+/// The value of the last `--flag value` or `--flag=value` among `args`.
 fn pass_through<'a>(args: impl IntoIterator<Item = &'a str>, flag: &str) -> Option<&'a str> {
+    let mut value = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == flag {
+            value = args.next();
+        } else if let Some(stated) = arg
+            .strip_prefix(flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            value = Some(stated);
+        }
+    }
+    value
+}
+
+/// Like [`pass_through`], matching both `-` and `_` long-option spellings
+/// (used only for opted-in `engine_config.multimodal` deployments to preserve A2).
+fn pass_through_normalized<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+    flag: &str,
+) -> Option<&'a str> {
     let mut value = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -193,13 +227,23 @@ pub fn check_effective(effective: &EffectiveDeployment) -> Result<(), &'static s
                     .chain(effective.engine_config.extra_args())
                     .map(String::as_str)
             };
-            if !pass_through_holds(pass_through(args(), "--hf-config-path"), CONFIG_FILES) {
+            let multimodal_declared = effective.engine_config.common().multimodal.is_some();
+            let hf_cfg = if multimodal_declared {
+                pass_through_normalized(args(), "--hf-config-path")
+            } else {
+                pass_through(args(), "--hf-config-path")
+            };
+            if !pass_through_holds(hf_cfg, CONFIG_FILES) {
                 return Err(MISSING_CONFIG);
             }
             if !pass_through_holds(pass_through(args(), "--tokenizer"), TOKENIZER_FILES) {
                 return Err(MISSING_TOKENIZER);
             }
-            let check = LocalHfSourceCheck::from_vllm_args(args());
+            let check = if multimodal_declared {
+                LocalHfSourceCheck::from_vllm_args_multimodal(args())
+            } else {
+                LocalHfSourceCheck::from_vllm_args(args())
+            };
             if let Some(root) = effective.model.resolved_path.as_deref() {
                 check_local_hf_source(Path::new(root), check).map_err(|missing| match missing {
                     Missing::Config => MISSING_CONFIG,
@@ -446,18 +490,57 @@ pub fn inspect_multimodal_checkpoint(
             if config_obj.get("language_model_only") == Some(&serde_json::Value::Bool(true)) {
                 return Err(fail("language_model_only_checkpoint"));
             }
-            // Positive multimodal architecture/config evidence in effective `config.json`.
-            const VISION_KEYS: &[&str] = &[
+            // Positive multimodal architecture/config evidence in effective `config.json`
+            // (ADR 0062 §4): object vision block, non-empty string vision tower, or
+            // recognized multimodal `architectures` entry.
+            const VISION_OBJECT_KEYS: &[&str] = &[
                 "vision_config",
                 "visual",
                 "vision_tower",
                 "vision_encoder",
                 "mm_projector",
+                "img_processor",
             ];
-            let has_vision_config = VISION_KEYS
+            let has_vision_object = VISION_OBJECT_KEYS
                 .iter()
                 .any(|key| config_obj.get(*key).is_some_and(|v| v.is_object()));
-            if !has_vision_config {
+            let has_vision_tower_str = ["vision_tower", "mm_vision_tower"].iter().any(|key| {
+                config_obj
+                    .get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            });
+            let has_vision_arch = config_obj
+                .get("architectures")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|archs| {
+                    archs.iter().filter_map(serde_json::Value::as_str).any(|a| {
+                        a.ends_with("VLForConditionalGeneration")
+                            || a.ends_with("ForImageTextToText")
+                            || a.ends_with("ForVision2Seq")
+                            || a.starts_with("Llava")
+                            || a.starts_with("Pixtral")
+                            || a.starts_with("PaliGemma")
+                            || a.starts_with("InternVL")
+                            || a.starts_with("Qwen2VL")
+                            || a.starts_with("Qwen2_5_VL")
+                            || a.starts_with("Qwen3VL")
+                            || a.starts_with("Phi3V")
+                            || a.starts_with("Idefics")
+                            || a.starts_with("Molmo")
+                            || a.starts_with("MiniCPMV")
+                            || a.starts_with("KimiVL")
+                            || matches!(
+                                a,
+                                "Gemma3ForConditionalGeneration"
+                                    | "Gemma4ForConditionalGeneration"
+                                    | "Mistral3ForConditionalGeneration"
+                                    | "MllamaForConditionalGeneration"
+                                    | "Llama4ForConditionalGeneration"
+                            )
+                    })
+                });
+            if !has_vision_object && !has_vision_tower_str && !has_vision_arch {
                 return Err(fail("no_multimodal_config"));
             }
             // Optional processor metadata: validate bounded JSON when present,

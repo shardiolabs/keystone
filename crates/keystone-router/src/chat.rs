@@ -70,8 +70,6 @@ pub async fn resolve_timed(
     .map(|(deployment, _)| deployment)
 }
 
-/// ADR 0059 A3: refuse unsalted chat requests (from `/v1/chat/completions` or
-/// `/v1/batches`) with HTTP 400 `cache_salt_required` before activating a cold
 /// ADR 0062 §5: refuse chat requests that violate an opted-in deployment's
 /// current `engine_config.multimodal` policy before activating a cold or parked
 /// deployment. Leaves `unknown_model`, `api_mismatch`, and legacy deployments
@@ -100,6 +98,8 @@ pub(crate) fn check_pre_activation_multimodal(
         .map_err(|refusal| err(refusal.code(), &refusal.message()))
 }
 
+/// ADR 0059 A3: refuse unsalted chat requests (from `/v1/chat/completions` or
+/// `/v1/batches`) with HTTP 400 `cache_salt_required` before activating a cold
 /// or parked deployment when every candidate target requires `cache_salt`.
 pub(crate) fn check_pre_activation_cache_salt(
     deps: &RouterDeps,

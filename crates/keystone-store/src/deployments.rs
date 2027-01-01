@@ -1132,7 +1132,7 @@ impl crate::Store {
             None if meta.is_managed => return Err(StoreError::Conflict),
             None => return Ok(false),
         };
-        let (snapshot_zero, snapshot_has_retention) =
+        let (snapshot_zero, snapshot_has_policy_fallback) =
             effective_json_is_zero_retention(&effective_json)?;
         if snapshot_zero {
             return Ok(true);
@@ -1151,11 +1151,11 @@ impl crate::Store {
             match host_live_zero_retention(&self.conn, &host_id)? {
                 Some(true) => return Ok(true),
                 Some(false) => return Ok(false),
-                None if snapshot_has_retention => return Ok(false),
+                None if snapshot_has_policy_fallback => return Ok(false),
                 None => return Err(StoreError::Conflict),
             }
         }
-        if snapshot_has_retention {
+        if snapshot_has_policy_fallback {
             Ok(false)
         } else {
             Err(StoreError::Conflict)
@@ -1218,8 +1218,10 @@ impl crate::Store {
         }
         {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT host_id, effective_json FROM host_effective_revisions \
-                 WHERE deployment_id = ?1 AND revision = ?2 AND outcome = 'resolved'",
+                "SELECT h.host_id, h.effective_json FROM host_effective_revisions h \
+                 LEFT JOIN enrolled_hosts eh ON eh.host_id = h.host_id \
+                 WHERE h.deployment_id = ?1 AND h.revision = ?2 AND h.outcome = 'resolved' \
+                   AND (eh.revoked IS NULL OR eh.revoked = 0)",
             )?;
             let rows = stmt.query_map(params![deployment_id, revision], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -1232,8 +1234,10 @@ impl crate::Store {
         }
         {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT host_id, effective_json FROM host_device_effective_revisions \
-                 WHERE deployment_id = ?1 AND revision = ?2",
+                "SELECT h.host_id, h.effective_json FROM host_device_effective_revisions h \
+                 LEFT JOIN enrolled_hosts eh ON eh.host_id = h.host_id \
+                 WHERE h.deployment_id = ?1 AND h.revision = ?2 \
+                   AND (eh.revoked IS NULL OR eh.revoked = 0)",
             )?;
             let rows = stmt.query_map(params![deployment_id, revision], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -1246,8 +1250,10 @@ impl crate::Store {
         }
         {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT DISTINCT host_id FROM deployment_instances \
-                 WHERE deployment_id = ?1 AND host_id IS NOT NULL",
+                "SELECT DISTINCT di.host_id FROM deployment_instances di \
+                 LEFT JOIN enrolled_hosts eh ON eh.host_id = di.host_id \
+                 WHERE di.deployment_id = ?1 AND di.host_id IS NOT NULL \
+                   AND (eh.revoked IS NULL OR eh.revoked = 0)",
             )?;
             let rows = stmt.query_map([deployment_id], |row| row.get::<_, String>(0))?;
             for row in rows {
@@ -2140,19 +2146,24 @@ fn host_live_zero_retention(
 }
 
 /// Parse a frozen `EffectiveDeployment` JSON snapshot and return
-/// `(is_zero_retention, has_explicit_retention)` (ADR 0062 §6). Strictly
+/// `(is_zero_retention, has_valid_policy_fallback)` (ADR 0062 §6). Strictly
 /// validates `retention`, `host.retention`, and `cache.memory_only_zdr`,
-/// failing closed with `StoreError::Conflict` on invalid JSON or corrupt values.
+/// failing closed with `StoreError::Conflict` on invalid JSON, explicit `null`,
+/// or corrupt values. Note that `EffectiveDeployment` omits `"retention"` when
+/// `Retention::Standard` (`skip_serializing_if = is_standard`), so a valid
+/// `host` object omitting `"retention"` is a valid `Standard` fallback.
 fn effective_json_is_zero_retention(raw: &str) -> Result<(bool, bool), StoreError> {
     let doc: serde_json::Value = serde_json::from_str(raw).map_err(|_| StoreError::Conflict)?;
     let Some(obj) = doc.as_object() else {
         return Err(StoreError::Conflict);
     };
     let dep_ret = parse_strict_retention(obj.get("retention"))?;
+    let mut has_host_object = false;
     let host_ret = match obj.get("host") {
         None => None,
         Some(host) => {
             let host_obj = host.as_object().ok_or(StoreError::Conflict)?;
+            has_host_object = true;
             parse_strict_retention(host_obj.get("retention"))?
         }
     };
@@ -2169,8 +2180,8 @@ fn effective_json_is_zero_retention(raw: &str) -> Result<(bool, bool), StoreErro
     let is_zero = dep_ret == Some(keystone_config::lmcache::Retention::Zero)
         || host_ret == Some(keystone_config::lmcache::Retention::Zero)
         || zdr_cache;
-    let has_explicit = dep_ret.is_some() || host_ret.is_some();
-    Ok((is_zero, has_explicit))
+    let has_valid_fallback = dep_ret.is_some() || has_host_object;
+    Ok((is_zero, has_valid_fallback))
 }
 
 #[cfg(test)]
@@ -2877,9 +2888,11 @@ mod tests {
         let accepted = store.accept_deployment(req("mm-chat", "mm-chat")).unwrap();
         let id = accepted.deployment_id.to_string();
 
-        let rev1_on = r#"{"api":"chat","host":{"name":"host-a","retention":"standard"},"engine_config":{"common":{"multimodal":{"images":{"enabled":true,"max_per_prompt":4}}}}}"#;
+        // Production `EffectiveDeployment` omits `"retention"` when `Standard`
+        // (`skip_serializing_if = is_standard`); exercise that exact shape!
+        let rev1_on = r#"{"api":"chat","host":{"name":"host-a"},"engine_config":{"common":{"multimodal":{"images":{"enabled":true,"max_per_prompt":4}}}}}"#;
         let rev1_host_b_zdr = r#"{"api":"chat","host":{"name":"host-b","retention":"zero"},"engine_config":{"common":{"multimodal":{"images":{"enabled":true,"max_per_prompt":4}}}}}"#;
-        let rev2_off = r#"{"api":"chat","host":{"name":"host-a","retention":"standard"},"engine_config":{"common":{"multimodal":{"images":{"enabled":false}}}}}"#;
+        let rev2_off = r#"{"api":"chat","host":{"name":"host-a"},"engine_config":{"common":{"multimodal":{"images":{"enabled":false}}}}}"#;
 
         store
             .conn
@@ -2908,7 +2921,7 @@ mod tests {
             "mixed-host placement with one retention: zero host must fail closed"
         );
 
-        // Revision 2: images disabled, no zero-retention host.
+        // Revision 2: images disabled, no zero-retention host (production snapshot omits retention).
         store
             .conn
             .execute("UPDATE deployments SET revision = 2 WHERE id = ?1", [&id])
@@ -2952,6 +2965,23 @@ mod tests {
             store.binding_is_zero_retention("bind-r2"),
             Err(StoreError::Conflict)
         ));
+
+        // Live approved publication establishing standard retention (omitting `"retention"`
+        // just like real host publications) returns Ok(false), even alongside a revoked
+        // host with a lingering `deployment_instances` row!
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO approved_host_publications(host_id,config_json,boot_id,fingerprint,received_at_ms) \
+                   VALUES ('host-a', '{{\"lmcache\":\"off\"}}', 'boot-1', 'fp-std', 1); \
+                 INSERT INTO enrolled_hosts(host_id,host_name,key_digest,revoked) \
+                   VALUES ('host-revoked','host-revoked','k-rev',1); \
+                 INSERT OR REPLACE INTO deployment_instances(deployment_id,instance_index,host_id) \
+                   VALUES ('{id}', 2, 'host-revoked');"
+            ))
+            .unwrap();
+        assert!(!store.deployment_any_zero_retention(&id).unwrap());
+        assert!(!store.binding_is_zero_retention("bind-r2").unwrap());
 
         // Corrupt retention value (string OR explicit `null`) in
         // `approved_host_publications` fails closed instead of defaulting to
@@ -3000,10 +3030,10 @@ mod tests {
             "binding_is_zero_retention must observe live host policy"
         );
 
-        // Snapshot omitting `host.retention` with no live policy fails closed.
+        // Snapshot missing `host` object with no live policy fails closed.
         let bare = store.accept_deployment(req("mm-bare", "mm-bare")).unwrap();
         let bare_id = bare.deployment_id.to_string();
-        let bare_snap = r#"{"api":"chat","host":{"name":"standalone-x"}}"#;
+        let bare_snap = r#"{"api":"chat"}"#;
         store
             .conn
             .execute_batch(&format!(
@@ -3022,12 +3052,29 @@ mod tests {
             Err(StoreError::Conflict)
         ));
 
-        // Standalone `embedded_host_settings` with `retention = 'zero'` fails closed.
+        // Standalone snapshot omitting `"retention"` + live `embedded_host_settings`
+        // (`standard` -> Ok(false), then `zero` -> Ok(true)).
+        let standalone_snap = r#"{"api":"chat","host":{"name":"standalone-x"}}"#;
+        store
+            .conn
+            .execute(
+                "UPDATE effective_revisions SET effective_json = ?1 WHERE deployment_id = ?2",
+                params![standalone_snap, &bare_id],
+            )
+            .unwrap();
         store
             .conn
             .execute_batch(
                 "INSERT INTO embedded_host_settings(host_id,lmcache,retention,recorded_at_ms) \
-                 VALUES ('standalone-x', 'off', 'zero', 1);",
+                 VALUES ('standalone-x', 'off', 'standard', 1);",
+            )
+            .unwrap();
+        assert!(!store.deployment_any_zero_retention(&bare_id).unwrap());
+        assert!(!store.binding_is_zero_retention("bind-bare").unwrap());
+        store
+            .conn
+            .execute_batch(
+                "UPDATE embedded_host_settings SET retention = 'zero' WHERE host_id = 'standalone-x';",
             )
             .unwrap();
         assert!(store.deployment_any_zero_retention(&bare_id).unwrap());

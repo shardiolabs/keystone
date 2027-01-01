@@ -128,6 +128,20 @@ impl NativeHostExecution {
                         })
                 })
             });
+        if multimodal.is_none()
+            && resolved.is_none()
+            && owned.action.launch_plan().is_some_and(|plan| {
+                serde_json::from_str::<serde_json::Value>(&plan.deployment_config)
+                    .ok()
+                    .and_then(|doc| doc.get("engine_config")?.get("multimodal").cloned())
+                    .is_some_and(|v| !v.is_null())
+            })
+        {
+            keystone_domain::role_log::notice(
+                keystone_domain::role_log::Level::Warning,
+                "retained launch recovery could not decode engine_config.multimodal; ingress multimodal guard degraded to router-only enforcement",
+            );
+        }
         owned
             .action
             .launch_plan()

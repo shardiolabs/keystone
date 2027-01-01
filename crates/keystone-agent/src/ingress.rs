@@ -853,13 +853,6 @@ async fn read_body(body: Body, limit: usize) -> Result<Bytes, BodyReadError> {
     }
     Ok(Bytes::from(out))
 }
-/// Relay an engine's complete answer, read in full within bounds, as `code`
-/// with the engine's status and its message as `message_of` reads it: an
-/// invalid-request answer as `engine_rejected`, an error answer as
-/// `engine_error`. When `remap_oversized_embedding` is true and the engine
-/// returned llama.cpp's oversized-input embedding HTTP 500 refusal (issue
-/// #350), relay it as HTTP 400 `engine_rejected` instead. Any body that cannot
-/// be read or is not a JSON object stays a 502.
 /// ADR 0062 §5: deterministic, content-free refusal returned by host ingress
 /// when a chat request violates the launch's frozen multimodal policy.
 fn multimodal_refusal(
@@ -1267,6 +1260,13 @@ fn json_contains_forbidden_key(value: &serde_json::Value, keys: &[&str]) -> bool
     }
 }
 
+/// Relay an engine's complete answer, read in full within bounds, as `code`
+/// with the engine's status and its message as `message_of` reads it: an
+/// invalid-request answer as `engine_rejected`, an error answer as
+/// `engine_error`. When `remap_oversized_embedding` is true and the engine
+/// returned llama.cpp's oversized-input embedding HTTP 500 refusal (issue
+/// #350), relay it as HTTP 400 `engine_rejected` instead. Any body that cannot
+/// be read or is not a JSON object stays a 502.
 async fn engine_answer(
     response: reqwest::Response,
     code: &'static str,

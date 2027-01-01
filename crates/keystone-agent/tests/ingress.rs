@@ -2482,6 +2482,10 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
     png.extend_from_slice(b"tEXt");
     png.extend_from_slice(sentinel);
     png.extend_from_slice(&[0, 0, 0, 0]);
+    png.extend_from_slice(&1u32.to_be_bytes());
+    png.extend_from_slice(b"IDAT");
+    png.push(0);
+    png.extend_from_slice(&[0, 0, 0, 0]);
     png.extend_from_slice(&0u32.to_be_bytes());
     png.extend_from_slice(b"IEND");
     png.extend_from_slice(&[0, 0, 0, 0]);

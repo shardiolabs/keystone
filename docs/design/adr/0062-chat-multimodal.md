@@ -143,12 +143,13 @@ When `engine_config.multimodal` is **omitted**:
 - `declared_engine_config()` (`crates/keystone-config/src/effective/engine_config.rs`)
   omits the `multimodal` key completely (matching `safetensors_load_strategy`,
   `priority_scheduling`, `ple_file`, and `draft_gguf_file`).
-- Every existing deployment revision keeps its exact command fingerprint, recipe identity,
-  rendered argv (including legacy `llamacpp` omitting `--no-mmproj`, Q3), and raw
-  `extra_args` acceptance (including legacy raw `--limit-mm-per-prompt`,
-  `--image-min-tokens`, `--image-max-tokens`, and `--enable-multimodal`).
+- Every existing deployment revision keeps its exact command fingerprint, deployment
+  configuration identity, rendered argv (including legacy `llamacpp` omitting
+  `--no-mmproj`, Q3), and raw `extra_args` acceptance (including legacy raw
+  `--limit-mm-per-prompt`, `--image-min-tokens`, `--image-max-tokens`, and
+  `--enable-multimodal`).
   *(Note: Keystone command fingerprints stay identical on upgrade, while downstream
-  control planes that bind recipe-parking qualifications to the Keystone archive and
+  control planes that bind park/restore qualifications to the Keystone archive and
   outer image digests still require parking requalification whenever the binary or
   image version changes.)*
 - Placement does **not** require `chat_multimodal_v1` (§8), so existing deployments
@@ -441,29 +442,31 @@ four explicit deliverables (none of which are automatic from a Keystone upgrade)
 
 1. **Carry affirmative intent end-to-end & migrate routing/qualification predicates:**
    Add an explicit build-level multimodal declaration, validation, manifest projection,
-   election snapshot coverage, launch-identity coverage, and worker translation
-   converting raw `--image-min-tokens` / `--image-max-tokens` and `--enable-multimodal`
-   into typed `engine_config.multimodal` without duplicates, plus updated vendored flag
-   tables and parity tests. Migrate any raw-flag vision eligibility predicate (such as
-   llama.cpp-only `--mmproj` / `--parallel 1` / token-bound checks) to reading the
-   normalized multimodal intent while preserving per-engine qualification constraints
-   (for example keeping `--parallel 1` on llama.cpp builds where mixed image/text
-   occupancy is uncalibrated).
+   deployment configuration snapshot coverage, launch-identity coverage, and worker
+   translation converting raw `--image-min-tokens` / `--image-max-tokens` and
+   `--enable-multimodal` into typed `engine_config.multimodal` without duplicates, plus
+   updated vendored flag tables and parity tests. Migrate any raw-flag vision eligibility
+   predicate (such as llama.cpp-only `--mmproj` / `--parallel 1` / token-bound checks) to
+   reading the normalized multimodal intent while preserving per-engine qualification
+   constraints (for example keeping `--parallel 1` on llama.cpp builds where mixed
+   image/text occupancy is uncalibrated).
 2. **Advertise and require worker support:** Control planes that maintain their own
    worker capability list do not inherit Keystone's `chat_multimodal_v1` automatically;
    workers must advertise multimodal support and require it across every participating
-   machine before electing a multimodal build.
+   machine before deploying a multimodal configuration.
 3. **Align image-count limits & batch forwarding paths:** Gateways enforcing only
-   byte/pixel budgets must align their admission, routing, spill, and retry rules with
-   effective `max_per_prompt` bounds (and any visual canary running an ordered multi-image
-   probe requires `max_per_prompt` at least as large as the probe's image count). Note
-   also that an asynchronous batch executor forwarding items to hosts as batch-priority
-   synchronous chat requests (`X-Keystone-Priority: batch` on `/v1/chat/completions`,
-   transient in Keystone) is distinct from Keystone's own durable `/v1/batches` API (§6).
+   byte/pixel budgets must align their admission, routing, failover, and retry rules with
+   effective `max_per_prompt` bounds (and any visual readiness probe running an ordered
+   multi-image check requires `max_per_prompt` at least as large as the probe's image
+   count). Note also that an asynchronous batch executor forwarding items to hosts as
+   batch-priority synchronous chat requests (`X-Keystone-Priority: batch` on
+   `/v1/chat/completions`, transient in Keystone) is distinct from Keystone's own durable
+   `/v1/batches` API (§6).
 4. **Keep per-family metering & visual qualification independent:** Enabling vision on
    each model family and engine combination (SGLang, vLLM, llama.cpp, Magnitude) requires
    its own verified visual-token profile, forbidden-marker set, prompt-token parity
-   check, and pair-level visual qualification bound to the effective launch fingerprint.
+   check, and deployment-level visual qualification bound to the effective launch
+   fingerprint.
 
 ### 10. Qualification matrix (`T84`, live rows `MM1`–`MM10`)
 
@@ -514,8 +517,9 @@ qualified for `0.10.0`, run live checks across real engines:
   then advertise `chat_multimodal_v1` in `agent_capabilities()`; add Fake-engine
   integration tests including media-echo sentinel tests across all four error paths.
 - **Slice 4 (live qualification, docs & downstream adoption):** Run `MM1`–`MM10` on live
-  hardware, update `SPEC.md` (`T84`) and operator guides, cut Keystone `0.10.0`, and
-  adopt the §9 contract in downstream control planes and recipe catalogs.
+  hardware, update `SPEC.md` (`T84` and normative sections) and operator guides, cut
+  Keystone `0.10.0`, and adopt the §9 contract in downstream control planes and model
+  catalogs.
 
 ### 12. Owner decisions (2026-12-31)
 

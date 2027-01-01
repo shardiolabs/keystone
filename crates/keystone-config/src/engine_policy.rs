@@ -1554,6 +1554,21 @@ pub fn multimodal_typed_option(engine: Engine, name: &str) -> Option<(&'static s
     })
 }
 
+/// ADR 0062 §3: conditional multimodal sensitive option for `engine` when
+/// `engine_config.multimodal` is declared (returns the canonical flag name).
+pub fn multimodal_sensitive_option(engine: Engine, name: &str) -> Option<&'static str> {
+    if engine != Engine::Vllm {
+        return None;
+    }
+    let normalized = normalize_option_name(name);
+    candidate_names(&normalized).iter().find_map(|candidate| {
+        VLLM_MULTIMODAL_SENSITIVE
+            .iter()
+            .find(|(option, _)| matches_name(candidate, option))
+            .map(|(option, _)| *option)
+    })
+}
+
 fn multimodal_sensitivity(engine: Engine, name: &str) -> Option<Sensitivity> {
     if engine != Engine::Vllm {
         return None;
