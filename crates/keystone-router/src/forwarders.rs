@@ -216,10 +216,15 @@ impl ForwarderSource for LiveForwarders {
             .port
             .runtime_endpoint(deployment)?
             .ok_or_else(|| ForwarderError::NoRuntime(deployment.to_string()))?;
-        // ADR 0062 §6: recheck deployment-wide live retention on every dispatch
-        // so mixed-host flips during activation or failover are fenced per lease.
-        if !runtime.zero_retention {
-            runtime.zero_retention = self.port.deployment_any_zero_retention(deployment)?;
+        // ADR 0062 §6 & A2: scope deployment-wide retention checks to opted-in
+        // multimodal deployments; policy errors fail closed for durable image
+        // batches (`zero_retention = true`) without failing synchronous or
+        // text-only forwarder lookups.
+        if runtime.multimodal.is_some() && !runtime.zero_retention {
+            runtime.zero_retention = self
+                .port
+                .deployment_any_zero_retention(deployment)
+                .unwrap_or(true);
         }
         // A dispatch to the deployment whole names no instance incarnation to
         // abort a request on, so its lane carries no request ID.
@@ -236,12 +241,15 @@ impl ForwarderSource for LiveForwarders {
             .port
             .instance_endpoint(deployment, generation)?
             .ok_or_else(|| ForwarderError::NoRuntime(deployment.to_string()))?;
-        // ADR 0062 §6: recheck deployment-wide live retention on every leased
-        // attempt so another eligible host flipping to `retention: zero` during
-        // activation or failover refuses durable image batches even on a
-        // standard-retention binding.
-        if !runtime.zero_retention {
-            runtime.zero_retention = self.port.deployment_any_zero_retention(deployment)?;
+        // ADR 0062 §6 & A2: recheck deployment-wide live retention on every
+        // leased attempt for opted-in multimodal deployments; policy lookup
+        // errors fail closed for durable image batches (`zero_retention = true`)
+        // without blocking synchronous or text-only traffic on a healthy binding.
+        if runtime.multimodal.is_some() && !runtime.zero_retention {
+            runtime.zero_retention = self
+                .port
+                .deployment_any_zero_retention(deployment)
+                .unwrap_or(true);
         }
         // ADR 0032 §1–§2: a capable lane carries Keystone's request ID, as
         // `rid` to an engine reached directly and as a header to a host's

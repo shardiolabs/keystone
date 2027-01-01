@@ -126,6 +126,8 @@ struct RouteSpec {
     ready: bool,
     deployment_mm: Option<MultimodalSettings>,
     any_zero_retention: bool,
+    any_zero_retention_err: bool,
+    flip_deployment_zdr_on_lease: bool,
     /// Per-generation `(endpoint, frozen_multimodal, remote_host, zero_retention)`
     instances: Vec<InstanceSpec>,
 }
@@ -162,6 +164,24 @@ impl MultiRouteAuthority {
         for inst in &mut spec.instances {
             inst.4 = zdr;
         }
+    }
+
+    fn set_deployment_zero_retention_only(&self, dep_id: &str, zdr: bool) {
+        let mut guard = self.routes.lock().unwrap();
+        let spec = guard.get_mut(dep_id).unwrap();
+        spec.any_zero_retention = zdr;
+    }
+
+    fn arm_flip_deployment_zdr_on_lease(&self, dep_id: &str) {
+        let mut guard = self.routes.lock().unwrap();
+        let spec = guard.get_mut(dep_id).unwrap();
+        spec.flip_deployment_zdr_on_lease = true;
+    }
+
+    fn set_deployment_zero_retention_error(&self, dep_id: &str, fail: bool) {
+        let mut guard = self.routes.lock().unwrap();
+        let spec = guard.get_mut(dep_id).unwrap();
+        spec.any_zero_retention_err = fail;
     }
 
     fn set_deployment_mm(&self, dep_id: &str, mm: Option<MultimodalSettings>) {
@@ -238,12 +258,16 @@ impl LifecyclePort for MultiRouteAuthority {
     }
 
     fn deployment_any_zero_retention(&self, deployment: &str) -> Result<bool, LifecycleFault> {
-        Ok(self
-            .routes
-            .lock()
-            .unwrap()
-            .get(deployment)
-            .is_some_and(|s| s.any_zero_retention))
+        let guard = self.routes.lock().unwrap();
+        let Some(spec) = guard.get(deployment) else {
+            return Ok(false);
+        };
+        if spec.any_zero_retention_err {
+            return Err(LifecycleFault::Conflict(
+                "simulated missing/corrupt candidate host retention policy".into(),
+            ));
+        }
+        Ok(spec.any_zero_retention)
     }
 
     fn deployment_field_types(
@@ -343,10 +367,18 @@ impl LifecyclePort for MultiRouteAuthority {
         deployment: &str,
         generation: i64,
     ) -> Result<Option<RuntimeEndpoint>, LifecycleFault> {
-        let guard = self.routes.lock().unwrap();
-        let Some(spec) = guard.get(deployment) else {
+        let mut guard = self.routes.lock().unwrap();
+        let Some(spec) = guard.get_mut(deployment) else {
             return Ok(None);
         };
+        // Deterministic mixed-host activation/lease barrier: flip deployment-wide
+        // retention ONLY AFTER initial dispatch validation has passed and this
+        // standard-retention instance is being leased, leaving the selected
+        // instance's own `zero_retention` flag unchanged.
+        if spec.flip_deployment_zdr_on_lease {
+            spec.flip_deployment_zdr_on_lease = false;
+            spec.any_zero_retention = true;
+        }
         let Some((gen_id, endpoint, mm, _, zdr)) = spec
             .instances
             .iter()
@@ -596,6 +628,8 @@ async fn models_discovery_reports_multimodal_inputs_and_preserves_legacy_shape()
             ready: false,
             deployment_mm: Some(enabled_mm(Some(4))),
             any_zero_retention: false,
+            any_zero_retention_err: false,
+            flip_deployment_zdr_on_lease: false,
             instances: vec![],
         },
         RouteSpec {
@@ -604,6 +638,8 @@ async fn models_discovery_reports_multimodal_inputs_and_preserves_legacy_shape()
             ready: false,
             deployment_mm: Some(disabled_mm()),
             any_zero_retention: false,
+            any_zero_retention_err: false,
+            flip_deployment_zdr_on_lease: false,
             instances: vec![],
         },
         RouteSpec {
@@ -612,6 +648,8 @@ async fn models_discovery_reports_multimodal_inputs_and_preserves_legacy_shape()
             ready: false,
             deployment_mm: None,
             any_zero_retention: false,
+            any_zero_retention_err: false,
+            flip_deployment_zdr_on_lease: false,
             instances: vec![],
         },
     ]);
@@ -659,6 +697,8 @@ async fn pre_activation_refuses_without_waking_stopped_deployments() {
             ready: false,
             deployment_mm: Some(disabled_mm()),
             any_zero_retention: false,
+            any_zero_retention_err: false,
+            flip_deployment_zdr_on_lease: false,
             instances: vec![],
         },
         RouteSpec {
@@ -667,6 +707,8 @@ async fn pre_activation_refuses_without_waking_stopped_deployments() {
             ready: false,
             deployment_mm: Some(enabled_mm(Some(2))),
             any_zero_retention: false,
+            any_zero_retention_err: false,
+            flip_deployment_zdr_on_lease: false,
             instances: vec![],
         },
     ]);
@@ -753,6 +795,8 @@ async fn revision_fencing_returns_pre_sse_400_and_terminal_inband_sse_error_on_r
         ready: true,
         deployment_mm: Some(enabled_mm(Some(4))),
         any_zero_retention: false,
+        any_zero_retention_err: false,
+        flip_deployment_zdr_on_lease: false,
         instances: vec![(1, ok_ep.clone(), Some(disabled_mm()), None, false)],
     }]);
     let (router1, _) = router_for(auth1);
@@ -783,6 +827,8 @@ async fn revision_fencing_returns_pre_sse_400_and_terminal_inband_sse_error_on_r
         ready: true,
         deployment_mm: Some(enabled_mm(Some(4))),
         any_zero_retention: false,
+        any_zero_retention_err: false,
+        flip_deployment_zdr_on_lease: false,
         instances: vec![
             (1, shutting_down_ep, Some(enabled_mm(Some(4))), None, false),
             (2, ok_ep, Some(disabled_mm()), None, false),
@@ -827,6 +873,8 @@ async fn echoing_engine_errors_never_leak_media_sentinel_on_collected_or_streami
         ready: true,
         deployment_mm: Some(enabled_mm(Some(4))),
         any_zero_retention: false,
+        any_zero_retention_err: false,
+        flip_deployment_zdr_on_lease: false,
         instances: vec![(1, ep, Some(enabled_mm(Some(4))), None, false)],
     }]);
     let (router, _) = router_for(auth);
@@ -904,6 +952,8 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
             ready: true,
             deployment_mm: Some(enabled_mm(Some(4))),
             any_zero_retention: true,
+            any_zero_retention_err: false,
+            flip_deployment_zdr_on_lease: false,
             instances: vec![(1, ep.clone(), Some(enabled_mm(Some(4))), None, true)],
         },
         RouteSpec {
@@ -912,6 +962,8 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
             ready: true,
             deployment_mm: Some(enabled_mm(Some(4))),
             any_zero_retention: false,
+            any_zero_retention_err: false,
+            flip_deployment_zdr_on_lease: false,
             instances: vec![(1, ep.clone(), Some(enabled_mm(Some(4))), None, false)],
         },
         RouteSpec {
@@ -920,6 +972,8 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
             ready: true,
             deployment_mm: None,
             any_zero_retention: true,
+            any_zero_retention_err: false,
+            flip_deployment_zdr_on_lease: false,
             instances: vec![(1, ep, None, None, true)],
         },
     ]);
@@ -1307,14 +1361,17 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
     assert_eq!(lease_item.error_code.as_deref(), Some("input_unsupported"));
     assert_eq!(lease_item.http_status, Some(400));
 
-    // 5b. Mixed-host lease fencing: the leased binding stays `zero_retention=false`
-    //     (standard host), while deployment-wide `any_zero_retention` flips to
-    //     `true` (another eligible host switched to `retention: zero`) right
-    //     after submission (while the item is queued/activating). The leased
-    //     attempt via `forwarder_for` must still refuse the durable image item
-    //     while synchronous `X-Keystone-Priority: batch` succeeds.
+    // 5b. Deterministic mixed-host lease fencing: keep the selected binding's
+    //     own `zero_retention = false` (standard host) and keep deployment-wide
+    //     `any_zero_retention = false` through submission AND initial dispatch
+    //     validation, then flip ONLY deployment-wide `any_zero_retention = true`
+    //     deterministically inside `instance_endpoint()` (simulating another
+    //     eligible host switching to `retention: zero` during activation/lease).
+    //     `forwarder_for` must refuse the durable image item at the leased
+    //     attempt on that standard binding.
     auth.set_instance_zero_retention_only("dep-std", false);
-    auth.set_zero_retention("dep-std", false);
+    auth.set_deployment_zero_retention_only("dep-std", false);
+    auth.arm_flip_deployment_zdr_on_lease("dep-std");
     let resp = router
         .clone()
         .oneshot(
@@ -1350,9 +1407,6 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
     )
     .unwrap();
     let mixed_bid = mixed_batch["id"].as_str().unwrap().to_owned();
-    // Flip deployment-wide retention (another eligible host) immediately while
-    // keeping this binding's own `zero_retention = false`.
-    auth.set_zero_retention("dep-std", true);
     for _ in 0..100 {
         let resp = router
             .clone()
@@ -1390,6 +1444,97 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
         "mixed-host retention flip on another candidate host must refuse leased standard binding"
     );
     assert_eq!(mixed_item.http_status, Some(400));
+
+    // 5c. Retention lookup failure on a sibling candidate host must NEVER block
+    //     legacy deployments (A2) or synchronous chat (`X-Keystone-Priority:
+    //     batch` included) on a healthy standard binding, while durable image
+    //     batches still fail closed!
+    auth.set_deployment_zero_retention_only("dep-std", false);
+    auth.set_deployment_zero_retention_error("dep-std", true);
+    auth.set_deployment_zero_retention_error("dep-legacy-zdr", true);
+    let sync_ok = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-keystone-priority", "batch")
+                .body(Body::from(
+                    json!({
+                        "model": "vlm-std",
+                        "messages": [{"role": "user", "content": [
+                            {"type": "image_url", "image_url": {"url": uri}}
+                        ]}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sync_ok.status(),
+        StatusCode::OK,
+        "synchronous image chat must not fail when another candidate host lacks live retention"
+    );
+    let legacy_sync_ok = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "legacy-zdr",
+                        "messages": [{"role": "user", "content": "hi"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        legacy_sync_ok.status(),
+        StatusCode::OK,
+        "legacy deployment must not fail on retention lookup errors"
+    );
+    let durable_err = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/batches")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "endpoint": "/v1/chat/completions",
+                        "completion_window": "24h",
+                        "requests": [{
+                            "custom_id": "err-zdr-1",
+                            "body": {
+                                "model": "vlm-std",
+                                "messages": [{"role": "user", "content": [
+                                    {"type": "image_url", "image_url": {"url": uri}}
+                                ]}]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        durable_err.status(),
+        StatusCode::OK,
+        "durable image batch must fail closed when candidate retention policy cannot be established"
+    );
+    auth.set_deployment_zero_retention_error("dep-std", false);
+    auth.set_deployment_zero_retention_error("dep-legacy-zdr", false);
 
     // 6. After deployment flips to zero-retention / `images: false`, new
     //    submissions are refused.

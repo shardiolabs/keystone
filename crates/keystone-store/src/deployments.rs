@@ -2086,7 +2086,9 @@ fn parse_strict_retention(
     value: Option<&serde_json::Value>,
 ) -> Result<Option<keystone_config::lmcache::Retention>, StoreError> {
     match value {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
+        // Explicit `null` is rejected by the authoritative host config parser
+        // (`remote_roles.rs`); never treat explicit `null` as `Standard`.
         Some(v) => serde_json::from_value(v.clone())
             .map(Some)
             .map_err(|_| StoreError::Conflict),
@@ -2148,7 +2150,7 @@ fn effective_json_is_zero_retention(raw: &str) -> Result<(bool, bool), StoreErro
     };
     let dep_ret = parse_strict_retention(obj.get("retention"))?;
     let host_ret = match obj.get("host") {
-        None | Some(serde_json::Value::Null) => None,
+        None => None,
         Some(host) => {
             let host_obj = host.as_object().ok_or(StoreError::Conflict)?;
             parse_strict_retention(host_obj.get("retention"))?
@@ -2951,23 +2953,33 @@ mod tests {
             Err(StoreError::Conflict)
         ));
 
-        // Corrupt retention value in `approved_host_publications` fails closed
-        // instead of falling back to `Retention::Standard`.
-        store
-            .conn
-            .execute_batch(
-                "INSERT INTO approved_host_publications(host_id,config_json,boot_id,fingerprint,received_at_ms) \
-                 VALUES ('host-a', '{\"retention\":\"corrupt\"}', 'boot-1', 'fp-bad', 1);",
-            )
-            .unwrap();
-        assert!(matches!(
-            store.deployment_any_zero_retention(&id),
-            Err(StoreError::Conflict)
-        ));
-        assert!(matches!(
-            store.binding_is_zero_retention("bind-r2"),
-            Err(StoreError::Conflict)
-        ));
+        // Corrupt retention value (string OR explicit `null`) in
+        // `approved_host_publications` fails closed instead of defaulting to
+        // `Retention::Standard`.
+        for bad_pub in ["{\"retention\":\"corrupt\"}", "{\"retention\":null}"] {
+            store
+                .conn
+                .execute(
+                    "INSERT OR REPLACE INTO approved_host_publications(host_id,config_json,boot_id,fingerprint,received_at_ms) \
+                     VALUES ('host-a', ?1, 'boot-1', 'fp-bad', 1)",
+                    [bad_pub],
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    store.deployment_any_zero_retention(&id),
+                    Err(StoreError::Conflict)
+                ),
+                "expected Conflict for publication {bad_pub}"
+            );
+            assert!(
+                matches!(
+                    store.binding_is_zero_retention("bind-r2"),
+                    Err(StoreError::Conflict)
+                ),
+                "expected Conflict for publication {bad_pub}"
+            );
+        }
 
         // Live host policy flip (`approved_host_publications`) switches `host-a`
         // to `retention: zero` AFTER revision resolution: both
@@ -3021,21 +3033,37 @@ mod tests {
         assert!(store.deployment_any_zero_retention(&bare_id).unwrap());
         assert!(store.binding_is_zero_retention("bind-bare").unwrap());
 
-        // Corrupt `host.retention` inside a frozen snapshot fails closed with Conflict.
+        // Corrupt `host.retention` (invalid string OR explicit `null`) inside
+        // a frozen snapshot fails closed with Conflict.
         store
             .conn
-            .execute_batch(&format!(
-                "DELETE FROM embedded_host_settings WHERE host_id = 'standalone-x'; \
-                 UPDATE effective_revisions SET effective_json = '{{\"api\":\"chat\",\"host\":{{\"name\":\"standalone-x\",\"retention\":\"corrupt\"}}}}' WHERE deployment_id = '{bare_id}';"
-            ))
+            .execute_batch("DELETE FROM embedded_host_settings WHERE host_id = 'standalone-x';")
             .unwrap();
-        assert!(matches!(
-            store.deployment_any_zero_retention(&bare_id),
-            Err(StoreError::Conflict)
-        ));
-        assert!(matches!(
-            store.binding_is_zero_retention("bind-bare"),
-            Err(StoreError::Conflict)
-        ));
+        for bad_snap in [
+            r#"{"api":"chat","host":{"name":"standalone-x","retention":"corrupt"}}"#,
+            r#"{"api":"chat","host":{"name":"standalone-x","retention":null}}"#,
+        ] {
+            store
+                .conn
+                .execute(
+                    "UPDATE effective_revisions SET effective_json = ?1 WHERE deployment_id = ?2",
+                    params![bad_snap, &bare_id],
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    store.deployment_any_zero_retention(&bare_id),
+                    Err(StoreError::Conflict)
+                ),
+                "expected Conflict for snapshot {bad_snap}"
+            );
+            assert!(
+                matches!(
+                    store.binding_is_zero_retention("bind-bare"),
+                    Err(StoreError::Conflict)
+                ),
+                "expected Conflict for snapshot {bad_snap}"
+            );
+        }
     }
 }

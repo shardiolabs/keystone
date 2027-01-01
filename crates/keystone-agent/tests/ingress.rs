@@ -2315,7 +2315,7 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
                             .to_string(),
                         ),
                     ),
-                    _ => (
+                    11 => (
                         StatusCode::OK,
                         [("content-type", "text/event-stream")],
                         Body::from(
@@ -2327,6 +2327,43 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
                              data: [DONE]\n\n",
                         ),
                     ),
+                    12 => (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        Body::from(
+                            serde_json::json!({
+                                "id": "c-nested-msg",
+                                "object": "chat.completion",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{
+                                    "index": 0,
+                                    "message": {"message": format!("nested-msg echo: {raw}")}
+                                }]
+                            })
+                            .to_string(),
+                        ),
+                    ),
+                    13 => {
+                        let leaked = serde_json::to_string(&format!("dup-sse echo: {raw}")).unwrap();
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(format!(
+                                "data: {{\"id\":\"c-dup\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"vlm\",\"choices\":[{{\"index\":0,\"error\":{{\"message\":{leaked}}}}}],\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"ok\"}},\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                            )),
+                        )
+                    }
+                    _ => {
+                        let leaked = serde_json::to_string(&format!("dup-json echo: {raw}")).unwrap();
+                        (
+                            StatusCode::OK,
+                            [("content-type", "application/json")],
+                            Body::from(format!(
+                                "{{\"id\":\"c-dup-j\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"vlm\",\"choices\":[{{\"index\":0,\"error\":{{\"message\":{leaked}}}}}],\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":\"ok\"}}}}]}}"
+                            )),
+                        )
+                    }
                 }
             }
         }),
@@ -2496,6 +2533,9 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
         (7u8, StatusCode::BAD_GATEWAY, false),
         (9u8, StatusCode::OK, true),
         (10u8, StatusCode::BAD_GATEWAY, false),
+        (12u8, StatusCode::BAD_GATEWAY, false),
+        (13u8, StatusCode::OK, true),
+        (14u8, StatusCode::BAD_GATEWAY, false),
     ] {
         mode.store(m, Ordering::SeqCst);
         let resp = send(gate_on, img_req.clone()).await;

@@ -1013,7 +1013,7 @@ impl SseSanitizer {
                 .push_back(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
             return;
         }
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
+        let Ok(value) = keystone_adapters::request::parse_strict_json_str(&data) else {
             self.fail_closed(None);
             return;
         };
@@ -1155,35 +1155,11 @@ async fn relay_checked_multimodal_json(
         span.end(Outcome::Failed);
         return failure(StatusCode::BAD_GATEWAY);
     }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+    let Ok(value) = keystone_adapters::request::parse_strict_json_slice(&body) else {
         span.end(Outcome::Failed);
         return failure(StatusCode::BAD_GATEWAY);
     };
-    let Some(obj) = value.as_object() else {
-        span.end(Outcome::Failed);
-        return failure(StatusCode::BAD_GATEWAY);
-    };
-    let is_clean_completion = !obj.contains_key("message")
-        && !json_contains_forbidden_key(&value, &["error", "detail"])
-        && obj.get("object").and_then(serde_json::Value::as_str) == Some("chat.completion")
-        && obj.get("model").and_then(serde_json::Value::as_str) == Some(expected_model)
-        && obj
-            .get("choices")
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|choices| {
-                choices.iter().all(|choice| {
-                    choice.as_object().is_some_and(|c| {
-                        c.get("index").and_then(serde_json::Value::as_u64).is_some()
-                            && c.get("message")
-                                .and_then(serde_json::Value::as_object)
-                                .is_some_and(|m| {
-                                    m.get("role")
-                                        .is_none_or(|r| r.is_null() || r == "assistant")
-                                })
-                    })
-                })
-            });
-    if !is_clean_completion {
+    if !is_clean_multimodal_completion_json(&value, expected_model) {
         span.end(Outcome::Failed);
         return failure(StatusCode::BAD_GATEWAY);
     }
@@ -1195,6 +1171,76 @@ async fn relay_checked_multimodal_json(
         .header(header::CACHE_CONTROL, "no-store")
         .body(Body::from(body))
         .unwrap_or_else(|_| failure(StatusCode::BAD_GATEWAY))
+}
+
+fn is_clean_multimodal_completion_json(value: &serde_json::Value, expected_model: &str) -> bool {
+    const MESSAGE_FIELDS: &[&str] = &[
+        "role",
+        "content",
+        "refusal",
+        "reasoning",
+        "reasoning_content",
+        "tool_calls",
+        "function_call",
+        "annotations",
+        "audio",
+    ];
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.contains_key("error") || obj.contains_key("detail") || obj.contains_key("message") {
+        return false;
+    }
+    if obj.get("object").and_then(serde_json::Value::as_str) != Some("chat.completion")
+        || obj.get("model").and_then(serde_json::Value::as_str) != Some(expected_model)
+        || obj
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+        || obj
+            .get("created")
+            .and_then(serde_json::Value::as_u64)
+            .is_none()
+    {
+        return false;
+    }
+    // Outside `choices`, `error`/`detail`/`message` are forbidden at every depth.
+    if obj
+        .iter()
+        .filter(|(k, _)| k.as_str() != "choices")
+        .any(|(_, v)| json_contains_forbidden_key(v, &["error", "detail", "message"]))
+    {
+        return false;
+    }
+    let Some(choices) = obj.get("choices").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    choices.iter().all(|choice| {
+        let Some(c) = choice.as_object() else {
+            return false;
+        };
+        if c.contains_key("error") || c.contains_key("detail") {
+            return false;
+        }
+        if c.get("index").and_then(serde_json::Value::as_u64).is_none() {
+            return false;
+        }
+        if c.iter()
+            .filter(|(k, _)| k.as_str() != "message")
+            .any(|(_, v)| json_contains_forbidden_key(v, &["error", "detail", "message"]))
+        {
+            return false;
+        }
+        let Some(msg) = c.get("message").and_then(serde_json::Value::as_object) else {
+            return false;
+        };
+        msg.get("role").and_then(serde_json::Value::as_str) == Some("assistant")
+            && msg.keys().all(|k| MESSAGE_FIELDS.contains(&k.as_str()))
+            && !json_contains_forbidden_key(
+                &serde_json::Value::Object(msg.clone()),
+                &["error", "detail", "message"],
+            )
+    })
 }
 
 fn json_contains_forbidden_key(value: &serde_json::Value, keys: &[&str]) -> bool {
