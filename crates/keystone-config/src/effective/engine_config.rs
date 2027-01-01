@@ -363,6 +363,8 @@ pub(super) struct RawEngineConfig {
     #[serde(default)]
     trust_remote_code: Option<bool>,
     #[serde(default)]
+    multimodal: Option<crate::multimodal::RawMultimodal>,
+    #[serde(default)]
     memory: Option<RawMemory>,
     #[serde(default)]
     vllm: Option<RawVllmFields>,
@@ -1493,6 +1495,7 @@ fn refuse_custom_fields(raw: &RawEngineConfig) -> Result<(), ConfigError> {
         ("cuda_graphs", raw.cuda_graphs.is_some()),
         ("language_model_only", raw.language_model_only.is_some()),
         ("trust_remote_code", raw.trust_remote_code.is_some()),
+        ("multimodal", raw.multimodal.is_some()),
         ("vllm", raw.vllm.is_some()),
         ("sglang", raw.sglang.is_some()),
         (
@@ -1729,10 +1732,132 @@ pub(super) fn normalize_engine_config(
         ));
     }
 
+    let multimodal = raw
+        .multimodal
+        .as_ref()
+        .map(crate::multimodal::normalize_intrinsic)
+        .transpose()?;
+    if let Some(ref mm) = multimodal {
+        if inputs.api != DeploymentApi::Chat {
+            return Err(invalid(
+                "engine_config.multimodal",
+                format!(
+                    "`engine_config.multimodal` is only supported on `api: chat` deployments \
+                     (this deployment declares `api: {}`)",
+                    inputs.api.name()
+                ),
+            ));
+        }
+        if engine == Engine::Tensorfold {
+            return Err(invalid(
+                "engine_config.multimodal",
+                "TensorFold does not support `engine_config.multimodal` in v1; remove it",
+            ));
+        }
+        if engine != Engine::Llamacpp
+            && (mm.images.min_tokens.is_some() || mm.images.max_tokens.is_some())
+        {
+            return Err(invalid(
+                "engine_config.multimodal.images",
+                format!(
+                    "`min_tokens` and `max_tokens` are only supported on llama.cpp (not {})",
+                    engine.name()
+                ),
+            ));
+        }
+        match engine {
+            Engine::Vllm | Engine::Sglang => {
+                if mm.images.enabled && raw.language_model_only == Some(true) {
+                    return Err(invalid(
+                        "engine_config.multimodal.images.enabled",
+                        "`multimodal.images.enabled: true` contradicts `language_model_only: true`",
+                    ));
+                }
+                if !mm.images.enabled && raw.language_model_only == Some(false) {
+                    return Err(invalid(
+                        "engine_config.multimodal.images.enabled",
+                        "`multimodal.images.enabled: false` contradicts `language_model_only: false`",
+                    ));
+                }
+            }
+            Engine::Llamacpp => {
+                let has_mmproj = raw
+                    .llamacpp
+                    .as_ref()
+                    .and_then(|l| l.mmproj_file.as_ref())
+                    .is_some();
+                if mm.images.enabled && !has_mmproj {
+                    return Err(invalid(
+                        "engine_config.llamacpp.mmproj_file",
+                        "`multimodal.images.enabled: true` on llama.cpp requires `engine_config.llamacpp.mmproj_file`",
+                    ));
+                }
+                if !mm.images.enabled && has_mmproj {
+                    return Err(invalid(
+                        "engine_config.llamacpp.mmproj_file",
+                        "`multimodal.images.enabled: false` contradicts `engine_config.llamacpp.mmproj_file`",
+                    ));
+                }
+            }
+            Engine::Magnitude => {
+                let has_mmproj = raw
+                    .magnitude
+                    .as_ref()
+                    .and_then(|m| m.mmproj_file.as_ref())
+                    .is_some();
+                if mm.images.enabled && !has_mmproj {
+                    return Err(invalid(
+                        "engine_config.magnitude.mmproj_file",
+                        "`multimodal.images.enabled: true` on Magnitude requires `engine_config.magnitude.mmproj_file`",
+                    ));
+                }
+                if !mm.images.enabled && has_mmproj {
+                    return Err(invalid(
+                        "engine_config.magnitude.mmproj_file",
+                        "`multimodal.images.enabled: false` contradicts `engine_config.magnitude.mmproj_file`",
+                    ));
+                }
+            }
+            Engine::Tensorfold | Engine::Custom => unreachable!(),
+        }
+    }
+    let derived_language_model_only = matches!(engine, Engine::Vllm | Engine::Sglang)
+        && raw.language_model_only.is_none()
+        && multimodal.as_ref().is_some_and(|mm| !mm.images.enabled);
+    let effective_language_model_only =
+        raw.language_model_only.unwrap_or(false) || derived_language_model_only;
+
     // Host-fixed profile arguments and deployment typed fields must not both
     // set one engine option (ADR 0014 §2).
     let mut host_fixed = option_names(inputs.profile_args)
         .map_err(|error| invalid("runtime_profiles.args", error.to_string()))?;
+    // ADR 0062 §3: when `multimodal` is declared, host-fixed profile arguments
+    // cannot also set the conditionally owned multimodal flags (or
+    // `--language-model-only` when derived from `images: false`).
+    if multimodal.is_some() {
+        for option in crate::engine_policy::parse_options(inputs.profile_args)
+            .map_err(|error| invalid("runtime_profiles.args", error.to_string()))?
+        {
+            if let Some((native, field)) =
+                crate::engine_policy::multimodal_typed_option(engine, &option.name)
+            {
+                return Err(invalid(
+                    format!("engine_config.{field}"),
+                    format!(
+                        "the installation's host-fixed args already set `{native}`; \
+                         remove one of them"
+                    ),
+                ));
+            }
+        }
+        if derived_language_model_only && host_fixed.contains("--language-model-only") {
+            return Err(invalid(
+                "engine_config.multimodal.images.enabled",
+                "the installation's host-fixed args already set `--language-model-only`; \
+                 remove one of them",
+            ));
+        }
+    }
     // ADR 0039 §4: the native parser reads each name exactly as written, so
     // a host-fixed name also counts in its own spelling (`--no-drafts`).
     if native {
@@ -1865,6 +1990,7 @@ pub(super) fn normalize_engine_config(
                 api: inputs.api,
                 line: inputs.line,
                 sleep_mode: engine == Engine::Vllm && sleep_mode,
+                multimodal_declared: multimodal.is_some(),
                 approved_options: &approved_options,
                 approved_paths: &approved_paths,
                 checkpoint_root: inputs.checkpoint_root,
@@ -1872,6 +1998,26 @@ pub(super) fn normalize_engine_config(
             },
         )
         .map_err(|error| invalid("engine_config.extra_args", error.to_string()))?;
+    }
+    // ADR 0062 §3: on SGLang with `multimodal.images.enabled: true`, refuse any
+    // `--json-model-override-args` forcing `"language_model_only": true` (or
+    // unreadable JSON) in either host-fixed or extra arguments.
+    if engine == Engine::Sglang && multimodal.as_ref().is_some_and(|mm| mm.images.enabled) {
+        for (args, path) in [
+            (inputs.profile_args, "runtime_profiles.args"),
+            (extra_args.as_slice(), "engine_config.extra_args"),
+        ] {
+            let forces_lm_only =
+                crate::engine_policy::sglang_json_override_sets_language_model_only(args)
+                    .map_err(|reason| invalid(path, reason))?;
+            if forces_lm_only {
+                return Err(invalid(
+                    path,
+                    "`--json-model-override-args` sets `language_model_only: true`, which \
+                     contradicts `engine_config.multimodal.images.enabled: true`",
+                ));
+            }
+        }
     }
     // ADR 0023 §4 (amended 2026-10-03): a declared count renders TensorFold's
     // `--parallel`; the same option passed beside it says it twice. ADR 0039
@@ -2521,6 +2667,9 @@ pub(super) fn normalize_engine_config(
         };
     }
 
+    if derived_language_model_only {
+        provenance.insert("language_model_only".into(), SettingSource::Derived);
+    }
     let mut common = CommonEngineSettings {
         dtype: raw.dtype,
         quantization: raw.quantization,
@@ -2528,8 +2677,9 @@ pub(super) fn normalize_engine_config(
         context_length: raw.context_length,
         max_concurrent_requests: raw.max_concurrent_requests,
         cuda_graphs: raw.cuda_graphs,
-        language_model_only: raw.language_model_only.unwrap_or(false),
+        language_model_only: effective_language_model_only,
         trust_remote_code,
+        multimodal,
     };
     let settings = match engine {
         Engine::Vllm => {
@@ -2821,6 +2971,14 @@ pub(super) fn declared_engine_config(raw: &RawEngineConfig) -> Result<Value, Con
     if !raw.env.is_empty() {
         if let Some(object) = declared.as_object_mut() {
             object.insert("env".into(), serde_json::json!(raw.env));
+        }
+    }
+    // ADR 0062 §2: likewise `multimodal`, only when declared, normalized so
+    // shorthand `images: true` and `images: { enabled: true }` share identity.
+    if let Some(raw_mm) = &raw.multimodal {
+        let normalized = crate::multimodal::normalize_intrinsic(raw_mm)?;
+        if let Some(object) = declared.as_object_mut() {
+            object.insert("multimodal".into(), serde_json::json!(normalized));
         }
     }
     Ok(declared)

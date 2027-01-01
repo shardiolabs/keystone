@@ -429,6 +429,10 @@ impl NativeHostExecution {
             format!(
                 "{code}: the target and draft models declare incompatible tokenizer or vocabulary-size metadata for draft-model speculation; pair a compatible draft checkpoint or remove the draft configuration (model.draft or the engine's draft arguments); upgrade the server to report this reason; server_capability_missing:draft_incompatible"
             )
+        } else if code == keystone_config::local_source::CHECKPOINT_NOT_MULTIMODAL {
+            format!(
+                "{code}: the checkpoint does not satisfy the deployment's `engine_config.multimodal.images.enabled: true` requirement (missing vision configuration, language-only checkpoint, malformed processor metadata, or invalid projector); upgrade the server to report this reason; server_capability_missing:chat_multimodal_v1"
+            )
         } else {
             format!(
                 "{code}: the model's local source lacks a file vLLM and SGLang cannot start offline without, or a vLLM --tokenizer or --hf-config-path argument names a path on this host that is missing or holds none; add the file to the source, then deploy the model again so its files are measured again, and start it, or correct the argument's path; upgrade the server to report this reason; server_capability_missing:source_incomplete"

@@ -23,6 +23,15 @@ pub const MISSING_DRAFT_CONFIG: &str = "source_incomplete:draft_config";
 /// The target and draft models have proven incompatible tokenizers or
 /// vocabularies for draft-model speculative decoding.
 pub const DRAFT_TOKENIZER_MISMATCH: &str = "draft_incompatible:tokenizer";
+/// ADR 0062 §4: deployment declares `engine_config.multimodal.images.enabled: true`,
+/// but the materialized checkpoint lacks multimodal config evidence, forces
+/// `language_model_only: true`, has malformed processor JSON, or fails projector
+/// confinement/anti-aliasing checks.
+pub const CHECKPOINT_NOT_MULTIMODAL: &str = "checkpoint_not_multimodal";
+
+/// Maximum size of local JSON metadata files (`config.json`, `processor_config.json`,
+/// `preprocessor_config.json`) inspected by ADR 0062 §4 multimodal checkpoint checks.
+pub const MAX_MULTIMODAL_METADATA_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Every closed `source_incomplete:*` code this check refuses with.
 pub const CODES: &[&str] = &[MISSING_CONFIG, MISSING_TOKENIZER, MISSING_DRAFT_CONFIG];
@@ -211,10 +220,213 @@ pub fn check_effective(effective: &EffectiveDeployment) -> Result<(), &'static s
                     .map_err(|_| MISSING_DRAFT_CONFIG)?;
             }
         }
-        Engine::Llamacpp => {}
+        Engine::Llamacpp | Engine::Magnitude => {}
         _ => return Ok(()),
     }
-    check_draft_tokenizer_compatibility(effective)
+    check_draft_tokenizer_compatibility(effective)?;
+    check_multimodal_checkpoint(effective)
+}
+
+/// Bounded read and parse of a local JSON file (`<= MAX_MULTIMODAL_METADATA_BYTES`)
+/// with symlink confinement inside `confined_root` when provided.
+fn read_bounded_json(path: &Path, confined_root: Option<&Path>) -> Result<serde_json::Value, ()> {
+    let canonical = std::fs::canonicalize(path).map_err(|_| ())?;
+    if let Some(root) = confined_root {
+        let canonical_root = std::fs::canonicalize(root).map_err(|_| ())?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(());
+        }
+    }
+    let meta = std::fs::metadata(&canonical).map_err(|_| ())?;
+    if !meta.is_file() || meta.len() > MAX_MULTIMODAL_METADATA_BYTES {
+        return Err(());
+    }
+    let text = std::fs::read_to_string(&canonical).map_err(|_| ())?;
+    serde_json::from_str(&text).map_err(|_| ())
+}
+
+/// ADR 0062 §4–§5: observe whether a local materialized vLLM/SGLang multimodal
+/// checkpoint supplies `processor_config.json` or `preprocessor_config.json`.
+/// Returns `Some("present")` or `Some("absent")` only for local existing
+/// directories on `images.enabled: true` vLLM/SGLang deployments; `None`
+/// otherwise (never touches remote paths).
+pub fn observed_processor_config_evidence(effective: &EffectiveDeployment) -> Option<&'static str> {
+    if !matches!(effective.profile.engine, Engine::Vllm | Engine::Sglang) {
+        return None;
+    }
+    if !effective
+        .engine_config
+        .common()
+        .multimodal
+        .as_ref()
+        .is_some_and(|mm| mm.images.enabled)
+    {
+        return None;
+    }
+    let root = Path::new(effective.model.resolved_path.as_deref()?);
+    if !root.is_dir() {
+        return None;
+    }
+    if root.join("processor_config.json").is_file()
+        || root.join("preprocessor_config.json").is_file()
+    {
+        Some("present")
+    } else {
+        Some("absent")
+    }
+}
+
+/// ADR 0062 §4: verify that a materialized checkpoint satisfies an explicit
+/// `engine_config.multimodal.images.enabled: true` declaration.
+pub fn check_multimodal_checkpoint(effective: &EffectiveDeployment) -> Result<(), &'static str> {
+    if !effective
+        .engine_config
+        .common()
+        .multimodal
+        .as_ref()
+        .is_some_and(|mm| mm.images.enabled)
+    {
+        return Ok(());
+    }
+    let Some(root_str) = effective.model.resolved_path.as_deref() else {
+        return Ok(());
+    };
+    let root = Path::new(root_str);
+    if !root.is_dir() {
+        return Ok(());
+    }
+    match effective.profile.engine {
+        Engine::Llamacpp => {
+            let LaunchSettings::Llamacpp(settings) = &effective.engine_config else {
+                return Err(CHECKPOINT_NOT_MULTIMODAL);
+            };
+            let Some(mmproj) = settings.mmproj_file.as_deref() else {
+                return Err(CHECKPOINT_NOT_MULTIMODAL);
+            };
+            let mmproj_rel = crate::checkpoint_layout::projector_file(root, mmproj)
+                .map_err(|_| CHECKPOINT_NOT_MULTIMODAL)?;
+            let mut model_files = Vec::new();
+            if let Some(gguf) = settings.gguf_file.as_deref() {
+                if let Ok(rel) = crate::llamacpp::checkpoint_file(gguf) {
+                    model_files.push(rel);
+                }
+            }
+            if let Ok(pick) =
+                crate::checkpoint_layout::pick_gguf(root, settings.gguf_file.as_deref())
+            {
+                model_files.extend(pick.files);
+            }
+            if crate::checkpoint_layout::projector_aliases_model(root, &model_files, &mmproj_rel) {
+                return Err(CHECKPOINT_NOT_MULTIMODAL);
+            }
+            Ok(())
+        }
+        Engine::Magnitude => {
+            let LaunchSettings::Magnitude(settings) = &effective.engine_config else {
+                return Err(CHECKPOINT_NOT_MULTIMODAL);
+            };
+            let Some(mmproj) = settings.mmproj_file.as_deref() else {
+                return Err(CHECKPOINT_NOT_MULTIMODAL);
+            };
+            let mmproj_rel = crate::checkpoint_layout::projector_file(root, mmproj)
+                .map_err(|_| CHECKPOINT_NOT_MULTIMODAL)?;
+            let mut model_files = Vec::new();
+            if let Some(gguf) = settings.gguf_file.as_deref() {
+                if let Ok(rel) = crate::magnitude::checkpoint_file(gguf) {
+                    model_files.push(rel);
+                }
+            }
+            if let Ok(pick) =
+                crate::checkpoint_layout::pick_gguf(root, settings.gguf_file.as_deref())
+            {
+                model_files.extend(pick.files);
+            }
+            if crate::checkpoint_layout::projector_aliases_model(root, &model_files, &mmproj_rel) {
+                return Err(CHECKPOINT_NOT_MULTIMODAL);
+            }
+            Ok(())
+        }
+        Engine::Vllm | Engine::Sglang => {
+            let all_args: Vec<String> = effective
+                .profile
+                .args
+                .iter()
+                .chain(effective.engine_config.extra_args())
+                .cloned()
+                .collect();
+            // Resolve effective `config.json` path (honoring `--hf-config-path` on vLLM).
+            let (config_path, confined_root) = if effective.profile.engine == Engine::Vllm {
+                if let Some(override_path) =
+                    pass_through(all_args.iter().map(String::as_str), "--hf-config-path")
+                        .map(Path::new)
+                        .filter(|p| p.is_absolute())
+                {
+                    if override_path.is_dir() {
+                        (override_path.join("config.json"), Some(override_path))
+                    } else {
+                        (override_path.to_path_buf(), None)
+                    }
+                } else {
+                    (root.join("config.json"), Some(root))
+                }
+            } else {
+                (root.join("config.json"), Some(root))
+            };
+            let mut config = read_bounded_json(&config_path, confined_root)
+                .map_err(|_| CHECKPOINT_NOT_MULTIMODAL)?;
+            let Some(config_obj) = config.as_object_mut() else {
+                return Err(CHECKPOINT_NOT_MULTIMODAL);
+            };
+            // Apply engine-specific JSON overrides to compute the effective config.
+            let override_flag = match effective.profile.engine {
+                Engine::Vllm => "--hf-overrides",
+                Engine::Sglang => "--json-model-override-args",
+                _ => unreachable!(),
+            };
+            for raw_override in long_option_values(&all_args, override_flag) {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(raw_override).map_err(|_| CHECKPOINT_NOT_MULTIMODAL)?;
+                let Some(map) = parsed.as_object() else {
+                    return Err(CHECKPOINT_NOT_MULTIMODAL);
+                };
+                for (k, v) in map {
+                    config_obj.insert(k.clone(), v.clone());
+                }
+            }
+            // Explicit `language_model_only: true` in effective config fails closed.
+            if config_obj.get("language_model_only") == Some(&serde_json::Value::Bool(true)) {
+                return Err(CHECKPOINT_NOT_MULTIMODAL);
+            }
+            // Positive multimodal architecture/config evidence in effective `config.json`.
+            const VISION_KEYS: &[&str] = &[
+                "vision_config",
+                "visual",
+                "vision_tower",
+                "vision_encoder",
+                "mm_projector",
+            ];
+            let has_vision_config = VISION_KEYS
+                .iter()
+                .any(|key| config_obj.get(*key).is_some_and(|v| v.is_object()));
+            if !has_vision_config {
+                return Err(CHECKPOINT_NOT_MULTIMODAL);
+            }
+            // Optional processor metadata: validate bounded JSON when present,
+            // do not hard-fail when absent (e.g. pinned Qwen4 SGLang packs).
+            for processor_file in ["processor_config.json", "preprocessor_config.json"] {
+                let path = root.join(processor_file);
+                if path.exists() || path.symlink_metadata().is_ok() {
+                    let parsed = read_bounded_json(&path, Some(root))
+                        .map_err(|_| CHECKPOINT_NOT_MULTIMODAL)?;
+                    if !parsed.is_object() {
+                        return Err(CHECKPOINT_NOT_MULTIMODAL);
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Read `vocab_size` from a Hugging Face `config.json`, preferring

@@ -400,6 +400,13 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
         ("startup", BYTES),
         ("share", SCALAR),
     ]);
+    const ENGINE_MULTIMODAL_IMAGES: FieldSpec = FieldSpec::ScalarOrStruct(&[
+        ("enabled", SCALAR),
+        ("max_per_prompt", SCALAR),
+        ("min_tokens", SCALAR),
+        ("max_tokens", SCALAR),
+    ]);
+    const ENGINE_MULTIMODAL: FieldSpec = FieldSpec::Struct(&[("images", ENGINE_MULTIMODAL_IMAGES)]);
     const ENGINE_CONFIG: FieldSpec = FieldSpec::Struct(&[
         ("dtype", SCALAR),
         ("quantization", SCALAR),
@@ -412,6 +419,7 @@ pub fn schema(kind: ConfigKind) -> &'static KindSchema {
         ),
         ("language_model_only", SCALAR),
         ("trust_remote_code", SCALAR),
+        ("multimodal", ENGINE_MULTIMODAL),
         ("memory", ENGINE_MEMORY),
         (
             "vllm",

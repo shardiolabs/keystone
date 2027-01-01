@@ -65,6 +65,7 @@ fn context<'a>(line: TensorfoldLine, none: &'a BTreeSet<String>) -> ExtraArgsCon
         api: keystone_config::effective::DeploymentApi::Chat,
         line,
         sleep_mode: false,
+        multimodal_declared: false,
         approved_options: none,
         approved_paths: &[],
         checkpoint_root: None,

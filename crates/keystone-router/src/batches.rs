@@ -1891,6 +1891,80 @@ fn raw_body_with_model(
     Ok((bytes, reparsed, default_m.to_owned()))
 }
 
+/// ADR 0062 §6: validate a batch chat item against the target deployment's
+/// current `engine_config.multimodal` policy (if declared) and refuse
+/// image-bearing chat items whenever the deployment or any eligible placement
+/// requires `retention: zero`. Legacy deployments omitting `multimodal` are
+/// left completely unchanged (A2).
+fn validate_batch_chat_multimodal(
+    deps: &RouterDeps,
+    model: &str,
+    parsed: &serde_json::Value,
+) -> Result<bool, ApiErr> {
+    let Some(row) = deps
+        .controller
+        .find_deployment_by_route(model)
+        .map_err(chat::map_controller)?
+    else {
+        return Ok(false);
+    };
+    let Some(policy) = deps
+        .controller
+        .deployment_multimodal(&row.id)
+        .map_err(chat::map_controller)?
+    else {
+        return Ok(false);
+    };
+    let check = keystone_adapters::chat_multimodal::validate_chat_multimodal(parsed, &policy)
+        .map_err(|refusal| err_resp(StatusCode::BAD_REQUEST, refusal.code(), &refusal.message()))?;
+    if check.has_images()
+        && deps
+            .controller
+            .deployment_any_zero_retention(&row.id)
+            .map_err(chat::map_controller)?
+    {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "input_unsupported",
+            "image-bearing batch chat requests are not supported on zero-retention deployments",
+        ));
+    }
+    Ok(check.has_images())
+}
+
+/// ADR 0062 §5–§6: defense-in-depth content-free error mapping for image-bearing
+/// batch chat items so raw upstream text can never reach SQLite or error JSONL.
+fn sanitize_batch_image_error(err: ApiErr, has_images: bool) -> ApiErr {
+    if !has_images {
+        return err;
+    }
+    let (status, Json(mut body)) = err;
+    let code = body["error"]["code"]
+        .as_str()
+        .or_else(|| body["code"].as_str())
+        .map(str::to_owned);
+    let replacement = match code.as_deref() {
+        Some("engine_rejected") => {
+            Some(keystone_adapters::chat_multimodal::CONTENT_FREE_REJECTION_MESSAGE)
+        }
+        Some("engine_error") => {
+            Some(keystone_adapters::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE)
+        }
+        _ => None,
+    };
+    if let Some(msg) = replacement {
+        if let Some(err_obj) = body
+            .get_mut("error")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            err_obj.insert("message".to_owned(), serde_json::json!(msg));
+        } else if let Some(obj) = body.as_object_mut() {
+            obj.insert("message".to_owned(), serde_json::json!(msg));
+        }
+    }
+    (status, Json(body))
+}
+
 fn validate_raw_item_body(
     deps: &RouterDeps,
     endpoint: &str,
@@ -1910,6 +1984,7 @@ fn validate_raw_item_body(
     match endpoint {
         "/v1/chat/completions" => {
             Endpoint::ChatCompletions.validate(&parsed)?;
+            let _ = validate_batch_chat_multimodal(deps, &model, &parsed)?;
         }
         "/v1/embeddings" => {
             Endpoint::Embeddings.validate(&parsed)?;
@@ -3322,6 +3397,7 @@ async fn dispatch_batch_item(
     match endpoint {
         "/v1/chat/completions" => {
             Endpoint::ChatCompletions.validate(&request)?;
+            let has_images = validate_batch_chat_multimodal(deps, model, &request)?;
             chat::check_pre_activation_cache_salt(deps, model, &request)?;
             let (mut answer, timing) = chat::dispatch_timed_with_priority(
                 deps,
@@ -3334,7 +3410,8 @@ async fn dispatch_batch_item(
                 ids.clone(),
                 RequestPriority::Batch,
             )
-            .await?;
+            .await
+            .map_err(|err| sanitize_batch_image_error(err, has_images))?;
             engine_metrics::attach(&mut answer, &timing);
             Ok((StatusCode::OK.as_u16(), answer.into_value()))
         }

@@ -367,15 +367,40 @@ fn choose_gguf_candidate(
     })
 }
 
-/// ADR 0029 §9: the multimodal projector `engine_config.llamacpp.mmproj_file`
-/// names, a regular file inside the checkpoint at `root`, relative to it.
+/// ADR 0029 §9, ADR 0062 §4: the multimodal projector `engine_config.llamacpp.mmproj_file`
+/// (or `magnitude.mmproj_file`) names, a regular file inside the checkpoint at `root`,
+/// relative to it, with canonical symlink confinement inside `root`.
 pub fn projector_file(root: &Path, mmproj_file: &str) -> Result<PathBuf, String> {
     let relative = crate::llamacpp::checkpoint_file(mmproj_file)?;
-    if std::fs::metadata(root.join(&relative)).is_ok_and(|metadata| metadata.is_file()) {
+    let joined = root.join(&relative);
+    let Ok(canonical_root) = std::fs::canonicalize(root) else {
+        return Err(format!("`{mmproj_file}` is not a file in the checkpoint"));
+    };
+    let Ok(canonical_file) = std::fs::canonicalize(&joined) else {
+        return Err(format!("`{mmproj_file}` is not a file in the checkpoint"));
+    };
+    if !canonical_file.starts_with(&canonical_root) {
+        return Err(format!(
+            "`{mmproj_file}` resolves outside the checkpoint directory"
+        ));
+    }
+    if std::fs::metadata(&canonical_file).is_ok_and(|metadata| metadata.is_file()) {
         Ok(relative)
     } else {
         Err(format!("`{mmproj_file}` is not a file in the checkpoint"))
     }
+}
+
+/// ADR 0062 §4: whether a projector path resolves to the same canonical file
+/// as any model GGUF file in `model_files` (model/projector aliasing).
+pub fn projector_aliases_model(root: &Path, model_files: &[PathBuf], mmproj_rel: &Path) -> bool {
+    let Ok(projector_canon) = std::fs::canonicalize(root.join(mmproj_rel)) else {
+        return false;
+    };
+    model_files.iter().any(|model_rel| {
+        std::fs::canonicalize(root.join(model_rel))
+            .is_ok_and(|model_canon| model_canon == projector_canon)
+    })
 }
 
 /// The external PLE / Engram table shard `engine_config.llamacpp.ple_file`

@@ -76,6 +76,7 @@ impl keystone_controller::LifecyclePort for Authority {
             field_types: self.field_types.clone(),
             inputs: self.inputs.clone(),
             video_inputs: Vec::new(),
+            chat_multimodal: None,
         }])
     }
     fn deployment_api(&self, deployment: &str) -> Result<DeploymentApi, LifecycleFault> {
@@ -119,6 +120,7 @@ impl keystone_controller::LifecyclePort for Authority {
                 cache_salt_supported: false,
                 require_cache_salt: false,
                 priority_scheduling: false,
+                multimodal: None,
             }),
         )
     }

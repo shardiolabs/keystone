@@ -164,6 +164,29 @@ impl From<bool> for CudaGraphs {
     }
 }
 
+/// ADR 0062 §1: normalized image-input declaration inside
+/// `engine_config.multimodal.images`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageInputSettings {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_per_prompt: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+/// ADR 0062 §1: explicit multimodal input contract for `api: chat` deployments
+/// (`engine_config.multimodal`). Omitted on legacy revisions so command
+/// fingerprints and behavior stay identical on upgrade (owner decision A2).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultimodalSettings {
+    pub images: ImageInputSettings,
+}
+
 /// ADR 0014 §2: typed parameters common to every engine family. `None` means
 /// the engine's own default applies. keystone validates type and range only; whether
 /// the engine supports a value on this checkpoint is the user's responsibility
@@ -184,6 +207,8 @@ pub struct CommonEngineSettings {
     pub cuda_graphs: Option<CudaGraphs>,
     pub language_model_only: bool,
     pub trust_remote_code: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multimodal: Option<MultimodalSettings>,
 }
 
 /// SPEC §8.2 / ADR 0014 A25: a fixed engine share and the physical-total

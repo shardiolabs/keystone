@@ -91,6 +91,7 @@ impl Authority {
             cache_salt_supported: false,
             require_cache_salt: false,
             priority_scheduling: false,
+            multimodal: None,
         }
     }
 }
@@ -128,6 +129,7 @@ impl keystone_controller::LifecyclePort for Authority {
             field_types: Vec::new(),
             inputs: Vec::new(),
             video_inputs: Vec::new(),
+            chat_multimodal: None,
         }])
     }
     fn deployment_api(&self, _deployment: &str) -> Result<DeploymentApi, LifecycleFault> {

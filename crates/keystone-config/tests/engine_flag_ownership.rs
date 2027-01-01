@@ -20,6 +20,7 @@ fn check(engine: Engine, option: &str, value: &str) -> Result<(), ProfileArgErro
         api: keystone_config::effective::DeploymentApi::Chat,
         line: Default::default(),
         sleep_mode: false,
+        multimodal_declared: false,
         approved_options: &none,
         approved_paths: &paths,
         checkpoint_root: None,

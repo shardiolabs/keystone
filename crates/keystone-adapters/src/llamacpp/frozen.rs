@@ -179,6 +179,7 @@ pub fn plan_from_effective(
         // its batch sizes.
         api: effective.api,
         cpu_threads_limit: crate::host_cpu::effective_cgroup_cpu_limit(),
+        multimodal: settings.common.multimodal.clone(),
     })
 }
 

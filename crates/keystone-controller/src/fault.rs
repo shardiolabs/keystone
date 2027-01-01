@@ -163,10 +163,13 @@ impl From<AdapterError> for LifecycleFault {
             // SPEC §10 (amended 2026-10-17): the engine answered with an error,
             // which does not prove it stopped; the work stays to be reconciled.
             AdapterError::EngineError { .. } => Self::Uncertain(text),
-            // A request this engine cannot isolate: deterministic, never sent.
-            AdapterError::CacheSaltUnsupported | AdapterError::CacheSaltRequired => {
-                Self::Blocked(text)
-            }
+            // A request this engine cannot isolate or accept: deterministic, never sent.
+            AdapterError::CacheSaltUnsupported
+            | AdapterError::CacheSaltRequired
+            | AdapterError::InputUnsupported(_)
+            | AdapterError::ImageSourceUnsupported(_)
+            | AdapterError::ImageLimitExceeded { .. }
+            | AdapterError::InvalidMultimodalRequest(_) => Self::Blocked(text),
         }
     }
 }

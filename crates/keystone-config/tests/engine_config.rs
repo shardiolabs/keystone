@@ -1513,6 +1513,7 @@ fn vllm_0360_and_sglang_101_policy_boundaries_hold() {
         api: keystone_config::effective::DeploymentApi::Chat,
         line: TensorfoldLine::Python,
         sleep_mode: false,
+        multimodal_declared: false,
         approved_options: &none,
         approved_paths: &[],
         checkpoint_root: None,

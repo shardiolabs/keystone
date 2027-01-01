@@ -76,6 +76,9 @@ pub struct RuntimeEndpoint {
     pub require_cache_salt: bool,
     /// ADR 0057: true when this launch enabled engine-level priority scheduling.
     pub priority_scheduling: bool,
+    /// ADR 0062 §5: frozen multimodal chat contract declared by this launch's
+    /// revision, or `None` for legacy deployments omitting `engine_config.multimodal`.
+    pub multimodal: Option<keystone_domain::launch::MultimodalSettings>,
 }
 
 /// ADR 0013 §10 (unit I3): one instance of a deployment that holds a runtime,
@@ -149,6 +152,23 @@ pub trait LifecyclePort: Send + Sync {
         &self,
         _deployment: &str,
     ) -> Result<bool, LifecycleFault> {
+        Ok(false)
+    }
+
+    /// ADR 0062 §5: normalized `engine_config.multimodal` declared by
+    /// `deployment`'s current revision when serving `api: chat`, or `None`
+    /// when undeclared or for non-chat APIs.
+    fn deployment_multimodal(
+        &self,
+        _deployment: &str,
+    ) -> Result<Option<keystone_domain::launch::MultimodalSettings>, LifecycleFault> {
+        Ok(None)
+    }
+
+    /// ADR 0062 §6: true when `deployment`'s current revision or ANY eligible
+    /// host/device placement carries `retention: zero` (fail-closed for
+    /// host-only and mixed-retention placements).
+    fn deployment_any_zero_retention(&self, _deployment: &str) -> Result<bool, LifecycleFault> {
         Ok(false)
     }
 

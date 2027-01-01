@@ -405,6 +405,7 @@ impl CoordinatorLifecycle {
             .store()
             .revision_priority_scheduling(deployment, binding.revision)?;
         let require_cache_salt = owner.store().binding_require_cache_salt(&binding.id)?;
+        let multimodal = owner.store().binding_multimodal(&binding.id)?;
         // ADR 0033 §5: the salt namespace is the launch's own deployment and
         // the revision its binding runs, never the deployment's current one.
         let revision = u64::try_from(binding.revision).map_err(|_| {
@@ -433,6 +434,7 @@ impl CoordinatorLifecycle {
                 cache_salt_supported: lane.as_ref().is_some_and(|lane| lane.cache_salt_supported),
                 require_cache_salt,
                 priority_scheduling,
+                multimodal,
             },
             lane,
         ))
@@ -1112,6 +1114,19 @@ impl LifecyclePort for CoordinatorLifecycle {
     ) -> Result<bool, LifecycleFault> {
         self.commands
             .read(|store| store.deployment_always_requires_cache_salt(deployment))
+    }
+
+    fn deployment_multimodal(
+        &self,
+        deployment: &str,
+    ) -> Result<Option<keystone_domain::launch::MultimodalSettings>, LifecycleFault> {
+        self.commands
+            .read(|store| store.deployment_multimodal(deployment))
+    }
+
+    fn deployment_any_zero_retention(&self, deployment: &str) -> Result<bool, LifecycleFault> {
+        self.commands
+            .read(|store| store.deployment_any_zero_retention(deployment))
     }
 
     fn deployment_request_limit(&self, deployment: &str) -> Result<Option<usize>, LifecycleFault> {

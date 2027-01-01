@@ -231,9 +231,13 @@ fn err_json(code: &str, message: &str) -> (StatusCode, Json<serde_json::Value>) 
             "request_too_large" => StatusCode::PAYLOAD_TOO_LARGE,
             // SPEC §14: a malformed request is the client's error, not a 500.
             // ADR 0041 §3: contract and shape refusals precede activation.
-            "invalid_request" | "api_mismatch" | "field_type_unsupported" | "input_unsupported" => {
-                StatusCode::BAD_REQUEST
-            }
+            // ADR 0062 §5: closed chat multimodal refusals precede activation.
+            "invalid_request"
+            | "api_mismatch"
+            | "field_type_unsupported"
+            | "input_unsupported"
+            | "image_limit_exceeded"
+            | "image_source_unsupported" => StatusCode::BAD_REQUEST,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         },
         Json(if code == "queue_full" {
@@ -318,6 +322,20 @@ async fn list_models(
             // ADR 0053 §3: video deployments expose their declared input modalities.
             if route.api == keystone_config::effective::DeploymentApi::Videos {
                 entry["keystone"]["inputs"] = serde_json::json!(route.video_inputs);
+            }
+            // ADR 0062 §5: opted-in chat deployments expose declared inputs and
+            // optional `max_images_per_prompt`; legacy chat deployments omit both.
+            if route.api == keystone_config::effective::DeploymentApi::Chat {
+                if let Some(mm) = route.chat_multimodal {
+                    if mm.images.enabled {
+                        entry["keystone"]["inputs"] = serde_json::json!(["text", "image"]);
+                        if let Some(max) = mm.images.max_per_prompt {
+                            entry["keystone"]["max_images_per_prompt"] = serde_json::json!(max);
+                        }
+                    } else {
+                        entry["keystone"]["inputs"] = serde_json::json!(["text"]);
+                    }
+                }
             }
             entry
         })
@@ -577,6 +595,10 @@ async fn chat_completion(
         owner_key_id,
         conversation: parse_conversation_header(headers),
     };
+    // ADR 0062 §5: refuse non-compliant chat multimodal inputs before
+    // activating a cold or parked deployment (preserving unknown_model and
+    // api_mismatch when the route is absent or serves another API).
+    chat::check_pre_activation_multimodal(deps, &model, &v)?;
     // ADR 0059 A3: refuse unsalted chat requests before activating a cold or
     // parked deployment when every candidate target requires `cache_salt`.
     chat::check_pre_activation_cache_salt(deps, &model, &v)?;

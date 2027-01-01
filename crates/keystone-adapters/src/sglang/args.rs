@@ -558,6 +558,11 @@ fn public_settings(s: &SglangLaunchSettings) -> Result<Value, RuntimeError> {
     if s.priority_scheduling {
         rendered["priority_scheduling"] = json!(true);
     }
+    // ADR 0062 §3: explicit `engine_config.multimodal`, present only when
+    // declared so legacy SGLang launch descriptors stay byte-identical.
+    if let Some(mm) = &common.multimodal {
+        rendered["multimodal"] = json!(mm);
+    }
     Ok(rendered)
 }
 

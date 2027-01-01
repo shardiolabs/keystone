@@ -93,6 +93,9 @@ pub struct PlanInputLlamacpp {
     /// arguments state them. `None` on unconstrained bare-metal hosts and
     /// non-Linux platforms.
     pub cpu_threads_limit: Option<u32>,
+    /// ADR 0062 §3: explicit multimodal contract (`engine_config.multimodal`),
+    /// when declared. Absent on legacy launches (owner decision A2 / Q3).
+    pub multimodal: Option<keystone_domain::launch::MultimodalSettings>,
 }
 
 /// ADR 0028 §2.1: `build_env` values may hold tokens, so Debug prints its names only.
@@ -223,6 +226,25 @@ fn reserved_block(
     .collect();
     if let Some(projector) = &input.mmproj_file {
         argv.extend(["--mmproj".to_owned(), projector.clone()]);
+    } else if input
+        .multimodal
+        .as_ref()
+        .is_some_and(|mm| !mm.images.enabled)
+    {
+        // ADR 0062 §3, Q3: explicitly pass `--no-mmproj` only when
+        // `multimodal.images: false` is declared so legacy launches keep
+        // identical argv while opted-in text-only launches block auto-discovery.
+        argv.push("--no-mmproj".to_owned());
+    }
+    if let Some(mm) = &input.multimodal {
+        if mm.images.enabled {
+            if let Some(min_tokens) = mm.images.min_tokens {
+                argv.extend(["--image-min-tokens".to_owned(), min_tokens.to_string()]);
+            }
+            if let Some(max_tokens) = mm.images.max_tokens {
+                argv.extend(["--image-max-tokens".to_owned(), max_tokens.to_string()]);
+            }
+        }
     }
     if let Some(ple) = &input.ple_file {
         argv.extend(["--ple".to_owned(), ple.clone()]);
@@ -394,7 +416,7 @@ pub fn render_command(input: &PlanInputLlamacpp) -> Result<RenderedCommand, Llam
     let mut argv = vec![input.engine_bin.clone()];
     argv.extend(reserved_block(input, ctx_size, window, &stated));
     argv.extend(pass_through);
-    recheck_rendered(&argv, input.api)?;
+    recheck_rendered_with_multimodal(&argv, input.api, input.multimodal.as_ref())?;
     let mut env = BTreeMap::from([
         ("XDG_CONFIG_HOME".to_owned(), input.config_dir.clone()),
         ("LLAMA_CACHE".to_owned(), input.cache_dir.clone()),
@@ -478,6 +500,17 @@ fn contiguous_cuda_device_count(value: &str) -> Option<usize> {
 /// and `--pooling` at most once, never `none`; for any other API neither
 /// appears.
 pub fn recheck_rendered(argv: &[String], api: DeploymentApi) -> Result<(), LlamacppArgsError> {
+    recheck_rendered_with_multimodal(argv, api, None)
+}
+
+/// ADR 0062 §3: final rendered-argv verification including explicit projector
+/// exclusivity (`--mmproj` vs `--no-mmproj`, no `--mmproj-auto` / `--no-mmproj-auto`)
+/// and at-most-once token bounds when `engine_config.multimodal` is declared.
+pub fn recheck_rendered_with_multimodal(
+    argv: &[String],
+    api: DeploymentApi,
+    multimodal: Option<&keystone_domain::launch::MultimodalSettings>,
+) -> Result<(), LlamacppArgsError> {
     let embeddings = api == DeploymentApi::Embeddings;
     let embedding_row = RESERVED_NEVER_RENDERED
         .iter()
@@ -498,7 +531,18 @@ pub fn recheck_rendered(argv: &[String], api: DeploymentApi) -> Result<(), Llama
     let mut device_value: Option<&str> = None;
     let mut tensor_split_value: Option<&str> = None;
     let mut main_gpu_value: Option<&str> = None;
+    let mut no_mmproj_count = 0usize;
+    let mut mmproj_auto_count = 0usize;
+    let mut image_min_tokens_count = 0usize;
+    let mut image_max_tokens_count = 0usize;
     for option in &options {
+        match option.name.as_str() {
+            "--no-mmproj" => no_mmproj_count += 1,
+            "--mmproj-auto" | "--no-mmproj-auto" => mmproj_auto_count += 1,
+            "--image-min-tokens" => image_min_tokens_count += 1,
+            "--image-max-tokens" => image_max_tokens_count += 1,
+            _ => {}
+        }
         if !is_reserved(&option.name) {
             continue;
         }
@@ -596,6 +640,40 @@ pub fn recheck_rendered(argv: &[String], api: DeploymentApi) -> Result<(), Llama
         return Err(LlamacppArgsError::RenderedReserved(
             EMBEDDINGS_OPTION.to_owned(),
         ));
+    }
+    if let Some(mm) = multimodal {
+        if mmproj_auto_count != 0 {
+            return Err(LlamacppArgsError::RenderedReserved(
+                "--mmproj-auto".to_owned(),
+            ));
+        }
+        let mmproj_count = count("--mmproj");
+        if mm.images.enabled {
+            if mmproj_count != 1 || no_mmproj_count != 0 {
+                return Err(LlamacppArgsError::RenderedReserved("--mmproj".to_owned()));
+            }
+            if image_min_tokens_count != usize::from(mm.images.min_tokens.is_some()) {
+                return Err(LlamacppArgsError::RenderedReserved(
+                    "--image-min-tokens".to_owned(),
+                ));
+            }
+            if image_max_tokens_count != usize::from(mm.images.max_tokens.is_some()) {
+                return Err(LlamacppArgsError::RenderedReserved(
+                    "--image-max-tokens".to_owned(),
+                ));
+            }
+        } else {
+            if mmproj_count != 0 || no_mmproj_count != 1 {
+                return Err(LlamacppArgsError::RenderedReserved(
+                    "--no-mmproj".to_owned(),
+                ));
+            }
+            if image_min_tokens_count != 0 || image_max_tokens_count != 0 {
+                return Err(LlamacppArgsError::RenderedReserved(
+                    "--image-max-tokens".to_owned(),
+                ));
+            }
+        }
     }
     if count(POOLING) > 1 {
         return Err(LlamacppArgsError::RenderedReserved(POOLING.to_owned()));

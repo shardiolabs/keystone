@@ -416,6 +416,7 @@ impl StubAuthority {
                 cache_salt_supported: false,
                 require_cache_salt: false,
                 priority_scheduling: false,
+                multimodal: None,
             }),
             leases: Mutex::new(Vec::new()),
             refuse_leases: Mutex::new(None),
@@ -465,6 +466,7 @@ impl StubAuthority {
                 cache_salt_supported: false,
                 require_cache_salt: false,
                 priority_scheduling: false,
+                multimodal: None,
             }),
             leases: Mutex::new(Vec::new()),
             refuse_leases: Mutex::new(None),
@@ -587,6 +589,7 @@ impl keystone_controller::LifecyclePort for StubAuthority {
             field_types: Vec::new(),
             inputs: Vec::new(),
             video_inputs: Vec::new(),
+            chat_multimodal: None,
         }])
     }
     fn deployment_api(
@@ -939,6 +942,7 @@ async fn the_router_forwards_to_the_deployments_live_endpoint_with_its_key() {
             cache_salt_supported: false,
             require_cache_salt: false,
             priority_scheduling: false,
+            multimodal: None,
         }),
         leases: Mutex::new(Vec::new()),
         refuse_leases: Mutex::new(None),
@@ -1048,6 +1052,7 @@ fn stub_router_serving(
             cache_salt_supported: false,
             require_cache_salt: false,
             priority_scheduling: false,
+            multimodal: None,
         }),
         leases: Mutex::new(Vec::new()),
         refuse_leases: Mutex::new(None),

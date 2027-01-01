@@ -87,6 +87,9 @@ pub struct PublicRoute {
     pub inputs: Vec<keystone_config::extractions::InputKind>,
     /// ADR 0053 §3: declared video input kinds from the frozen custom manifest.
     pub video_inputs: Vec<keystone_config::videos::VideoInputKind>,
+    /// ADR 0062 §5: declared multimodal contract for `api: chat` deployments,
+    /// projected directly from the current revision's `effective_json`.
+    pub chat_multimodal: Option<keystone_domain::launch::MultimodalSettings>,
 }
 
 /// ADR 0030 §1: the frozen revision's `api` (`e` is its `effective_revisions`
@@ -991,6 +994,148 @@ impl crate::Store {
         Ok(true)
     }
 
+    /// ADR 0062 §5: normalized `engine_config.common.multimodal` declared by
+    /// the deployment's current revision when serving `api: chat`, or `None`
+    /// when omitted or for non-chat APIs.
+    pub fn deployment_multimodal(
+        &self,
+        deployment_id: &str,
+    ) -> Result<Option<keystone_domain::launch::MultimodalSettings>, StoreError> {
+        let row: Option<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT e.effective_json FROM deployments d \
+                 JOIN effective_revisions e \
+                   ON e.deployment_id = d.id AND e.revision = d.revision \
+                 WHERE d.id = ?1",
+            )?
+            .query_row([deployment_id], |row| row.get(0))
+            .optional()?;
+        match row {
+            Some(raw) => effective_json_multimodal(&raw),
+            None => Ok(None),
+        }
+    }
+
+    /// ADR 0062 §5: normalized `engine_config.common.multimodal` frozen on the
+    /// exact revision bound by `binding_id` (matching `binding_require_cache_salt`).
+    /// Fails closed on missing/corrupt snapshots for managed bindings.
+    pub fn binding_multimodal(
+        &self,
+        binding_id: &str,
+    ) -> Result<Option<keystone_domain::launch::MultimodalSettings>, StoreError> {
+        struct BindingMeta {
+            deployment_id: String,
+            is_managed: bool,
+            revision: i64,
+            host_id: Option<String>,
+            device: Option<String>,
+        }
+        let meta = self
+            .conn
+            .prepare_cached(
+                "SELECT b.deployment_id, \
+                        (EXISTS(SELECT 1 FROM operations o \
+                                WHERE o.deployment_id = d.id \
+                                  AND o.kind = 'managed_configuration_create' \
+                                  AND o.state = 'succeeded') \
+                         OR EXISTS(SELECT 1 FROM effective_revisions er \
+                                   WHERE er.deployment_id = d.id)), \
+                        b.revision, \
+                        i.host_id, \
+                        COALESCE(i.device_set, i.device) \
+                 FROM runtime_bindings b \
+                 JOIN deployments d ON d.id = b.deployment_id \
+                 LEFT JOIN deployment_instances i \
+                   ON i.deployment_id = b.deployment_id \
+                  AND i.instance_index = b.instance_index \
+                 WHERE b.id = ?1",
+            )?
+            .query_row([binding_id], |row| {
+                Ok(BindingMeta {
+                    deployment_id: row.get(0)?,
+                    is_managed: row.get(1)?,
+                    revision: row.get(2)?,
+                    host_id: row.get(3)?,
+                    device: row.get(4)?,
+                })
+            })
+            .optional()?;
+        let Some(meta) = meta else {
+            return Err(StoreError::Conflict);
+        };
+        let effective_json = match self.frozen_effective_json_for_binding(
+            &meta.deployment_id,
+            meta.revision,
+            meta.host_id.as_deref(),
+            meta.device.as_deref(),
+        )? {
+            Some(json) => json,
+            None if meta.is_managed => return Err(StoreError::Conflict),
+            None => return Ok(None),
+        };
+        effective_json_multimodal(&effective_json)
+    }
+
+    /// ADR 0062 §6: true when the deployment's current revision or ANY resolved
+    /// candidate host/device snapshot carries `retention: zero` (failing closed
+    /// for host-only and mixed-retention placements).
+    pub fn deployment_any_zero_retention(&self, deployment_id: &str) -> Result<bool, StoreError> {
+        let current_rev: Option<i64> = self
+            .conn
+            .prepare_cached("SELECT revision FROM deployments WHERE id = ?1")?
+            .query_row([deployment_id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        let Some(revision) = current_rev else {
+            return Ok(false);
+        };
+        let mut snapshots = Vec::new();
+        if let Some(canonical) = self
+            .conn
+            .prepare_cached(
+                "SELECT effective_json FROM effective_revisions \
+                 WHERE deployment_id = ?1 AND revision = ?2",
+            )?
+            .query_row(params![deployment_id, revision], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?
+        {
+            snapshots.push(canonical);
+        }
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT effective_json FROM host_effective_revisions \
+                 WHERE deployment_id = ?1 AND revision = ?2 AND outcome = 'resolved'",
+            )?;
+            let rows = stmt.query_map(params![deployment_id, revision], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                snapshots.push(row?);
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT effective_json FROM host_device_effective_revisions \
+                 WHERE deployment_id = ?1 AND revision = ?2",
+            )?;
+            let rows = stmt.query_map(params![deployment_id, revision], |row| {
+                row.get::<_, String>(0)
+            })?;
+            for row in rows {
+                snapshots.push(row?);
+            }
+        }
+        for raw in snapshots {
+            if effective_json_is_zero_retention(&raw)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn frozen_effective_json_for_binding(
         &self,
         deployment_id: &str,
@@ -1056,7 +1201,9 @@ impl crate::Store {
             "SELECT r.route, {API_COLUMN}, CASE WHEN json_valid(e.effective_json) \
              THEN json_extract(e.effective_json,'$.profile.custom.manifest.field_types') END, \
              CASE WHEN json_valid(e.effective_json) THEN \
-             json_extract(e.effective_json,'$.profile.custom.manifest.inputs') END FROM (\
+             json_extract(e.effective_json,'$.profile.custom.manifest.inputs') END, \
+             CASE WHEN json_valid(e.effective_json) THEN \
+             json_extract(e.effective_json,'$.engine_config.common.multimodal') END FROM (\
                SELECT route_model_id AS route, id AS deployment_id FROM deployments \
                  WHERE route_model_id IS NOT NULL \
                UNION \
@@ -1075,11 +1222,12 @@ impl crate::Store {
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         rows.into_iter()
-            .map(|(id, api, types, inputs)| {
+            .map(|(id, api, types, inputs, multimodal)| {
                 let api = api_column(api)?;
                 Ok(PublicRoute {
                     id,
@@ -1113,6 +1261,17 @@ impl crate::Store {
                             .unwrap_or_default()
                     } else {
                         Vec::new()
+                    },
+                    chat_multimodal: if api == keystone_config::effective::DeploymentApi::Chat {
+                        multimodal
+                            .as_deref()
+                            .map(|json| {
+                                serde_json::from_str(json)
+                                    .map_err(|_| invalid_column("chat_multimodal"))
+                            })
+                            .transpose()?
+                    } else {
+                        None
                     },
                 })
             })
@@ -1721,6 +1880,59 @@ fn effective_json_requires_cache_salt(raw: &str) -> Result<bool, StoreError> {
     Ok(retention_zero)
 }
 
+/// Parse a frozen `EffectiveDeployment` JSON snapshot and return its declared
+/// `engine_config.common.multimodal` policy when `api` is `chat` (or omitted).
+/// Fails closed with `StoreError::Conflict` on corrupt JSON or invalid policy.
+fn effective_json_multimodal(
+    raw: &str,
+) -> Result<Option<keystone_domain::launch::MultimodalSettings>, StoreError> {
+    let doc: serde_json::Value = serde_json::from_str(raw).map_err(|_| StoreError::Conflict)?;
+    let Some(obj) = doc.as_object() else {
+        return Err(StoreError::Conflict);
+    };
+    if let Some(api) = obj.get("api").and_then(serde_json::Value::as_str) {
+        if api != "chat" {
+            return Ok(None);
+        }
+    }
+    let Some(mm) = obj
+        .get("engine_config")
+        .and_then(|ec| ec.get("common"))
+        .and_then(|c| c.get("multimodal"))
+    else {
+        return Ok(None);
+    };
+    if mm.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(mm.clone())
+        .map(Some)
+        .map_err(|_| StoreError::Conflict)
+}
+
+/// Parse a frozen `EffectiveDeployment` JSON snapshot and decide whether it
+/// carries `retention: zero` at deployment, host, or memory-only ZDR cache
+/// level (ADR 0062 §6). Fails closed on invalid JSON.
+fn effective_json_is_zero_retention(raw: &str) -> Result<bool, StoreError> {
+    let doc: serde_json::Value = serde_json::from_str(raw).map_err(|_| StoreError::Conflict)?;
+    let Some(obj) = doc.as_object() else {
+        return Err(StoreError::Conflict);
+    };
+    Ok(
+        obj.get("retention").and_then(serde_json::Value::as_str) == Some("zero")
+            || obj
+                .get("host")
+                .and_then(|h| h.get("retention"))
+                .and_then(serde_json::Value::as_str)
+                == Some("zero")
+            || obj
+                .get("cache")
+                .and_then(|c| c.get("memory_only_zdr"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1771,6 +1983,7 @@ mod tests {
                 field_types: Vec::new(),
                 inputs: Vec::new(),
                 video_inputs: Vec::new(),
+                chat_multimodal: None,
             }],
             "a managed route is listed"
         );
@@ -2413,5 +2626,73 @@ mod tests {
             ))
             .unwrap();
         assert!(!store.binding_require_cache_salt("bind-unmanaged").unwrap());
+    }
+
+    /// ADR 0062 §§5–6: `list_enabled_routes`, `deployment_multimodal`,
+    /// `binding_multimodal`, and `deployment_any_zero_retention` (covering
+    /// host-only and mixed-host zero-retention placements).
+    #[test]
+    fn multimodal_route_binding_and_mixed_zero_retention_projections() {
+        let store = Store::open_in_memory().unwrap();
+        let accepted = store.accept_deployment(req("mm-chat", "mm-chat")).unwrap();
+        let id = accepted.deployment_id.to_string();
+
+        let rev1_on = r#"{"api":"chat","host":{"name":"host-a"},"engine_config":{"common":{"multimodal":{"images":{"enabled":true,"max_per_prompt":4}}}}}"#;
+        let rev1_host_b_zdr = r#"{"api":"chat","host":{"name":"host-b","retention":"zero"},"engine_config":{"common":{"multimodal":{"images":{"enabled":true,"max_per_prompt":4}}}}}"#;
+        let rev2_off = r#"{"api":"chat","host":{"name":"host-a"},"engine_config":{"common":{"multimodal":{"images":{"enabled":false}}}}}"#;
+
+        store
+            .conn
+            .execute_batch(&format!(
+                "UPDATE deployments SET kind = 'model', admission_enabled = 1, revision = 1 WHERE id = '{id}'; \
+                 INSERT INTO deployment_routes(route,deployment_id) VALUES ('mm-route', '{id}'); \
+                 INSERT INTO effective_revisions VALUES ('{id}', 1, '{rev1_on}', 'fp1'), ('{id}', 2, '{rev2_off}', 'fp2'); \
+                 INSERT INTO host_effective_revisions(deployment_id,revision,host_id,outcome,effective_json,fingerprint) \
+                   VALUES ('{id}', 1, 'host-b', 'resolved', '{rev1_host_b_zdr}', 'fp1-b'); \
+                 INSERT OR REPLACE INTO deployment_instances(deployment_id,instance_index,host_id) VALUES ('{id}', 0, 'host-a'), ('{id}', 1, 'host-a'); \
+                 INSERT INTO runtime_bindings(id,deployment_id,revision,incarnation,ownership,binding_json,identities_json,state,instance_index) \
+                   VALUES ('bind-r1', '{id}', 1, 'inc-1', 'managed', '{{}}', '[]', 'live', 0), \
+                          ('bind-r2', '{id}', 2, 'inc-2', 'managed', '{{}}', '[]', 'live', 1);"
+            ))
+            .unwrap();
+
+        // Revision 1: enabled with max_per_prompt=4, and mixed-host retention: zero fails closed!
+        let routes = store.list_enabled_routes().unwrap();
+        assert_eq!(routes.len(), 1);
+        let mm = routes[0].chat_multimodal.as_ref().unwrap();
+        assert!(mm.images.enabled);
+        assert_eq!(mm.images.max_per_prompt, Some(4));
+        assert_eq!(store.deployment_multimodal(&id).unwrap(), Some(mm.clone()));
+        assert!(
+            store.deployment_any_zero_retention(&id).unwrap(),
+            "mixed-host placement with one retention: zero host must fail closed"
+        );
+
+        // Revision 2: images disabled, no zero-retention host.
+        store
+            .conn
+            .execute("UPDATE deployments SET revision = 2 WHERE id = ?1", [&id])
+            .unwrap();
+        let mm2 = store.deployment_multimodal(&id).unwrap().unwrap();
+        assert!(!mm2.images.enabled);
+        assert!(!store.deployment_any_zero_retention(&id).unwrap());
+
+        // Per-binding lookup remains fenced to each binding's frozen revision!
+        assert!(
+            store
+                .binding_multimodal("bind-r1")
+                .unwrap()
+                .unwrap()
+                .images
+                .enabled
+        );
+        assert!(
+            !store
+                .binding_multimodal("bind-r2")
+                .unwrap()
+                .unwrap()
+                .images
+                .enabled
+        );
     }
 }

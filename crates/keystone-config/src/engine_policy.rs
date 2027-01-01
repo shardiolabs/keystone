@@ -1510,6 +1510,93 @@ fn config_file_option(name: &str) -> bool {
     })
 }
 
+/// ADR 0062 §3: options owned conditionally ONLY when `engine_config.multimodal`
+/// is declared, so legacy deployments omitting `multimodal` keep exact existing
+/// raw `extra_args` acceptance (owner decision A2).
+const VLLM_MULTIMODAL_TYPED_OPTIONS: &[(&str, &str)] =
+    &[("--limit-mm-per-prompt", "multimodal.images.max_per_prompt")];
+const SGLANG_MULTIMODAL_TYPED_OPTIONS: &[(&str, &str)] = &[
+    ("--enable-multimodal", "multimodal.images.enabled"),
+    ("--disable-multimodal", "multimodal.images.enabled"),
+    (
+        "--limit-mm-data-per-request",
+        "multimodal.images.max_per_prompt",
+    ),
+];
+const VLLM_MULTIMODAL_SENSITIVE: &[(&str, Sensitivity)] =
+    &[("--mm-processor-kwargs", Sensitivity::Config)];
+
+/// ADR 0062 §3: conditional multimodal option ownership for `engine` when
+/// `engine_config.multimodal` is declared.
+pub fn multimodal_typed_option(engine: Engine, name: &str) -> Option<(&'static str, &'static str)> {
+    let normalized = normalize_option_name(name);
+    if engine == Engine::Llamacpp {
+        return crate::llamacpp::multimodal_typed_field(&normalized).map(|field| {
+            let native = crate::llamacpp::MULTIMODAL_TYPED_OPTIONS
+                .iter()
+                .find(|(opt, _)| *opt == normalized)
+                .map_or("", |(opt, _)| *opt);
+            (native, field)
+        });
+    }
+    let table: &[(&str, &str)] = match engine {
+        Engine::Vllm => VLLM_MULTIMODAL_TYPED_OPTIONS,
+        Engine::Sglang => SGLANG_MULTIMODAL_TYPED_OPTIONS,
+        _ => return None,
+    };
+    candidate_names(&normalized).iter().find_map(|candidate| {
+        table
+            .iter()
+            .find(|(option, _)| matches_name(candidate, option))
+            .copied()
+    })
+}
+
+fn multimodal_sensitivity(engine: Engine, name: &str) -> Option<Sensitivity> {
+    if engine != Engine::Vllm {
+        return None;
+    }
+    let normalized = normalize_option_name(name);
+    candidate_names(&normalized).iter().find_map(|candidate| {
+        VLLM_MULTIMODAL_SENSITIVE
+            .iter()
+            .find(|(option, _)| matches_name(candidate, option))
+            .map(|(_, kind)| *kind)
+    })
+}
+
+/// ADR 0062 §3: whether any `--json-model-override-args` option in `args` sets
+/// `"language_model_only": true` (or carries an unreadable/non-object JSON
+/// payload that cannot be shown not to force language-only mode).
+pub fn sglang_json_override_sets_language_model_only(args: &[String]) -> Result<bool, String> {
+    let options = parse_options(args).map_err(|error| error.to_string())?;
+    for option in options {
+        let matches_override = candidate_names(&option.name)
+            .iter()
+            .any(|candidate| matches_name(candidate, "--json-model-override-args"));
+        if !matches_override {
+            continue;
+        }
+        let raw = option.value.as_deref().ok_or_else(|| {
+            "`--json-model-override-args` requires a JSON object value when `multimodal.images` is enabled".to_owned()
+        })?;
+        let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|_| {
+            "`--json-model-override-args` must be valid JSON when `multimodal.images` is enabled"
+                .to_owned()
+        })?;
+        let Some(object) = parsed.as_object() else {
+            return Err(
+                "`--json-model-override-args` must be a JSON object when `multimodal.images` is enabled"
+                    .to_owned(),
+            );
+        };
+        if object.get("language_model_only") == Some(&serde_json::Value::Bool(true)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn typed_option(engine: Engine, name: &str) -> Option<(&'static str, &'static str)> {
     candidate_names(name).iter().find_map(|candidate| {
         typed_options(engine)
@@ -1683,6 +1770,10 @@ pub struct ExtraArgsContext<'a> {
     pub line: crate::tensorfold_native::TensorfoldLine,
     /// Whether keystone renders sleep mode for this launch (ADR 0014 §4).
     pub sleep_mode: bool,
+    /// ADR 0062 §3: whether the deployment declared `engine_config.multimodal`.
+    /// Enables conditional ownership of multimodal CLI flags without breaking
+    /// legacy deployments that omit `multimodal`.
+    pub multimodal_declared: bool,
     /// The installation's `security.approved_options`, normalized.
     pub approved_options: &'a BTreeSet<String>,
     /// The installation's `security.approved_paths`.
@@ -1736,6 +1827,14 @@ pub fn validate_extra_args(
                 field: field.to_owned(),
             });
         }
+        if context.multimodal_declared {
+            if let Some((native, field)) = multimodal_typed_option(context.engine, &name) {
+                return Err(ProfileArgError::TypedField {
+                    option: native.to_owned(),
+                    field: field.to_owned(),
+                });
+            }
+        }
         // ADR 0033 §11: an LMCache connector is Keystone's, refused in every
         // spelling whatever the host approves.
         let kv_transfer = kv_transfer(context.engine, &option);
@@ -1746,7 +1845,13 @@ pub fn validate_extra_args(
         if !seen.insert(base.clone()) || context.host_fixed.contains(&base) {
             return Err(ProfileArgError::Duplicate(name));
         }
-        match sensitivity(context.engine, &name) {
+        let kind = sensitivity(context.engine, &name).or_else(|| {
+            context
+                .multimodal_declared
+                .then(|| multimodal_sensitivity(context.engine, &name))
+                .flatten()
+        });
+        match kind {
             None => {}
             Some(Sensitivity::Path { checkpoint_exempt }) => {
                 let value = option.value.as_deref().unwrap_or_default();
@@ -1838,6 +1943,14 @@ fn validate_llamacpp_args(
                 option: name,
                 field: field.to_owned(),
             });
+        }
+        if context.is_some_and(|c| c.multimodal_declared) {
+            if let Some(field) = llamacpp::multimodal_typed_field(&name) {
+                return Err(ProfileArgError::ReservedField {
+                    option: name,
+                    field: field.to_owned(),
+                });
+            }
         }
         // ADR 0036 §2: `--pooling` is the deployment's on an embeddings
         // deployment, except `none`, which the OpenAI route refuses; it stays
@@ -2524,6 +2637,7 @@ mod tracing_tests {
                 api: crate::effective::DeploymentApi::Chat,
                 line: crate::tensorfold_native::TensorfoldLine::Python,
                 sleep_mode: false,
+                multimodal_declared: false,
                 approved_options: &approved_options,
                 approved_paths: &[],
                 checkpoint_root: None,

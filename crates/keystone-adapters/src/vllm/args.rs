@@ -34,6 +34,12 @@ pub const EXTRA_ARGS_MARKER: &str = "--keystone-extra-args";
 /// `engine_env`.
 pub const CACHE_CONNECTOR_DIR_ENV: &str = "KEYSTONE_CACHE_CONNECTOR_DIR";
 
+/// ADR 0062 §3: protected expected multimodal policy JSON read and removed by
+/// `runtime/vllm_entry.py` so both baseline (typed + host-fixed) and final
+/// (plus extras) parses are independently verified against the deployment's
+/// `engine_config.multimodal` declaration.
+pub const MULTIMODAL_EXPECTED_ENV: &str = "KEYSTONE_MULTIMODAL_EXPECTED";
+
 #[derive(Clone, Default)]
 pub struct PlanInputVllm {
     /// The engine executable (profile-owned launch context, SPEC §8.1).
@@ -65,6 +71,9 @@ pub struct PlanInputVllm {
     pub language_model_only: bool,
     /// Host-approved at deploy time (ADR 0014 §8).
     pub trust_remote_code: bool,
+    /// ADR 0062 §3: explicit multimodal contract (`engine_config.multimodal`),
+    /// when declared. Absent on legacy launches (owner decision A2).
+    pub multimodal: Option<keystone_domain::launch::MultimodalSettings>,
     /// ADR 0024: the tool-call and reasoning parsers chosen at launch, and
     /// `--enable-auto-tool-choice` beside a rendered tool parser.
     pub tool_call_parser: Option<String>,
@@ -176,6 +185,7 @@ impl std::fmt::Debug for PlanInputVllm {
             .field("enforce_eager", &self.enforce_eager)
             .field("language_model_only", &self.language_model_only)
             .field("trust_remote_code", &self.trust_remote_code)
+            .field("multimodal", &self.multimodal)
             .field("tool_call_parser", &self.tool_call_parser)
             .field("reasoning_parser", &self.reasoning_parser)
             .field("enable_auto_tool_choice", &self.enable_auto_tool_choice)
@@ -521,6 +531,16 @@ pub fn render_command(input: &PlanInputVllm) -> Result<RenderedCommand, ArgsErro
     if local_tp {
         env.insert(TP_EXPECTED_ENV.into(), tp_expected(input, &env));
     }
+    // ADR 0062 §3: when `engine_config.multimodal` is declared, hand the
+    // protected entry its expected multimodal policy so BOTH the baseline
+    // (typed + host-fixed) and final (plus extras) parses are independently
+    // verified against it.
+    if let Some(mm) = &input.multimodal {
+        env.insert(
+            MULTIMODAL_EXPECTED_ENV.into(),
+            multimodal_expected(mm, input.language_model_only),
+        );
+    }
     if let Some(approvals) = &input.extra_approvals {
         env.insert(
             keystone_config::engine_policy::EXTRA_APPROVALS_ENV.into(),
@@ -642,6 +662,18 @@ fn typed_args(input: &PlanInputVllm) -> Vec<String> {
     if input.priority_scheduling {
         value("--scheduling-policy", Some("priority".into()));
     }
+    // ADR 0062 §3: when `multimodal.images.enabled` is true, render typed
+    // `--limit-mm-per-prompt` JSON disabling unsupported native modalities
+    // (video, audio) and capping `image` when `max_per_prompt` is declared.
+    if let Some(mm) = &input.multimodal {
+        if mm.images.enabled {
+            let limit = match mm.images.max_per_prompt {
+                Some(n) => format!(r#"{{"image":{n},"video":0,"audio":0}}"#),
+                None => r#"{"video":0,"audio":0}"#.to_owned(),
+            };
+            value("--limit-mm-per-prompt", Some(limit));
+        }
+    }
     for (flag, on) in [
         ("--enforce-eager", input.enforce_eager),
         ("--language-model-only", input.language_model_only),
@@ -653,6 +685,31 @@ fn typed_args(input: &PlanInputVllm) -> Vec<String> {
         }
     }
     args
+}
+
+/// ADR 0062 §3: protected expected multimodal policy for `runtime/vllm_entry.py`.
+fn multimodal_expected(
+    mm: &keystone_domain::launch::MultimodalSettings,
+    language_model_only: bool,
+) -> String {
+    if mm.images.enabled {
+        let limit = match mm.images.max_per_prompt {
+            Some(n) => serde_json::json!({ "image": n, "video": 0, "audio": 0 }),
+            None => serde_json::json!({ "video": 0, "audio": 0 }),
+        };
+        serde_json::json!({
+            "images_enabled": true,
+            "language_model_only": language_model_only,
+            "limit_mm_per_prompt": limit,
+        })
+        .to_string()
+    } else {
+        serde_json::json!({
+            "images_enabled": false,
+            "language_model_only": true,
+        })
+        .to_string()
+    }
 }
 
 /// The installation's interpreter: the executable itself when it is a Python

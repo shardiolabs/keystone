@@ -1170,6 +1170,14 @@ impl NativeHostExecution {
         if effective.cache.is_some() && !keystone_config::cache::RUNTIME_EXECUTION_IMPLEMENTED {
             return Err(JournalError::Unauthorized);
         }
+        // ADR 0062 §11: refuse opted-in `engine_config.multimodal` launches
+        // fail-closed until Slice 3's closed content grammar, ingress checks,
+        // and content-free error mapping land.
+        if effective.engine_config.common().multimodal.is_some()
+            && !keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED
+        {
+            return Err(JournalError::Unauthorized);
+        }
         // ADR 0060 §5 / ADR 0059: lay the external cache host-RAM charge over
         // the launch phases so host admission and co-residence reserve the
         // daemon's L1 pool (and slab overhead for generic `cache:`).
@@ -2359,6 +2367,7 @@ impl NativeHostExecution {
                         effective.profile.custom.as_ref(),
                     )
                     .with_api(effective.api)
+                    .with_multimodal(effective.engine_config.common().multimodal.clone())
                     .with_request_abort(request_abort::request_abort_capable(&effective))
                     .with_engine_trace(tracing.is_on()),
                 )

@@ -638,6 +638,17 @@ async fn activate(
         ) {
             preflight(capabilities::CUDA_GRAPH_PHASES)?;
         }
+        // ADR 0062 §8: every member of a group declaring `engine_config.multimodal`
+        // requires `chat_multimodal_v1` before materialization.
+        if resolution
+            .effective
+            .engine_config
+            .common()
+            .multimodal
+            .is_some()
+        {
+            preflight(capabilities::CHAT_MULTIMODAL_V1)?;
+        }
         let local =
             keystone_config::remote_resources::local_deployment_document(&host, &resolution.source)
                 .map_err(|e| GroupActivationError::Unavailable(e.to_string()))?;
