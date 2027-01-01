@@ -959,6 +959,20 @@ impl CheckpointGate {
         .map_err(|code| RuntimeError::Refused(code.into()))
     }
 
+    /// ADR 0062 §4: re-verify multimodal checkpoint evidence before wake so
+    /// external configuration changes cannot bypass `checkpoint_not_multimodal`.
+    async fn check_multimodal_wake(&self) -> Result<(), RuntimeError> {
+        let effective = self.effective.clone();
+        tokio::task::spawn_blocking(move || {
+            keystone_config::local_source::check_multimodal_checkpoint(&effective)
+        })
+        .await
+        .map_err(|_| {
+            RuntimeError::Uncertain("the multimodal checkpoint could not be checked".into())
+        })?
+        .map_err(|code| RuntimeError::Refused(code.into()))
+    }
+
     /// ADR 0014 §7: before Initialize a failure to verify is uncertain; the
     /// message keeps the walker's reason.
     async fn verified(&self) -> Result<(), RuntimeError> {
@@ -1109,6 +1123,7 @@ impl EngineAdapter for CheckpointGate {
             // measured and recorded first, then woken.
             RuntimeAction::Restore => {
                 self.verified_wake().await?;
+                self.check_multimodal_wake().await?;
                 // ADR 0033 §7: a deployment that does not park in place
                 // (`restart_only`) was restart-parked, and its wake starts a
                 // new engine; a parked engine keeps its context.

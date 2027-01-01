@@ -378,9 +378,9 @@ def check_extra(base, actual, approvals, checkpoint, multimodal_declared=False):
     if multimodal_declared:
         if any(name in MULTIMODAL_CONDITIONAL_TYPED for name in supplied):
             raise LaunchError("effective_args_mismatch")
-        if ("mm_processor_kwargs" in supplied
-                and "mm_processor_kwargs" not in approvals.options):
-            raise LaunchError("sensitive_option_refused")
+        for opt in ("mm_processor_kwargs", "enable_mm_embeds"):
+            if opt in supplied and opt not in approvals.options:
+                raise LaunchError("sensitive_option_refused")
     try:
         policy.check("vllm", supplied, approvals, checkpoint)
     except policy.Refused:
@@ -421,16 +421,33 @@ def _normalize_mm_limit(value):
     return None
 
 
-def check_multimodal(expected, namespace, defined):
+def check_multimodal(expected, namespace, defined, approvals=None):
     """ADR 0062 §3: independently verify a parsed namespace (both baseline and
-    final) matches the protected `KEYSTONE_MULTIMODAL_EXPECTED` policy."""
+    final) matches the protected `KEYSTONE_MULTIMODAL_EXPECTED` policy and
+    conditional processor/embedding approval requirements."""
+    approved = approvals.options if approvals is not None else frozenset()
     if "language_model_only" in defined:
         have_lmo = getattr(namespace, "language_model_only", None)
         if type(have_lmo) is not bool or have_lmo != expected["language_model_only"]:
             raise LaunchError("effective_args_mismatch")
-    if expected["images_enabled"] is True and "limit_mm_per_prompt" in defined:
-        have_limit = _normalize_mm_limit(getattr(namespace, "limit_mm_per_prompt", None))
-        if have_limit != expected["limit_mm_per_prompt"]:
+    if expected["images_enabled"] is True:
+        if "limit_mm_per_prompt" in defined:
+            have_limit = _normalize_mm_limit(getattr(namespace, "limit_mm_per_prompt", None))
+            if have_limit != expected["limit_mm_per_prompt"]:
+                raise LaunchError("effective_args_mismatch")
+        if "mm_processor_kwargs" in defined:
+            kwargs_val = getattr(namespace, "mm_processor_kwargs", None)
+            if kwargs_val not in (None, {}, "") and "mm_processor_kwargs" not in approved:
+                raise LaunchError("sensitive_option_refused")
+        if "enable_mm_embeds" in defined:
+            if getattr(namespace, "enable_mm_embeds", False) and "enable_mm_embeds" not in approved:
+                raise LaunchError("sensitive_option_refused")
+    else:
+        if "mm_processor_kwargs" in defined:
+            kwargs_val = getattr(namespace, "mm_processor_kwargs", None)
+            if kwargs_val not in (None, {}, ""):
+                raise LaunchError("effective_args_mismatch")
+        if "enable_mm_embeds" in defined and getattr(namespace, "enable_mm_embeds", False):
             raise LaunchError("effective_args_mismatch")
 
 
@@ -457,8 +474,8 @@ def resolve(argv, parser, approvals=None, multimodal_expected=None):
     check_extra(base, actual, approvals, argv[1],
                 multimodal_declared=multimodal_expected is not None)
     if multimodal_expected is not None:
-        check_multimodal(multimodal_expected, base, defined)
-        check_multimodal(multimodal_expected, actual, defined)
+        check_multimodal(multimodal_expected, base, defined, approvals)
+        check_multimodal(multimodal_expected, actual, defined, approvals)
     # ADR 0060 §3 / ADR 0033 §4: when Keystone rendered `--kv-transfer-config`
     # in the reserved block, neither `fixed` nor an approved `extra` may alter
     # its resolved value (preserving `sensitive_option_refused` above for

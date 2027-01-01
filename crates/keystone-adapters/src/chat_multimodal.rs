@@ -878,4 +878,73 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn enforces_aggregate_pixel_and_byte_budgets_across_multiple_images() {
+        let big_px = png_uri(2048, 2048);
+        let small_px = png_uri(64, 64);
+        let at_limit = json!({
+            "model": "vlm",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": big_px}},
+                {"type": "image_url", "image_url": {"url": big_px}}
+            ]}]
+        });
+        assert!(validate_chat_multimodal(&at_limit, &enabled_policy(Some(4))).is_ok());
+
+        let over_pixels = json!({
+            "model": "vlm",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": big_px}},
+                {"type": "image_url", "image_url": {"url": big_px}},
+                {"type": "image_url", "image_url": {"url": small_px}}
+            ]}]
+        });
+        assert_eq!(
+            validate_chat_multimodal(&over_pixels, &enabled_policy(Some(4)))
+                .unwrap_err()
+                .code(),
+            "invalid_request"
+        );
+
+        // Two ~3.5 MiB PNGs exceed the 6 MiB aggregate decoded image byte limit.
+        let mut padded_png = Vec::new();
+        padded_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        padded_png.extend_from_slice(&13u32.to_be_bytes());
+        padded_png.extend_from_slice(b"IHDR");
+        padded_png.extend_from_slice(&64u32.to_be_bytes());
+        padded_png.extend_from_slice(&64u32.to_be_bytes());
+        padded_png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        let pad_len: usize = 3_500_000;
+        padded_png.extend_from_slice(&(pad_len as u32).to_be_bytes());
+        padded_png.extend_from_slice(b"tEXt");
+        padded_png.resize(padded_png.len() + pad_len, b'x');
+        padded_png.extend_from_slice(&[0, 0, 0, 0]);
+        padded_png.extend_from_slice(&0u32.to_be_bytes());
+        padded_png.extend_from_slice(b"IEND");
+        padded_png.extend_from_slice(&[0, 0, 0, 0]);
+        let large_uri = format!("data:image/png;base64,{}", encode_b64(&padded_png));
+
+        let single_ok = json!({
+            "model": "vlm",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": large_uri}}
+            ]}]
+        });
+        assert!(validate_chat_multimodal(&single_ok, &enabled_policy(Some(4))).is_ok());
+
+        let over_bytes = json!({
+            "model": "vlm",
+            "messages": [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": large_uri}},
+                {"type": "image_url", "image_url": {"url": large_uri}}
+            ]}]
+        });
+        assert_eq!(
+            validate_chat_multimodal(&over_bytes, &enabled_policy(Some(4)))
+                .unwrap_err()
+                .code(),
+            "invalid_request"
+        );
+    }
 }

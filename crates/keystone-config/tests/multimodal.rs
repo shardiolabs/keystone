@@ -619,7 +619,7 @@ fn host_fixed_and_sglang_json_override_conflicts() {
     assert!(resolve_effective(&bad_override, &host).is_err());
 
     // Legacy llama.cpp deployment with raw `--image-min-tokens` / `--image-max-tokens`
-    // still resolves cleanly (matching existing Qwen4 vision packs).
+    // still resolves cleanly (preserving A2 for existing vision packs).
     let (mut legacy_llama, host_llama) = fixture("llamacpp");
     legacy_llama["engine_config"]["llamacpp"]["mmproj_file"] = json!("mmproj-BF16.gguf");
     legacy_llama["engine_config"]["accept_extra_args"] = json!(true);
@@ -635,57 +635,101 @@ fn host_fixed_and_sglang_json_override_conflicts() {
 #[test]
 fn checkpoint_multimodal_verification_covers_gguf_and_safetensors() {
     use keystone_config::local_source::{
-        check_multimodal_checkpoint, observed_processor_config_evidence, CHECKPOINT_NOT_MULTIMODAL,
+        check_multimodal_checkpoint, inspect_multimodal_checkpoint,
+        observed_processor_config_evidence, CHECKPOINT_NOT_MULTIMODAL,
     };
 
-    // 1. GGUF: valid mmproj passes; symlink escape and target aliasing fail closed.
+    // 1. GGUF: valid mmproj + HF snapshot-to-blob symlink inside model_store pass;
+    //    hidden `.mmproj.gguf`, hard-link alias, and symlink escape outside store fail closed.
     for engine in ["llamacpp", "magnitude"] {
-        let dir = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let blobs = store.path().join("blobs");
+        let dir = store.path().join("snapshots").join("rev1");
+        std::fs::create_dir_all(&blobs).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
         let outside = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("model.gguf"), b"GGUF").unwrap();
-        std::fs::write(dir.path().join("mmproj.gguf"), b"MMPROJ").unwrap();
+        std::fs::write(dir.join("model.gguf"), b"GGUF").unwrap();
+        std::fs::write(blobs.join("proj-blob"), b"MMPROJ").unwrap();
+        std::fs::write(dir.join(".mmproj.gguf"), b"HIDDEN").unwrap();
         std::fs::write(outside.path().join("escaped.gguf"), b"OUTSIDE").unwrap();
+        std::fs::hard_link(dir.join("model.gguf"), dir.join("hardlink-alias.gguf")).unwrap();
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(
-                outside.path().join("escaped.gguf"),
-                dir.path().join("escape-link.gguf"),
+                std::path::Path::new("../../blobs/proj-blob"),
+                dir.join("mmproj.gguf"),
             )
             .unwrap();
             std::os::unix::fs::symlink(
-                dir.path().join("model.gguf"),
-                dir.path().join("alias-link.gguf"),
+                outside.path().join("escaped.gguf"),
+                dir.join("escape-link.gguf"),
             )
             .unwrap();
+            std::os::unix::fs::symlink(dir.join("model.gguf"), dir.join("alias-link.gguf"))
+                .unwrap();
         }
 
-        let (mut dep, host) = fixture(engine);
-        dep["model"]["path"] = json!(dir.path().to_str().unwrap());
+        // Legacy `projector_file` (A2) accepts HF snapshot-to-blob symlink cleanly.
+        #[cfg(unix)]
+        assert!(keystone_config::checkpoint_layout::projector_file(&dir, "mmproj.gguf").is_ok());
+
+        let (mut dep, mut host) = fixture(engine);
+        host["model_store"]["path"] = json!(store.path().to_str().unwrap());
+        dep["model"]["path"] = json!(dir.to_str().unwrap());
         dep["engine_config"]["multimodal"] = json!({ "images": true });
         dep["engine_config"][engine]["gguf_file"] = json!("model.gguf");
         dep["engine_config"][engine]["mmproj_file"] = json!("mmproj.gguf");
         let eff = resolve_for_engine(&dep, &host).unwrap();
-        assert_eq!(check_multimodal_checkpoint(&eff), Ok(()), "{engine} valid");
+        #[cfg(unix)]
+        assert_eq!(
+            check_multimodal_checkpoint(&eff),
+            Ok(()),
+            "{engine} HF blob symlink"
+        );
+
+        // Hidden `.mmproj.gguf` (skipped by digest walker) is refused.
+        let mut hidden = dep.clone();
+        hidden["engine_config"][engine]["mmproj_file"] = json!(".mmproj.gguf");
+        let eff_hidden = resolve_for_engine(&hidden, &host).unwrap();
+        assert_eq!(
+            inspect_multimodal_checkpoint(&eff_hidden)
+                .unwrap_err()
+                .reason,
+            "invalid_mmproj_file",
+            "{engine} hidden mmproj"
+        );
+
+        // Hard-link aliasing model.gguf is refused.
+        let mut hardlink = dep.clone();
+        hardlink["engine_config"][engine]["mmproj_file"] = json!("hardlink-alias.gguf");
+        let eff_hl = resolve_for_engine(&hardlink, &host).unwrap();
+        assert_eq!(
+            inspect_multimodal_checkpoint(&eff_hl).unwrap_err().reason,
+            "mmproj_aliases_model",
+            "{engine} hard-link alias"
+        );
 
         // Direct aliasing (mmproj_file == gguf_file)
         let mut aliased = dep.clone();
         aliased["engine_config"][engine]["mmproj_file"] = json!("model.gguf");
         let eff_alias = resolve_for_engine(&aliased, &host).unwrap();
         assert_eq!(
-            check_multimodal_checkpoint(&eff_alias),
-            Err(CHECKPOINT_NOT_MULTIMODAL),
+            inspect_multimodal_checkpoint(&eff_alias)
+                .unwrap_err()
+                .reason,
+            "mmproj_aliases_model",
             "{engine} direct alias"
         );
 
         #[cfg(unix)]
         {
-            // Symlink escaping checkpoint root
+            // Symlink escaping model_store root
             let mut escaped = dep.clone();
             escaped["engine_config"][engine]["mmproj_file"] = json!("escape-link.gguf");
             let eff_esc = resolve_for_engine(&escaped, &host).unwrap();
             assert_eq!(
-                check_multimodal_checkpoint(&eff_esc),
-                Err(CHECKPOINT_NOT_MULTIMODAL),
+                inspect_multimodal_checkpoint(&eff_esc).unwrap_err().reason,
+                "invalid_mmproj_file",
                 "{engine} symlink escape"
             );
 
@@ -694,8 +738,8 @@ fn checkpoint_multimodal_verification_covers_gguf_and_safetensors() {
             sym_alias["engine_config"][engine]["mmproj_file"] = json!("alias-link.gguf");
             let eff_sym = resolve_for_engine(&sym_alias, &host).unwrap();
             assert_eq!(
-                check_multimodal_checkpoint(&eff_sym),
-                Err(CHECKPOINT_NOT_MULTIMODAL),
+                inspect_multimodal_checkpoint(&eff_sym).unwrap_err().reason,
+                "mmproj_aliases_model",
                 "{engine} symlink alias"
             );
         }
@@ -718,7 +762,7 @@ fn checkpoint_multimodal_verification_covers_gguf_and_safetensors() {
         dep["engine_config"]["multimodal"] =
             json!({ "images": { "enabled": true, "max_per_prompt": 4 } });
 
-        // Absent processor_config.json is allowed (Qwen4 packs) and observed as "absent".
+        // Absent processor_config.json is allowed (packs relying on engine defaults) and observed as "absent".
         let eff_absent = resolve_effective(&dep, &host).unwrap();
         assert_eq!(check_multimodal_checkpoint(&eff_absent), Ok(()));
         assert_eq!(
@@ -738,34 +782,40 @@ fn checkpoint_multimodal_verification_covers_gguf_and_safetensors() {
             Some("present")
         );
 
-        // Malformed processor_config.json fails closed.
+        // Malformed processor_config.json fails closed with specific internal evidence.
         std::fs::write(dir.path().join("processor_config.json"), "{not-valid-json").unwrap();
         assert_eq!(
-            check_multimodal_checkpoint(&eff_absent),
-            Err(CHECKPOINT_NOT_MULTIMODAL)
+            inspect_multimodal_checkpoint(&eff_absent)
+                .unwrap_err()
+                .reason,
+            "malformed_processor_config"
         );
         std::fs::remove_file(dir.path().join("processor_config.json")).unwrap();
 
-        // config.json with language_model_only: true fails closed.
+        // config.json with language_model_only: true fails closed with specific internal evidence.
         std::fs::write(
             dir.path().join("config.json"),
             r#"{"model_type":"qwen3_vl","vision_config":{},"language_model_only":true}"#,
         )
         .unwrap();
         assert_eq!(
-            check_multimodal_checkpoint(&eff_absent),
-            Err(CHECKPOINT_NOT_MULTIMODAL)
+            inspect_multimodal_checkpoint(&eff_absent)
+                .unwrap_err()
+                .reason,
+            "language_model_only_checkpoint"
         );
 
-        // Definite text-only config.json fails closed.
+        // Definite text-only config.json fails closed with specific internal evidence.
         std::fs::write(
             dir.path().join("config.json"),
             r#"{"architectures":["LlamaForCausalLM"],"model_type":"llama"}"#,
         )
         .unwrap();
         assert_eq!(
-            check_multimodal_checkpoint(&eff_absent),
-            Err(CHECKPOINT_NOT_MULTIMODAL)
+            inspect_multimodal_checkpoint(&eff_absent)
+                .unwrap_err()
+                .reason,
+            "no_multimodal_config"
         );
     }
 
@@ -798,6 +848,16 @@ fn checkpoint_multimodal_verification_covers_gguf_and_safetensors() {
     assert_eq!(
         check_multimodal_checkpoint(&eff_ov),
         Err(CHECKPOINT_NOT_MULTIMODAL)
+    );
+
+    let mut vllm_dotted = vllm_override.clone();
+    vllm_dotted["engine_config"]["extra_args"] = json!(["--hf-overrides.language_model_only=true"]);
+    let eff_dotted = resolve_effective(&vllm_dotted, &host_vllm).unwrap();
+    assert_eq!(
+        inspect_multimodal_checkpoint(&eff_dotted)
+            .unwrap_err()
+            .reason,
+        "language_model_only_checkpoint"
     );
 
     let mut vllm_cfg_path = vllm_override.clone();

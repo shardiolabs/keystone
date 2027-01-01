@@ -367,21 +367,51 @@ fn choose_gguf_candidate(
     })
 }
 
-/// ADR 0029 §9, ADR 0062 §4: the multimodal projector `engine_config.llamacpp.mmproj_file`
-/// (or `magnitude.mmproj_file`) names, a regular file inside the checkpoint at `root`,
-/// relative to it, with canonical symlink confinement inside `root`.
+/// ADR 0029 §9: the multimodal projector `engine_config.llamacpp.mmproj_file`
+/// (or `magnitude.mmproj_file`) names, a regular file inside the checkpoint at
+/// `root`, relative to it. Preserves legacy Hugging Face snapshot-to-blob
+/// symlinks for deployments omitting `engine_config.multimodal` (ADR 0062 A2).
 pub fn projector_file(root: &Path, mmproj_file: &str) -> Result<PathBuf, String> {
     let relative = crate::llamacpp::checkpoint_file(mmproj_file)?;
+    if std::fs::metadata(root.join(&relative)).is_ok_and(|metadata| metadata.is_file()) {
+        Ok(relative)
+    } else {
+        Err(format!("`{mmproj_file}` is not a file in the checkpoint"))
+    }
+}
+
+/// ADR 0062 §4: verified projector lookup for opted-in multimodal deployments.
+/// Rejects hidden path components (which the checkpoint digest walker skips)
+/// and enforces canonical symlink confinement inside `allowed_root` (the host's
+/// `model_store` root when `root` resides inside it, allowing legitimate
+/// Hugging Face `snapshots/<rev>/<file> -> ../../blobs/<hash>` links while
+/// blocking escapes outside the store).
+pub fn projector_file_confined(
+    root: &Path,
+    allowed_root: &Path,
+    mmproj_file: &str,
+) -> Result<PathBuf, String> {
+    let relative = crate::llamacpp::checkpoint_file(mmproj_file)?;
+    if relative.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_none_or(|part| part.starts_with('.'))
+    }) {
+        return Err(format!(
+            "`{mmproj_file}` contains a hidden or unmeasured path component"
+        ));
+    }
     let joined = root.join(&relative);
-    let Ok(canonical_root) = std::fs::canonicalize(root) else {
+    let Ok(canonical_allowed) = std::fs::canonicalize(allowed_root) else {
         return Err(format!("`{mmproj_file}` is not a file in the checkpoint"));
     };
     let Ok(canonical_file) = std::fs::canonicalize(&joined) else {
         return Err(format!("`{mmproj_file}` is not a file in the checkpoint"));
     };
-    if !canonical_file.starts_with(&canonical_root) {
+    if !canonical_file.starts_with(&canonical_allowed) {
         return Err(format!(
-            "`{mmproj_file}` resolves outside the checkpoint directory"
+            "`{mmproj_file}` resolves outside the allowed model store boundary"
         ));
     }
     if std::fs::metadata(&canonical_file).is_ok_and(|metadata| metadata.is_file()) {
@@ -391,15 +421,35 @@ pub fn projector_file(root: &Path, mmproj_file: &str) -> Result<PathBuf, String>
     }
 }
 
-/// ADR 0062 §4: whether a projector path resolves to the same canonical file
-/// as any model GGUF file in `model_files` (model/projector aliasing).
+/// ADR 0062 §4: whether a projector path resolves to the same underlying file
+/// (by `(dev, ino)` file identity on Unix, catching hard links as well as
+/// symlinks, plus canonical-path comparison) as any model GGUF shard in
+/// `model_files`.
 pub fn projector_aliases_model(root: &Path, model_files: &[PathBuf], mmproj_rel: &Path) -> bool {
-    let Ok(projector_canon) = std::fs::canonicalize(root.join(mmproj_rel)) else {
-        return false;
+    let proj_path = root.join(mmproj_rel);
+    let proj_canon = std::fs::canonicalize(&proj_path).ok();
+    #[cfg(unix)]
+    let proj_id = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(&proj_path)
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
     };
     model_files.iter().any(|model_rel| {
-        std::fs::canonicalize(root.join(model_rel))
-            .is_ok_and(|model_canon| model_canon == projector_canon)
+        let model_path = root.join(model_rel);
+        #[cfg(unix)]
+        if let Some(pid) = proj_id {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(&model_path)
+                .ok()
+                .is_some_and(|m| (m.dev(), m.ino()) == pid)
+            {
+                return true;
+            }
+        }
+        proj_canon
+            .as_ref()
+            .is_some_and(|pc| std::fs::canonicalize(&model_path).is_ok_and(|mc| &mc == pc))
     })
 }
 

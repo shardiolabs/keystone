@@ -706,6 +706,13 @@ pub trait ChatSink: Send {
     fn priority(&self) -> RequestPriority {
         RequestPriority::Interactive
     }
+    /// ADR 0062 §6: true ONLY for durable `/v1/batches` chat item dispatches
+    /// (never synchronous `/v1/chat/completions`, even with
+    /// `X-Keystone-Priority: batch`), so per-lease zero-retention batch fencing
+    /// stays strictly scoped to durable batches.
+    fn is_durable_batch(&self) -> bool {
+        false
+    }
 }
 
 /// ADR 0036 §4: where a streamed embeddings answer goes, a backpressure-aware
@@ -739,6 +746,9 @@ pub struct EmbeddingAnswered {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InferenceKind {
     Chat,
+    /// ADR 0062 §6: durable `/v1/batches` chat item (distinct from synchronous
+    /// `Chat` with `X-Keystone-Priority: batch`).
+    DurableBatchChat,
     Decision,
     Extraction,
     Embedding,

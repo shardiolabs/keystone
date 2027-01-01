@@ -636,6 +636,7 @@ impl keystone_controller::LifecyclePort for Authority {
             require_cache_salt: false,
             priority_scheduling: false,
             multimodal: None,
+            zero_retention: false,
         }))
     }
     async fn open_request_lease(

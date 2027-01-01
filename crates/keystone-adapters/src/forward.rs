@@ -559,6 +559,10 @@ pub(crate) struct ChatHttp {
     /// ADR 0062 §5: frozen multimodal chat contract for opted-in deployments.
     /// `None` preserves legacy behavior unchanged (A2).
     multimodal: Option<keystone_domain::launch::MultimodalSettings>,
+    /// ADR 0062 §6: true when this launch's revision or placed host requires
+    /// `retention: zero`, fencing durable `/v1/batches` image items at every
+    /// lease/retry.
+    zero_retention: bool,
 }
 
 /// ADR 0033 §5: the domain separator of [`effective_cache_salt`]. A new
@@ -715,6 +719,7 @@ impl ChatHttp {
             request_ids: RequestIdLane::Absent,
             priority_scheduling: false,
             multimodal: None,
+            zero_retention: false,
             client: client.build().expect("static client configuration"),
         }
     }
@@ -738,6 +743,13 @@ impl ChatHttp {
         multimodal: Option<keystone_domain::launch::MultimodalSettings>,
     ) -> Self {
         self.multimodal = multimodal;
+        self
+    }
+
+    /// ADR 0062 §6: bind whether this launch or its placed host requires
+    /// `retention: zero` for durable batch fencing.
+    pub(crate) fn with_zero_retention(mut self, zero_retention: bool) -> Self {
+        self.zero_retention = zero_retention;
         self
     }
 
@@ -823,6 +835,10 @@ impl ChatSink for Collecting<'_> {
     /// ADR 0057: and its scheduling priority.
     fn priority(&self) -> crate::traits::RequestPriority {
         self.observer.priority()
+    }
+    /// ADR 0062 §6: preserve durable-batch identity across collected dispatch.
+    fn is_durable_batch(&self) -> bool {
+        self.observer.is_durable_batch()
     }
     async fn send(&mut self, chunk: String) -> Result<(), DeliveryFailed> {
         self.observer.collected(&chunk);
@@ -1489,6 +1505,11 @@ impl ChatHttp {
             }
             None => false,
         };
+        if has_images && self.zero_retention && sink.is_durable_batch() {
+            return Err(AdapterError::InputUnsupported(
+                "image-bearing batch chat requests are not supported on zero-retention deployments",
+            ));
+        }
         let public = body
             .get("model")
             .and_then(Value::as_str)
@@ -2051,39 +2072,51 @@ impl crate::traits::ChatForward for EngineForward {
         body: &InferenceRequest,
         kind: crate::traits::InferenceKind,
     ) -> Result<(), AdapterError> {
-        // ADR 0062 §5: enforce the leased launch revision's closed multimodal
-        // chat grammar before response headers commit (so streaming chat
-        // returns pre-SSE HTTP 400).
-        if matches!(kind, crate::traits::InferenceKind::Chat) {
+        // ADR 0062 §§5–6: enforce the leased launch revision's closed
+        // multimodal chat grammar (and durable-batch zero-retention fence)
+        // before response headers commit.
+        if matches!(
+            kind,
+            crate::traits::InferenceKind::Chat | crate::traits::InferenceKind::DurableBatchChat
+        ) {
             if let Some(policy) = &self.0.multimodal {
-                crate::chat_multimodal::validate_chat_multimodal(body, policy)?;
+                let check = crate::chat_multimodal::validate_chat_multimodal(body, policy)?;
+                if check.has_images()
+                    && self.0.zero_retention
+                    && matches!(kind, crate::traits::InferenceKind::DurableBatchChat)
+                {
+                    return Err(AdapterError::InputUnsupported(
+                        "image-bearing batch chat requests are not supported on zero-retention deployments",
+                    ));
+                }
             }
         }
         // ADR 0059 A3: under `retention: zero` with an external KV cache,
         // refuse missing/null/empty `cache_salt` before response headers are
         // sent (so streaming chat returns HTTP 400 `cache_salt_required`, not
         // HTTP 200 SSE) on every lane, not only legacy ingress.
-        if matches!(kind, crate::traits::InferenceKind::Chat)
-            && matches!(
-                (
-                    body.get("cache_salt")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty()),
-                    &self.0.cache_salt,
-                ),
-                (
-                    None,
-                    CacheSalt::RequiredNamespaced { .. } | CacheSalt::RequiredUnsupported,
-                )
+        if matches!(
+            kind,
+            crate::traits::InferenceKind::Chat | crate::traits::InferenceKind::DurableBatchChat
+        ) && matches!(
+            (
+                body.get("cache_salt")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty()),
+                &self.0.cache_salt,
+            ),
+            (
+                None,
+                CacheSalt::RequiredNamespaced { .. } | CacheSalt::RequiredUnsupported,
             )
-        {
+        ) {
             return Err(AdapterError::CacheSaltRequired);
         }
         if !matches!(self.0.request_ids, RequestIdLane::LegacyIngress { .. }) {
             return Ok(());
         }
         let length = match kind {
-            crate::traits::InferenceKind::Chat => {
+            crate::traits::InferenceKind::Chat | crate::traits::InferenceKind::DurableBatchChat => {
                 let usage = if body.get("stream").and_then(Value::as_bool) == Some(true) {
                     Usage::AsSent
                 } else {
@@ -2217,11 +2250,13 @@ pub fn engine_forwarder_with_priority(
         request_ids,
         priority_scheduling,
         None,
+        false,
     )
 }
 
-/// ADR 0062 §5: build an engine forwarder bound to a launch revision's frozen
-/// multimodal chat contract (when declared).
+/// ADR 0062 §§5–6: build an engine forwarder bound to a launch revision's
+/// frozen multimodal chat contract and live zero-retention policy.
+#[allow(clippy::too_many_arguments)]
 pub fn engine_forwarder_with_multimodal(
     base: reqwest::Url,
     model: String,
@@ -2230,12 +2265,14 @@ pub fn engine_forwarder_with_multimodal(
     request_ids: RequestIdLane,
     priority_scheduling: bool,
     multimodal: Option<keystone_domain::launch::MultimodalSettings>,
+    zero_retention: bool,
 ) -> std::sync::Arc<dyn crate::traits::ChatForward> {
     std::sync::Arc::new(EngineForward(
         ChatHttp::new(base, model, key, cache_salt)
             .with_request_ids(request_ids)
             .with_priority_scheduling(priority_scheduling)
-            .with_multimodal(multimodal),
+            .with_multimodal(multimodal)
+            .with_zero_retention(zero_retention),
     ))
 }
 
@@ -2332,38 +2369,55 @@ impl<'a> Parser<'a> {
         // answer, as a 400 body would be; anything later stays uncertain.
         // SPEC §10 (amended 2026-10-17): one with a 5xx code but 503 is its
         // complete error answer, as a 500 body would be.
-        if self.id.is_none() {
-            if let Some(status) = chunk["error"]["code"]
-                .as_u64()
-                .and_then(|code| u16::try_from(code).ok())
-            {
-                if rejection_status(status) {
-                    return Err(match rejection_message(data.as_bytes()) {
-                        Some(message) => AdapterError::Rejected {
-                            status,
-                            message: if self.redact_error_text {
-                                crate::chat_multimodal::CONTENT_FREE_REJECTION_MESSAGE.to_owned()
-                            } else {
-                                message
+        // ADR 0062 §5: reject any chunk carrying an `error` member regardless
+        // of stream position or code representation (numeric, string, or
+        // absent), and when redacting multimodal errors also reject top-level
+        // `detail` / `message` keys so echoed payloads can never survive into
+        // relayed chunks, collected responses, or batch output JSONL.
+        if chunk.get("error").is_some_and(|v| !v.is_null()) {
+            if self.id.is_none() {
+                if let Some(status) = chunk["error"]["code"]
+                    .as_u64()
+                    .and_then(|code| u16::try_from(code).ok())
+                {
+                    if rejection_status(status) {
+                        return Err(match rejection_message(data.as_bytes()) {
+                            Some(message) => AdapterError::Rejected {
+                                status,
+                                message: if self.redact_error_text {
+                                    crate::chat_multimodal::CONTENT_FREE_REJECTION_MESSAGE
+                                        .to_owned()
+                                } else {
+                                    message
+                                },
                             },
-                        },
-                        None => uncertain(),
-                    });
-                }
-                if engine_error_status(status) {
-                    return Err(match engine_error_message(data.as_bytes()) {
-                        Some(message) => AdapterError::EngineError {
-                            status,
-                            message: if self.redact_error_text {
-                                crate::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE.to_owned()
-                            } else {
-                                message
+                            None => uncertain(),
+                        });
+                    }
+                    if engine_error_status(status) {
+                        return Err(match engine_error_message(data.as_bytes()) {
+                            Some(message) => AdapterError::EngineError {
+                                status,
+                                message: if self.redact_error_text {
+                                    crate::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE
+                                        .to_owned()
+                                } else {
+                                    message
+                                },
                             },
-                        },
-                        None => uncertain(),
-                    });
+                            None => uncertain(),
+                        });
+                    }
                 }
             }
+            return Err(uncertain());
+        }
+        if self.redact_error_text
+            && (chunk.get("error").is_some()
+                || chunk.get("detail").is_some()
+                || chunk.get("message").is_some())
+        {
+            return Err(uncertain());
         }
         if chunk["model"].as_str() != Some(self.backend)
             || chunk["object"] != "chat.completion.chunk"

@@ -3399,16 +3399,14 @@ async fn dispatch_batch_item(
             Endpoint::ChatCompletions.validate(&request)?;
             let has_images = validate_batch_chat_multimodal(deps, model, &request)?;
             chat::check_pre_activation_cache_salt(deps, model, &request)?;
-            let (mut answer, timing) = chat::dispatch_timed_with_priority(
+            let (mut answer, timing) = chat::dispatch_durable_batch_chat(
                 deps,
-                Endpoint::ChatCompletions,
                 model,
                 request,
                 body_bytes,
                 received,
                 timing,
                 ids.clone(),
-                RequestPriority::Batch,
             )
             .await
             .map_err(|err| sanitize_batch_image_error(err, has_images))?;

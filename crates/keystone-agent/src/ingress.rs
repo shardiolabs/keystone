@@ -885,75 +885,284 @@ fn multimodal_refusal(
     response
 }
 
-/// Maximum size of a single buffered SSE event while redacting upstream error
-/// events on image-bearing multimodal requests (matching `forward.rs`).
+/// Maximum size of a single buffered SSE event while sanitizing upstream SSE
+/// streams on image-bearing multimodal requests (matching `forward.rs`).
 const SSE_EVENT_LIMIT: usize = 64 * 1024;
+/// Maximum size of an unexpected HTTP 200 `application/json` chat response
+/// inspected on an image-bearing multimodal request before deciding whether to
+/// relay or fail closed.
+const MULTIMODAL_JSON_LIMIT: usize = 1024 * 1024;
 
-/// ADR 0062 §5: redact any upstream HTTP 200 SSE event carrying an `"error"`
-/// object so raw engine error text (which may echo image payloads or URIs)
-/// never leaves host ingress on an image-bearing request. Normal completion
-/// chunks and `[DONE]` pass through byte-for-byte.
-fn sanitize_sse_event(raw: &[u8]) -> Bytes {
-    let Ok(text) = std::str::from_utf8(raw) else {
-        return Bytes::copy_from_slice(raw);
-    };
-    let mut data = String::new();
-    for line in text.split('\n') {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        if let Some(rest) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(rest.strip_prefix(' ').unwrap_or(rest));
-        }
-    }
-    if data.is_empty() || data.trim() == "[DONE]" {
-        return Bytes::copy_from_slice(raw);
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
-        return Bytes::copy_from_slice(raw);
-    };
-    let Some(err_val) = value.get("error").filter(|v| !v.is_null()) else {
-        return Bytes::copy_from_slice(raw);
-    };
-    let code = err_val
-        .get("code")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|c| u16::try_from(c).ok())
-        .unwrap_or(500);
-    let message = if keystone_adapters::forward::rejection_status(code) {
-        keystone_adapters::chat_multimodal::CONTENT_FREE_REJECTION_MESSAGE
-    } else {
-        keystone_adapters::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE
-    };
-    let clean = serde_json::json!({
-        "error": {
-            "code": code,
-            "message": message,
-        }
-    });
-    Bytes::from(format!("data: {clean}\n\n"))
+/// ADR 0062 §5: fail-closed, per-event-bounded SSE sanitizer for image-bearing
+/// multimodal chat streams. Recognizes `\r\n`, `\n`, and `\r` line endings
+/// (including mixed framing), enforces `SSE_EVENT_LIMIT` per individual event,
+/// and admits ONLY recognized OpenAI `chat.completion.chunk` objects (without
+/// any `error`/`detail`/`message` keys) and `[DONE]`. Any error event,
+/// non-`data:` field (`event: error`), invalid UTF-8, malformed JSON, or
+/// unrecognized shape is mapped to a fixed content-free error (before first
+/// chunk) or terminates the stream safely without forwarding raw bytes.
+struct SseSanitizer {
+    expected_model: String,
+    line: Vec<u8>,
+    event_bytes: usize,
+    data_lines: Vec<String>,
+    has_non_data_field: bool,
+    invalid_line: bool,
+    prev_was_cr: bool,
+    seen_completion: bool,
+    terminated: bool,
+    ready: std::collections::VecDeque<Result<Bytes, std::io::Error>>,
 }
 
-/// Find the end index (exclusive) of the first complete SSE event delimiter
-/// (`\n\n` or `\r\n\r\n`) in `buf`.
-fn sse_event_boundary(buf: &[u8]) -> Option<usize> {
-    let mut i = 0;
-    while i + 1 < buf.len() {
-        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
-            return Some(i + 2);
+impl SseSanitizer {
+    fn new(expected_model: String) -> Self {
+        Self {
+            expected_model,
+            line: Vec::new(),
+            event_bytes: 0,
+            data_lines: Vec::new(),
+            has_non_data_field: false,
+            invalid_line: false,
+            prev_was_cr: false,
+            seen_completion: false,
+            terminated: false,
+            ready: std::collections::VecDeque::new(),
         }
-        if i + 3 < buf.len()
-            && buf[i] == b'\r'
-            && buf[i + 1] == b'\n'
-            && buf[i + 2] == b'\r'
-            && buf[i + 3] == b'\n'
-        {
-            return Some(i + 4);
-        }
-        i += 1;
     }
-    None
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if self.terminated {
+                return;
+            }
+            if self.prev_was_cr {
+                self.prev_was_cr = false;
+                if b == b'\n' {
+                    // Second byte of `\r\n`: already terminated the line on `\r`.
+                    continue;
+                }
+            }
+            self.event_bytes = self.event_bytes.saturating_add(1);
+            if self.event_bytes > SSE_EVENT_LIMIT {
+                self.fail_closed(None);
+                return;
+            }
+            if b == b'\r' {
+                self.prev_was_cr = true;
+                self.finish_line();
+            } else if b == b'\n' {
+                self.finish_line();
+            } else {
+                self.line.push(b);
+            }
+        }
+    }
+
+    fn finish_eof(&mut self) {
+        if self.terminated {
+            return;
+        }
+        if !self.line.is_empty() {
+            self.finish_line();
+        }
+        if !self.terminated
+            && (!self.data_lines.is_empty() || self.has_non_data_field || self.invalid_line)
+        {
+            self.finish_event();
+        }
+    }
+
+    fn finish_line(&mut self) {
+        let raw = std::mem::take(&mut self.line);
+        if raw.is_empty() {
+            self.finish_event();
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            self.invalid_line = true;
+            return;
+        };
+        if text.starts_with(':') {
+            // Drop SSE comments so engines cannot leak text through comments.
+            return;
+        }
+        if let Some(rest) = text.strip_prefix("data:") {
+            self.data_lines
+                .push(rest.strip_prefix(' ').unwrap_or(rest).to_owned());
+        } else {
+            // Non-`data:` fields such as `event: error` are never passed raw.
+            self.has_non_data_field = true;
+        }
+    }
+
+    fn finish_event(&mut self) {
+        self.event_bytes = 0;
+        let data_lines = std::mem::take(&mut self.data_lines);
+        let non_data = std::mem::replace(&mut self.has_non_data_field, false);
+        let invalid = std::mem::replace(&mut self.invalid_line, false);
+        if invalid || non_data {
+            self.fail_closed(None);
+            return;
+        }
+        if data_lines.is_empty() {
+            return;
+        }
+        let data = data_lines.join("\n");
+        if data.trim() == "[DONE]" {
+            self.ready
+                .push_back(Ok(Bytes::from_static(b"data: [DONE]\n\n")));
+            return;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
+            self.fail_closed(None);
+            return;
+        };
+        let Some(obj) = value.as_object() else {
+            self.fail_closed(None);
+            return;
+        };
+        if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
+            let code = err_val
+                .get("code")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|c| u16::try_from(c).ok());
+            self.fail_closed(code);
+            return;
+        }
+        // Fail closed on any top-level error-like keys or unrecognized shape.
+        let is_clean_chunk = !obj.contains_key("error")
+            && !obj.contains_key("detail")
+            && !obj.contains_key("message")
+            && obj.get("object").and_then(serde_json::Value::as_str)
+                == Some("chat.completion.chunk")
+            && obj.get("model").and_then(serde_json::Value::as_str)
+                == Some(self.expected_model.as_str())
+            && obj
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            && obj
+                .get("created")
+                .and_then(serde_json::Value::as_u64)
+                .is_some()
+            && obj
+                .get("choices")
+                .and_then(serde_json::Value::as_array)
+                .is_some();
+        if !is_clean_chunk {
+            self.fail_closed(None);
+            return;
+        }
+        self.seen_completion = true;
+        self.ready
+            .push_back(Ok(Bytes::from(format!("data: {data}\n\n"))));
+    }
+
+    fn fail_closed(&mut self, upstream_code: Option<u16>) {
+        self.terminated = true;
+        if !self.seen_completion {
+            let code = upstream_code.unwrap_or(500);
+            let (out_code, message) = if keystone_adapters::forward::rejection_status(code) {
+                (
+                    code,
+                    keystone_adapters::chat_multimodal::CONTENT_FREE_REJECTION_MESSAGE,
+                )
+            } else if keystone_adapters::forward::engine_error_status(code) {
+                (
+                    code,
+                    keystone_adapters::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE,
+                )
+            } else {
+                (
+                    500,
+                    keystone_adapters::chat_multimodal::CONTENT_FREE_ENGINE_ERROR_MESSAGE,
+                )
+            };
+            let clean = serde_json::json!({
+                "error": {
+                    "code": out_code,
+                    "message": message,
+                }
+            });
+            self.ready
+                .push_back(Ok(Bytes::from(format!("data: {clean}\n\n"))));
+        } else {
+            self.ready.push_back(Err(std::io::Error::other(
+                "upstream multimodal SSE stream failed validation",
+            )));
+        }
+    }
+}
+
+/// ADR 0062 §5: verify an unexpected HTTP 200 `application/json` chat response
+/// on an image-bearing request so HTTP 200 JSON error envelopes never leak raw
+/// engine text across host ingress.
+async fn relay_checked_multimodal_json(
+    response: reqwest::Response,
+    expected_model: &str,
+    guard: InFlight,
+    received: Instant,
+    mut span: StreamSpan,
+) -> Response {
+    let status = response.status();
+    if response
+        .content_length()
+        .is_some_and(|len| len > MULTIMODAL_JSON_LIMIT as u64)
+    {
+        span.end(Outcome::Failed);
+        return failure(StatusCode::BAD_GATEWAY);
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    let mut seen = false;
+    let read = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| ())?;
+            if !seen {
+                seen = true;
+                guard.entry.record(Mark::FirstByte, received);
+            }
+            if body.len().saturating_add(chunk.len()) > MULTIMODAL_JSON_LIMIT {
+                return Err(());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(())
+    })
+    .await;
+    if !matches!(read, Ok(Ok(()))) {
+        span.end(Outcome::Failed);
+        return failure(StatusCode::BAD_GATEWAY);
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&body) else {
+        span.end(Outcome::Failed);
+        return failure(StatusCode::BAD_GATEWAY);
+    };
+    let Some(obj) = value.as_object() else {
+        span.end(Outcome::Failed);
+        return failure(StatusCode::BAD_GATEWAY);
+    };
+    let is_clean_completion = !obj.contains_key("error")
+        && !obj.contains_key("detail")
+        && !obj.contains_key("message")
+        && obj.get("object").and_then(serde_json::Value::as_str) == Some("chat.completion")
+        && obj.get("model").and_then(serde_json::Value::as_str) == Some(expected_model)
+        && obj
+            .get("choices")
+            .and_then(serde_json::Value::as_array)
+            .is_some();
+    if !is_clean_completion {
+        span.end(Outcome::Failed);
+        return failure(StatusCode::BAD_GATEWAY);
+    }
+    guard.entry.record(Mark::LastByte, received);
+    span.end(Outcome::Completed);
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| failure(StatusCode::BAD_GATEWAY))
 }
 
 async fn engine_answer(
@@ -1432,39 +1641,40 @@ async fn relay(
     // embeddings request stays open here because the router keeps reading
     // this body to its end (ADR 0036 §4): the engine connection closes only
     // when the answer ends or the router's connection goes away.
+    if has_images && content.starts_with("application/json") {
+        // ADR 0062 §5: never blindly relay HTTP 200 JSON bodies on image-bearing
+        // chat requests (an engine returning an HTTP 200 error envelope would
+        // otherwise echo image data across host ingress).
+        return relay_checked_multimodal_json(response, &entry.model, guard, received, span).await;
+    }
     if has_images && content.starts_with("text/event-stream") {
-        // ADR 0062 §5: redact any upstream HTTP 200 SSE error event before it
-        // leaves host ingress so echoed media bytes never cross the wire.
+        // ADR 0062 §5: fail-closed, per-event-bounded SSE sanitization so only
+        // verified completion chunks and `[DONE]` leave host ingress.
+        let sanitizer = SseSanitizer::new(entry.model.clone());
         let stream = futures::stream::unfold(
             (
                 response.bytes_stream(),
                 guard,
                 false,
                 span,
-                Vec::<u8>::new(),
+                sanitizer,
                 false,
             ),
-            move |(mut stream, guard, mut seen, mut span, mut buf, mut eof)| async move {
+            move |(mut stream, guard, mut seen, mut span, mut sanitizer, mut eof)| async move {
                 loop {
-                    if let Some(end) = sse_event_boundary(&buf) {
-                        let event: Vec<u8> = buf.drain(..end).collect();
-                        let out = sanitize_sse_event(&event);
-                        return Some((
-                            Ok::<Bytes, std::io::Error>(out),
-                            (stream, guard, seen, span, buf, eof),
-                        ));
-                    }
-                    if eof {
-                        if !buf.is_empty() {
-                            let rest = std::mem::take(&mut buf);
-                            let out = sanitize_sse_event(&rest);
-                            return Some((
-                                Ok::<Bytes, std::io::Error>(out),
-                                (stream, guard, seen, span, buf, eof),
-                            ));
+                    if let Some(item) = sanitizer.ready.pop_front() {
+                        if item.is_err() {
+                            span.end(Outcome::Failed);
                         }
-                        guard.entry.record(Mark::LastByte, received);
-                        span.end(Outcome::Completed);
+                        return Some((item, (stream, guard, seen, span, sanitizer, eof)));
+                    }
+                    if sanitizer.terminated || eof {
+                        if sanitizer.terminated {
+                            span.end(Outcome::Failed);
+                        } else {
+                            guard.entry.record(Mark::LastByte, received);
+                            span.end(Outcome::Completed);
+                        }
                         return None;
                     }
                     match stream.next().await {
@@ -1473,24 +1683,19 @@ async fn relay(
                                 seen = true;
                                 guard.entry.record(Mark::FirstByte, received);
                             }
-                            if buf.len().saturating_add(chunk.len()) > SSE_EVENT_LIMIT {
-                                span.end(Outcome::Failed);
-                                return Some((
-                                    Err(std::io::Error::other("SSE event exceeded size limit")),
-                                    (stream, guard, seen, span, Vec::new(), true),
-                                ));
-                            }
-                            buf.extend_from_slice(&chunk);
+                            sanitizer.push_bytes(&chunk);
                         }
                         Some(Err(err)) => {
                             span.end(Outcome::Failed);
+                            sanitizer.terminated = true;
                             return Some((
                                 Err(std::io::Error::other(err)),
-                                (stream, guard, seen, span, Vec::new(), true),
+                                (stream, guard, seen, span, sanitizer, true),
                             ));
                         }
                         None => {
                             eof = true;
+                            sanitizer.finish_eof();
                         }
                     }
                 }

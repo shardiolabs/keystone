@@ -721,7 +721,41 @@ pub async fn dispatch_timed_with_priority(
     (StatusCode, Json<serde_json::Value>),
 > {
     let (answer, timing, _) = dispatch_resolved_timed_with_recall(
-        deps, endpoint, model, body, body_bytes, received, timing, ids, None, priority, None,
+        deps, endpoint, model, body, body_bytes, received, timing, ids, None, priority, None, false,
+    )
+    .await?;
+    Ok((answer, timing))
+}
+
+/// ADR 0062 §6: as [`dispatch_timed_with_priority`], marking the dispatch as a
+/// durable `/v1/batches` chat item so every leased attempt (including after
+/// activation and failover retries) re-enforces zero-retention batch fencing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_durable_batch_chat(
+    deps: &RouterDeps,
+    model: &str,
+    body: keystone_adapters::request::InferenceRequest,
+    body_bytes: usize,
+    received: tokio::time::Instant,
+    timing: RequestTiming,
+    ids: std::sync::Arc<crate::request_id::RequestIds>,
+) -> Result<
+    (keystone_adapters::answer::EngineAnswer, RequestTiming),
+    (StatusCode, Json<serde_json::Value>),
+> {
+    let (answer, timing, _) = dispatch_resolved_timed_with_recall(
+        deps,
+        Endpoint::ChatCompletions,
+        model,
+        body,
+        body_bytes,
+        received,
+        timing,
+        ids,
+        None,
+        RequestPriority::Batch,
+        None,
+        true,
     )
     .await?;
     Ok((answer, timing))
@@ -747,6 +781,7 @@ pub(crate) async fn dispatch_timed_with_recall(
 > {
     dispatch_resolved_timed_with_recall(
         deps, endpoint, model, body, body_bytes, received, timing, ids, None, priority, recall,
+        false,
     )
     .await
 }
@@ -773,6 +808,7 @@ pub(crate) async fn dispatch_resolved_timed_with_priority(
 > {
     let (answer, timing, _) = dispatch_resolved_timed_with_recall(
         deps, endpoint, model, body, body_bytes, received, timing, ids, resolved, priority, None,
+        false,
     )
     .await?;
     Ok((answer, timing))
@@ -794,6 +830,7 @@ async fn dispatch_resolved_timed_with_recall(
     )>,
     priority: RequestPriority,
     recall_ctx: Option<RecallContext>,
+    durable_batch: bool,
 ) -> Result<
     (keystone_adapters::answer::EngineAnswer, RequestTiming, bool),
     (StatusCode, Json<serde_json::Value>),
@@ -827,7 +864,7 @@ async fn dispatch_resolved_timed_with_recall(
     let first = plan
         .next()
         .await?
-        .check_request_body(&body, endpoint)
+        .check_request_body_with_batch(&body, endpoint, durable_batch)
         .await?;
     timing.leased(started.elapsed());
     // SPEC §10: the collected response is bounded like a relayed stream (the
@@ -866,7 +903,8 @@ async fn dispatch_resolved_timed_with_recall(
             let mut observer = crate::stream::ProgressOnly::new(progress.clone())
                 .carrying(attempt.request_id())
                 .tracing(trace_headers.clone())
-                .with_priority(priority);
+                .with_priority(priority)
+                .with_durable_batch(durable_batch);
             let discard = observer.discard_switch();
             // ADR 0028 §11: a request to a group's head is watched for its
             // first token; the watch holds nothing of the response.

@@ -521,8 +521,16 @@ pub fn required(command: &pb::ExecuteMember) -> Vec<&'static str> {
             if request.size_only {
                 needs.push(CHECKPOINT_SIZE_ONLY);
             }
+            if chat_multimodal_required(&request.deployment_config) {
+                needs.push(CHAT_MULTIMODAL_V1);
+            }
         }
-        Some(Action::MaterializeSource(_)) => needs.push(MODEL_SOURCES),
+        Some(Action::MaterializeSource(request)) => {
+            needs.push(MODEL_SOURCES);
+            if chat_multimodal_required(&request.deployment_config) {
+                needs.push(CHAT_MULTIMODAL_V1);
+            }
+        }
         Some(Action::EngineLogTail(_)) => needs.push(ENGINE_LOG_TAIL),
         Some(Action::AbortRequest(_)) => needs.push(REQUEST_ABORT),
         _ => {}

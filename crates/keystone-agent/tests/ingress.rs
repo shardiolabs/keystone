@@ -2172,7 +2172,13 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
     use keystone_domain::launch::{ImageInputSettings, MultimodalSettings};
     use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
-    // Mode: 0=HTTP 400 echo, 1=HTTP 500 echo, 2=HTTP 200 SSE error echo, 3=HTTP 200 SSE ok
+    // Mode:
+    // 0=HTTP 400 echo, 1=HTTP 500 echo, 2=HTTP 200 SSE error echo,
+    // 3=HTTP 200 SSE ok, 4=HTTP 200 SSE `event: error` plain text echo,
+    // 5=HTTP 200 SSE `{"message": echo}` without top-level `error`,
+    // 6=HTTP 200 SSE invalid UTF-8 + CR-only `\r\r` framing,
+    // 7=HTTP 200 `application/json` error envelope echo,
+    // 8=HTTP 200 SSE many valid chunks totaling >64 KiB in a single write
     let mode = Arc::new(AtomicU8::new(0));
     let hits = Arc::new(AtomicUsize::new(0));
     let mode_srv = mode.clone();
@@ -2187,28 +2193,91 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
                     0 => (
                         StatusCode::BAD_REQUEST,
                         [("content-type", "application/json")],
-                        serde_json::json!({"error":{"message": format!("bad img: {raw}")}})
-                            .to_string(),
+                        Body::from(
+                            serde_json::json!({"error":{"message": format!("bad img: {raw}")}})
+                                .to_string(),
+                        ),
                     ),
                     1 => (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         [("content-type", "application/json")],
-                        serde_json::json!({"error":{"message": format!("boom img: {raw}")}})
-                            .to_string(),
+                        Body::from(
+                            serde_json::json!({"error":{"message": format!("boom img: {raw}")}})
+                                .to_string(),
+                        ),
                     ),
                     2 => (
                         StatusCode::OK,
                         [("content-type", "text/event-stream")],
-                        format!(
+                        Body::from(format!(
                             "data: {}\n\n",
                             serde_json::json!({"error":{"code": 400, "message": format!("sse echo: {raw}")}})
-                        ),
+                        )),
                     ),
-                    _ => (
+                    3 => (
                         StatusCode::OK,
                         [("content-type", "text/event-stream")],
-                        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"vlm\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned(),
+                        Body::from("data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"vlm\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
                     ),
+                    4 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(format!("event: error\r\ndata: plain echo {raw}\r\n\n")),
+                    ),
+                    5 => (
+                        StatusCode::OK,
+                        [("content-type", "text/event-stream")],
+                        Body::from(format!(
+                            "data: {}\r\r",
+                            serde_json::json!({"message": format!("no-error-key echo: {raw}")})
+                        )),
+                    ),
+                    6 => {
+                        let mut bad = b"data: ".to_vec();
+                        bad.extend_from_slice(&[0xff, 0xfe]);
+                        bad.extend_from_slice(raw.as_bytes());
+                        bad.extend_from_slice(b"\r\r");
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(bad),
+                        )
+                    }
+                    7 => (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        Body::from(
+                            serde_json::json!({"error":{"message": format!("200-json echo: {raw}")}})
+                                .to_string(),
+                        ),
+                    ),
+                    _ => {
+                        // Pack 40 valid ~2 KiB SSE events (>80 KiB > 64 KiB single event limit)
+                        // into a single response body write to verify per-event bounding.
+                        let pad = "a".repeat(2000);
+                        let mut out = String::new();
+                        for i in 0..40 {
+                            let finish = if i == 39 {
+                                serde_json::json!("stop")
+                            } else {
+                                serde_json::Value::Null
+                            };
+                            let chunk = serde_json::json!({
+                                "id": "c-big",
+                                "object": "chat.completion.chunk",
+                                "created": 1,
+                                "model": "vlm",
+                                "choices": [{"index": 0, "delta": {"content": pad}, "finish_reason": finish}]
+                            });
+                            out.push_str(&format!("data: {chunk}\n\n"));
+                        }
+                        out.push_str("data: [DONE]\n\n");
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            Body::from(out),
+                        )
+                    }
                 }
             }
         }),
@@ -2360,17 +2429,22 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
     assert_eq!(j_lim["error"]["code"], "image_limit_exceeded");
     assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-    // 2. Echoing engine HTTP 400, HTTP 500, and HTTP 200 SSE error event:
-    //    zero sentinel bytes leave ingress.
+    // 2. Echoing engine HTTP 400, HTTP 500, HTTP 200 SSE error event,
+    //    `event: error` plain text, `{"message":...}`, invalid UTF-8, and
+    //    HTTP 200 `application/json` error envelope: zero sentinel bytes leave ingress.
     let img_req = serde_json::json!({
         "model": "vlm",
         "stream": true,
         "messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": data_uri}}]}]
     });
-    for (m, expected_status) in [
-        (0u8, StatusCode::BAD_REQUEST),
-        (1u8, StatusCode::INTERNAL_SERVER_ERROR),
-        (2u8, StatusCode::OK),
+    for (m, expected_status, expect_mm_msg) in [
+        (0u8, StatusCode::BAD_REQUEST, true),
+        (1u8, StatusCode::INTERNAL_SERVER_ERROR, true),
+        (2u8, StatusCode::OK, true),
+        (4u8, StatusCode::OK, true),
+        (5u8, StatusCode::OK, true),
+        (6u8, StatusCode::OK, true),
+        (7u8, StatusCode::BAD_GATEWAY, false),
     ] {
         mode.store(m, Ordering::SeqCst);
         let resp = send(gate_on, img_req.clone()).await;
@@ -2380,18 +2454,27 @@ async fn ingress_enforces_multimodal_policy_and_redacts_echoed_media_errors() {
             !text.contains(sentinel_prefix) && !text.contains("INGRESS_SENTINEL_5511"),
             "sentinel leaked through ingress in mode={m}: {text}"
         );
-        assert!(
-            text.contains("multimodal chat request"),
-            "expected content-free message in mode={m}: {text}"
-        );
+        if expect_mm_msg {
+            assert!(
+                text.contains("multimodal chat request"),
+                "expected content-free message in mode={m}: {text}"
+            );
+        }
     }
 
-    // 3. Normal HTTP 200 SSE stream passes through cleanly.
+    // 3. Normal HTTP 200 SSE stream AND multi-event >64 KiB single transport
+    //    chunk both pass through cleanly.
     mode.store(3, Ordering::SeqCst);
-    let ok_resp = send(gate_on, img_req).await;
+    let ok_resp = send(gate_on, img_req.clone()).await;
     assert_eq!(ok_resp.status(), StatusCode::OK);
     let ok_text = ok_resp.text().await.unwrap();
     assert!(ok_text.contains("\"content\":\"ok\"") && ok_text.contains("[DONE]"));
+
+    mode.store(8, Ordering::SeqCst);
+    let big_resp = send(gate_on, img_req).await;
+    assert_eq!(big_resp.status(), StatusCode::OK);
+    let big_text = big_resp.text().await.unwrap();
+    assert!(big_text.contains("\"id\":\"c-big\"") && big_text.contains("[DONE]"));
 
     ingress_task.abort();
     native_task.abort();

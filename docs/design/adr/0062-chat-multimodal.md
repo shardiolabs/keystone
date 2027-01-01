@@ -147,10 +147,10 @@ When `engine_config.multimodal` is **omitted**:
   rendered argv (including legacy `llamacpp` omitting `--no-mmproj`, Q3), and raw
   `extra_args` acceptance (including legacy raw `--limit-mm-per-prompt`,
   `--image-min-tokens`, `--image-max-tokens`, and `--enable-multimodal`).
-  *(Note: Keystone command fingerprints stay identical on upgrade, but downstream control
-  planes such as Shardio that bind recipe-parking qualifications to the Keystone archive
-  and outer image digests still require parking requalification whenever the binary/image
-  version changes.)*
+  *(Note: Keystone command fingerprints stay identical on upgrade, while downstream
+  control planes that bind recipe-parking qualifications to the Keystone archive and
+  outer image digests still require parking requalification whenever the binary or
+  image version changes.)*
 - Placement does **not** require `chat_multimodal_v1` (§8), so existing deployments
   continue placing on `0.9.x` hosts during rolling upgrades.
 - `GET /v1/models` omits `keystone.inputs` and `keystone.max_images_per_prompt` for
@@ -224,7 +224,7 @@ after replacement:
          record internal evidence `no_multimodal_config` and fail closed
          (`checkpoint_unusable`).
     2. Processor metadata handling (avoiding false negatives on real checkpoints such as
-       the pinned Qwen4 SGLang NVFP4 packs, which omit `processor_config.json` and
+       production SGLang VLM packs that omit `processor_config.json` and
        `preprocessor_config.json` while supplying `config.json` + tokenizer + engine
        built-in defaults):
        - If `processor_config.json` or `preprocessor_config.json` is present, validate it
@@ -425,7 +425,7 @@ are defined separately:
   cleanly through portable bundles with zero host `approved_options` required for
   `max_per_prompt`, `min_tokens`, or `max_tokens`.
 
-### 9. Boundary & downstream rollout contract (Shardio platform)
+### 9. Boundary & downstream control-plane rollout contract
 
 Keystone distinguishes three independent states that must never be conflated:
 1. **Declared** (`engine_config.multimodal` in frozen revision; visible on `/v1/models`
@@ -434,45 +434,36 @@ Keystone distinguishes three independent states that must never be conflated:
    and
 3. **Visually qualified** (verified end-to-end visual understanding and metering).
 
-Keystone owns (1) and (2) plus runtime input/source/count enforcement. Downstream
-multi-tenant gateways such as Shardio still independently own (3) and billing truth.
-Rolling this contract out in `shardioai/platform` (after Keystone `0.10.0`) requires four
-explicit downstream deliverables (none of which are automatic from a Keystone bump):
+Keystone owns (1) and (2) plus runtime input/source/count enforcement. A downstream
+multi-tenant gateway or control plane still independently owns (3) and billing truth.
+Adopting this contract in a downstream control plane (after Keystone `0.10.0`) requires
+four explicit deliverables (none of which are automatic from a Keystone upgrade):
 
-1. **Carry affirmative intent end-to-end & migrate `serves_images()`:** Add a catalog
-   build multimodal declaration, validation, manifest projection (`node_actions.py`,
-   `machines/documents.py`), both election snapshot copies, launch-identity coverage, and
-   worker translation (`worker/keystone/render.py`, `machines/execution.py`) converting
-   raw `--image-min/max-tokens` and `--enable-multimodal` into typed
-   `engine_config.multimodal` without duplicates, plus regenerated vendored flag tables
-   and parity tests. Explicitly migrate `serves_images()`
-   (`packages/schema/src/shardio_schema/catalog.py`) — which drives both routing
-   eligibility (`hotpath/catalog.py`) and visual qualification (`canary/vision.py`) —
-   from its current llama.cpp-only raw-flag check (`--mmproj`, `--parallel 1`, exact
-   token bounds) to reading the normalized build multimodal intent while preserving
-   per-engine qualification constraints (e.g., keeping `--parallel 1` on llama.cpp builds
-   where mixed image/text occupancy is uncalibrated).
-2. **Advertise and require worker support:** Shardio constructs its own resource
-   capability list (`machines/reconciler.py`, `node_actions.py`); Keystone's
-   `chat_multimodal_v1` does not appear there automatically. The worker must advertise its
-   own capability and require it across every participating machine before electing a
-   multimodal build.
-3. **Align image-count limits & batch forwarding paths:** Shardio's gateway currently
-   enforces byte/pixel budgets rather than an independent image-count cap (`hotpath/images.py`),
-   while its blind visual canary (`canary/vision.py`) runs an **ordered two-image probe**
-   — meaning any Shardio vision recipe setting `max_per_prompt` **must set
-   `max_per_prompt >= 2`** (a limit of `1` can never pass visual qualification). Effective
-   count limits must also be carried through candidate selection, spill, and retry before
-   billing admission. Note also that Shardio's asynchronous batch executor forwards items
-   to hosts as **batch-priority synchronous chat requests** (`apps/node-agent/src/serve.rs`
-   with `X-Keystone-Priority: batch` on `/v1/chat/completions`, transient in Keystone),
-   which is distinct from Keystone's own durable `/v1/batches` API (§6).
-4. **Keep per-family metering & visual qualification independent:** `hotpath/images.py`
-   and `canary/vision.py` currently hardcode `qwen-vl-still-v1`. Enabling vision on
-   `qwen4-35b-a3b` (SGLang), `muse-glimmer-1.5-30b` (SGLang), `hy4.1-flash` (llama.cpp),
-   `inkling-2-mini` (SGLang/vLLM), or `gemma4-26b-a4b` (vLLM) each requires its own
-   verified visual-token profile, forbidden-marker set, prompt-token parity check, and
-   pair-level visual qualification bound to the effective launch fingerprint.
+1. **Carry affirmative intent end-to-end & migrate routing/qualification predicates:**
+   Add an explicit build-level multimodal declaration, validation, manifest projection,
+   election snapshot coverage, launch-identity coverage, and worker translation
+   converting raw `--image-min-tokens` / `--image-max-tokens` and `--enable-multimodal`
+   into typed `engine_config.multimodal` without duplicates, plus updated vendored flag
+   tables and parity tests. Migrate any raw-flag vision eligibility predicate (such as
+   llama.cpp-only `--mmproj` / `--parallel 1` / token-bound checks) to reading the
+   normalized multimodal intent while preserving per-engine qualification constraints
+   (for example keeping `--parallel 1` on llama.cpp builds where mixed image/text
+   occupancy is uncalibrated).
+2. **Advertise and require worker support:** Control planes that maintain their own
+   worker capability list do not inherit Keystone's `chat_multimodal_v1` automatically;
+   workers must advertise multimodal support and require it across every participating
+   machine before electing a multimodal build.
+3. **Align image-count limits & batch forwarding paths:** Gateways enforcing only
+   byte/pixel budgets must align their admission, routing, spill, and retry rules with
+   effective `max_per_prompt` bounds (and any visual canary running an ordered multi-image
+   probe requires `max_per_prompt` at least as large as the probe's image count). Note
+   also that an asynchronous batch executor forwarding items to hosts as batch-priority
+   synchronous chat requests (`X-Keystone-Priority: batch` on `/v1/chat/completions`,
+   transient in Keystone) is distinct from Keystone's own durable `/v1/batches` API (§6).
+4. **Keep per-family metering & visual qualification independent:** Enabling vision on
+   each model family and engine combination (SGLang, vLLM, llama.cpp, Magnitude) requires
+   its own verified visual-token profile, forbidden-marker set, prompt-token parity
+   check, and pair-level visual qualification bound to the effective launch fingerprint.
 
 ### 10. Qualification matrix (`T84`, live rows `MM1`–`MM10`)
 
@@ -481,7 +472,7 @@ qualified for `0.10.0`, run live checks across real engines:
 
 | Row | Live check |
 |---|---|
-| `MM1` | **SGLang vision ON (`images: { enabled: true, max_per_prompt: 4 }`):** verify both a processor-pinned VLM (e.g. Muse-Glimmer-1.5-30B) and an Inkling-2-class VLM requiring `enable_multimodal=True`, plus a Qwen4 SGLang pack omitting `processor_config.json`. `GET /v1/models` reports `keystone.inputs: ["text", "image"]` and `max_images_per_prompt: 4`; valid inline PNG/JPEG chat succeeds with visual comprehension; 5-image request returns `400 image_limit_exceeded` pre-activation; concurrent max-size images stay within `resources` (including `TP > 1`). |
+| `MM1` | **SGLang vision ON (`images: { enabled: true, max_per_prompt: 4 }`):** verify a processor-pinned VLM, a looped-architecture VLM requiring `enable_multimodal=True`, and a production SGLang VLM pack omitting `processor_config.json`. `GET /v1/models` reports `keystone.inputs: ["text", "image"]` and `max_images_per_prompt: 4`; valid inline PNG/JPEG chat succeeds with visual comprehension; 5-image request returns `400 image_limit_exceeded` pre-activation; concurrent max-size images stay within `resources` (including `TP > 1`). |
 | `MM2` | **SGLang explicit text-only (`images: false`):** renders `language_model_only=True`; `GET /v1/models` reports `keystone.inputs: ["text"]`; image chat (both non-streaming and `stream: true`) returns pre-SSE `400 input_unsupported` without waking a stopped deployment. |
 | `MM3` | **vLLM vision ON (`images: { enabled: true, max_per_prompt: 2 }`):** renders `--limit-mm-per-prompt {"image":2,"video":0,"audio":0}` with zero `approved_options` and passes `KEYSTONE_MULTIMODAL_EXPECTED` baseline+final checks; valid 2-image request succeeds with demonstrated visual comprehension on a contrasting PNG check; 3-image request returns `400 image_limit_exceeded` pre-activation; video/audio parts return `400 input_unsupported`. |
 | `MM4` | **vLLM explicit text-only (`images: false`):** renders `--language-model-only`; refuses image inputs pre-activation (`400 input_unsupported`). |
@@ -522,10 +513,9 @@ qualified for `0.10.0`, run live checks across real engines:
   `keystone-agent/src/ingress.rs`; wire single-host, group, and wire capability gating,
   then advertise `chat_multimodal_v1` in `agent_capabilities()`; add Fake-engine
   integration tests including media-echo sentinel tests across all four error paths.
-- **Slice 4 (live qualification, docs & Shardio follow-up):** Run `MM1`–`MM10` on live
-  hardware, update `SPEC.md` (`T84`) and operator guides, cut Keystone `0.10.0`, then
-  execute the four Shardio deliverables (§9) and update `shardiolabs/recipes` +
-  `infra/recipes/keystone-pack.json`.
+- **Slice 4 (live qualification, docs & downstream adoption):** Run `MM1`–`MM10` on live
+  hardware, update `SPEC.md` (`T84`) and operator guides, cut Keystone `0.10.0`, and
+  adopt the §9 contract in downstream control planes and recipe catalogs.
 
 ### 12. Owner decisions (2026-12-31)
 

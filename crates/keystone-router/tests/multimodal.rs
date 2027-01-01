@@ -111,6 +111,14 @@ fn disabled_mm() -> MultimodalSettings {
     }
 }
 
+type InstanceSpec = (
+    i64,
+    String,
+    Option<MultimodalSettings>,
+    Option<String>,
+    bool,
+);
+
 #[derive(Clone)]
 struct RouteSpec {
     deployment_id: String,
@@ -118,8 +126,8 @@ struct RouteSpec {
     ready: bool,
     deployment_mm: Option<MultimodalSettings>,
     any_zero_retention: bool,
-    /// Per-generation `(endpoint, frozen_multimodal, remote_host)`
-    instances: Vec<(i64, String, Option<MultimodalSettings>, Option<String>)>,
+    /// Per-generation `(endpoint, frozen_multimodal, remote_host, zero_retention)`
+    instances: Vec<InstanceSpec>,
 }
 
 struct MultiRouteAuthority {
@@ -140,12 +148,20 @@ impl MultiRouteAuthority {
     }
 
     fn set_zero_retention(&self, dep_id: &str, zdr: bool) {
-        self.routes
-            .lock()
-            .unwrap()
-            .get_mut(dep_id)
-            .unwrap()
-            .any_zero_retention = zdr;
+        let mut guard = self.routes.lock().unwrap();
+        let spec = guard.get_mut(dep_id).unwrap();
+        spec.any_zero_retention = zdr;
+        for inst in &mut spec.instances {
+            inst.4 = zdr;
+        }
+    }
+
+    fn set_instance_zero_retention_only(&self, dep_id: &str, zdr: bool) {
+        let mut guard = self.routes.lock().unwrap();
+        let spec = guard.get_mut(dep_id).unwrap();
+        for inst in &mut spec.instances {
+            inst.4 = zdr;
+        }
     }
 
     fn set_deployment_mm(&self, dep_id: &str, mm: Option<MultimodalSettings>) {
@@ -275,7 +291,7 @@ impl LifecyclePort for MultiRouteAuthority {
             spec.instances
                 .iter()
                 .enumerate()
-                .map(|(idx, (gen_id, _, _, remote))| ServingInstance {
+                .map(|(idx, (gen_id, _, _, remote, _))| ServingInstance {
                     instance_index: idx as u32,
                     generation: *gen_id,
                     host_id: None,
@@ -301,7 +317,7 @@ impl LifecyclePort for MultiRouteAuthority {
         let Some(spec) = guard.get(deployment) else {
             return Ok(None);
         };
-        let Some((gen_id, endpoint, mm, _)) = spec.instances.first() else {
+        let Some((gen_id, endpoint, mm, _, zdr)) = spec.instances.first() else {
             return Ok(None);
         };
         Ok(Some(RuntimeEndpoint {
@@ -318,6 +334,7 @@ impl LifecyclePort for MultiRouteAuthority {
             require_cache_salt: false,
             priority_scheduling: false,
             multimodal: mm.clone(),
+            zero_retention: *zdr,
         }))
     }
 
@@ -330,8 +347,10 @@ impl LifecyclePort for MultiRouteAuthority {
         let Some(spec) = guard.get(deployment) else {
             return Ok(None);
         };
-        let Some((gen_id, endpoint, mm, _)) =
-            spec.instances.iter().find(|(g, _, _, _)| *g == generation)
+        let Some((gen_id, endpoint, mm, _, zdr)) = spec
+            .instances
+            .iter()
+            .find(|(g, _, _, _, _)| *g == generation)
         else {
             return Ok(None);
         };
@@ -349,6 +368,7 @@ impl LifecyclePort for MultiRouteAuthority {
             require_cache_salt: false,
             priority_scheduling: false,
             multimodal: mm.clone(),
+            zero_retention: *zdr,
         }))
     }
 
@@ -462,6 +482,7 @@ enum EchoMode {
     Http500,
     Sse200Error400,
     Sse200Error500,
+    MixedChunkStringError,
     OkChunk,
     ShuttingDown503,
 }
@@ -500,6 +521,21 @@ async fn start_echo_engine(mode: Arc<Mutex<EchoMode>>) -> String {
                             json!({"error": {"code": 500, "message": format!("sse-500 echo: {raw}")}})
                         ),
                     ),
+                    EchoMode::MixedChunkStringError => {
+                        let chunk = json!({
+                            "id": "chatcmpl-mixed",
+                            "object": "chat.completion.chunk",
+                            "created": 1700000000u64,
+                            "model": "served-vlm",
+                            "choices": [{"index": 0, "delta": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                            "error": {"code": "bad_image", "message": format!("mixed echo: {raw}")}
+                        });
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/event-stream")],
+                            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+                        )
+                    }
                     EchoMode::OkChunk => {
                         let chunk = json!({
                             "id": "chatcmpl-1",
@@ -697,7 +733,7 @@ async fn revision_fencing_returns_pre_sse_400_and_terminal_inband_sse_error_on_r
         ready: true,
         deployment_mm: Some(enabled_mm(Some(4))),
         any_zero_retention: false,
-        instances: vec![(1, ok_ep.clone(), Some(disabled_mm()), None)],
+        instances: vec![(1, ok_ep.clone(), Some(disabled_mm()), None, false)],
     }]);
     let (router1, _) = router_for(auth1);
     let (st, raw) = post_chat(
@@ -728,8 +764,8 @@ async fn revision_fencing_returns_pre_sse_400_and_terminal_inband_sse_error_on_r
         deployment_mm: Some(enabled_mm(Some(4))),
         any_zero_retention: false,
         instances: vec![
-            (1, shutting_down_ep, Some(enabled_mm(Some(4))), None),
-            (2, ok_ep, Some(disabled_mm()), None),
+            (1, shutting_down_ep, Some(enabled_mm(Some(4))), None, false),
+            (2, ok_ep, Some(disabled_mm()), None, false),
         ],
     }]);
     let (router2, _) = router_for(auth2);
@@ -771,17 +807,22 @@ async fn echoing_engine_errors_never_leak_media_sentinel_on_collected_or_streami
         ready: true,
         deployment_mm: Some(enabled_mm(Some(4))),
         any_zero_retention: false,
-        instances: vec![(1, ep, Some(enabled_mm(Some(4))), None)],
+        instances: vec![(1, ep, Some(enabled_mm(Some(4))), None, false)],
     }]);
     let (router, _) = router_for(auth);
     let (uri, b64_sentinel) = png_data_uri("SUPER_SECRET_SENTINEL_9911");
     let b64_prefix = &b64_sentinel[..24];
 
-    for (echo_mode, label) in [
-        (EchoMode::Http400, "http-400"),
-        (EchoMode::Http500, "http-500"),
-        (EchoMode::Sse200Error400, "sse-200-400"),
-        (EchoMode::Sse200Error500, "sse-200-500"),
+    for (echo_mode, label, expect_generic_mm) in [
+        (EchoMode::Http400, "http-400", true),
+        (EchoMode::Http500, "http-500", true),
+        (EchoMode::Sse200Error400, "sse-200-400", true),
+        (EchoMode::Sse200Error500, "sse-200-500", true),
+        (
+            EchoMode::MixedChunkStringError,
+            "mixed-chunk-string-err",
+            false,
+        ),
     ] {
         *mode.lock().unwrap() = echo_mode;
         for stream in [false, true] {
@@ -801,10 +842,12 @@ async fn echoing_engine_errors_never_leak_media_sentinel_on_collected_or_streami
                 !raw.contains(b64_prefix) && !raw.contains("SUPER_SECRET_SENTINEL_9911"),
                 "sentinel leaked on {label} stream={stream}: {raw}"
             );
-            assert!(
-                raw.contains("multimodal chat request"),
-                "expected content-free multimodal error on {label} stream={stream}: {raw}"
-            );
+            if expect_generic_mm {
+                assert!(
+                    raw.contains("multimodal chat request"),
+                    "expected content-free multimodal error on {label} stream={stream}: {raw}"
+                );
+            }
         }
     }
 }
@@ -840,7 +883,7 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
             ready: true,
             deployment_mm: Some(enabled_mm(Some(4))),
             any_zero_retention: true,
-            instances: vec![(1, ep.clone(), Some(enabled_mm(Some(4))), None)],
+            instances: vec![(1, ep.clone(), Some(enabled_mm(Some(4))), None, true)],
         },
         RouteSpec {
             deployment_id: "dep-std".into(),
@@ -848,7 +891,7 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
             ready: true,
             deployment_mm: Some(enabled_mm(Some(4))),
             any_zero_retention: false,
-            instances: vec![(1, ep.clone(), Some(enabled_mm(Some(4))), None)],
+            instances: vec![(1, ep.clone(), Some(enabled_mm(Some(4))), None, false)],
         },
         RouteSpec {
             deployment_id: "dep-legacy-zdr".into(),
@@ -856,7 +899,7 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
             ready: true,
             deployment_mm: None,
             any_zero_retention: true,
-            instances: vec![(1, ep, None, None)],
+            instances: vec![(1, ep, None, None, true)],
         },
     ]);
 
@@ -1139,7 +1182,111 @@ async fn batch_multimodal_zero_retention_legacy_a2_and_content_free_error_jsonl(
     .unwrap();
     assert_eq!(fb_body["error"]["code"], "input_unsupported");
 
-    // 5. After deployment flips to zero-retention / `images: false`, new
+    // 5. Per-lease zero-retention fencing on durable batch dispatch (even when
+    //    pre-activation check passed before the placed host flipped to
+    //    `retention: zero`), while synchronous `/v1/chat/completions` with
+    //    `X-Keystone-Priority: batch` still succeeds!
+    *mode.lock().unwrap() = EchoMode::OkChunk;
+    auth.set_instance_zero_retention_only("dep-std", true);
+    // Synchronous batch-priority chat on zero-retention instance succeeds:
+    let sync_batch_prio = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("x-keystone-priority", "batch")
+                .body(Body::from(
+                    json!({
+                        "model": "vlm-std",
+                        "messages": [{"role": "user", "content": [
+                            {"type": "image_url", "image_url": {"url": uri}}
+                        ]}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sync_batch_prio.status(),
+        StatusCode::OK,
+        "synchronous X-Keystone-Priority: batch chat must stay distinct from durable /v1/batches"
+    );
+    // Durable batch item targeting `vlm-std` passes submission (deployment_any_zero_retention=false)
+    // but is refused at the leased attempt because the leased host's `zero_retention=true`!
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/batches")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "endpoint": "/v1/chat/completions",
+                        "completion_window": "24h",
+                        "requests": [{
+                            "custom_id": "lease-zdr-1",
+                            "body": {
+                                "model": "vlm-std",
+                                "messages": [{"role": "user", "content": [
+                                    {"type": "image_url", "image_url": {"url": uri}}
+                                ]}]
+                            }
+                        }]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let lease_batch: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let lease_bid = lease_batch["id"].as_str().unwrap().to_owned();
+    for _ in 0..100 {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/v1/batches/{lease_bid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let b: Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if b["status"] == "completed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let lease_item = store
+        .lock()
+        .unwrap()
+        .list_batch_items(&lease_bid)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(lease_item.error_code.as_deref(), Some("input_unsupported"));
+    assert_eq!(lease_item.http_status, Some(400));
+
+    // 6. After deployment flips to zero-retention / `images: false`, new
     //    submissions are refused.
     auth.set_zero_retention("dep-std", true);
     auth.set_deployment_mm("dep-std", Some(disabled_mm()));

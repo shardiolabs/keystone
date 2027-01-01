@@ -1077,20 +1077,114 @@ impl crate::Store {
         effective_json_multimodal(&effective_json)
     }
 
-    /// ADR 0062 §6: true when the deployment's current revision or ANY resolved
-    /// candidate host/device snapshot carries `retention: zero` (failing closed
-    /// for host-only and mixed-retention placements).
-    pub fn deployment_any_zero_retention(&self, deployment_id: &str) -> Result<bool, StoreError> {
-        let current_rev: Option<i64> = self
+    /// ADR 0062 §6: true when `binding_id`'s frozen snapshot OR its placed
+    /// host's current live policy (`approved_host_publications` /
+    /// `embedded_host_settings`) requires `retention: zero`. Fails closed with
+    /// `StoreError::Conflict` on missing or corrupt policy for managed bindings.
+    pub fn binding_is_zero_retention(&self, binding_id: &str) -> Result<bool, StoreError> {
+        struct BindingMeta {
+            deployment_id: String,
+            is_managed: bool,
+            revision: i64,
+            host_id: Option<String>,
+            device: Option<String>,
+        }
+        let meta = self
             .conn
-            .prepare_cached("SELECT revision FROM deployments WHERE id = ?1")?
-            .query_row([deployment_id], |row| row.get(0))
-            .optional()?
-            .flatten();
-        let Some(revision) = current_rev else {
+            .prepare_cached(
+                "SELECT b.deployment_id, \
+                        (EXISTS(SELECT 1 FROM operations o \
+                                WHERE o.deployment_id = d.id \
+                                  AND o.kind = 'managed_configuration_create' \
+                                  AND o.state = 'succeeded') \
+                         OR EXISTS(SELECT 1 FROM effective_revisions er \
+                                   WHERE er.deployment_id = d.id)), \
+                        b.revision, \
+                        i.host_id, \
+                        COALESCE(i.device_set, i.device) \
+                 FROM runtime_bindings b \
+                 JOIN deployments d ON d.id = b.deployment_id \
+                 LEFT JOIN deployment_instances i \
+                   ON i.deployment_id = b.deployment_id \
+                  AND i.instance_index = b.instance_index \
+                 WHERE b.id = ?1",
+            )?
+            .query_row([binding_id], |row| {
+                Ok(BindingMeta {
+                    deployment_id: row.get(0)?,
+                    is_managed: row.get(1)?,
+                    revision: row.get(2)?,
+                    host_id: row.get(3)?,
+                    device: row.get(4)?,
+                })
+            })
+            .optional()?;
+        let Some(meta) = meta else {
+            return Err(StoreError::Conflict);
+        };
+        let effective_json = match self.frozen_effective_json_for_binding(
+            &meta.deployment_id,
+            meta.revision,
+            meta.host_id.as_deref(),
+            meta.device.as_deref(),
+        )? {
+            Some(json) => json,
+            None if meta.is_managed => return Err(StoreError::Conflict),
+            None => return Ok(false),
+        };
+        if effective_json_is_zero_retention(&effective_json)? {
+            return Ok(true);
+        }
+        let host_id = meta.host_id.or_else(|| {
+            serde_json::from_str::<serde_json::Value>(&effective_json)
+                .ok()
+                .and_then(|v| {
+                    v.get("host")
+                        .and_then(|h| h.get("name"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+        });
+        if let Some(host_id) = host_id {
+            if host_live_zero_retention(&self.conn, &host_id)? == Some(true) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// ADR 0062 §6: true when the deployment's current revision, ANY resolved
+    /// candidate host/device snapshot, OR ANY candidate host's current live
+    /// policy (`approved_host_publications` / `embedded_host_settings`, matching
+    /// `placement.rs::host_lmcache_settings`) carries `retention: zero`. Fails
+    /// closed on missing/corrupt policy.
+    pub fn deployment_any_zero_retention(&self, deployment_id: &str) -> Result<bool, StoreError> {
+        let row: Option<(Option<i64>, bool)> = self
+            .conn
+            .prepare_cached(
+                "SELECT d.revision, \
+                        (EXISTS(SELECT 1 FROM operations o \
+                                WHERE o.deployment_id = d.id \
+                                  AND o.kind = 'managed_configuration_create' \
+                                  AND o.state = 'succeeded') \
+                         OR EXISTS(SELECT 1 FROM effective_revisions er \
+                                   WHERE er.deployment_id = d.id)) \
+                 FROM deployments d WHERE d.id = ?1",
+            )?
+            .query_row([deployment_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((current_rev, is_managed)) = row else {
             return Ok(false);
         };
+        let Some(revision) = current_rev else {
+            return if is_managed {
+                Err(StoreError::Conflict)
+            } else {
+                Ok(false)
+            };
+        };
         let mut snapshots = Vec::new();
+        let mut candidate_hosts = std::collections::BTreeSet::<String>::new();
         if let Some(canonical) = self
             .conn
             .prepare_cached(
@@ -1102,35 +1196,83 @@ impl crate::Store {
             })
             .optional()?
         {
+            if let Ok(doc) = serde_json::from_str::<serde_json::Value>(&canonical) {
+                if let Some(name) = doc
+                    .get("host")
+                    .and_then(|h| h.get("name"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    candidate_hosts.insert(name.to_owned());
+                }
+            }
             snapshots.push(canonical);
         }
         {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT effective_json FROM host_effective_revisions \
+                "SELECT host_id, effective_json FROM host_effective_revisions \
                  WHERE deployment_id = ?1 AND revision = ?2 AND outcome = 'resolved'",
             )?;
             let rows = stmt.query_map(params![deployment_id, revision], |row| {
-                row.get::<_, String>(0)
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
             for row in rows {
-                snapshots.push(row?);
+                let (host_id, raw) = row?;
+                candidate_hosts.insert(host_id);
+                snapshots.push(raw);
             }
         }
         {
             let mut stmt = self.conn.prepare_cached(
-                "SELECT effective_json FROM host_device_effective_revisions \
+                "SELECT host_id, effective_json FROM host_device_effective_revisions \
                  WHERE deployment_id = ?1 AND revision = ?2",
             )?;
             let rows = stmt.query_map(params![deployment_id, revision], |row| {
-                row.get::<_, String>(0)
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?;
             for row in rows {
-                snapshots.push(row?);
+                let (host_id, raw) = row?;
+                candidate_hosts.insert(host_id);
+                snapshots.push(raw);
             }
+        }
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT DISTINCT host_id FROM deployment_instances \
+                 WHERE deployment_id = ?1 AND host_id IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([deployment_id], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                candidate_hosts.insert(row?);
+            }
+        }
+        if snapshots.is_empty() && is_managed {
+            return Err(StoreError::Conflict);
         }
         for raw in snapshots {
             if effective_json_is_zero_retention(&raw)? {
                 return Ok(true);
+            }
+        }
+        for host_id in &candidate_hosts {
+            if host_live_zero_retention(&self.conn, host_id)? == Some(true) {
+                return Ok(true);
+            }
+        }
+        // If no host name was recorded anywhere yet, check standalone embedded
+        // host settings so a standalone zero-retention host still fails closed.
+        if candidate_hosts.is_empty() {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT retention FROM embedded_host_settings")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let retention_str = row?;
+                let retention: keystone_config::lmcache::Retention =
+                    serde_json::from_value(serde_json::Value::String(retention_str))
+                        .map_err(|_| StoreError::Conflict)?;
+                if retention == keystone_config::lmcache::Retention::Zero {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
@@ -1908,6 +2050,37 @@ fn effective_json_multimodal(
     serde_json::from_value(mm.clone())
         .map(Some)
         .map_err(|_| StoreError::Conflict)
+}
+
+/// ADR 0062 §6 / ADR 0033 §§9–10: read a host's current live retention policy
+/// from the same authority placement uses (`approved_host_publications`, then
+/// `embedded_host_settings`). Fails closed with `StoreError::Conflict` if
+/// stored policy JSON/enum cannot be parsed.
+fn host_live_zero_retention(
+    conn: &rusqlite::Connection,
+    host_id: &str,
+) -> Result<Option<bool>, StoreError> {
+    let published: Option<String> = conn
+        .prepare_cached("SELECT config_json FROM approved_host_publications WHERE host_id = ?1")?
+        .query_row([host_id], |row| row.get(0))
+        .optional()?;
+    if let Some(document) = published {
+        let doc: serde_json::Value =
+            serde_json::from_str(&document).map_err(|_| StoreError::Conflict)?;
+        let (_, retention) = keystone_config::lmcache::host_settings(&doc);
+        return Ok(Some(retention == keystone_config::lmcache::Retention::Zero));
+    }
+    let embedded: Option<String> = conn
+        .prepare_cached("SELECT retention FROM embedded_host_settings WHERE host_id = ?1")?
+        .query_row([host_id], |row| row.get(0))
+        .optional()?;
+    if let Some(retention_str) = embedded {
+        let retention: keystone_config::lmcache::Retention =
+            serde_json::from_value(serde_json::Value::String(retention_str))
+                .map_err(|_| StoreError::Conflict)?;
+        return Ok(Some(retention == keystone_config::lmcache::Retention::Zero));
+    }
+    Ok(None)
 }
 
 /// Parse a frozen `EffectiveDeployment` JSON snapshot and decide whether it
@@ -2693,6 +2866,28 @@ mod tests {
                 .unwrap()
                 .images
                 .enabled
+        );
+        assert!(!store.binding_is_zero_retention("bind-r2").unwrap());
+
+        // Live host policy flip (`approved_host_publications`) switches `host-a`
+        // to `retention: zero` AFTER revision resolution: both
+        // `deployment_any_zero_retention` and `binding_is_zero_retention` must
+        // immediately observe the live zero-retention policy!
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO enrolled_hosts(host_id,host_name,key_digest) VALUES ('host-a','host-a','k-a'); \
+                 INSERT INTO approved_host_publications(host_id,config_json,boot_id,fingerprint,received_at_ms) \
+                 VALUES ('host-a', '{\"retention\":\"zero\"}', 'boot-1', 'fp-live', 1);",
+            )
+            .unwrap();
+        assert!(
+            store.deployment_any_zero_retention(&id).unwrap(),
+            "live approved_host_publications retention: zero must fail closed immediately"
+        );
+        assert!(
+            store.binding_is_zero_retention("bind-r2").unwrap(),
+            "binding_is_zero_retention must observe live host policy"
         );
     }
 }

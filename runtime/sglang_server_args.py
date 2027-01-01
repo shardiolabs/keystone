@@ -697,8 +697,8 @@ def construct_server_args(spec, placement, guarded_constructor, available_bytes=
                 expected["enable_multimodal"] = True
             if "max_per_prompt" in images and "limit_mm_data_per_request" in fields:
                 limit = {"image": images["max_per_prompt"], "video": 0, "audio": 0}
-                keywords["limit_mm_data_per_request"] = limit
-                expected["limit_mm_data_per_request"] = limit
+                keywords["limit_mm_data_per_request"] = dict(limit)
+                expected["limit_mm_data_per_request"] = dict(limit)
         else:
             if "language_model_only" in fields:
                 keywords["language_model_only"] = True

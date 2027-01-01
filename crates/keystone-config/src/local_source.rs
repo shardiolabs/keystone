@@ -276,9 +276,49 @@ pub fn observed_processor_config_evidence(effective: &EffectiveDeployment) -> Op
     }
 }
 
+/// ADR 0062 §4: internal diagnostic reason accompanying a
+/// [`CHECKPOINT_NOT_MULTIMODAL`] refusal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MultimodalCheckpointError {
+    pub code: &'static str,
+    pub reason: &'static str,
+}
+
+/// Resolve the symlink confinement boundary for a materialized checkpoint at
+/// `root`: uses the host's `model_store.path` when `root` resides inside it
+/// (supporting Hugging Face `snapshots/<rev>/<file> -> ../../blobs/<hash>`
+/// layouts identically to the checkpoint digest walker), falling back to `root`.
+fn checkpoint_confinement_root(effective: &EffectiveDeployment, root: &Path) -> PathBuf {
+    let store = effective.host.model_store.as_path();
+    if !store.as_os_str().is_empty() {
+        if let (Ok(canon_root), Ok(canon_store)) =
+            (std::fs::canonicalize(root), std::fs::canonicalize(store))
+        {
+            if canon_root.starts_with(&canon_store) {
+                return canon_store;
+            }
+        }
+    }
+    root.to_path_buf()
+}
+
 /// ADR 0062 §4: verify that a materialized checkpoint satisfies an explicit
 /// `engine_config.multimodal.images.enabled: true` declaration.
 pub fn check_multimodal_checkpoint(effective: &EffectiveDeployment) -> Result<(), &'static str> {
+    inspect_multimodal_checkpoint(effective).map_err(|err| err.code)
+}
+
+/// ADR 0062 §4: as [`check_multimodal_checkpoint`], preserving the closed
+/// internal evidence reason (`no_multimodal_config`,
+/// `language_model_only_checkpoint`, `malformed_processor_config`,
+/// `invalid_mmproj_file`, `mmproj_aliases_model`, `invalid_model_override`).
+pub fn inspect_multimodal_checkpoint(
+    effective: &EffectiveDeployment,
+) -> Result<(), MultimodalCheckpointError> {
+    let fail = |reason: &'static str| MultimodalCheckpointError {
+        code: CHECKPOINT_NOT_MULTIMODAL,
+        reason,
+    };
     if !effective
         .engine_config
         .common()
@@ -295,54 +335,57 @@ pub fn check_multimodal_checkpoint(effective: &EffectiveDeployment) -> Result<()
     if !root.is_dir() {
         return Ok(());
     }
+    let confined_store = checkpoint_confinement_root(effective, root);
     match effective.profile.engine {
         Engine::Llamacpp => {
             let LaunchSettings::Llamacpp(settings) = &effective.engine_config else {
-                return Err(CHECKPOINT_NOT_MULTIMODAL);
+                return Err(fail("invalid_mmproj_file"));
             };
             let Some(mmproj) = settings.mmproj_file.as_deref() else {
-                return Err(CHECKPOINT_NOT_MULTIMODAL);
+                return Err(fail("invalid_mmproj_file"));
             };
-            let mmproj_rel = crate::checkpoint_layout::projector_file(root, mmproj)
-                .map_err(|_| CHECKPOINT_NOT_MULTIMODAL)?;
-            let mut model_files = Vec::new();
+            let mmproj_rel =
+                crate::checkpoint_layout::projector_file_confined(root, &confined_store, mmproj)
+                    .map_err(|_| fail("invalid_mmproj_file"))?;
+            // Match `llamacpp/frozen.rs` PLE-aware shard selection and fail
+            // closed if the model GGUF set cannot be selected cleanly.
+            let pick = crate::checkpoint_layout::pick_gguf_with_ple(
+                root,
+                settings.gguf_file.as_deref(),
+                settings.ple_file.as_deref(),
+            )
+            .map_err(|_| fail("invalid_mmproj_file"))?;
+            let mut model_files = pick.files;
             if let Some(gguf) = settings.gguf_file.as_deref() {
-                if let Ok(rel) = crate::llamacpp::checkpoint_file(gguf) {
-                    model_files.push(rel);
-                }
-            }
-            if let Ok(pick) =
-                crate::checkpoint_layout::pick_gguf(root, settings.gguf_file.as_deref())
-            {
-                model_files.extend(pick.files);
+                let rel = crate::llamacpp::checkpoint_file(gguf)
+                    .map_err(|_| fail("invalid_mmproj_file"))?;
+                model_files.push(rel);
             }
             if crate::checkpoint_layout::projector_aliases_model(root, &model_files, &mmproj_rel) {
-                return Err(CHECKPOINT_NOT_MULTIMODAL);
+                return Err(fail("mmproj_aliases_model"));
             }
             Ok(())
         }
         Engine::Magnitude => {
             let LaunchSettings::Magnitude(settings) = &effective.engine_config else {
-                return Err(CHECKPOINT_NOT_MULTIMODAL);
+                return Err(fail("invalid_mmproj_file"));
             };
             let Some(mmproj) = settings.mmproj_file.as_deref() else {
-                return Err(CHECKPOINT_NOT_MULTIMODAL);
+                return Err(fail("invalid_mmproj_file"));
             };
-            let mmproj_rel = crate::checkpoint_layout::projector_file(root, mmproj)
-                .map_err(|_| CHECKPOINT_NOT_MULTIMODAL)?;
-            let mut model_files = Vec::new();
+            let mmproj_rel =
+                crate::checkpoint_layout::projector_file_confined(root, &confined_store, mmproj)
+                    .map_err(|_| fail("invalid_mmproj_file"))?;
+            let pick = crate::checkpoint_layout::pick_gguf(root, settings.gguf_file.as_deref())
+                .map_err(|_| fail("invalid_mmproj_file"))?;
+            let mut model_files = pick.files;
             if let Some(gguf) = settings.gguf_file.as_deref() {
-                if let Ok(rel) = crate::magnitude::checkpoint_file(gguf) {
-                    model_files.push(rel);
-                }
-            }
-            if let Ok(pick) =
-                crate::checkpoint_layout::pick_gguf(root, settings.gguf_file.as_deref())
-            {
-                model_files.extend(pick.files);
+                let rel = crate::magnitude::checkpoint_file(gguf)
+                    .map_err(|_| fail("invalid_mmproj_file"))?;
+                model_files.push(rel);
             }
             if crate::checkpoint_layout::projector_aliases_model(root, &model_files, &mmproj_rel) {
-                return Err(CHECKPOINT_NOT_MULTIMODAL);
+                return Err(fail("mmproj_aliases_model"));
             }
             Ok(())
         }
@@ -354,48 +397,49 @@ pub fn check_multimodal_checkpoint(effective: &EffectiveDeployment) -> Result<()
                 .chain(effective.engine_config.extra_args())
                 .cloned()
                 .collect();
-            // Resolve effective `config.json` path (honoring `--hf-config-path` on vLLM).
+            // Resolve effective `config.json` path (honoring normalized
+            // `--hf-config-path` / `--hf_config_path` on vLLM; fail closed if
+            // the override is relative or cannot be read).
             let (config_path, confined_root) = if effective.profile.engine == Engine::Vllm {
-                if let Some(override_path) =
-                    pass_through(all_args.iter().map(String::as_str), "--hf-config-path")
-                        .map(Path::new)
-                        .filter(|p| p.is_absolute())
-                {
+                let cfg_overrides = long_option_values(&all_args, "--hf-config-path");
+                if let Some(override_str) = cfg_overrides.last() {
+                    let override_path = Path::new(override_str);
+                    if !override_path.is_absolute() {
+                        return Err(fail("invalid_model_override"));
+                    }
                     if override_path.is_dir() {
-                        (override_path.join("config.json"), Some(override_path))
+                        (
+                            override_path.join("config.json"),
+                            Some(override_path.to_path_buf()),
+                        )
                     } else {
                         (override_path.to_path_buf(), None)
                     }
                 } else {
-                    (root.join("config.json"), Some(root))
+                    (root.join("config.json"), Some(confined_store.clone()))
                 }
             } else {
-                (root.join("config.json"), Some(root))
+                (root.join("config.json"), Some(confined_store.clone()))
             };
-            let mut config = read_bounded_json(&config_path, confined_root)
-                .map_err(|_| CHECKPOINT_NOT_MULTIMODAL)?;
+            let mut config = read_bounded_json(&config_path, confined_root.as_deref())
+                .map_err(|_| fail("no_multimodal_config"))?;
             let Some(config_obj) = config.as_object_mut() else {
-                return Err(CHECKPOINT_NOT_MULTIMODAL);
+                return Err(fail("no_multimodal_config"));
             };
-            // Apply engine-specific JSON overrides to compute the effective config.
+            // Apply engine-specific JSON overrides AND dotted subkeys
+            // (e.g. `--hf-overrides.language_model_only=true`) to compute the
+            // effective config; refuse any override that cannot be faithfully
+            // evaluated.
             let override_flag = match effective.profile.engine {
                 Engine::Vllm => "--hf-overrides",
                 Engine::Sglang => "--json-model-override-args",
                 _ => unreachable!(),
             };
-            for raw_override in long_option_values(&all_args, override_flag) {
-                let parsed: serde_json::Value =
-                    serde_json::from_str(raw_override).map_err(|_| CHECKPOINT_NOT_MULTIMODAL)?;
-                let Some(map) = parsed.as_object() else {
-                    return Err(CHECKPOINT_NOT_MULTIMODAL);
-                };
-                for (k, v) in map {
-                    config_obj.insert(k.clone(), v.clone());
-                }
-            }
+            apply_config_overrides(&all_args, override_flag, config_obj)
+                .map_err(|()| fail("invalid_model_override"))?;
             // Explicit `language_model_only: true` in effective config fails closed.
             if config_obj.get("language_model_only") == Some(&serde_json::Value::Bool(true)) {
-                return Err(CHECKPOINT_NOT_MULTIMODAL);
+                return Err(fail("language_model_only_checkpoint"));
             }
             // Positive multimodal architecture/config evidence in effective `config.json`.
             const VISION_KEYS: &[&str] = &[
@@ -409,17 +453,18 @@ pub fn check_multimodal_checkpoint(effective: &EffectiveDeployment) -> Result<()
                 .iter()
                 .any(|key| config_obj.get(*key).is_some_and(|v| v.is_object()));
             if !has_vision_config {
-                return Err(CHECKPOINT_NOT_MULTIMODAL);
+                return Err(fail("no_multimodal_config"));
             }
             // Optional processor metadata: validate bounded JSON when present,
-            // do not hard-fail when absent (e.g. pinned Qwen4 SGLang packs).
+            // do not hard-fail when absent (e.g. production VLM packs that rely
+            // on engine built-in processor defaults).
             for processor_file in ["processor_config.json", "preprocessor_config.json"] {
                 let path = root.join(processor_file);
                 if path.exists() || path.symlink_metadata().is_ok() {
-                    let parsed = read_bounded_json(&path, Some(root))
-                        .map_err(|_| CHECKPOINT_NOT_MULTIMODAL)?;
+                    let parsed = read_bounded_json(&path, Some(&confined_store))
+                        .map_err(|_| fail("malformed_processor_config"))?;
                     if !parsed.is_object() {
-                        return Err(CHECKPOINT_NOT_MULTIMODAL);
+                        return Err(fail("malformed_processor_config"));
                     }
                 }
             }
@@ -449,6 +494,57 @@ fn read_hf_vocab_size(path: &Path) -> Option<u64> {
         .or_else(|| json.get("vocab_size"))
         .and_then(serde_json::Value::as_u64)
         .filter(|&size| size > 0)
+}
+
+/// Apply whole-JSON (`--flag '{"k":v}'`) and dotted subkey
+/// (`--flag.subkey=val` / `--flag.subkey val`) overrides onto `config_obj`,
+/// failing closed on malformed or unevaluable overrides (ADR 0062 §4).
+fn apply_config_overrides(
+    args: &[String],
+    canonical: &str,
+    config_obj: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<(), ()> {
+    let dotted_prefix = format!("{canonical}.");
+    let mut iter = args.iter();
+    while let Some(token) = iter.next() {
+        if !token.starts_with("--") {
+            continue;
+        }
+        let (raw_name, inline) = match token.split_once('=') {
+            Some((name, val)) => (name, Some(val)),
+            None => (token.as_str(), None),
+        };
+        let normalized = raw_name.replace('_', "-");
+        if normalized == canonical {
+            let val = match inline {
+                Some(v) => v,
+                None => iter.next().map(String::as_str).ok_or(())?,
+            };
+            let parsed: serde_json::Value = serde_json::from_str(val).map_err(|_| ())?;
+            let map = parsed.as_object().ok_or(())?;
+            for (k, v) in map {
+                config_obj.insert(k.clone(), v.clone());
+            }
+        } else if let Some(subkey_raw) = raw_name
+            .strip_prefix(&dotted_prefix)
+            .or_else(|| normalized.strip_prefix(&dotted_prefix))
+        {
+            // Refuse nested dotted paths or empty keys we cannot evaluate faithfully.
+            if subkey_raw.is_empty() || subkey_raw.contains('.') {
+                return Err(());
+            }
+            let val = match inline {
+                Some(v) => v,
+                None => iter.next().map(String::as_str).ok_or(())?,
+            };
+            let parsed_val: serde_json::Value = serde_json::from_str(val)
+                .unwrap_or_else(|_| serde_json::Value::String(val.to_owned()));
+            // Normalize dashes in dotted subkey to underscores for config.json keys.
+            let key = subkey_raw.replace('-', "_");
+            config_obj.insert(key, parsed_val);
+        }
+    }
+    Ok(())
 }
 
 /// Extract every value passed to a long flag `canonical` (matching both `-`

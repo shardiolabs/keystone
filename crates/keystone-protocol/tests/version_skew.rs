@@ -2303,5 +2303,60 @@ fn chat_multimodal_v1_capability_gating() {
         with.insert(CHAT_MULTIMODAL_V1.to_owned());
         assert_eq!(refusal(false, &with, &cmd), None);
         assert_eq!(chat_multimodal_refusal(&with), None);
+
+        // Wire gating also covers DigestCheckpoint (both full and size_only)
+        // and MaterializeSource whenever `deployment_config` declares multimodal.
+        for size_only in [false, true] {
+            let digest_cmd = wire(
+                MemberAction::DigestCheckpoint(DigestCheckpointPlan {
+                    deployment_config: serde_json::json!({
+                        "engine_config": { "multimodal": { "images": { "enabled": enabled } } }
+                    })
+                    .to_string(),
+                    host_policy_fingerprint: "a".repeat(64),
+                    expected_digest: None,
+                    size_only,
+                }),
+                0,
+            );
+            assert!(
+                required(&digest_cmd).contains(&CHAT_MULTIMODAL_V1),
+                "DigestCheckpoint(size_only={size_only}, enabled={enabled}) must require chat_multimodal_v1"
+            );
+        }
+        let mut mat_cmd = cmd.clone();
+        mat_cmd.action = Some(pb::execute_member::Action::MaterializeSource(
+            pb::MaterializeSourceRequest {
+                deployment_config: serde_json::json!({
+                    "engine_config": { "multimodal": { "images": { "enabled": enabled } } }
+                })
+                .to_string(),
+                host_policy_fingerprint: "a".repeat(64),
+            },
+        ));
+        assert!(
+            required(&mat_cmd).contains(&CHAT_MULTIMODAL_V1),
+            "MaterializeSource(enabled={enabled}) must require chat_multimodal_v1"
+        );
     }
+
+    // Legacy DigestCheckpoint & MaterializeSource omitting multimodal do NOT require chat_multimodal_v1.
+    let legacy_digest = wire(
+        MemberAction::DigestCheckpoint(DigestCheckpointPlan {
+            deployment_config: r#"{"engine_config":{"context_length":32768}}"#.into(),
+            host_policy_fingerprint: "a".repeat(64),
+            expected_digest: None,
+            size_only: true,
+        }),
+        0,
+    );
+    assert!(!required(&legacy_digest).contains(&CHAT_MULTIMODAL_V1));
+    let mut legacy_mat = legacy_digest.clone();
+    legacy_mat.action = Some(pb::execute_member::Action::MaterializeSource(
+        pb::MaterializeSourceRequest {
+            deployment_config: r#"{"engine_config":{"context_length":32768}}"#.into(),
+            host_policy_fingerprint: "a".repeat(64),
+        },
+    ));
+    assert!(!required(&legacy_mat).contains(&CHAT_MULTIMODAL_V1));
 }

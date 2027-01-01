@@ -406,6 +406,7 @@ impl CoordinatorLifecycle {
             .revision_priority_scheduling(deployment, binding.revision)?;
         let require_cache_salt = owner.store().binding_require_cache_salt(&binding.id)?;
         let multimodal = owner.store().binding_multimodal(&binding.id)?;
+        let zero_retention = owner.store().binding_is_zero_retention(&binding.id)?;
         // ADR 0033 §5: the salt namespace is the launch's own deployment and
         // the revision its binding runs, never the deployment's current one.
         let revision = u64::try_from(binding.revision).map_err(|_| {
@@ -435,6 +436,7 @@ impl CoordinatorLifecycle {
                 require_cache_salt,
                 priority_scheduling,
                 multimodal,
+                zero_retention,
             },
             lane,
         ))

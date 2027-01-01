@@ -79,6 +79,11 @@ pub struct RuntimeEndpoint {
     /// ADR 0062 §5: frozen multimodal chat contract declared by this launch's
     /// revision, or `None` for legacy deployments omitting `engine_config.multimodal`.
     pub multimodal: Option<keystone_domain::launch::MultimodalSettings>,
+    /// ADR 0062 §6: true when this launch's frozen snapshot or its placed
+    /// host's live policy requires `retention: zero`. Used to fence durable
+    /// `/v1/batches` dispatches across activation and per-lease retries without
+    /// affecting synchronous `/v1/chat/completions` traffic.
+    pub zero_retention: bool,
 }
 
 /// ADR 0013 §10 (unit I3): one instance of a deployment that holds a runtime,

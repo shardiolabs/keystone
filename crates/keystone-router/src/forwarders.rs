@@ -119,6 +119,7 @@ type CacheKey = (
     bool,
     bool,
     Option<keystone_domain::launch::MultimodalSettings>,
+    bool,
 );
 
 /// SPEC §17: the cache is bounded. Past this many entries it is emptied, which
@@ -165,6 +166,7 @@ impl LiveForwarders {
             runtime.require_cache_salt,
             runtime.priority_scheduling,
             runtime.multimodal.clone(),
+            runtime.zero_retention,
         );
         let mut cache = self.cache();
         if let Some(existing) = cache.get(&key) {
@@ -192,8 +194,9 @@ impl LiveForwarders {
             request_ids,
             runtime.priority_scheduling,
             runtime.multimodal,
+            runtime.zero_retention,
         );
-        cache.retain(|(cached, cached_generation, _, _, _, _, _, _), _| {
+        cache.retain(|(cached, cached_generation, _, _, _, _, _, _, _), _| {
             cached != deployment || *cached_generation != generation
         });
         if cache.len() >= MAX_CACHED_FORWARDERS {

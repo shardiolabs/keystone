@@ -1523,8 +1523,10 @@ const SGLANG_MULTIMODAL_TYPED_OPTIONS: &[(&str, &str)] = &[
         "multimodal.images.max_per_prompt",
     ),
 ];
-const VLLM_MULTIMODAL_SENSITIVE: &[(&str, Sensitivity)] =
-    &[("--mm-processor-kwargs", Sensitivity::Config)];
+const VLLM_MULTIMODAL_SENSITIVE: &[(&str, Sensitivity)] = &[
+    ("--mm-processor-kwargs", Sensitivity::Config),
+    ("--enable-mm-embeds", Sensitivity::Config),
+];
 
 /// ADR 0062 §3: conditional multimodal option ownership for `engine` when
 /// `engine_config.multimodal` is declared.

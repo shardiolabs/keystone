@@ -20,6 +20,7 @@ def _vllm_mm_parser():
     serve = sub.choices["serve"]
     serve.add_argument("--limit-mm-per-prompt", default=None)
     serve.add_argument("--mm-processor-kwargs", default=None)
+    serve.add_argument("--enable-mm-embeds", action="store_true", default=False)
     return parser
 
 
@@ -141,6 +142,53 @@ class VllmMultimodalEntryTests(unittest.TestCase):
             vllm_entry.resolve(missing, parser, multimodal_expected=expected)
         self.assertEqual(ctx.exception.code, "effective_args_mismatch")
 
+    def test_vllm_unapproved_mm_embeds_and_host_fixed_processor_kwargs_refused(self):
+        parser = _vllm_mm_parser()
+        expected = {
+            "images_enabled": True,
+            "language_model_only": False,
+            "limit_mm_per_prompt": {"image": 4, "video": 0, "audio": 0},
+        }
+        # Unapproved `--enable-mm-embeds` in extras must fail closed.
+        argv_embeds = [
+            "serve", "/models/vlm", "--host", "127.0.0.1", "--port", "8100",
+            "--served-model-name", "vlm",
+            vllm_entry.MARKER,
+            "--limit-mm-per-prompt", '{"image":4,"video":0,"audio":0}',
+            vllm_entry.EXTRA_MARKER,
+            "--enable-mm-embeds",
+        ]
+        with self.assertRaises(vllm_entry.LaunchError) as ctx:
+            vllm_entry.resolve(argv_embeds, parser, multimodal_expected=expected)
+        self.assertEqual(ctx.exception.code, "sensitive_option_refused")
+
+        # Unapproved host-fixed `--mm-processor-kwargs` in baseline must fail closed.
+        argv_fixed = [
+            "serve", "/models/vlm", "--host", "127.0.0.1", "--port", "8100",
+            "--served-model-name", "vlm",
+            vllm_entry.MARKER,
+            "--limit-mm-per-prompt", '{"image":4,"video":0,"audio":0}',
+            "--mm-processor-kwargs", '{"fps":1}',
+        ]
+        with self.assertRaises(vllm_entry.LaunchError) as ctx:
+            vllm_entry.resolve(argv_fixed, parser, multimodal_expected=expected)
+        self.assertEqual(ctx.exception.code, "sensitive_option_refused")
+
+        # With explicit approval, `--enable-mm-embeds` and `--mm-processor-kwargs` pass.
+        approved = vllm_entry._policy().Approvals(
+            options=frozenset(["mm_processor_kwargs", "enable_mm_embeds"]),
+            paths=(),
+            trust_remote_code=False,
+        )
+        ns = vllm_entry.resolve(
+            argv_embeds, parser, approvals=approved, multimodal_expected=expected
+        )
+        self.assertTrue(ns.enable_mm_embeds)
+        ns_fixed = vllm_entry.resolve(
+            argv_fixed, parser, approvals=approved, multimodal_expected=expected
+        )
+        self.assertEqual(ns_fixed.mm_processor_kwargs, '{"fps":1}')
+
 
 class SglangMultimodalEntryTests(LaunchFixture, unittest.TestCase):
     def _placement(self):
@@ -176,6 +224,11 @@ class SglangMultimodalEntryTests(LaunchFixture, unittest.TestCase):
             checked._native.limit_mm_data_per_request,
             {"image": 4, "video": 0, "audio": 0},
         )
+        # Mutating the live dict in place must be caught by `revalidate()`.
+        checked._native.limit_mm_data_per_request["image"] = 999
+        with self.assertRaises(sglang_mapping.ServerArgsError) as ctx:
+            checked.revalidate()
+        self.assertEqual(ctx.exception.code, "effective_args_mismatch")
 
     def test_sglang_multimodal_off_forces_language_model_only(self):
         spec, placement = self._build(
