@@ -550,7 +550,7 @@ impl crate::Store {
         if group.is_some() {
             check_group_members(&resolved)?;
         }
-        let Some(canonical) = resolved.first() else {
+        let Some(first_resolved) = resolved.first() else {
             // A single allowed host keeps the answer it always gave; with
             // several, the first host's configuration reason is still named
             // (SPEC §15.3), never a bare refusal.
@@ -559,6 +559,51 @@ impl crate::Store {
                 Some(error @ ManagedConfigurationError::Rejected(_)) => error,
                 _ => ManagedConfigurationError::Invalid,
             });
+        };
+        // ADR 0062 §8: in a mixed-version fleet where a pre-0.10 host sorts
+        // before a 0.10+ host, pick the first resolved host advertising
+        // `chat_multimodal_v1` as canonical so checkpoint digest measurement is
+        // not pinned to a host blocked by wire capability gating.
+        let canonical = if group.is_none()
+            && first_resolved
+                .effective
+                .engine_config
+                .common()
+                .multimodal
+                .is_some()
+        {
+            let mut chosen = None;
+            for candidate in &resolved {
+                let enrolled: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM enrolled_hosts WHERE host_id=?1)",
+                    [&candidate.host_id],
+                    |r| r.get(0),
+                )?;
+                let capable = if !enrolled {
+                    keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED
+                } else {
+                    tx.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM host_versions v
+                            JOIN enrolled_hosts h ON h.host_id=v.host_id
+                            JOIN json_each(v.capabilities_json) c
+                            WHERE v.host_id=?1 AND h.revoked=0 AND c.value=?2
+                        )",
+                        params![
+                            &candidate.host_id,
+                            keystone_config::multimodal::HOST_CAPABILITY
+                        ],
+                        |r| r.get(0),
+                    )?
+                };
+                if capable {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            chosen.unwrap_or(first_resolved)
+        } else {
+            first_resolved
         };
         let effective = canonical.effective.clone();
         let provisional = canonical.provisional;

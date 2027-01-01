@@ -439,15 +439,6 @@ impl Management {
             let digest = &current["checkpoint_digest"];
             let digest_pending = digest["state"] == "pending" && digest["provisional"] == true;
             if digest_pending {
-                // ADR 0062 §8 / ADR 0017: if wire capability gating already
-                // refused measurement on the target host, let start return the
-                // authoritative `host_capability_missing:*` refusal at once.
-                if digest["diagnostic"]
-                    .as_str()
-                    .is_some_and(keystone_protocol::capabilities::is_gate_refusal)
-                {
-                    return Ok(());
-                }
                 if let Some(blocked) = unmeasurable(current, digest) {
                     return Err(blocked);
                 }
@@ -459,7 +450,15 @@ impl Management {
             // SPEC §6.4: a start right after a stop waits for the stop to
             // settle (verified cleanup) instead of being refused meanwhile.
             let stop_pending = stopping(current);
-            if !digest_pending && !source_pending && !stop_pending {
+            // ADR 0062 §8 / ADR 0017: once stops and model sources have settled,
+            // if wire capability gating refused digest measurement on the target
+            // host, let start return the authoritative `host_capability_missing:*`
+            // refusal at once instead of waiting out the digest window.
+            let digest_gate_blocked = digest_pending
+                && digest["diagnostic"]
+                    .as_str()
+                    .is_some_and(keystone_protocol::capabilities::is_gate_refusal);
+            if (!digest_pending || digest_gate_blocked) && !source_pending && !stop_pending {
                 return Ok(());
             }
             let (deadline, window_ms) = match until {

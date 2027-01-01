@@ -1188,50 +1188,49 @@ fn evaluate_instance(
             }
         };
     if !is_wake {
+        if let Err(LifecycleError::PlacementRefused(detail)) =
+            crate::Store::check_multimodal_capability(tx, deployment_id, revision)
+        {
+            return Ok(custom_gate(
+                AdmissionVerdict::DoesNotFit,
+                keystone_config::multimodal::HOST_CAPABILITY_MISSING,
+                detail,
+                Vec::new(),
+            ));
+        }
         if let Err(err) = crate::checkpoint_digests::admit_start(tx, deployment_id, revision) {
-            let defer_to_multimodal_gate = matches!(err, LifecycleError::CheckpointDigestPending)
-                && placement::all_candidates_missing_multimodal_capability(
-                    tx,
-                    deployment_id,
-                    revision,
-                    instance,
-                    input.eligible_hosts.as_ref(),
-                )?
-                .is_some();
-            if !defer_to_multimodal_gate {
-                return Ok(match err {
-                    LifecycleError::CheckpointDigestPending => custom_gate(
-                        AdmissionVerdict::Unknown,
-                        "checkpoint_digest_pending",
-                        "checkpoint digest or weight sizing is still pending".into(),
-                        vec!["checkpoint_digest".into()],
-                    ),
-                    LifecycleError::CheckpointMismatch => custom_gate(
-                        AdmissionVerdict::DoesNotFit,
-                        "checkpoint_mismatch",
-                        "checkpoint digest does not match declared or recorded digest".into(),
-                        Vec::new(),
-                    ),
-                    LifecycleError::CheckpointUnusable(reason) => custom_gate(
-                        AdmissionVerdict::DoesNotFit,
-                        "insufficient_device_memory",
-                        reason,
-                        Vec::new(),
-                    ),
-                    LifecycleError::CheckpointUnusableConfig(reason) => custom_gate(
-                        AdmissionVerdict::DoesNotFit,
-                        "checkpoint_unusable",
-                        reason,
-                        Vec::new(),
-                    ),
-                    other => custom_gate(
-                        AdmissionVerdict::DoesNotFit,
-                        "lifecycle_conflict",
-                        other.to_string(),
-                        Vec::new(),
-                    ),
-                });
-            }
+            return Ok(match err {
+                LifecycleError::CheckpointDigestPending => custom_gate(
+                    AdmissionVerdict::Unknown,
+                    "checkpoint_digest_pending",
+                    "checkpoint digest or weight sizing is still pending".into(),
+                    vec!["checkpoint_digest".into()],
+                ),
+                LifecycleError::CheckpointMismatch => custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    "checkpoint_mismatch",
+                    "checkpoint digest does not match declared or recorded digest".into(),
+                    Vec::new(),
+                ),
+                LifecycleError::CheckpointUnusable(reason) => custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    "insufficient_device_memory",
+                    reason,
+                    Vec::new(),
+                ),
+                LifecycleError::CheckpointUnusableConfig(reason) => custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    "checkpoint_unusable",
+                    reason,
+                    Vec::new(),
+                ),
+                other => custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    "lifecycle_conflict",
+                    other.to_string(),
+                    Vec::new(),
+                ),
+            });
         }
     }
 

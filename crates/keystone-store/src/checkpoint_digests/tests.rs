@@ -1422,8 +1422,11 @@ fn record_checkpoint_measurement_accepts_pre_narrowing_total_and_rejects_other_t
 
 // T84 (ADR 0062 §8): a provisional multimodal deployment resolved on an enrolled
 // host lacking `chat_multimodal_v1` records the gate refusal diagnostic on its
-// pending digest and refuses Start immediately with `host_capability_missing:chat_multimodal_v1`
-// instead of stalling in `checkpoint_digest_pending`.
+// pending digest and refuses Start, `check_start_materialization` (protecting
+// `--evict` victims), and admission queries immediately with `PlacementRefused`
+// (`host_capability_missing:chat_multimodal_v1`), while legacy non-multimodal
+// provisional deployments keep `CheckpointDigestPending` (A2) and host upgrades
+// clear the stale diagnostic.
 #[test]
 fn provisional_multimodal_start_surfaces_missing_host_capability_before_digest_wait() {
     let (store, session, mut config, mut host) = setup();
@@ -1487,8 +1490,20 @@ fn provisional_multimodal_start_surfaces_missing_host_capability_before_digest_w
         Some(keystone_config::multimodal::HOST_CAPABILITY_MISSING)
     );
 
-    // Starting the provisional deployment surfaces `host_capability_missing:chat_multimodal_v1`
-    // immediately instead of returning `CheckpointDigestPending`.
+    // `check_start_materialization` refuses with `PlacementRefused` before eviction.
+    match store.check_start_materialization(id, 1).unwrap_err() {
+        LifecycleError::PlacementRefused(detail) => assert!(
+            detail.contains(keystone_config::multimodal::HOST_CAPABILITY_MISSING),
+            "unexpected detail: {detail}"
+        ),
+        other => {
+            panic!("expected PlacementRefused from check_start_materialization, got {other:?}")
+        }
+    }
+
+    // Starting the provisional deployment surfaces `PlacementRefused`
+    // (`host_capability_missing:chat_multimodal_v1`) instead of `CheckpointDigestPending`
+    // or `CapacityBlocked`.
     let start_err = store
         .accept_scoped_start_command(
             &session,
@@ -1503,14 +1518,170 @@ fn provisional_multimodal_start_surfaces_missing_host_capability_before_digest_w
         )
         .unwrap_err();
     match start_err {
-        LifecycleError::CapacityBlocked(Some(detail)) => {
-            assert!(
-                detail.contains(keystone_config::multimodal::HOST_CAPABILITY_MISSING),
-                "expected host_capability_missing:chat_multimodal_v1 in detail, got: {detail}"
-            );
-        }
+        LifecycleError::PlacementRefused(detail) => assert!(
+            detail.contains(keystone_config::multimodal::HOST_CAPABILITY_MISSING),
+            "expected host_capability_missing:chat_multimodal_v1 in detail, got: {detail}"
+        ),
         other => panic!(
-            "expected CapacityBlocked(Some(host_capability_missing:chat_multimodal_v1)), got: {other:?}"
+            "expected PlacementRefused(host_capability_missing:chat_multimodal_v1), got: {other:?}"
         ),
     }
+
+    // Admission query reports `DoesNotFit` with `host_capability_missing:chat_multimodal_v1`.
+    let admission = store
+        .deployment_admission(
+            id,
+            &crate::ordinary_lifecycle::admission_query::AdmissionQueryInput::default(),
+        )
+        .unwrap();
+    assert_eq!(
+        admission.verdict,
+        crate::ordinary_lifecycle::admission_query::AdmissionVerdict::DoesNotFit
+    );
+    assert_eq!(
+        admission.instances[0].reason.as_deref(),
+        Some(keystone_config::multimodal::HOST_CAPABILITY_MISSING)
+    );
+
+    // Non-multimodal provisional deployment on the same 0.9.0 host keeps `CheckpointDigestPending` (A2).
+    let mut legacy_cfg = config.clone();
+    legacy_cfg["name"] = json!("legacy-provisional");
+    legacy_cfg["routes"] = json!(["legacy-provisional"]);
+    legacy_cfg["engine_config"] = json!({ "memory": { "kv_cache": "4GiB" } });
+    let legacy = deploy(&store, &session, "legacy-provisional", &legacy_cfg, &host);
+    assert!(matches!(
+        store.check_start_materialization(&legacy.deployment_id, 1),
+        Err(LifecycleError::CheckpointDigestPending)
+    ));
+
+    // Upgrading `lab` to advertise `chat_multimodal_v1` clears the stale diagnostic
+    // and transitions materialization back to waiting on the checkpoint digest.
+    store
+        .record_host_version(
+            "lab",
+            &crate::host_versions::HostVersion {
+                binary_version: "0.10.0".into(),
+                compatibility: "supported".into(),
+                reason: String::new(),
+                capabilities: vec![
+                    "checkpoint_digest".into(),
+                    keystone_config::multimodal::HOST_CAPABILITY.into(),
+                ],
+                recorded_at_ms: 200,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store.checkpoint_digest(id, 1).unwrap().unwrap().diagnostic,
+        None
+    );
+    assert!(matches!(
+        store.check_start_materialization(id, 1),
+        Err(LifecycleError::CheckpointDigestPending)
+    ));
+}
+
+// T84 (ADR 0062 §8): in a mixed-version fleet where a 0.9.0 host sorts before
+// a 0.10+ host, multimodal deploy picks the capable host for checkpoint digest
+// measurement instead of pinning the digest to the 0.9.0 host.
+#[test]
+fn mixed_fleet_multimodal_deploy_measures_digest_on_capable_host() {
+    let value: Value = serde_json::from_str(include_str!(
+        "../../../keystone-config/tests/fixtures/f2-deployment.json"
+    ))
+    .unwrap();
+    let (mut config, mut host_base) = (value["deployment"].clone(), value["host"].clone());
+    config.as_object_mut().unwrap().remove("resources");
+    config["engine_config"] = json!({
+        "memory": { "kv_cache": "4GiB" },
+        "multimodal": { "images": { "enabled": true, "max_per_prompt": 2 } }
+    });
+    host_base["runtime_profiles"]["local"]["security"]["extra_args"] = json!("allowed");
+    host_base["runtime_profiles"]["local"]["security"]["approved_options"] = json!([]);
+    host_base["runtime_profiles"]["local"]["build_fingerprint"] = json!("0.36.0");
+
+    let store = Store::open_in_memory().unwrap();
+    let session = store.begin_coordinator_session().unwrap();
+    let obs = vec![keystone_domain::resources::MemoryObservation {
+        outside_processes: None,
+        domain: "unified".into(),
+        capacity_bytes: 64 << 30,
+        available_bytes: 60 << 30,
+        sampled_at_ms: 1,
+    }];
+    let mut targets = Vec::new();
+    for (hid, caps) in [
+        ("host-a-old", vec!["checkpoint_digest".to_owned()]),
+        (
+            "host-b-new",
+            vec![
+                "checkpoint_digest".to_owned(),
+                keystone_config::multimodal::HOST_CAPABILITY.to_owned(),
+            ],
+        ),
+    ] {
+        let mut h = host_base.clone();
+        h["name"] = json!(hid);
+        store
+            .conn
+            .execute(
+                "INSERT INTO enrolled_hosts(host_id,host_name,key_digest,revoked) VALUES(?1,?1,'key',0)",
+                [hid],
+            )
+            .unwrap();
+        store
+            .record_host_version(
+                hid,
+                &crate::host_versions::HostVersion {
+                    binary_version: if hid == "host-a-old" {
+                        "0.9.0"
+                    } else {
+                        "0.10.0"
+                    }
+                    .into(),
+                    compatibility: "supported".into(),
+                    reason: String::new(),
+                    capabilities: caps,
+                    recorded_at_ms: 1,
+                },
+            )
+            .unwrap();
+        let policy = keystone_config::effective::normalize_host_policy(&h).unwrap();
+        store
+            .import_remote_resource_policy(&session, hid, &policy, &obs, 1)
+            .unwrap();
+        let mut scoped_obs = obs.clone();
+        scoped_obs[0].domain = crate::resource_namespace::ledger_key(hid, "domain", "unified");
+        targets.push(crate::managed_configuration::HostTarget {
+            host_id: hid.into(),
+            host_name: hid.into(),
+            trusted_host: keystone_config::remote_resources::scope_host_document(hid, &h).unwrap(),
+            scoped: true,
+            observations: scoped_obs,
+        });
+    }
+
+    let receipt = store
+        .create_managed_configuration_on_hosts(
+            &session,
+            "p",
+            "mm-mixed-fleet",
+            &json!({"config": config}).to_string(),
+            &targets,
+            &[],
+            1,
+        )
+        .unwrap();
+    let digest = store
+        .checkpoint_digest(&receipt.deployment_id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        digest.host_id, "host-b-new",
+        "digest measurement must select the chat_multimodal_v1-capable host"
+    );
+    assert!(matches!(
+        store.check_start_materialization(&receipt.deployment_id, 1),
+        Err(LifecycleError::CheckpointDigestPending)
+    ));
 }

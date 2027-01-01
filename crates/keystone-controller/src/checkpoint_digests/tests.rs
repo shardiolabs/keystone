@@ -1721,3 +1721,26 @@ async fn pre_narrowing_record_survives_remeasurement_when_excluded_json_exceeds_
         "pre-narrowing revision admitted"
     );
 }
+
+// T84 (ADR 0062 §8): remote execution capability-gate refusals map to
+// `MeasureError::Refused` so pending digests surface `host_capability_missing:*`
+// instead of looping silently as transient `Unavailable`.
+#[test]
+fn remote_execute_error_preserves_capability_gate_refusal() {
+    let gate =
+        tonic::Status::failed_precondition(keystone_config::multimodal::HOST_CAPABILITY_MISSING);
+    assert_eq!(
+        remote_execute_error(Box::new(gate)),
+        MeasureError::Refused(keystone_config::multimodal::HOST_CAPABILITY_MISSING.into())
+    );
+    let upgrade = tonic::Status::failed_precondition("host_upgrade_required");
+    assert_eq!(
+        remote_execute_error(Box::new(upgrade)),
+        MeasureError::Refused("host_upgrade_required".into())
+    );
+    let transient = tonic::Status::unavailable("host disconnected");
+    assert_eq!(
+        remote_execute_error(Box::new(transient)),
+        MeasureError::Unavailable
+    );
+}

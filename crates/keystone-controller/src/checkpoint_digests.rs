@@ -468,6 +468,16 @@ impl RemoteDigests {
     }
 }
 
+/// Map a remote `AgentSessions::execute` error into a `MeasureError`,
+/// preserving pre-dispatch capability gate refusals (`host_capability_missing:*`,
+/// `host_upgrade_required`) as `MeasureError::Refused`.
+fn remote_execute_error(status: Box<tonic::Status>) -> MeasureError {
+    match crate::agent_sessions::gate_refusal(&status) {
+        Some(reason) => MeasureError::Refused(reason.to_owned()),
+        None => MeasureError::Unavailable,
+    }
+}
+
 impl DigestSource for RemoteDigests {
     fn reachable(&self, host: &str) -> bool {
         // ADR 0017: a drain-only host, or one without the digest action, is
@@ -486,12 +496,10 @@ impl DigestSource for RemoteDigests {
         let command = self.command(&pending);
         let sessions = self.sessions.clone();
         Box::pin(async move {
-            let result = sessions.execute(command?).await.map_err(|status| {
-                match crate::agent_sessions::gate_refusal(&status) {
-                    Some(reason) => MeasureError::Refused(reason.to_owned()),
-                    None => MeasureError::Unavailable,
-                }
-            })?;
+            let result = sessions
+                .execute(command?)
+                .await
+                .map_err(remote_execute_error)?;
             measured_from(&result)
         })
     }
@@ -499,12 +507,10 @@ impl DigestSource for RemoteDigests {
         let command = self.command_for(&pending, true);
         let sessions = self.sessions.clone();
         Box::pin(async move {
-            let result = sessions.execute(command?).await.map_err(|status| {
-                match crate::agent_sessions::gate_refusal(&status) {
-                    Some(reason) => MeasureError::Refused(reason.to_owned()),
-                    None => MeasureError::Unavailable,
-                }
-            })?;
+            let result = sessions
+                .execute(command?)
+                .await
+                .map_err(remote_execute_error)?;
             sized_from(&result)
         })
     }

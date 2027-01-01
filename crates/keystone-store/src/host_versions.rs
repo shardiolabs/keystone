@@ -71,6 +71,23 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::Conflict);
         }
+        // ADR 0062 §8: once a host upgrades and advertises `chat_multimodal_v1`,
+        // clear any stale capability-refusal diagnostic on its pending checkpoint
+        // digests so `start --wait` does not skip the measurement wait.
+        if version
+            .capabilities
+            .iter()
+            .any(|cap| cap == keystone_config::multimodal::HOST_CAPABILITY)
+        {
+            self.conn.execute(
+                "UPDATE checkpoint_digests SET diagnostic=NULL
+                 WHERE host_id=?1 AND state='pending' AND diagnostic=?2",
+                params![
+                    host_id,
+                    keystone_config::multimodal::HOST_CAPABILITY_MISSING
+                ],
+            )?;
+        }
         Ok(())
     }
 
