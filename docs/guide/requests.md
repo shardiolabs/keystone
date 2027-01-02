@@ -68,6 +68,33 @@ Keystone validates top-level chat request fields before routing or waking a mode
 - **Refused (`400 unsupported_parameter`):** `store: true`, `n` other than `1`, and the deprecated `functions` / `function_call` parameters (use `tools`).
 - **Refused (`400 invalid_request`):** unknown or engine-internal fields (such as `rid`), malformed values (such as a non-boolean `store`), or duplicated JSON keys at any depth.
 
+### Images in chat
+
+A chat deployment on vLLM, SGLang, llama.cpp, or Magnitude can declare
+`engine_config.multimodal.images` (`true`, `false`, or an object with
+`enabled`, `max_per_prompt`, and — on llama.cpp — `min_tokens`/`max_tokens`).
+Deployments that omit `engine_config.multimodal` keep their existing behavior
+unchanged.
+
+- **Discovery (`GET /v1/models`):** Opted-in deployments publish
+  `keystone.inputs` (`["text", "image"]` when images are enabled, or `["text"]`
+  when `images: false`) and `keystone.max_images_per_prompt` when set, without
+  waking the model.
+- **Image inputs:** Send images in `user` messages as `image_url` content parts
+  with inline base64 `data:image/png;base64,...` or `data:image/jpeg;base64,...`
+  URIs (`detail` omitted or `"auto"`). Remote URLs are refused with
+  `400 image_source_unsupported`; unsupported media types (such as video or
+  audio) or images sent to an `images: false` deployment are refused with
+  `400 input_unsupported`; exceeding `max_per_prompt` is refused with
+  `400 image_limit_exceeded`.
+- **Zero-retention batches:** Image-bearing chat items submitted to `/v1/batches`
+  for an opted-in deployment on a `retention: zero` host are refused with
+  `400 input_unsupported` before inline disk persistence; text-only batch items
+  remain allowed.
+- **SGLang text-only note:** Setting `images: false` on SGLang passes
+  `--language-model-only`. SGLang `1.0.1` restricts that flag to its built-in
+  architecture allowlist and refuses unsupported checkpoints at startup.
+
 ## Streaming
 
 Add `"stream": true`:

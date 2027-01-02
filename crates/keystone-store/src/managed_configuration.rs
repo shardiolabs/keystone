@@ -489,8 +489,10 @@ impl crate::Store {
         // ADR 0013 §2: the deployment's instance count and placement constraints.
         let instance_spec = keystone_config::instances::parse_instance_spec(&config)
             .map_err(ManagedConfigurationError::Rejected)?;
-        // ADR 0013 §3: resolve against every allowed host, in host order so the
-        // canonical (first resolving) host is deterministic.
+        // ADR 0013 §3 / ADR 0062 §8: resolve against every allowed host, in
+        // host order so canonical selection is deterministic (for non-group
+        // multimodal revisions, preferring the first `chat_multimodal_v1`-capable
+        // resolved host).
         // A host outside the allowed set is not a candidate at all (ADR 0013
         // §2: `placement.hosts` or the `host` shorthand, by id or by name).
         let group = instance_spec.group.as_ref();
@@ -550,7 +552,7 @@ impl crate::Store {
         if group.is_some() {
             check_group_members(&resolved)?;
         }
-        let Some(canonical) = resolved.first() else {
+        let Some(first_resolved) = resolved.first() else {
             // A single allowed host keeps the answer it always gave; with
             // several, the first host's configuration reason is still named
             // (SPEC §15.3), never a bare refusal.
@@ -559,6 +561,32 @@ impl crate::Store {
                 Some(error @ ManagedConfigurationError::Rejected(_)) => error,
                 _ => ManagedConfigurationError::Invalid,
             });
+        };
+        // ADR 0062 §8: in a mixed-version fleet where a pre-0.10 host sorts
+        // before a 0.10+ host, pick the first resolved host advertising
+        // `chat_multimodal_v1` as canonical so checkpoint digest measurement is
+        // not pinned to a host blocked by wire capability gating.
+        let canonical = if group.is_none()
+            && first_resolved
+                .effective
+                .engine_config
+                .common()
+                .multimodal
+                .is_some()
+        {
+            let mut chosen = None;
+            for candidate in &resolved {
+                if crate::ordinary_lifecycle::host_has_multimodal_capability(
+                    &tx,
+                    &candidate.host_id,
+                )? {
+                    chosen = Some(candidate);
+                    break;
+                }
+            }
+            chosen.unwrap_or(first_resolved)
+        } else {
+            first_resolved
         };
         let effective = canonical.effective.clone();
         let provisional = canonical.provisional;

@@ -809,6 +809,34 @@ pub(crate) fn retired_profile(
     ).optional()
 }
 
+/// ADR 0062 §8 / ADR 0017: shared host capability check for `chat_multimodal_v1`.
+/// Non-enrolled (standalone embedded) hosts follow `RUNTIME_EXECUTION_IMPLEMENTED`;
+/// enrolled remote hosts must be non-revoked and advertise `chat_multimodal_v1`
+/// in `host_versions`.
+pub(crate) fn host_has_multimodal_capability(
+    tx: &Transaction<'_>,
+    host: &str,
+) -> rusqlite::Result<bool> {
+    let enrolled: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM enrolled_hosts WHERE host_id=?1)",
+        [host],
+        |r| r.get(0),
+    )?;
+    if !enrolled {
+        return Ok(keystone_config::multimodal::RUNTIME_EXECUTION_IMPLEMENTED);
+    }
+    tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM host_versions v
+            JOIN enrolled_hosts h ON h.host_id=v.host_id
+            JOIN json_each(v.capabilities_json) c
+            WHERE v.host_id=?1 AND h.revoked=0 AND c.value=?2
+        )",
+        params![host, keystone_config::multimodal::HOST_CAPABILITY],
+        |r| r.get(0),
+    )
+}
+
 impl crate::Store {
     pub(super) fn check_engine_support(
         tx: &Transaction<'_>,
@@ -821,6 +849,91 @@ impl crate::Store {
         }
     }
 
+    /// ADR 0062 §8 / ADR 0017: fast pre-digest capability check for revisions
+    /// declaring `engine_config.multimodal`. Non-multimodal revisions return
+    /// immediately (A2). For a group revision, every enrolled member host must
+    /// advertise `chat_multimodal_v1`; for an ordinary revision, at least one
+    /// resolved host (`outcome='resolved'`) must be capable. Runs before
+    /// `checkpoint_digests::admit_start` so provisional multimodal deployments
+    /// targeting pre-0.10 hosts fail fast with `PlacementRefused` instead of
+    /// stalling on `checkpoint_digest_pending` or evicting victims under
+    /// `start --evict`.
+    pub(super) fn check_multimodal_capability(
+        tx: &Transaction<'_>,
+        deployment: &str,
+        revision: i64,
+    ) -> Result<(), LifecycleError> {
+        let declared: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM effective_revisions
+                WHERE deployment_id=?1 AND revision=?2
+                  AND CASE WHEN json_valid(effective_json)
+                      THEN json_type(effective_json,'$.engine_config.common.multimodal') END = 'object'
+            )",
+            params![deployment, revision],
+            |r| r.get(0),
+        )?;
+        if !declared {
+            return Ok(());
+        }
+        let code = keystone_config::multimodal::HOST_CAPABILITY_MISSING;
+        if let Some(shape) = worker::group_shape(tx, deployment, revision)? {
+            let mut missing = Vec::new();
+            for host in &shape.hosts {
+                if !host_has_multimodal_capability(tx, host)? {
+                    missing.push(format!("host {host}: {code}"));
+                }
+            }
+            if !missing.is_empty() {
+                return Err(LifecycleError::PlacementRefused(format!(
+                    "{code}: no allowed host can run the deployment as declared ({})",
+                    missing.join("; ")
+                )));
+            }
+            return Ok(());
+        }
+        let mut hosts: Vec<String> = tx
+            .prepare(
+                "SELECT host_id FROM host_effective_revisions
+                 WHERE deployment_id=?1 AND revision=?2 AND outcome='resolved'
+                 ORDER BY host_id",
+            )?
+            .query_map(params![deployment, revision], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if hosts.is_empty() {
+            if let Some(host) = tx
+                .query_row(
+                    "SELECT CASE WHEN json_valid(effective_json)
+                             THEN json_extract(effective_json,'$.host.name') END
+                     FROM effective_revisions
+                     WHERE deployment_id=?1 AND revision=?2",
+                    params![deployment, revision],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten()
+            {
+                hosts.push(host);
+            }
+        }
+        if hosts.is_empty() {
+            return Ok(());
+        }
+        for host in &hosts {
+            if host_has_multimodal_capability(tx, host)? {
+                return Ok(());
+            }
+        }
+        let detail = hosts
+            .iter()
+            .map(|h| format!("host {h}: {code}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(LifecycleError::PlacementRefused(format!(
+            "{code}: no allowed host can run the deployment as declared ({detail})"
+        )))
+    }
+
     /// SPEC §6.4, ADR 0014 §7 and ADR 0008: check the target's checkpoint
     /// before releasing switch victims. Acceptance repeats these checks in
     /// its transaction; this read-only preflight grants no start authority.
@@ -831,6 +944,7 @@ impl crate::Store {
     ) -> Result<(), LifecycleError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
         Self::check_engine_support(&tx, deployment, revision)?;
+        Self::check_multimodal_capability(&tx, deployment, revision)?;
         crate::checkpoint_digests::admit_start(&tx, deployment, revision)?;
         crate::model_sources::admit_start(&tx, deployment, revision)
     }
@@ -997,6 +1111,9 @@ impl crate::Store {
             });
         }
         let (raw, e) = effective(tx, f)?;
+        // ADR 0062 §8 / ADR 0017: fail fast before digest wait when no target
+        // host advertises `chat_multimodal_v1`.
+        Self::check_multimodal_capability(tx, &f.deployment_id, f.revision)?;
         // ADR 0014 §7 (WE3): a revision whose resources wait for its checkpoint
         // digest, or whose checkpoint is known not to match, never starts.
         crate::checkpoint_digests::admit_start(tx, &f.deployment_id, f.revision)?;

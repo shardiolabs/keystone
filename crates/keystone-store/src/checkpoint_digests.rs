@@ -160,6 +160,7 @@ const REASONS: &[&str] = &[
     "unauthorized",
     "not_materializable",
     "host_unavailable",
+    keystone_config::multimodal::HOST_CAPABILITY_MISSING,
 ];
 
 #[derive(Debug, thiserror::Error)]

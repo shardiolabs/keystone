@@ -53,7 +53,11 @@ impl Store {
         }
         let capabilities =
             serde_json::to_string(&version.capabilities).map_err(|_| StoreError::Conflict)?;
-        let changed = self.conn.execute(
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let changed = tx.execute(
             "INSERT INTO host_versions(host_id,binary_version,compatibility,reason,capabilities_json,recorded_at_ms)
              SELECT ?1,?2,?3,?4,?5,?6 WHERE EXISTS(SELECT 1 FROM enrolled_hosts WHERE host_id=?1 AND revoked=0)
              ON CONFLICT(host_id) DO UPDATE SET binary_version=excluded.binary_version,
@@ -71,6 +75,73 @@ impl Store {
         if changed == 0 {
             return Err(StoreError::Conflict);
         }
+        // ADR 0062 §8: once a host upgrades and advertises `chat_multimodal_v1`,
+        // atomically (1) clear any stale capability-refusal diagnostic on its
+        // own pending digests, and (2) re-pin pending non-group multimodal
+        // digests whose currently pinned host still lacks `chat_multimodal_v1`
+        // onto this newly capable resolved host so rolling upgrades never stall
+        // behind a pre-0.10 canonical host.
+        if version
+            .capabilities
+            .iter()
+            .any(|cap| cap == keystone_config::multimodal::HOST_CAPABILITY)
+        {
+            tx.execute(
+                "UPDATE checkpoint_digests SET diagnostic=NULL
+                 WHERE host_id=?1 AND state='pending' AND diagnostic=?2",
+                params![
+                    host_id,
+                    keystone_config::multimodal::HOST_CAPABILITY_MISSING
+                ],
+            )?;
+            let repin_candidates: Vec<(String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT c.deployment_id, c.revision
+                     FROM checkpoint_digests c
+                     JOIN effective_revisions e
+                       ON e.deployment_id=c.deployment_id AND e.revision=c.revision
+                     JOIN host_effective_revisions h
+                       ON h.deployment_id=c.deployment_id AND h.revision=c.revision
+                      AND h.host_id=?1 AND h.outcome='resolved'
+                     WHERE c.state='pending'
+                       AND c.host_id != ?1
+                       AND CASE WHEN json_valid(e.effective_json)
+                           THEN json_type(e.effective_json,'$.engine_config.common.multimodal') END = 'object'
+                       AND EXISTS(
+                           SELECT 1 FROM enrolled_hosts eh WHERE eh.host_id=c.host_id
+                       )
+                       AND NOT EXISTS(
+                           SELECT 1 FROM host_versions v
+                           JOIN enrolled_hosts eh ON eh.host_id=v.host_id
+                           JOIN json_each(v.capabilities_json) cap
+                           WHERE v.host_id=c.host_id AND eh.revoked=0 AND cap.value=?2
+                       )",
+                )?;
+                let rows = stmt
+                    .query_map(
+                        params![host_id, keystone_config::multimodal::HOST_CAPABILITY],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows
+            };
+            for (dep_id, rev) in repin_candidates {
+                if crate::ordinary_lifecycle::worker::group_shape(&tx, &dep_id, rev)
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE checkpoint_digests
+                     SET host_id=?1, diagnostic=NULL, updated_at_ms=?2
+                     WHERE deployment_id=?3 AND revision=?4 AND state='pending'",
+                    params![host_id, version.recorded_at_ms, dep_id, rev],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

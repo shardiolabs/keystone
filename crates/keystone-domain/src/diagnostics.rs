@@ -803,4 +803,28 @@ mod tests {
             assert!(operator_hint(code).unwrap().contains(fix), "{code}");
         }
     }
+
+    // T84 (ADR 0062 §4): `checkpoint_unusable: checkpoint_not_multimodal (<reason>)`
+    // classifies cleanly to `checkpoint_not_multimodal` across all evidence reasons.
+    #[test]
+    fn multimodal_checkpoint_refusals_classify_with_operator_hint() {
+        for reason in [
+            "no_multimodal_config",
+            "language_model_only_checkpoint",
+            "malformed_processor_config",
+            "invalid_mmproj_file",
+            "mmproj_aliases_model",
+            "invalid_model_override",
+        ] {
+            let formatted = format!("checkpoint_unusable: checkpoint_not_multimodal ({reason})");
+            assert_eq!(
+                classify(None, &formatted),
+                Some("checkpoint_not_multimodal"),
+                "{formatted}"
+            );
+        }
+        let hint = operator_hint("checkpoint_not_multimodal").unwrap();
+        assert!(hint.contains("checkpoint_unusable"), "{hint}");
+        assert!(hint.contains("engine_config.multimodal"), "{hint}");
+    }
 }

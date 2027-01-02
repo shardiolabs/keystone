@@ -1,8 +1,10 @@
 # ADR 0062 — Explicit Multimodal Input Contract for `api: chat` (`engine_config.multimodal`)
 
 **Status:** Accepted (owner decisions A1, A2, and Q1–Q3 recorded 2026-12-31 in §12;
-target release `0.10.0`). Slices 1–3 implemented and verified by unit/integration
-tests; live GPU qualification rows `MM1`–`MM10` remain owed.
+target release `0.10.0`). Slices 1–3 implemented and verified; single-GPU live
+qualification across `MM1`–`MM10` plus `SPEC.md` and operator guide updates landed in
+Slice 4 (residual multi-GPU and live sub-clauses are tracked in `SPEC.md` `T84` and
+`docs/changes/adr-0062-chat-multimodal.md`).
 **Amends (with the implementation):** `SPEC.md` §§10 (closed chat multimodal input
 grammar, pre-activation and pre-forward gating on `/v1/chat/completions` and `/v1/batches`,
 and `keystone.inputs` / `keystone.max_images_per_prompt` on `GET /v1/models` for

@@ -1188,6 +1188,19 @@ fn evaluate_instance(
             }
         };
     if !is_wake {
+        match crate::Store::check_multimodal_capability(tx, deployment_id, revision) {
+            Ok(()) => {}
+            Err(LifecycleError::PlacementRefused(detail)) => {
+                return Ok(custom_gate(
+                    AdmissionVerdict::DoesNotFit,
+                    keystone_config::multimodal::HOST_CAPABILITY_MISSING,
+                    detail,
+                    Vec::new(),
+                ));
+            }
+            Err(LifecycleError::Sql(err)) => return Err(AdmissionQueryError::Sql(err)),
+            Err(_) => return Err(AdmissionQueryError::CorruptData),
+        }
         if let Err(err) = crate::checkpoint_digests::admit_start(tx, deployment_id, revision) {
             return Ok(match err {
                 LifecycleError::CheckpointDigestPending => custom_gate(
