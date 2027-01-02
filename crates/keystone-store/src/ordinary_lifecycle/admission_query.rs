@@ -2391,14 +2391,26 @@ fn evaluate_candidate_host(
     // and sound; a shortfall exceeding all unpaired resident allocations remains
     // a definite refusal.
     let mut unpaired_live_resident_bytes: BTreeMap<String, i64> = BTreeMap::new();
-    if residents.is_empty() {
+    let has_device_resident = residents.iter().any(|r| r.has_device_observation());
+    if residents.is_empty() || !has_device_resident {
+        let device_domains: BTreeSet<&str> = c
+            .limits
+            .iter()
+            .filter(|l| l.reserve_absorbs_unmanaged)
+            .map(|l| l.domain.as_str())
+            .collect();
         for (id, fp) in &phys_ledger.owners {
             if id.as_str() != owner
                 && floor_eligible_owners.contains(id.as_str())
                 && matches!(fp.phase, ResourcePhase::Ready | ResourcePhase::Parked)
             {
                 for a in &fp.allocations {
-                    if a.bytes > 0 {
+                    let domain_unpaired = if device_domains.contains(a.domain.as_str()) {
+                        !has_device_resident
+                    } else {
+                        residents.is_empty()
+                    };
+                    if a.bytes > 0 && domain_unpaired {
                         let slot = unpaired_live_resident_bytes
                             .entry(a.domain.clone())
                             .or_insert(0);

@@ -17,7 +17,7 @@
 //! [`REFRESH`], bounded by [`BOUND`]. A host without it reports no processes,
 //! which credits nothing (the behaviour before this existed).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -212,12 +212,15 @@ impl ResidencySampler {
     }
 
     fn sample_with_outside_for_devices(&self, devices: impl IntoIterator<Item = u32>) -> Sample {
-        let owned_collector = self.owned.lock().ok().and_then(|owned| owned.clone());
-        let owned_snapshot = owned_collector.as_ref().and_then(|collect| collect());
         let collected = match &self.collect {
             Collector::Rows(collect) => collect().map(|rows| (rows, false)),
             Collector::Qualified(collect) => collect(),
         };
+        // ADR 0046: read owned identities AFTER GPU collection finishes so any
+        // owned process recorded before launch is visible before outside-holder
+        // filtering (happens-before invariant).
+        let owned_collector = self.owned.lock().ok().and_then(|owned| owned.clone());
+        let owned_snapshot = owned_collector.as_ref().and_then(|collect| collect());
         let Some((gpu, mut complete)) = collected else {
             let residents = owned_snapshot
                 .as_deref()
@@ -282,10 +285,12 @@ fn resident_processes(
         return Vec::new();
     };
     let mut processes: Vec<(u32, Vec<DeviceBytes>)> = Vec::new();
+    let mut gpu_pids: BTreeSet<u32> = BTreeSet::new();
     for (pid, device, bytes) in gpu {
         let Ok(bytes) = u64::try_from(bytes) else {
             return Vec::new();
         };
+        gpu_pids.insert(pid);
         let at = match processes.iter().position(|(p, _)| *p == pid) {
             Some(at) => at,
             None => {
@@ -298,6 +303,20 @@ fn resident_processes(
             Some(entry) => entry.bytes = entry.bytes.saturating_add(bytes),
             None => per_device.push(DeviceBytes { device, bytes }),
         }
+    }
+    // Keep owned engine processes ahead of unrelated GPU holders so >MAX_PROCESSES
+    // outside GPU processes never starve ADR 0007 resident floors.
+    let owned_pids: BTreeSet<u32> = owned
+        .iter()
+        .filter(|id| id.boot_id == boot_id)
+        .map(|id| id.pid)
+        .collect();
+    if !owned_pids.is_empty() {
+        let (mut own_gpu, mut other_gpu): (Vec<_>, Vec<_>) = processes
+            .into_iter()
+            .partition(|(pid, _)| owned_pids.contains(pid));
+        own_gpu.append(&mut other_gpu);
+        processes = own_gpu;
     }
     let mut residents: Vec<ProcessResident> = processes
         .into_iter()
@@ -327,11 +346,16 @@ fn resident_processes(
     // engines, or parked `host_backed` copies) still hold verifiable
     // non-reclaimable host pages (`RssAnon + RssShmem`). Credit them under
     // their exact recorded `(pid, boot_id, start_ticks)` with `device_bytes: 0`.
+    // Never downgrade a PID that was observed in `gpu` (even if truncated or
+    // dropped above) to a host-only `device_bytes: 0` entry.
     for identity in owned {
         if residents.len() >= MAX_PROCESSES {
             break;
         }
-        if identity.boot_id != boot_id || residents.iter().any(|r| r.pid == identity.pid) {
+        if identity.boot_id != boot_id
+            || gpu_pids.contains(&identity.pid)
+            || residents.iter().any(|r| r.pid == identity.pid)
+        {
             continue;
         }
         let Some(ticks) = start_ticks(identity.pid) else {
@@ -343,7 +367,9 @@ fn resident_processes(
         let Some(anonymous) = anonymous_resident_bytes(identity.pid) else {
             continue;
         };
-        if anonymous <= 0 {
+        // Re-verify start_ticks after reading /proc/<pid>/status to close the
+        // PID-reuse window between identity check and RSS read.
+        if anonymous <= 0 || start_ticks(identity.pid) != Some(ticks) {
             continue;
         }
         residents.push(ProcessResident {
@@ -664,7 +690,8 @@ pub fn group_resident_bytes(group: &[keystone_domain::completion::ProcessIdentit
 
 /// ADR 0033 §6: the GPU memory `sample` attributes to the processes of
 /// `group` (matched by pid, boot and start ticks), summed. `None` when the
-/// sample names none of them: unknown, never zero.
+/// sample carries no GPU-driver reading for any of them (including host-only
+/// `/proc` fallback entries): unknown, never zero.
 pub fn group_device_bytes(
     sample: &[ProcessResident],
     group: &[keystone_domain::completion::ProcessIdentity],
@@ -672,11 +699,12 @@ pub fn group_device_bytes(
     let matched: Vec<i64> = sample
         .iter()
         .filter(|resident| {
-            group.iter().any(|identity| {
-                identity.pid == resident.pid
-                    && identity.boot_id == resident.boot_id
-                    && identity.start_ticks == resident.start_ticks
-            })
+            resident.has_device_observation()
+                && group.iter().any(|identity| {
+                    identity.pid == resident.pid
+                        && identity.boot_id == resident.boot_id
+                        && identity.start_ticks == resident.start_ticks
+                })
         })
         .map(|resident| resident.device_bytes)
         .collect();
@@ -1119,9 +1147,15 @@ mod tests {
         assert_eq!(sample.len(), 1);
         assert_eq!(sample[0].pid, me);
         assert_eq!(sample[0].device_bytes, 0);
+        assert!(!sample[0].has_device_observation());
         assert!(sample[0].host_bytes > 0);
         assert_eq!(sample[0].bytes, sample[0].host_bytes);
         assert!(sample[0].per_device.is_empty());
+        // Host-only fallback entries never forge `Some(0)` GPU memory for group_device_bytes.
+        assert_eq!(
+            group_device_bytes(&sample, std::slice::from_ref(&own_identity)),
+            None
+        );
 
         // 2. Failing GPU collector (`None`): owned live process still gets host_bytes.
         let failed_gpu = ResidencySampler::with_collector(Arc::new(|| None));
@@ -1133,10 +1167,11 @@ mod tests {
         assert_eq!(residents.len(), 1);
         assert_eq!(residents[0].pid, me);
         assert_eq!(residents[0].device_bytes, 0);
+        assert!(!residents[0].has_device_observation());
         assert!(residents[0].host_bytes > 0);
         assert!(outside.is_empty());
 
-        // 3. Process already present in GPU sample is never duplicated.
+        // 3. Process already present in GPU sample is never duplicated and keeps GPU observation.
         let with_gpu = ResidencySampler::with_collector(Arc::new(move || {
             Some(vec![(me, "gpu0".into(), 2 << 20)])
         }));
@@ -1147,10 +1182,26 @@ mod tests {
         let sample = with_gpu.sample_now();
         assert_eq!(sample.len(), 1);
         assert_eq!(sample[0].device_bytes, 2 << 20);
+        assert!(sample[0].has_device_observation());
         assert!(sample[0].host_bytes > 0);
         assert_eq!(
             sample[0].bytes,
             sample[0].device_bytes + sample[0].host_bytes
+        );
+        assert_eq!(
+            group_device_bytes(&sample, std::slice::from_ref(&own_identity)),
+            Some(2 << 20)
+        );
+
+        // 3b. A real 0-byte GPU reading still counts as a GPU observation.
+        let zero_gpu =
+            ResidencySampler::with_collector(Arc::new(move || Some(vec![(me, "gpu0".into(), 0)])));
+        let sample = zero_gpu.sample_now();
+        assert_eq!(sample.len(), 1);
+        assert!(sample[0].has_device_observation());
+        assert_eq!(
+            group_device_bytes(&sample, std::slice::from_ref(&own_identity)),
+            Some(0)
         );
 
         // 4. Stale/wrong identity alone is never credited.
@@ -1159,6 +1210,25 @@ mod tests {
             Some(vec![stale_identity.clone(), wrong_boot.clone()])
         }));
         assert!(stale_only.sample_now().is_empty());
+
+        // 5. Owned PIDs present after >MAX_PROCESSES unrelated GPU rows are prioritized,
+        // never starved or downgraded to `device_bytes: 0`.
+        let crowded = ResidencySampler::with_collector(Arc::new(move || {
+            let mut rows: Vec<GpuReading> = (1..=(MAX_PROCESSES as u32 + 10))
+                .map(|i| (u32::MAX - i, "gpu0".into(), 1 << 20))
+                .collect();
+            rows.push((me, "gpu0".into(), 3 << 20));
+            Some(rows)
+        }));
+        crowded.set_owned_processes(Arc::new({
+            let id = own_identity.clone();
+            move || Some(vec![id.clone()])
+        }));
+        let sample = crowded.sample_now();
+        assert_eq!(sample.len(), 1);
+        assert_eq!(sample[0].pid, me);
+        assert_eq!(sample[0].device_bytes, 3 << 20);
+        assert!(sample[0].has_device_observation());
     }
 }
 

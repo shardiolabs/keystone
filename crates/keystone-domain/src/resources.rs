@@ -385,6 +385,13 @@ pub struct DeviceBytes {
 }
 
 impl ProcessResident {
+    /// True when this reading carries an actual GPU-driver observation
+    /// (`per_device` populated, or legacy `device_bytes > 0`), rather than a
+    /// host-only `/proc` fallback emitted when `nvidia-smi` omitted the process.
+    pub fn has_device_observation(&self) -> bool {
+        !self.per_device.is_empty() || self.device_bytes > 0
+    }
+
     /// ADR 0035 §8: the GPU memory this process holds on `device`, when the
     /// reporter read per GPU; `None` when it did not (`per_device` empty).
     pub fn bytes_on(&self, device: &str) -> Option<u64> {

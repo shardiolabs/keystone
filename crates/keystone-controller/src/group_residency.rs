@@ -599,7 +599,9 @@ async fn collect(
 }
 
 /// What `member`'s own processes hold in one of its host's `process_residency`
-/// samples: `None` when the sample names none of its recorded processes.
+/// samples: `None` when the sample carries no GPU-driver reading for any of
+/// its recorded processes (host-only `/proc` fallback entries cannot settle
+/// GPU residency release/restore).
 fn own_residue(
     member: &ArmedMember,
     residents: &[keystone_domain::resources::ProcessResident],
@@ -607,10 +609,10 @@ fn own_residue(
     let own: Vec<_> = residents
         .iter()
         .filter(|r| {
-            member
-                .identities
-                .iter()
-                .any(|p| p.pid == r.pid && p.boot_id == r.boot_id && p.start_ticks == r.start_ticks)
+            r.has_device_observation()
+                && member.identities.iter().any(|p| {
+                    p.pid == r.pid && p.boot_id == r.boot_id && p.start_ticks == r.start_ticks
+                })
         })
         .collect();
     (!own.is_empty()).then(|| MemberResidue {
