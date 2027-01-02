@@ -4,7 +4,20 @@ Rust controller for managing inference-engine deployments on hardware that canno
 keep all model weights resident. The primary audience is home users and prosumers
 running models on GPU machines they own.
 
-Current phase: 0.10.0-dev is under development on `main`. 0.9.0 was the latest
+Current phase: 0.10.0 is ready for release on `main` (shipping the explicit
+chat multimodal contract `engine_config.multimodal` ADR 0062 / `SPEC.md` §20
+`T84` across vLLM, SGLang, llama.cpp, and Magnitude: conditional option
+ownership preserving legacy byte-identical behavior and command fingerprints,
+fail-closed multimodal checkpoint verification with negotiated
+`checkpoint_not_multimodal` refusal, `/v1/models` `keystone.inputs` and
+`keystone.max_images_per_prompt` discovery without waking deployments, closed
+v1 chat content grammar with strict inline PNG/JPEG `data:` URI validation
+across router pre-activation / revision-fenced leases / remote host ingress,
+scoped zero-retention batch image refusal before disk persistence, content-free
+upstream error mapping for image-bearing requests, and `chat_multimodal_v1`
+mixed-version capability gating with rolling-upgrade digest re-pinning —
+single-GPU live-qualified across `MM1`–`MM10` on discrete CUDA). 0.9.0 was the
+latest
 minor release, cut from `release/0.9` (shipping first-class
 native **Magnitude** (`magnitude-engine`) support ADR 0061 across domain/schema/
 option policy, metadata-only detection, NVRTC pair fingerprinting and drift
