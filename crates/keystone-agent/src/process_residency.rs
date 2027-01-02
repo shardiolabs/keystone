@@ -304,42 +304,44 @@ fn resident_processes(
             None => per_device.push(DeviceBytes { device, bytes }),
         }
     }
-    // Keep owned engine processes ahead of unrelated GPU holders so >MAX_PROCESSES
-    // outside GPU processes never starve ADR 0007 resident floors.
+    // Keep owned engine processes (both GPU-observed and host-only fallback)
+    // ahead of unrelated GPU holders so >MAX_PROCESSES outside GPU processes
+    // never starve ADR 0007 resident floors.
     let owned_pids: BTreeSet<u32> = owned
         .iter()
         .filter(|id| id.boot_id == boot_id)
         .map(|id| id.pid)
         .collect();
-    if !owned_pids.is_empty() {
-        let (mut own_gpu, mut other_gpu): (Vec<_>, Vec<_>) = processes
+    let (own_gpu, other_gpu): (Vec<_>, Vec<_>) = if owned_pids.is_empty() {
+        (Vec::new(), processes)
+    } else {
+        processes
             .into_iter()
-            .partition(|(pid, _)| owned_pids.contains(pid));
-        own_gpu.append(&mut other_gpu);
-        processes = own_gpu;
-    }
-    let mut residents: Vec<ProcessResident> = processes
+            .partition(|(pid, _)| owned_pids.contains(pid))
+    };
+    let sample_gpu_row = |(pid, per_device): (u32, Vec<DeviceBytes>)| -> Option<ProcessResident> {
+        let start_ticks = start_ticks(pid)?;
+        let anonymous = anonymous_resident_bytes(pid)?;
+        let gpu_bytes = per_device.iter().try_fold(0_i64, |sum, d| {
+            sum.checked_add(i64::try_from(d.bytes).ok()?)
+        })?;
+        // ADR 0019: the two figures stay separate so a discrete host
+        // credits each to its own domain; a unified host credits the
+        // sum (ADR 0007).
+        Some(ProcessResident {
+            pid,
+            boot_id: boot_id.clone(),
+            start_ticks,
+            bytes: gpu_bytes.checked_add(anonymous)?,
+            device_bytes: gpu_bytes,
+            host_bytes: anonymous,
+            per_device,
+        })
+    };
+    let mut residents: Vec<ProcessResident> = own_gpu
         .into_iter()
         .take(MAX_PROCESSES)
-        .filter_map(|(pid, per_device)| {
-            let start_ticks = start_ticks(pid)?;
-            let anonymous = anonymous_resident_bytes(pid)?;
-            let gpu_bytes = per_device.iter().try_fold(0_i64, |sum, d| {
-                sum.checked_add(i64::try_from(d.bytes).ok()?)
-            })?;
-            // ADR 0019: the two figures stay separate so a discrete host
-            // credits each to its own domain; a unified host credits the
-            // sum (ADR 0007).
-            Some(ProcessResident {
-                pid,
-                boot_id: boot_id.clone(),
-                start_ticks,
-                bytes: gpu_bytes.checked_add(anonymous)?,
-                device_bytes: gpu_bytes,
-                host_bytes: anonymous,
-                per_device,
-            })
-        })
+        .filter_map(sample_gpu_row)
         .collect();
     // Owned engine processes omitted by `nvidia-smi` (for example, `[N/A]`
     // per-process GPU memory on unified GPUs, non-CUDA frontends, CPU-offload
@@ -381,6 +383,15 @@ fn resident_processes(
             host_bytes: anonymous,
             per_device: Vec::new(),
         });
+    }
+    if residents.len() < MAX_PROCESSES {
+        let remaining = MAX_PROCESSES - residents.len();
+        residents.extend(
+            other_gpu
+                .into_iter()
+                .take(remaining)
+                .filter_map(sample_gpu_row),
+        );
     }
     residents
 }

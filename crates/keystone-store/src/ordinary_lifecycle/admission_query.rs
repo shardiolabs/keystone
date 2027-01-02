@@ -2393,28 +2393,74 @@ fn evaluate_candidate_host(
     let mut unpaired_live_resident_bytes: BTreeMap<String, i64> = BTreeMap::new();
     let has_device_resident = residents.iter().any(|r| r.has_device_observation());
     if residents.is_empty() || !has_device_resident {
+        let domain_kinds = policy
+            .as_ref()
+            .map(|p| crate::resident_floors::domain_kinds(&p.controls));
         let device_domains: BTreeSet<&str> = c
             .limits
             .iter()
             .filter(|l| l.reserve_absorbs_unmanaged)
             .map(|l| l.domain.as_str())
             .collect();
+        let credited_floor = |owner_id: &str, domain: &str| -> i64 {
+            phys_floors
+                .iter()
+                .filter(|f| f.owner == owner_id && f.domain == domain)
+                .fold(0_i64, |sum, f| sum.saturating_add(f.bytes))
+        };
         for (id, fp) in &phys_ledger.owners {
             if id.as_str() != owner
                 && floor_eligible_owners.contains(id.as_str())
                 && matches!(fp.phase, ResourcePhase::Ready | ResourcePhase::Parked)
             {
                 for a in &fp.allocations {
-                    let domain_unpaired = if device_domains.contains(a.domain.as_str()) {
-                        !has_device_resident
-                    } else {
-                        residents.is_empty()
+                    if a.bytes <= 0 {
+                        continue;
+                    }
+                    let kind = domain_kinds
+                        .as_ref()
+                        .and_then(|kinds| kinds.get(&a.domain).copied());
+                    let unpaired_bytes = match kind {
+                        Some(keystone_config::effective::DomainMemory::Device) => {
+                            if !has_device_resident {
+                                a.bytes
+                            } else {
+                                0
+                            }
+                        }
+                        Some(keystone_config::effective::DomainMemory::Unified) => {
+                            if !has_device_resident {
+                                a.bytes.saturating_sub(credited_floor(id, &a.domain))
+                            } else {
+                                0
+                            }
+                        }
+                        Some(keystone_config::effective::DomainMemory::Distinct) => {
+                            if residents.is_empty() {
+                                a.bytes
+                            } else {
+                                0
+                            }
+                        }
+                        None => {
+                            if device_domains.contains(a.domain.as_str()) {
+                                if !has_device_resident {
+                                    a.bytes
+                                } else {
+                                    0
+                                }
+                            } else if residents.is_empty() {
+                                a.bytes
+                            } else {
+                                0
+                            }
+                        }
                     };
-                    if a.bytes > 0 && domain_unpaired {
+                    if unpaired_bytes > 0 {
                         let slot = unpaired_live_resident_bytes
                             .entry(a.domain.clone())
                             .or_insert(0);
-                        *slot = slot.saturating_add(a.bytes);
+                        *slot = slot.saturating_add(unpaired_bytes);
                     }
                 }
             }

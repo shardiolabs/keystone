@@ -685,3 +685,60 @@ async fn member_report(
         residue,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keystone_domain::{
+        completion::ProcessIdentity,
+        resources::{DeviceBytes, ProcessResident},
+    };
+
+    #[test]
+    fn own_residue_ignores_host_only_fallback_and_accepts_zero_byte_gpu_observation() {
+        let member = ArmedMember {
+            rank: 0,
+            host_id: "h-0".into(),
+            owner_id: "owner-0".into(),
+            parked_bytes: 1 << 30,
+            launch_handle: None,
+            identities: vec![ProcessIdentity {
+                pid: 42,
+                boot_id: "boot-1".into(),
+                start_ticks: 100,
+                role: "engine".into(),
+            }],
+            residency: keystone_config::effective::Residency::Deep,
+        };
+        let host_only = ProcessResident {
+            pid: 42,
+            boot_id: "boot-1".into(),
+            start_ticks: 100,
+            bytes: 4 << 30,
+            device_bytes: 0,
+            host_bytes: 4 << 30,
+            per_device: Vec::new(),
+        };
+        assert_eq!(own_residue(&member, &[host_only]), None);
+
+        let real_zero_gpu = ProcessResident {
+            pid: 42,
+            boot_id: "boot-1".into(),
+            start_ticks: 100,
+            bytes: 4 << 30,
+            device_bytes: 0,
+            host_bytes: 4 << 30,
+            per_device: vec![DeviceBytes {
+                device: "gpu0".into(),
+                bytes: 0,
+            }],
+        };
+        assert_eq!(
+            own_residue(&member, &[real_zero_gpu]),
+            Some(MemberResidue {
+                device_bytes: 0,
+                bytes: 4 << 30,
+            })
+        );
+    }
+}
