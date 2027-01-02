@@ -599,7 +599,9 @@ async fn collect(
 }
 
 /// What `member`'s own processes hold in one of its host's `process_residency`
-/// samples: `None` when the sample names none of its recorded processes.
+/// samples: `None` when the sample carries no GPU-driver reading for any of
+/// its recorded processes (host-only `/proc` fallback entries cannot settle
+/// GPU residency release/restore).
 fn own_residue(
     member: &ArmedMember,
     residents: &[keystone_domain::resources::ProcessResident],
@@ -607,10 +609,10 @@ fn own_residue(
     let own: Vec<_> = residents
         .iter()
         .filter(|r| {
-            member
-                .identities
-                .iter()
-                .any(|p| p.pid == r.pid && p.boot_id == r.boot_id && p.start_ticks == r.start_ticks)
+            r.has_device_observation()
+                && member.identities.iter().any(|p| {
+                    p.pid == r.pid && p.boot_id == r.boot_id && p.start_ticks == r.start_ticks
+                })
         })
         .collect();
     (!own.is_empty()).then(|| MemberResidue {
@@ -682,4 +684,61 @@ async fn member_report(
         observed_at_ms,
         residue,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use keystone_domain::{
+        completion::ProcessIdentity,
+        resources::{DeviceBytes, ProcessResident},
+    };
+
+    #[test]
+    fn own_residue_ignores_host_only_fallback_and_accepts_zero_byte_gpu_observation() {
+        let member = ArmedMember {
+            rank: 0,
+            host_id: "h-0".into(),
+            owner_id: "owner-0".into(),
+            parked_bytes: 1 << 30,
+            launch_handle: None,
+            identities: vec![ProcessIdentity {
+                pid: 42,
+                boot_id: "boot-1".into(),
+                start_ticks: 100,
+                role: "engine".into(),
+            }],
+            residency: keystone_config::effective::Residency::Deep,
+        };
+        let host_only = ProcessResident {
+            pid: 42,
+            boot_id: "boot-1".into(),
+            start_ticks: 100,
+            bytes: 4 << 30,
+            device_bytes: 0,
+            host_bytes: 4 << 30,
+            per_device: Vec::new(),
+        };
+        assert_eq!(own_residue(&member, &[host_only]), None);
+
+        let real_zero_gpu = ProcessResident {
+            pid: 42,
+            boot_id: "boot-1".into(),
+            start_ticks: 100,
+            bytes: 4 << 30,
+            device_bytes: 0,
+            host_bytes: 4 << 30,
+            per_device: vec![DeviceBytes {
+                device: "gpu0".into(),
+                bytes: 0,
+            }],
+        };
+        assert_eq!(
+            own_residue(&member, &[real_zero_gpu]),
+            Some(MemberResidue {
+                device_bytes: 0,
+                bytes: 4 << 30,
+            })
+        );
+    }
 }
